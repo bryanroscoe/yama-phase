@@ -1,4 +1,3 @@
-cargo-features = ["codegen-backend"]
 
 [workspace]
 resolver = "2"
@@ -81,7 +80,6 @@ codegen-units = 256
 [profile.wasm-dev]
 inherits = "dev"
 opt-level = 2
-codegen-backend = "llvm"
 
 [profile.release]
 opt-level = 'z'
@@ -107,7 +105,6 @@ panic = 'unwind'
 [profile.tool]
 inherits = "dev"
 opt-level = 1
-codegen-backend = "llvm"
 
 # Profiling: native-optimized like server-release, with debug info retained
 # so samply/flamegraph attribute samples to real symbols.
