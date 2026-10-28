@@ -19981,6 +19981,8 @@ fn player_scope_unbound(scope: &PlayerScope, reader: BindingReader) -> bool {
         // hypothetical resolution hands over (the walker binds only revealed or
         // looked-at objects), so it stays unbound for both readers.
         PlayerScope::ScopedPlayer | PlayerScope::Target | PlayerScope::RecipientController => true,
+        // CR 608.2c: chosen during resolution, so a fire-time check has none.
+        PlayerScope::ChosenPlayer { .. } => true,
         // CR 109.4 + CR 108.3: the controller or owner of the node's first object
         // target (`ability_utils::parent_target_controller` / `parent_target_owner`).
         PlayerScope::ParentObjectTarget { .. } => match reader {
