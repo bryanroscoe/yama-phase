@@ -30,7 +30,7 @@
 
 use crate::analysis::deck_signals::ability_chain::collect_chain_effects;
 use crate::analysis::deck_signals::DeckCard;
-use crate::types::ability::{AbilityDefinition, AbilityKind, Effect, QuantityExpr};
+use crate::types::ability::{AbilityDefinition, AbilityKind, Effect, QuantityExpr, TargetFilter};
 use crate::types::card::CardFace;
 use crate::types::card_type::CoreType;
 use crate::types::zones::Zone;
@@ -138,16 +138,25 @@ fn is_counterspell(face: &CardFace) -> bool {
 /// based. The `_parts` suffix is retained for policy parity with other
 /// classifiers — callers pass `&obj.abilities` directly.
 pub fn is_sweeper_parts(abilities: &[AbilityDefinition]) -> bool {
-    abilities.iter().any(|ability| {
-        collect_chain_effects(ability).iter().any(|e| {
-            // CR 608.2c: a selected-object library move (Chaos Warp) acts on its
-            // declared target, not on a population.
-            matches!(
-                e,
-                Effect::DestroyAll { .. } | Effect::DamageAll { .. } | Effect::ChangeZoneAll { .. }
-            ) && !crate::game::effects::is_selected_object_library_move(e)
+    !sweeper_filters(abilities).is_empty()
+}
+
+/// The filters of a sweeper's mass effects (`DestroyAll`, `DamageAll`,
+/// `ChangeZoneAll`): the objects the sweeper sweeps. Empty for a non-sweeper.
+pub fn sweeper_filters(abilities: &[AbilityDefinition]) -> Vec<&TargetFilter> {
+    abilities
+        .iter()
+        .flat_map(collect_chain_effects)
+        // CR 608.2c: a selected-object library move (Chaos Warp) acts on its
+        // declared target, not on a population.
+        .filter(|effect| !crate::game::effects::is_selected_object_library_move(effect))
+        .filter_map(|effect| match effect {
+            Effect::DestroyAll { target, .. }
+            | Effect::DamageAll { target, .. }
+            | Effect::ChangeZoneAll { target, .. } => Some(target),
+            _ => None,
         })
-    })
+        .collect()
 }
 
 /// Parts-based spot removal classifier. Exported `pub(crate)` for policy reuse.
