@@ -442,3 +442,5 @@ mod planar_nexus_every_nonbasic_land_type;
 mod zaffai_thunder_conductor_magecraft;
 
 mod furygale_flocking_tokens_per_opponent;
+
+mod study_hall_costed_any_color_land;
