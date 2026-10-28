@@ -10874,7 +10874,7 @@ pub fn quantity_ref_grammar_any(
         | QuantityRef::ConvokedCreatureCount
         | QuantityRef::TimesCostPaidThisResolution
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::CommanderCastFromCommandZoneCount { .. }
         | QuantityRef::CommanderManaValue { .. }
         | QuantityRef::VoteCount { .. } => false,
     }
@@ -11754,7 +11754,7 @@ fn rewrite_quantity_ref_filter_props<C>(
         | QuantityRef::ConvokedCreatureCount
         | QuantityRef::TimesCostPaidThisResolution
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::CommanderCastFromCommandZoneCount { .. }
         | QuantityRef::CommanderManaValue { .. }
         | QuantityRef::VoteCount { .. } => {}
     }
@@ -14256,7 +14256,7 @@ fn quantity_ref_has_unsupported_selected_ref(qty: &QuantityRef) -> bool {
         | QuantityRef::ConvokedCreatureCount
         | QuantityRef::TimesCostPaidThisResolution
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::CommanderCastFromCommandZoneCount { .. }
         | QuantityRef::Devotion { .. }
         | QuantityRef::VoteCount { .. }
         | QuantityRef::CrimesCommittedThisTurn
@@ -16043,11 +16043,19 @@ pub enum QuantityRef {
     /// by War Room's "pay life equal to the number of colors in your
     /// commanders' color identity" activation cost.
     ColorsInCommandersColorIdentity,
-    /// CR 903.8: Number of times the controller has cast their commander(s)
-    /// from the command zone this game. Used by commander storm effects such
-    /// as "copy it for each time you've cast your commander from the command
-    /// zone this game."
-    CommanderCastFromCommandZoneCount,
+    /// CR 903.8: Number of times `player` has cast their commander(s) from the
+    /// command zone this game. Used by commander storm effects such as "copy it
+    /// for each time you've cast your commander from the command zone this
+    /// game" (`Controller`) and by "for each time they've cast a commander from
+    /// the command zone this game" (Commander's Insight, `Target`). The count
+    /// sums every commander the player owns (CR 903.3 allows two with partner).
+    CommanderCastFromCommandZoneCount {
+        #[serde(
+            default = "player_scope_controller",
+            skip_serializing_if = "is_player_scope_controller"
+        )]
+        player: PlayerScope,
+    },
     /// CR 202.3 + CR 903.3d (zone-qualified) / CR 903.3e (possessive
     /// all-zone): mana value of a commander the owner owns. Ownership, not
     /// control, decides the population (control is irrelevant). `zones` is the
@@ -16191,7 +16199,8 @@ impl QuantityRef {
             | QuantityRef::LoyaltyAbilitiesActivatedThisTurn { player }
             | QuantityRef::CardsDiscardedThisTurn { player }
             | QuantityRef::TokensCreatedThisTurn { player, .. }
-            | QuantityRef::PlayerActionsThisTurn { player, .. } => Some(player),
+            | QuantityRef::PlayerActionsThisTurn { player, .. }
+            | QuantityRef::CommanderCastFromCommandZoneCount { player } => Some(player),
             QuantityRef::LifeAboveStarting
             | QuantityRef::TriggeringDiscoverValue
             | QuantityRef::TriggeringScryLookCount
@@ -16267,7 +16276,6 @@ impl QuantityRef {
             | QuantityRef::TimesCostPaidThisResolution
             | QuantityRef::ManaSpentToCast { .. }
             | QuantityRef::ColorsInCommandersColorIdentity
-            | QuantityRef::CommanderCastFromCommandZoneCount
             | QuantityRef::CommanderManaValue { .. }
             | QuantityRef::DistinctColorsAmong { .. }
             | QuantityRef::DistinctCounterKindsAmong { .. }
@@ -16432,7 +16440,7 @@ impl QuantityRef {
             | QuantityRef::ConvokedCreatureCount
             | QuantityRef::TimesCostPaidThisResolution
             | QuantityRef::ColorsInCommandersColorIdentity
-            | QuantityRef::CommanderCastFromCommandZoneCount
+            | QuantityRef::CommanderCastFromCommandZoneCount { .. }
             | QuantityRef::CommanderManaValue { .. }
             | QuantityRef::VoteCount { .. } => false,
         }
@@ -16469,7 +16477,8 @@ impl QuantityRef {
             | QuantityRef::LoyaltyAbilitiesActivatedThisTurn { player }
             | QuantityRef::CardsDiscardedThisTurn { player }
             | QuantityRef::TokensCreatedThisTurn { player, .. }
-            | QuantityRef::PlayerActionsThisTurn { player, .. } => Some(player),
+            | QuantityRef::PlayerActionsThisTurn { player, .. }
+            | QuantityRef::CommanderCastFromCommandZoneCount { player } => Some(player),
             QuantityRef::LifeAboveStarting
             | QuantityRef::TriggeringDiscoverValue
             | QuantityRef::TriggeringScryLookCount
@@ -16545,7 +16554,6 @@ impl QuantityRef {
             | QuantityRef::TimesCostPaidThisResolution
             | QuantityRef::ManaSpentToCast { .. }
             | QuantityRef::ColorsInCommandersColorIdentity
-            | QuantityRef::CommanderCastFromCommandZoneCount
             | QuantityRef::CommanderManaValue { .. }
             | QuantityRef::DistinctColorsAmong { .. }
             | QuantityRef::DistinctCounterKindsAmong { .. }
@@ -17455,7 +17463,7 @@ pub fn quantity_ref_object_scope_read(qty: &QuantityRef) -> ObjectScopeRead {
         | QuantityRef::DungeonsCompleted | QuantityRef::CostXPaid | QuantityRef::KickerCount
         | QuantityRef::AdditionalCostPaymentCount | QuantityRef::AdditionalCostPaymentCountFor { .. }
         | QuantityRef::ConvokedCreatureCount | QuantityRef::TimesCostPaidThisResolution
-        | QuantityRef::ColorsInCommandersColorIdentity | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::ColorsInCommandersColorIdentity | QuantityRef::CommanderCastFromCommandZoneCount { .. }
         | QuantityRef::VoteCount { .. } => ObjectScopeRead::Unscoped,
     }
 }
@@ -31147,6 +31155,7 @@ fn quantity_ref_recipient_read_with(
         | QuantityRef::StartingLifeTotal { player }
         | QuantityRef::StartingDeckSize { player }
         | QuantityRef::LifeLost { player, .. }
+        | QuantityRef::CommanderCastFromCommandZoneCount { player }
         | QuantityRef::PartySize { player }
         | QuantityRef::Speed { player }
         | QuantityRef::LifeGainedThisTurn { player }
@@ -31284,7 +31293,6 @@ fn quantity_ref_recipient_read_with(
         | QuantityRef::ConvokedCreatureCount
         | QuantityRef::TimesCostPaidThisResolution
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
         | QuantityRef::CommanderManaValue { .. }
         | QuantityRef::VoteCount { .. } => RecipientRead::Unread,
     }
