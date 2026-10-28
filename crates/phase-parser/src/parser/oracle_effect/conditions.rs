@@ -3376,6 +3376,8 @@ fn parse_reflexive_object_property(input: &str) -> OracleResult<'_, FilterProp> 
         // shares no prefix with "tapped" (begins with "un"), so leaf order vs
         // `tapped` is immaterial. The verb parser supplies tense and polarity.
         value(FilterProp::Untapped, tag("untapped")),
+        // CR 708.2: face-down status ("Turn it face up if it's face down").
+        value(FilterProp::FaceDown, tag("face down")),
         // CR 508.1b: combat status (Wisecrack "is attacking").
         value(
             FilterProp::Attacking {
