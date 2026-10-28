@@ -176,6 +176,7 @@ pub(crate) fn load_from_atomic_cards(atomic: AtomicCardsFile) -> CardDatabase {
         bracket_signals_by_name,
         creature_type_vocabulary,
         valid_subtypes: Default::default(),
+        card_names: Default::default(),
     }
 }
 
