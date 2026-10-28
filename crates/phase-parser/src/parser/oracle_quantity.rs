@@ -53,6 +53,7 @@ use crate::types::ability::{
 };
 use crate::types::counter::CounterType;
 use crate::types::event_kinds::PlayerActionKind;
+use crate::types::identifiers::TrackedSetId;
 #[cfg(test)]
 use crate::types::keywords::KeywordKind;
 use crate::types::mana::ManaColor;
@@ -2704,6 +2705,7 @@ fn parse_filtered_landing_zone_this_way(lower: &str) -> Option<QuantityRef> {
     // tail is a shared optional relative clause (`opt(alt(..))`) plus an `alt()`
     // over the landing-zone verb phrases, terminated by "this way".
     let (filter, remainder) = crate::parser::oracle_target::parse_type_phrase_folding(lower);
+    let (filter, tail_read) = peel_this_way_tracked_set(filter);
 
     // Require a specific, controller-agnostic type filter. A typeless or generic
     // "card" filter is the unfiltered count; a controller-bearing filter is
@@ -2719,7 +2721,19 @@ fn parse_filtered_landing_zone_this_way(lower: &str) -> Option<QuantityRef> {
         _ => return None,
     }
 
-    // Parse the composed landing-zone tail off the type phrase's remainder.
+    // Parse the composed landing-zone tail off the type phrase's remainder,
+    // unless the type phrase already read it.
+    if tail_read {
+        return remainder
+            .trim()
+            .is_empty()
+            .then(|| QuantityRef::FilteredTrackedSetSize {
+                filter: Box::new(filter),
+                caused_by: None,
+                // CR 614.6: the type phrase read "put into a graveyard this way".
+                destination: Some(Zone::Graveyard),
+            });
+    }
     let rest = remainder.trim_start();
     let (rest, _) = opt(alt((
         tag::<_, _, OracleError<'_>>("that was "),
@@ -3593,10 +3607,20 @@ fn parse_this_way_destination_tail(input: &str) -> Option<Option<Zone>> {
 /// recent tracked set (the cards moved "this way").
 fn parse_filtered_tracked_set_this_way(clause: &str) -> Option<QuantityRef> {
     let (filter, rest) = parse_type_phrase_folding(clause);
+    let (filter, tail_read) = peel_this_way_tracked_set(filter);
     let TargetFilter::Typed(ref typed) = filter else {
         return None;
     };
-    let destination = parse_this_way_destination_tail(rest)?;
+    let destination = if tail_read {
+        // CR 608.2c: the type phrase already read "put into a graveyard this
+        // way" (`peel_this_way_tracked_set`); nothing may follow it.
+        if !rest.trim().is_empty() {
+            return None;
+        }
+        Some(Zone::Graveyard)
+    } else {
+        parse_this_way_destination_tail(rest)?
+    };
     // Only a SPECIFIC card type narrows the set by type. A typeless clause is
     // the unfiltered count; the generic "card" (`TypeFilter::Card`) is too, but
     // it still counts only the cards that reached a named destination.
@@ -3613,6 +3637,22 @@ fn parse_filtered_tracked_set_this_way(clause: &str) -> Option<QuantityRef> {
         caused_by: None,
         destination,
     })
+}
+
+/// CR 608.2c: a type phrase can read its own "this way" relative clause ("land
+/// card put into a graveyard this way") and return the chain's tracked set
+/// narrowed by the noun's filter. Counting that set is the filtered tracked-set
+/// size, so the counting readers take the noun's filter back out and report
+/// that the clause was read.
+fn peel_this_way_tracked_set(filter: TargetFilter) -> (TargetFilter, bool) {
+    match filter {
+        TargetFilter::TrackedSetFiltered {
+            id: TrackedSetId(0),
+            filter,
+            caused_by: None,
+        } => (*filter, true),
+        other => (other, false),
+    }
 }
 
 /// The context-free entry: a caller reaching it has no clause context, so it
