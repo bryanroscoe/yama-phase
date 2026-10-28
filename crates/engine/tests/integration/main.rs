@@ -439,3 +439,5 @@ mod hashep_oasis_sacrifices_itself;
 
 mod planar_nexus_every_nonbasic_land_type;
 mod zaffai_thunder_conductor_magecraft;
+
+mod furygale_flocking_tokens_per_opponent;

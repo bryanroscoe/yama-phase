@@ -32541,6 +32541,7 @@ fn resolve_chain_body(
             // CR 608.2f: the controller orders per-member unless payments
             // such as Sword-Point Diplomacy one member at a time.
             let order_fixed = has_tracked_set_unless_member_loop(effective).then_some(0);
+            let mut repeated_tokens: Vec<ObjectId> = Vec::new();
             while iteration < iterations {
                 // CR 104.1: a prior iteration ended the game; the counted loop
                 // must not resolve its effect again.
@@ -32899,6 +32900,18 @@ fn resolve_chain_body(
                         return Ok(progress);
                     }
                     break;
+                }
+                // CR 608.2c: an instruction after the loop that names the
+                // created tokens ("For each opponent, create two … tokens. They
+                // gain haste until end of turn.") names every token the
+                // repeated instruction made, not only the last iteration's.
+                if !repeated_full_chain && matches!(effective.effect, Effect::Token { .. }) {
+                    for id in &state.last_created_token_ids {
+                        if !repeated_tokens.contains(id) {
+                            repeated_tokens.push(*id);
+                        }
+                    }
+                    state.last_created_token_ids = repeated_tokens.clone();
                 }
                 iteration += 1;
             }
