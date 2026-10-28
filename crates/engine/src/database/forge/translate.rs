@@ -181,6 +181,7 @@ fn translate_charm(
         chooser: PlayerFilter::Controller,
         selection: TargetSelectionMode::Chosen,
         dynamic_max_choices: None,
+        ..Default::default()
     };
 
     let mut ability = AbilityDefinition::new(

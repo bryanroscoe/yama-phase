@@ -31,8 +31,8 @@ pub(crate) fn translate_cost(cost_str: &str) -> Result<AbilityCost, ForgeTransla
                     .strip_prefix("Sac<")
                     .and_then(|s| s.strip_suffix('>'))
                     .unwrap_or("");
-                let (_, filter) = parse_count_filter(inner)?;
-                costs.push(AbilityCost::Sacrifice(SacrificeCost::count(filter, 1)));
+                let (count, filter) = parse_count_filter(inner)?;
+                costs.push(AbilityCost::Sacrifice(SacrificeCost::count(filter, count)));
             }
 
             // Pay life: PayLife<N>
@@ -238,6 +238,16 @@ mod tests {
             AbilityCost::Sacrifice(cost) => {
                 assert_eq!(cost.requirement.fixed_count(), Some(1));
                 assert_eq!(cost.target, TargetFilter::SelfRef);
+            }
+            other => panic!("expected Sacrifice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_sacrifice_cost_keeps_its_count() {
+        match translate_cost("Sac<2/Creature>").unwrap() {
+            AbilityCost::Sacrifice(cost) => {
+                assert_eq!(cost.requirement.fixed_count(), Some(2));
             }
             other => panic!("expected Sacrifice, got {other:?}"),
         }

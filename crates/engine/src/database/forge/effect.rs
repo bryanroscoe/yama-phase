@@ -265,7 +265,7 @@ fn translate_put_counter(
     let count = resolve_quantity(params, "CounterNum", resolver);
     let target = resolve_target(params, "ValidTgts");
     Ok(Effect::PutCounter {
-        counter_type,
+        counter_type: crate::types::counter::parse_counter_type(&counter_type),
         count,
         target,
     })
