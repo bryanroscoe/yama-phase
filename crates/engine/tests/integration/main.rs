@@ -435,3 +435,4 @@ mod two_player_terminal_board_preserved_11477;
 mod unless_sacrifice_cant_be_sacrificed;
 mod venat_heros_sundering_transform_8071;
 mod xira_death_payload_draws_and_tokens;
+mod hashep_oasis_sacrifices_itself;
