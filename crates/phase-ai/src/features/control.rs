@@ -35,6 +35,7 @@ use crate::features::commitment;
 
 pub use engine::analysis::deck_signals::control::{
     is_card_draw_parts, is_counterspell_parts, is_spot_removal_parts, is_sweeper_parts,
+    sweeper_filters,
 };
 
 /// Per-deck control classification.
