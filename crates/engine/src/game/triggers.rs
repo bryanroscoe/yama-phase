@@ -20078,6 +20078,7 @@ fn quantity_ref_binding_diverges(qty: &QuantityRef, reader: BindingReader) -> bo
         | QuantityRef::LifeTotal { player }
         | QuantityRef::StartingLifeTotal { player }
         | QuantityRef::StartingDeckSize { player }
+        | QuantityRef::CommanderCastFromCommandZoneCount { player }
         | QuantityRef::GraveyardSize { player, .. }
         | QuantityRef::LifeLost { player, .. }
         | QuantityRef::LifeGainedThisTurn { player }
@@ -20328,7 +20329,6 @@ fn quantity_ref_binding_diverges(qty: &QuantityRef, reader: BindingReader) -> bo
         | QuantityRef::AdditionalCostPaymentCountFor { .. }
         | QuantityRef::ConvokedCreatureCount
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
         | QuantityRef::CommanderManaValue { .. } => false,
     }
 }
