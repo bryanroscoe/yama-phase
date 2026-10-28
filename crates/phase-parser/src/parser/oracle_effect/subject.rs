@@ -780,8 +780,18 @@ fn try_parse_contracted_subject_additive_type_clause(
     // types" form above is unaffected (it is a type *addition* and stays on the
     // referenced subject regardless).
     let affected = static_affected_for_application(&application);
+    // CR 400.7 + CR 603.6 + CR 603.10a: inside a proven dies trigger the "it"
+    // of "return it to the battlefield … It's a Spirit Detective" (Otherworldly
+    // Escort) is the card that died and was returned — the trigger's own source
+    // on a self-dies head (`SelfRef`) or the triggering card (`TriggeringSource`),
+    // the same returned-object referent the type-replacement arm above accepts.
+    let returned_by_dies_trigger = ctx.trigger_zone_change.as_pair().is_some();
     let binds_honestly = match pronoun {
-        ContractedSubjectPronoun::It => matches!(affected, TargetFilter::ParentTarget),
+        ContractedSubjectPronoun::It => match affected {
+            TargetFilter::ParentTarget => true,
+            TargetFilter::TriggeringSource | TargetFilter::SelfRef => returned_by_dies_trigger,
+            _ => false,
+        },
         ContractedSubjectPronoun::He | ContractedSubjectPronoun::She => {
             matches!(affected, TargetFilter::SelfRef)
         }
