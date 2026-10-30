@@ -174,12 +174,11 @@ function shardFamilyRoute(template: string, width: number): RegExp {
 // .github/workflows/{deploy,release}.yml — see those files.
 //
 // Resolution: at deploy time, set DATA_BASE_URL to the R2 prefix; defines
-// resolve to `${BASE}/<filename>`. Local dev with no env defaults to
-// site-root paths.
+// resolve to `${BASE}/<filename>`. Without a data override, files live under
+// the host's base path (the site root by default).
 function dataFilesManifest(): string[] {
   return JSON.parse(readFileSync(path.resolve(__dirname, "../data-files.json"), "utf-8")) as string[];
 }
-
 // `__CARD_DATA_URL__` is NOT manifest-driven — the WASM bundle is pinned to
 // a content-addressed `card-data-<hash>.json` URL via CARD_DATA_URL at build
 // time (see release.yml / deploy.yml). That hashed file lives on R2 only;
@@ -192,6 +191,7 @@ function dataFileDefines(
   buildHash: string,
   manifest: readonly string[],
   localeArt: LocaleArtShardFamilies,
+  hostBase: string,
 ): Record<string, string> {
   // Bridge a gitignored repo-root .env into build-time defines for local dev.
   // Vite does not auto-populate process.env from .env files, so without this the
@@ -200,7 +200,8 @@ function dataFileDefines(
   const fileEnv = loadEnv(mode, path.resolve(__dirname, ".."), "");
   const envVar = (name: string): string =>
     process.env[name] ?? fileEnv[name] ?? "";
-  const base = process.env.DATA_BASE_URL || "";
+  const localBase = hostBase.replace(/\/+$/, "");
+  const base = (process.env.DATA_BASE_URL || localBase).replace(/\/+$/, "");
   const multiplayerServers = resolveMultiplayerServerUrls(envVar);
   const defines: Record<string, string> = {
     __APP_VERSION__: JSON.stringify(workspaceVersion()),
@@ -258,7 +259,7 @@ function dataFileDefines(
     // Empty when unset (local dev, self-hosted builds) → the telemetry module
     // compiles to a permanent no-op and nothing is ever sent anywhere.
     __TELEMETRY_URL__: JSON.stringify(process.env.TELEMETRY_URL || ""),
-    __CARD_DATA_URL__: JSON.stringify(process.env.CARD_DATA_URL || "/card-data.json"),
+    __CARD_DATA_URL__: JSON.stringify(process.env.CARD_DATA_URL || `${localBase}/card-data.json`),
     // Operator status message. Deliberately NOT manifest-driven: the deploy
     // workflow's upload loop reads data-files.json and (a) hard-errors when a
     // listed file was not generated into client/public/, and (b) re-uploads
@@ -266,17 +267,17 @@ function dataFileDefines(
     // message the maintainer published out of band. It is published and cleared
     // by scripts/publish-status.sh alone; no CI job ever touches the object.
     // Same explicit, non-manifest shape as __CARD_DATA_URL__ above.
-    __STATUS_URL__: JSON.stringify(base ? `${base}/status.json` : "/status.json"),
+    __STATUS_URL__: JSON.stringify(`${base}/status.json`),
     // Per-locale content-i18n sidecar URL template ({lng} replaced at runtime).
     // The sidecars are listed in data-files.json, so on deploy they are uploaded
     // to `${DATA_BASE_URL}/card-data.<lng>.json` and stripped from the Pages
     // bundle — this template must point there, mirroring the manifest files. With
-    // no DATA_BASE_URL (local dev, Tauri offline) it resolves to the site-root
+    // no DATA_BASE_URL (local dev, Tauri offline) it resolves to the hosted
     // copy in public/. A missing sidecar (404) degrades to English per-field
     // (see ensureCardLocale). An explicit env override still wins.
     __CARD_DATA_LOCALE_URL_TEMPLATE__: JSON.stringify(
       process.env.CARD_DATA_LOCALE_URL_TEMPLATE ||
-        (base ? `${base}/card-data.{lng}.json` : "/card-data.{lng}.json"),
+        `${base}/card-data.{lng}.json`,
     ),
     // Per-oracle locale card-art shard URL template ({lng} and {prefix}
     // replaced at runtime: the locale, then the shard key of an oracle id) and
@@ -345,9 +346,12 @@ function buildManifest(buildHash: string): Plugin {
 
 export default defineConfig(({ mode }) => {
   const buildHash = gitHash();
+  // Where the client is served: the site root by default, or a subpath (e.g.
+  // PHASE_BASE_PATH=/board/) when another site hosts it. Must end in "/".
+  const base = process.env.PHASE_BASE_PATH || "/";
   const manifest = dataFilesManifest();
   const localeArt = localeArtShards(manifest);
-  const define = dataFileDefines(mode, buildHash, manifest, localeArt);
+  const define = dataFileDefines(mode, buildHash, manifest, localeArt, base);
   const singletonUrl = JSON.parse(define.__SCRYFALL_PRINTINGS_SINGLETONS_URL__) as string;
   const dataJsonPattern =
     /(?:^https:\/\/data\.phase-rs\.dev\/(?:staging\/)?|\/)(scryfall-data|scryfall-printings(?:-singletons)?|scryfall-token-images|scryfall-sets|card-names|card-data-meta|set-list|decks|draft-pools|coverage-data|coverage-summary)\.json$/;
@@ -360,9 +364,6 @@ export default defineConfig(({ mode }) => {
   const localeArtShardTemplate = JSON.parse(define.__SCRYFALL_IMAGES_LOCALE_SHARD_URL_TEMPLATE__) as string;
   const localeArtShardRoute = shardFamilyRoute(localeArtShardTemplate, localeArt.width);
   const offlineShellMarkerFilename = `offline-shell-${buildHash}.json`;
-  // Where the client is served: the site root by default, or a subpath (e.g.
-  // PHASE_BASE_PATH=/board/) when another site hosts it. Must end in "/".
-  const base = process.env.PHASE_BASE_PATH || "/";
 
   return {
   base,
