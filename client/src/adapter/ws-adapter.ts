@@ -13,6 +13,7 @@ import type {
   GameFormat,
   GameLogEntry,
   GameState,
+  GameplayPreferences,
   LegalActionsResult,
   MatchConfig,
   ManaCost,
@@ -1974,6 +1975,7 @@ const NATIVE_RECONNECT_RULES: SessionIdentityRules = {
  * for multiplayer games.
  */
 export class WebSocketAdapter implements EngineAdapter {
+  initialGameplayPreferences?: GameplayPreferences | null;
   readonly supportsMatchConcede = true;
   readonly supportsTakeback = true;
   readonly supportsTurnRewind = true;
@@ -4139,7 +4141,7 @@ export class WebSocketAdapter implements EngineAdapter {
     }
   }
 
-  private handleMessage(msg: { type: string; data?: unknown; command_id?: unknown }): true | void {
+  private handleMessage(msg: { type: string; data?: unknown; command_id?: unknown; gameplay_preferences?: GameplayPreferences | null }): true | void {
     if (this.sessionIdentityRejected) return;
     if (this.routeFallbackEpisode(msg)) return;
 
@@ -4288,6 +4290,10 @@ export class WebSocketAdapter implements EngineAdapter {
       }
 
       case "GameStarted": {
+        // Yama attachments carry host-owned settings outside the Phase wire
+        // payload. Install them before any event can commit the first snapshot.
+        // Ordinary Phase servers omit the extension and keep local initialization.
+        this.initialGameplayPreferences = msg.gameplay_preferences;
         const data = msg.data as { state_revision: number; state: GameState; your_player: PlayerId; opponent_name?: string; player_names?: string[]; legal_actions?: GameAction[]; auto_pass_recommended?: boolean; end_continuous_effect_offers?: LegalActionsResult["endContinuousEffectOffers"]; mana_payment_shortcut_actions?: GameAction[]; spell_costs?: Record<string, ManaCost>; legal_actions_by_object?: Record<string, GameAction[]>; activation_block_reasons?: Record<string, AbilityBlockEntry[]>; viewer_interaction?: LegalActionsResult["viewerInteraction"]; derived?: GameState["derived"]; player_token?: string; full_key?: FullSessionKey; events?: GameEvent[]; rewind_targets?: RewindOption[] };
         if (this.stateCodec.recovering
           && this.cachedStateRevision !== null && data.state_revision < this.cachedStateRevision) {
