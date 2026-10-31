@@ -4290,10 +4290,6 @@ export class WebSocketAdapter implements EngineAdapter {
       }
 
       case "GameStarted": {
-        // Yama attachments carry host-owned settings outside the Phase wire
-        // payload. Install them before any event can commit the first snapshot.
-        // Ordinary Phase servers omit the extension and keep local initialization.
-        this.initialGameplayPreferences = msg.gameplay_preferences;
         const data = msg.data as { state_revision: number; state: GameState; your_player: PlayerId; opponent_name?: string; player_names?: string[]; legal_actions?: GameAction[]; auto_pass_recommended?: boolean; end_continuous_effect_offers?: LegalActionsResult["endContinuousEffectOffers"]; mana_payment_shortcut_actions?: GameAction[]; spell_costs?: Record<string, ManaCost>; legal_actions_by_object?: Record<string, GameAction[]>; activation_block_reasons?: Record<string, AbilityBlockEntry[]>; viewer_interaction?: LegalActionsResult["viewerInteraction"]; derived?: GameState["derived"]; player_token?: string; full_key?: FullSessionKey; events?: GameEvent[]; rewind_targets?: RewindOption[] };
         if (this.stateCodec.recovering
           && this.cachedStateRevision !== null && data.state_revision < this.cachedStateRevision) {
@@ -4362,6 +4358,12 @@ export class WebSocketAdapter implements EngineAdapter {
         // The attachment is bootstrapped now: every identity guard above
         // passed and the snapshot is cached.
         this.stateCodec.accept(this.ws);
+        // Yama attachments carry host-owned settings outside the Phase wire
+        // payload. Every accepted GameStarted (including a reconnect) replaces
+        // them, before any notification below can wake subscriptions and retry
+        // queued work. Ordinary Phase servers omit the extension and keep local
+        // initialization.
+        this.initialGameplayPreferences = msg.gameplay_preferences;
         // The bootstrap's own waiters are captured before any listener runs: the
         // snapshot and binding are committed, so a listener that throws on the
         // announcements below must not leave them pending, and a waiter a

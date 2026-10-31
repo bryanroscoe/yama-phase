@@ -157,6 +157,9 @@ type PendingWork = PendingLocalAction | PendingRemoteUpdate;
 export type BoundGameSession = {
   adapter: EngineAdapter;
   generation: number;
+  /** Preference actions also belong to the accepted host attachment that
+   * supplied their UI settings; ordinary game actions omit this fence. */
+  preferenceEnvelope?: EngineAdapter["initialGameplayPreferences"];
 };
 
 type GameSessionPreferenceAction = Extract<
@@ -237,6 +240,7 @@ export function isBoundGameSessionCurrent(session: BoundGameSession | null): boo
     game.adapter === session.adapter
     && game.gameSessionGeneration === session.generation
     && game.gameState !== null
+    && (!("preferenceEnvelope" in session) || session.adapter.initialGameplayPreferences === session.preferenceEnvelope)
   );
 }
 
@@ -286,7 +290,8 @@ function sameBoundGameSession(
   a: BoundGameSession | null,
   b: BoundGameSession | null,
 ): boolean {
-  return a?.adapter === b?.adapter && a?.generation === b?.generation;
+  return a?.adapter === b?.adapter && a?.generation === b?.generation
+    && a?.preferenceEnvelope === b?.preferenceEnvelope;
 }
 
 /**
@@ -1272,8 +1277,8 @@ export async function previewInteractionResponse(
 }
 
 /** Dispatch a standing preference only while its captured game lifecycle is
- * still current. A late response from a disposed or resumed session is dropped
- * before snapshot fetch/commit, so it cannot overwrite the replacement game.
+ * and host attachment are still current. Queued work and late responses from
+ * an older attachment are dropped before submission or snapshot fetch/commit.
  * Resolves true only when the engine applied it: a send that was skipped (the
  * session ended, an undo or a recovery was running) resolves false and must
  * not be remembered as sent. */
@@ -1283,7 +1288,7 @@ export async function dispatchActionForGameSession(
   generation: number,
   actor: number = getPlayerId(),
 ): Promise<boolean> {
-  return await dispatchActionInternal(action, actor, { adapter, generation }) === "applied";
+  return await dispatchActionInternal(action, actor, { adapter, generation, preferenceEnvelope: adapter.initialGameplayPreferences }) === "applied";
 }
 
 /**
