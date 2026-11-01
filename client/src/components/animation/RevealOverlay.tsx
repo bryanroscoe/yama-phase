@@ -25,7 +25,7 @@ function RevealCard({ card }: { card: { id: number; name: string; oracleId?: str
       style={{ width: 72, height: 100 }}
     >
       {src ? (
-        <CardFoilImage
+        <CardFoilImage data-card-art
           ownerFace={ownerFace}
           foilObjectId={card.id}
           src={src}

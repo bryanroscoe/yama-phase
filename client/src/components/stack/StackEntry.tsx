@@ -392,7 +392,7 @@ export function StackEntry({ entry, choiceObjectId = entry.id, groupedObjectIds,
             className="h-full w-full rounded-lg border border-gray-600"
           />
         ) : (
-          <CardFoilImage
+          <CardFoilImage data-card-art
             ownerFace={ownerFace}
             foilHidden={flightHidden}
             foilObjectId={entry.source_id ?? entry.id}

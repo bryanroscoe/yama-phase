@@ -12,6 +12,9 @@ const MELD_FALLBACK_CARD_SIZE = { width: 80, height: 112 };
 export const presentMelded: Choreography = (effect, context) => {
   const { event } = effect;
   if (event.type !== "Melded") return;
+  // Hosted illustrations stay intact; publish the engine's melded board
+  // without veiling it for the texture-morph forge sequence.
+  if (import.meta.env.VITE_HOSTED_CARD_ART === "1") return;
   const { classic, owningStepMs, reduceMotion, vfxQuality } = context;
 
   // CR 701.42a: forge the pair on the board, then turn the fused blank

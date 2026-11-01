@@ -31,6 +31,8 @@ export const presentDestruction: Choreography = (effect, context) => {
     const position = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
     if (
       vfxQuality !== "minimal" &&
+      // Hosted illustrations stay intact: no image-shattering death effect.
+      import.meta.env.VITE_HOSTED_CARD_ART !== "1" &&
       event.type === "CreatureDestroyed" &&
       imageSnapshot
     ) {

@@ -274,7 +274,7 @@ function CompactCommandDock({
           <span className="h-full w-full animate-pulse rounded-lg bg-gray-700" />
         ) : firstCard && src ? (
           <span className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-lg bg-black/70">
-            <CardFoilImage
+            <CardFoilImage data-card-art
               ownerFace={ownerFace}
               foilObjectId={firstCard?.id}
               src={src}

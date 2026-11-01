@@ -87,7 +87,7 @@ export function CardTextboxPreview({
       className="relative w-full overflow-hidden rounded-[10px] border border-white/10 bg-black/40 shadow-inner"
       style={{ aspectRatio: `${CARD_W} / ${CARD_H * (bottom - top)}` }}
     >
-      <CardFoilImage
+      <CardFoilImage data-card-art
         ownerFace={ownerFace}
         src={src}
         {...getCardImageSrcSetProps(src, rungs)}

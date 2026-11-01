@@ -275,7 +275,7 @@ function CommanderCard({
         {isLoading ? (
           <div className="h-full w-full animate-pulse bg-gray-700" />
         ) : src ? (
-          <CardFoilImage
+          <CardFoilImage data-card-art
             ownerFace={ownerFace}
             foilObjectId={commander.id}
             src={src}

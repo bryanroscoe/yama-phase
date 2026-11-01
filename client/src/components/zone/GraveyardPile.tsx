@@ -47,7 +47,7 @@ function TopCard({ object }: { object: GameObject }) {
   }
 
   return (
-    <CardFoilImage
+    <CardFoilImage data-card-art
       ownerFace={ownerFace}
       foilObjectId={object.id}
       src={src}
