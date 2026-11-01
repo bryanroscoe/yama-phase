@@ -364,7 +364,7 @@ const DrawerCard = memo(function DrawerCard({
       {...handlers}
     >
       {src ? (
-        <CardFoilImage
+        <CardFoilImage data-card-art
           ownerFace={ownerFace}
           foilObjectId={objectId}
           src={src}

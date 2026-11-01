@@ -108,7 +108,7 @@ const CompanionFanCard = memo(function CompanionFanCard({
         className={`relative overflow-hidden rounded-lg border ${theme.cardBorder}`}
       >
         {src ? (
-          <CardFoilImage
+          <CardFoilImage data-card-art
             ownerFace={ownerFace}
             src={src}
             {...getCardImageSrcSetProps(src, rungs)}

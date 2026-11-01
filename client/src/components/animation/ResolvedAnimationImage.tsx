@@ -1,4 +1,4 @@
-import { CardFoilImage } from "./cardVfx/CardFoilOverlay.tsx";
+import { CreditedArt } from "../card/CreditedArt.tsx";
 import type { ImgHTMLAttributes, ReactNode } from "react";
 import { useEffect, useRef } from "react";
 
@@ -93,7 +93,12 @@ export function ResolvedAnimationImage({
 
   const capturedSrc = src;
   return (
-    <CardFoilImage
+    <CreditedArt
+      onAttributionUnavailable={() => {
+        if (settledRef.current) return;
+        settledRef.current = true;
+        onExhausted?.();
+      }}
       ownerFace={ownerFace}
       foilObjectId={snapshot.objectId}
       {...imageAttributes}

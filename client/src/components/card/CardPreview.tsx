@@ -1071,7 +1071,7 @@ function MobilePreviewOverlay({
           // stays empty rather than flashing a skeleton over the board.
           null
         ) : (
-          <CardFoilImage
+          <CardFoilImage data-card-art
             ownerFace={art.ownerFace}
             foilObjectId={art.foilObjectId}
             src={src}
@@ -1133,7 +1133,7 @@ function MobilePreviewOverlay({
             // Still resolving: a skeleton, not the artless tile.
             <div className="absolute inset-0 animate-pulse bg-gray-700" />
           ) : (
-            <CardFoilImage
+            <CardFoilImage data-card-art
               ownerFace={art.ownerFace}
               foilObjectId={art.foilObjectId}
               src={src}
@@ -1328,7 +1328,7 @@ function CardImagePreview({
             <span className="text-sm font-medium text-gray-300">{cardName}</span>
           </div>
         ) : (
-          <CardFoilImage
+          <CardFoilImage data-card-art
             ownerFace={art.ownerFace}
             foilObjectId={art.foilObjectId}
             src={src}

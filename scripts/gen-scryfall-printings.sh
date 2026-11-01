@@ -117,10 +117,11 @@ PRINTING_ENTRY_JQ='def printing_entry:
     faces: (if .card_faces then
       [.card_faces[] | {
         normal: (.image_uris.normal // $card.image_uris.normal),
-        art_crop: (.image_uris.art_crop // $card.image_uris.art_crop)
+        art_crop: (.image_uris.art_crop // $card.image_uris.art_crop),
+        artist: (if .image_uris then (.artist // null) else ($card.artist // null) end)
       }]
     else
-      [{normal: .image_uris.normal, art_crop: .image_uris.art_crop}]
+      [{normal: .image_uris.normal, art_crop: .image_uris.art_crop, artist: (.artist // null)}]
     end)
   };'
 

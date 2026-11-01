@@ -11,6 +11,7 @@ import "./cardFoil.css";
 import "./cardFoilAdditional.css";
 
 const TIME_PROPERTY = "--card-foil-time";
+const HOSTED_CARD_ART = import.meta.env.VITE_HOSTED_CARD_ART === "1";
 type Observe = () => void;
 const observers = new Set<Observe>();
 let frame: number | undefined;
@@ -62,7 +63,7 @@ export interface CardFoilTilt {
   y: MotionValue<number>;
 }
 
-type ImageProps = ComponentPropsWithoutRef<"img"> & {
+export type CardFoilImageProps = ComponentPropsWithoutRef<"img"> & {
   ownerFace?: OwnerImageFace;
   foilHidden?: boolean;
   foilObjectId?: number;
@@ -70,9 +71,11 @@ type ImageProps = ComponentPropsWithoutRef<"img"> & {
 };
 
 /** Wrap the observation lifecycle around the original image and keep its layout intact. */
-export function CardFoilImage({ ownerFace, foilHidden, foilObjectId, foilTilt, ...image }: ImageProps) {
+export function CardFoilImage({ ownerFace, foilHidden, foilObjectId, foilTilt, ...image }: CardFoilImageProps) {
   const overlayEnabled = usePreferencesStore((state) => !!ownerFace && !foilHidden && state.showFoilEffects);
-  if (!ownerFace) return <img {...image} />;
+  // Hosted builds show card illustrations unmodified (docs/YAMA.md), so no
+  // finish overlay is drawn over them.
+  if (!ownerFace || HOSTED_CARD_ART) return <img {...image} />;
   const finish = displayFinish(ownerFace.printing);
   const { source } = ownerFace;
   const asset = source.kind === "installed" ? [source.packId, source.catalogRoot, source.assetKey] : source.kind;
