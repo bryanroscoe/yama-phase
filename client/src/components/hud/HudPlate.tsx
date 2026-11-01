@@ -1,4 +1,5 @@
 import { turnPlateStyle } from "./turnPlate.ts";
+import { CreditedArt, type ArtAttribution } from "../card/CreditedArt.tsx";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -145,6 +146,7 @@ export function HudPlate({
       <div className="absolute inset-[1px] rounded-[9px] border-t border-white/8" />
       {avatar.src ? (
         <HudAvatar
+          attribution={avatarIdentity?.kind ?? "card"}
           label={label}
           avatarUrl={avatar.src}
           seatColor={seatColor}
@@ -207,12 +209,14 @@ const HUD_AVATAR_SIZE: Record<HudAvatarSize, string> = {
 };
 
 export function HudAvatar({
+  attribution,
   label,
   avatarUrl,
   seatColor,
   size,
   onAvatarError,
 }: {
+  attribution: ArtAttribution;
   label: string;
   avatarUrl: string;
   seatColor?: string;
@@ -221,6 +225,7 @@ export function HudAvatar({
 }) {
   return (
     <AvatarHoverPreview
+      attribution={attribution}
       avatarUrl={avatarUrl}
       label={label}
       seatColor={seatColor}
@@ -232,7 +237,8 @@ export function HudAvatar({
       } : undefined}
       onAvatarError={onAvatarError}
     >
-      <img
+      <CreditedArt
+        attribution={attribution}
         src={avatarUrl}
         alt={label}
         className="h-full w-full object-cover"

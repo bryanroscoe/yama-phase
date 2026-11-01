@@ -1,4 +1,3 @@
-import { CardFoilImage } from "../animation/cardVfx/CardFoilOverlay.tsx";
 import { memo, useMemo, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -17,6 +16,7 @@ import { CounterTooltip } from "../ui/CounterTooltip.tsx";
 import { LoyaltyBadge } from "../ui/LoyaltyBadge.tsx";
 import { CardArtFallback } from "./CardArtFallback.tsx";
 import { useObjectBack } from "../../hooks/useObjectBack.ts";
+import { CreditedArt } from "./CreditedArt.tsx";
 import { CardBackFallback } from "./CardBackFallback.tsx";
 import { frameNeedsLightText, getCardDisplayColors, getFrameGradient } from "./cardFrame.ts";
 
@@ -204,7 +204,7 @@ export const ArtCropCard = memo(function ArtCropCard({ objectId, foilHidden }: A
               {renderCardBack && (!faceDownMarker || !src) ? (
                 <CardBackFallback sleeve={sleeve} className="absolute inset-0 h-full w-full" />
               ) : src ? (
-                <CardFoilImage
+                <CreditedArt
                   ownerFace={ownerFace}
                   foilHidden={foilHidden}
                   foilObjectId={objectId}

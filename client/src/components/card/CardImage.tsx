@@ -152,7 +152,7 @@ export function CardImage({
           style={borderStyle ?? { border: "1px solid #4b5563" }}
         />
       ) : (
-        <CardFoilImage
+        <CardFoilImage data-card-art
           ownerFace={ownerFace}
           foilHidden={foilHidden}
           foilObjectId={foilObjectId}
