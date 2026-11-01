@@ -55,7 +55,7 @@ export function CreditedArt({
         foilHidden={foilHidden}
         foilObjectId={foilObjectId}
         foilTilt={foilTilt}
-        data-card-art
+        data-card-art={attribution === "card" ? "" : undefined}
         src={src}
         alt={alt}
         style={style}
