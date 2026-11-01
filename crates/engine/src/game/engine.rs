@@ -12082,7 +12082,7 @@ fn emit_resolution_halt(state: &mut GameState, result: &mut ActionResult) {
 
     priority::reset_priority(state);
     let wf = WaitingFor::Priority {
-        player: state.active_player,
+        player: state.priority_player,
     };
     state.waiting_for = wf.clone();
     result.waiting_for = wf;
