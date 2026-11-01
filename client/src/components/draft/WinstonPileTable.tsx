@@ -474,7 +474,7 @@ function RevealedCard({
           {card.name}
         </span>
       ) : (
-        <CardFoilImage
+        <CardFoilImage data-card-art
           key={src}
           src={src}
           ownerFace={ownerFace}
