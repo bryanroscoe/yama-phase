@@ -471,3 +471,5 @@ mod mana_probe_announcement;
 mod priority_after_active_departure;
 mod repeatable_optional_cost_affordability;
 mod x_minimum_offer_gate;
+
+mod energy_paid_or_lost_activation;
