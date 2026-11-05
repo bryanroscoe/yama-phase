@@ -50,6 +50,7 @@ use engine::types::mana::{
 use engine::types::player::PlayerId;
 use phase_ai::cast_facts::effective_activated_ability;
 use serde::Deserialize;
+use engine::types::zones::Zone;
 use serde_json::Value;
 
 use super::game::{mana_symbols, object_label, seat_label};
@@ -137,6 +138,9 @@ pub fn describe_action(state: &GameState, viewer: PlayerId, action: &GameAction)
     let Ok(value) = serde_json::to_value(action) else {
         return verb;
     };
+    if let Some(delve) = describe_delve_payment(state, viewer, action) {
+        return delve;
+    }
     let ids = ActionIds {
         state,
         viewer,
@@ -145,6 +149,23 @@ pub fn describe_action(state: &GameState, viewer: PlayerId, action: &GameAction)
     // A unit variant (`PassPriority`) has no payload; the verb is the whole
     // description.
     describe_payload(&ids, verb, value.get("data"))
+}
+
+/// CR 702.66a: the engine offers delve's "exile a card from your graveyard to
+/// pay {1}" through the same action as convoke's tap (CR 702.51a). Convoke,
+/// improvise and waterbend tap a permanent on the battlefield; the only one of
+/// them whose card is in a graveyard is delve, and that card is exiled, not
+/// tapped. `None` for every other action.
+fn describe_delve_payment(state: &GameState, viewer: PlayerId, action: &GameAction) -> Option<String> {
+    let GameAction::TapForConvoke { object_id, .. } = action else {
+        return None;
+    };
+    state
+        .objects
+        .get(object_id)
+        .filter(|object| object.zone == Zone::Graveyard)?;
+    let card = object_label(state, viewer, *object_id)?;
+    Some(format!("Exile {card} for delve (pays {{1}})"))
 }
 
 /// A one-line description of any engine enum value, read from its serialized
@@ -1200,6 +1221,41 @@ mod tests {
             humanize_identifier("card_instance_ids"),
             "Card Instance IDs"
         );
+    }
+
+    /// CR 702.66a: a delve payment exiles a graveyard card. It must not read
+    /// as convoke, which taps a permanent.
+    #[test]
+    fn a_delve_payment_reads_as_delve_and_a_convoke_tap_as_convoke() {
+        use engine::game::create_object;
+        use engine::types::mana::ManaType;
+
+        let mut state = empty_state();
+        let fuel = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Urban Evolution".to_string(),
+            Zone::Graveyard,
+        );
+        let elf = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Llanowar Elves".to_string(),
+            Zone::Battlefield,
+        );
+        let tap = |object_id| GameAction::TapForConvoke {
+            object_id,
+            mana_type: ManaType::Colorless,
+        };
+        let delve = describe_action(&state, PlayerId(0), &tap(fuel));
+        assert_eq!(
+            delve,
+            "Exile Urban Evolution (graveyard, owned by You) for delve (pays {1})"
+        );
+        assert!(!delve.contains("Convoke"), "{delve}");
+        assert!(describe_action(&state, PlayerId(0), &tap(elf)).starts_with("Tap For Convoke"));
     }
 
     #[test]
