@@ -30,7 +30,7 @@ use crate::prompt::{
     UNTRUSTED_DATA_DECLARATION,
 };
 use crate::provider::WireProtocol;
-use crate::render::action::{describe_action, describe_waiting_for, primary_object_name};
+use crate::render::action::{describe_action, describe_decision, primary_object_name};
 use crate::render::game::{render_board, GameRenderOptions};
 use crate::render::history::{
     push_history, push_since_last_decision, unseen_timeline_entries, HistoryBudget, TurnCycle,
@@ -612,7 +612,7 @@ pub fn build_game_decision_prompt(
         // The VIEWER-PROJECTED prompt, not the authoritative one. A raw
         // `WaitingFor` can name objects and choices this seat may not read —
         // the same reason the board above is rendered from the filtered state.
-        describe_waiting_for(&visible.waiting_for),
+        describe_decision(&visible),
     );
     let position = format!("{board}\n{waiting_for}");
     let chat_options = options.chat_lines();
@@ -750,6 +750,7 @@ fn choose_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::action::describe_waiting_for;
     use crate::format_guidance::GENERIC_STRATEGY;
     use crate::prompt::{UNTRUSTED_DATA_BEGIN, UNTRUSTED_DATA_END};
     use crate::wire::LlmReply;
