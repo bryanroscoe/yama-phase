@@ -2369,17 +2369,31 @@ pub fn candidate_actions_broad_with_probe(
         // CR 601.2b: one candidate per option the prompt actually presents.
         // `optional_cost_options` is the shared authority for the index domain,
         // so candidate enumeration cannot disagree with the handler's
-        // bounds check about how many answers exist.
-        WaitingFor::OptionalCostChoice { player, cost, .. } => (0
-            ..crate::game::casting_costs::optional_cost_options(cost).len())
-            .map(|index| {
-                candidate(
-                    GameAction::DecideOptionalCost { index },
-                    TacticalClass::Selection,
-                    Some(*player),
-                )
-            })
-            .collect(),
+        // bounds check about how many answers exist. CR 601.2f-h + CR 118.3: a
+        // repeatable cost's "pay" is offered only while the total it raises is
+        // payable; declining is always an answer.
+        WaitingFor::OptionalCostChoice { player, cost, .. } => {
+            let pay_offerable =
+                crate::game::casting_costs::optional_cost_choice_pay_offerable(state);
+            crate::game::casting_costs::optional_cost_options(cost)
+                .iter()
+                .enumerate()
+                .filter(|(_, option)| {
+                    pay_offerable
+                        || !matches!(
+                            option,
+                            crate::game::casting_costs::OptionalCostOption::Pay(_)
+                        )
+                })
+                .map(|(index, _)| {
+                    candidate(
+                        GameAction::DecideOptionalCost { index },
+                        TacticalClass::Selection,
+                        Some(*player),
+                    )
+                })
+                .collect()
+        }
         // CR 702.47a–e: splice another eligible card onto the spell, or finish.
         WaitingFor::SpliceOffer {
             player, eligible, ..

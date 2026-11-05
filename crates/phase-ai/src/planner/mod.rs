@@ -1326,9 +1326,11 @@ impl<'a> PlannerServices<'a> {
             engine::types::game_state::WaitingFor::Priority { .. }
         );
         // DecideOptionalCost { index: 1 } declines an Optional or Kicker cost,
-        // which is always legal because it just proceeds with the base cost.
-        // A Choice's index 1 is a real alternative and may be unpayable, so it
-        // goes through simulation like every other answer.
+        // which is always accepted: declining proceeds with the total committed
+        // so far, or, when a repeatable cost's earlier payments left that total
+        // unpayable, the engine reverses the whole cast (CR 733.1). A Choice's
+        // index 1 is a real alternative and may be unpayable, so it goes
+        // through simulation like every other answer.
         let is_skip_decision = matches!(
             state.waiting_for,
             engine::types::game_state::WaitingFor::OptionalCostChoice {
