@@ -15,6 +15,7 @@ use engine::game::derived_views::{derive_views, DerivedViews, StackEntryDisplay}
 use engine::game::game_object::GameObject;
 use engine::game::{casting, commander, mana_sources, players};
 use engine::types::ability::StackAbilityKind;
+use engine::types::card_type::{CardType, LAND_SUBTYPES};
 use engine::types::game_state::{GameState, StackEntry, StackObjectClass};
 use engine::types::identifiers::ObjectId;
 use engine::types::log::GameLogEntry;
@@ -854,7 +855,7 @@ fn permanent_facts(
     state: &GameState,
     object: &GameObject,
 ) -> [Option<String>; PERMANENT_FACT_SLOTS] {
-    let type_line = type_line_text(&object.card_types);
+    let type_line = board_type_line(state, &object.card_types, &object.base_card_types);
     let counters = counter_text(object);
     let attached: Vec<String> = object
         .attachments
@@ -1057,6 +1058,64 @@ fn card_line(
         line.push_str(&format!(" | \"{text}\""));
     }
     line
+}
+
+/// The type line as the board shows it, with an object that has every
+/// creature type, or every land type, saying so in two words instead of
+/// listing hundreds.
+///
+/// CR 205.3m + CR 702.73a: "every creature type" (Changeling, Omo's
+/// everything counter) gives the object all creature types; the engine
+/// grants them as the explicit list `GameState::all_creature_types`, so the
+/// rendered type line of such a creature runs to hundreds of words. CR
+/// 205.3i likewise for land types (`LAND_SUBTYPES`).
+///
+/// The compact form is used only when the types were GRANTED, i.e. the
+/// permanent's printed subtypes (`base_card_types`) do not already hold the
+/// whole list. Without a card database the engine fills
+/// `all_creature_types` from the loaded decks alone, so a short list could
+/// otherwise match an ordinary printed "Elf Warrior" and call it every
+/// creature type.
+fn board_type_line(state: &GameState, card_type: &CardType, printed: &CardType) -> String {
+    let granted_every = |all: &[&str]| {
+        has_every(&card_type.subtypes, all.iter().copied())
+            && !has_every(&printed.subtypes, all.iter().copied())
+    };
+    let creature_types: Vec<&str> = state
+        .all_creature_types
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let every_creature = granted_every(&creature_types);
+    let every_land = granted_every(LAND_SUBTYPES);
+    if !every_creature && !every_land {
+        return type_line_text(card_type);
+    }
+    let mut compact = card_type.clone();
+    compact.subtypes.retain(|subtype| {
+        !(every_creature && state.all_creature_types.contains(subtype)
+            || every_land && LAND_SUBTYPES.contains(&subtype.as_str()))
+    });
+    let mut line = type_line_text(&compact);
+    let mut every = Vec::new();
+    if every_creature {
+        every.push("every creature type");
+    }
+    if every_land {
+        every.push("every land type");
+    }
+    line.push_str(if compact.subtypes.is_empty() {
+        " — "
+    } else {
+        " "
+    });
+    line.push_str(&every.join(" and "));
+    line
+}
+
+fn has_every<'a>(subtypes: &[String], wanted: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut wanted = wanted.into_iter().peekable();
+    wanted.peek().is_some() && wanted.all(|wanted| subtypes.iter().any(|subtype| subtype == wanted))
 }
 
 /// What a card off the battlefield is: its name, and its mana cost, type line,
@@ -1951,6 +2010,52 @@ mod tests {
         assert!(
             !rendered(&GameState::new(FormatConfig::standard(), 2, 3), PlayerId(0))
                 .contains("COMMAND ZONE")
+        );
+    }
+
+    /// CR 205.3m + CR 205.3i: an object granted every creature type, or every
+    /// land type, says so in one phrase instead of listing them all.
+    #[test]
+    fn granted_every_creature_or_land_type_reads_as_one_phrase() {
+        use engine::types::card_type::CoreType;
+
+        let mut state = GameState::new(FormatConfig::standard(), 2, 3);
+        state.all_creature_types = ["Advisor", "Elf", "Noble", "Shapeshifter", "Zubera"]
+            .map(str::to_string)
+            .to_vec();
+        let omo = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Omo, Queen of Vesuva".to_string(),
+            Zone::Battlefield,
+        );
+        {
+            let object = state.objects.get_mut(&omo).expect("created");
+            object.card_types.core_types = vec![CoreType::Creature];
+            object.card_types.subtypes = state.all_creature_types.clone();
+        }
+        let land = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Simic Guildgate".to_string(),
+            Zone::Battlefield,
+        );
+        {
+            let object = state.objects.get_mut(&land).expect("created");
+            object.card_types.core_types = vec![CoreType::Land];
+            object.card_types.subtypes = LAND_SUBTYPES.iter().map(|t| t.to_string()).collect();
+        }
+
+        let board = rendered(&state, PlayerId(1));
+        assert!(
+            board.contains("Omo, Queen of Vesuva | Creature — every creature type | "),
+            "{board}"
+        );
+        assert!(
+            board.contains("Simic Guildgate | Land — every land type | "),
+            "{board}"
         );
     }
 
