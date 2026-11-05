@@ -750,8 +750,13 @@ impl ActionIds<'_> {
             return None;
         };
         let ability = effective_activated_ability(self.state, self.action)?;
-        let text = ability.description.as_deref()?;
-        Some(rules_text(text, self.source_name(*source_id)))
+        match ability_text(&ability) {
+            Some(text) => Some(rules_text(&text, self.source_name(*source_id))),
+            // CR 602.1: an ability a rule or effect grants (equip, cycling in
+            // hand, unearth in a graveyard) has no rules text of its own; it
+            // is named by its keyword, cost and zone.
+            None => granted_ability_label(self.state, &ability),
+        }
     }
 
     /// CR 700.2: the mode at `index` of the pending modal choice, by the
@@ -1277,6 +1282,44 @@ fn cost_keyword(
     }
 }
 
+fn ability_text(ability: &engine::types::ability::AbilityDefinition) -> Option<String> {
+    ability
+        .description
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty())
+}
+
+/// A granted activated ability with no rules text, named by its keyword (or
+/// effect), its cost and the zone it is activated from: "Equip ({1})",
+/// "Cycling ({2}, Discard this card) from your hand".
+fn granted_ability_label(
+    state: &GameState,
+    ability: &engine::types::ability::AbilityDefinition,
+) -> Option<String> {
+    let name = match &ability.ability_tag {
+        Some(tag) => humanize_identifier(&format!("{tag:?}")),
+        None => serde_json::to_value(ability.effect.as_ref())
+            .ok()?
+            .get("type")
+            .and_then(Value::as_str)
+            .map(humanize_identifier)?,
+    };
+    let mut label = name;
+    if let Some(cost) = &ability.cost {
+        label.push_str(&format!(" ({})", ability_cost_text(state, cost)));
+    }
+    match ability.activation_zone {
+        Some(Zone::Hand) => label.push_str(" from your hand"),
+        Some(Zone::Graveyard) => label.push_str(" from your graveyard"),
+        Some(Zone::Library) => label.push_str(" from the top of your library"),
+        Some(Zone::Exile) => label.push_str(" from exile"),
+        Some(Zone::Command) => label.push_str(" from the command zone"),
+        Some(Zone::Battlefield | Zone::Stack) | None => {}
+    }
+    Some(label)
+}
+
 fn ability_cost_text(state: &GameState, cost: &engine::types::ability::AbilityCost) -> String {
     use engine::types::ability::AbilityCost;
 
@@ -1291,6 +1334,20 @@ fn ability_cost_text(state: &GameState, cost: &engine::types::ability::AbilityCo
         }
         AbilityCost::Tap => "{T}".to_string(),
         AbilityCost::Untap => "{Q}".to_string(),
+        // CR 118.8 + CR 602.1: a cost of several parts is printed as its
+        // parts in order ("{2}, Discard this card").
+        AbilityCost::Composite { costs } => costs
+            .iter()
+            .map(|cost| ability_cost_text(state, cost))
+            .collect::<Vec<_>>()
+            .join(", "),
+        AbilityCost::Discard {
+            self_scope: engine::types::ability::DiscardSelfScope::SourceCard,
+            ..
+        } => "Discard this card".to_string(),
+        AbilityCost::PayLife {
+            amount: engine::types::ability::QuantityExpr::Fixed { value },
+        } => format!("Pay {value} life"),
         other => serde_json::to_value(other)
             .map(|value| describe_tagged(state, &value))
             .unwrap_or_else(|_| "a cost".to_string()),
@@ -1345,15 +1402,23 @@ fn decision_subject(state: &GameState) -> Option<String> {
     match pending.activation_ability_index {
         // CR 602.2: an activation in progress belongs to its source's ability.
         Some(index) => {
-            let text = pending.ability.description.as_deref().or_else(|| {
-                state
-                    .objects
-                    .get(&pending.object_id)?
-                    .abilities
-                    .get(index)
-                    .and_then(|ability| ability.description.as_deref())
-            });
-            Some(with_text(format!("{name}'s activated ability"), text))
+            let ability = engine::game::casting::activated_ability_definitions(state, pending.object_id)
+                .into_iter()
+                .find_map(|(position, ability)| (position == index).then_some(ability));
+            let text = pending
+                .ability
+                .description
+                .clone()
+                .or_else(|| ability.as_ref().and_then(ability_text));
+            let kind = match ability
+                .as_ref()
+                .filter(|_| text.is_none())
+                .and_then(|ability| granted_ability_label(state, ability))
+            {
+                Some(label) => format!("{name}'s {label} ability"),
+                None => format!("{name}'s activated ability"),
+            };
+            Some(with_text(kind, text.as_deref()))
         }
         None => Some(with_text(name, pending.ability.description.as_deref())),
     }
@@ -1806,6 +1871,56 @@ mod tests {
             describe_decision(&state),
             "Optional Cost Choice for Archangel of Wrath — offered: kicker {B} and {R}"
         );
+    }
+
+    /// CR 602.1: a granted activated ability with no rules text (Equip from a
+    /// keyword) is named by its keyword and cost, never by its index.
+    #[test]
+    fn a_granted_activation_is_named_by_its_keyword_and_cost() {
+        use engine::game::create_object;
+        use engine::types::ability::{AbilityCost, DiscardSelfScope, QuantityExpr};
+        use engine::types::keywords::Keyword;
+        use engine::types::mana::ManaCost;
+
+        let mut state = empty_state();
+        let sword = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Bludgeon".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&sword)
+            .expect("created")
+            .keywords
+            .push(Keyword::Equip(ManaCost::generic(1)));
+        let index = state.objects[&sword].abilities.len();
+        let equip = GameAction::ActivateAbility {
+            source_id: sword,
+            ability_index: index,
+            payment_mode: Default::default(),
+        };
+        let described = describe_action(&state, PlayerId(0), &equip);
+        assert!(described.contains("Equip ({1})"), "{described}");
+        assert!(!described.contains("Ability Index"), "{described}");
+
+        // Cycling's synthesized cost reads as printed.
+        let cycling = AbilityCost::Composite {
+            costs: vec![
+                AbilityCost::Mana {
+                    cost: ManaCost::generic(2),
+                },
+                AbilityCost::Discard {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    filter: None,
+                    selection: Default::default(),
+                    self_scope: DiscardSelfScope::SourceCard,
+                },
+            ],
+        };
+        assert_eq!(ability_cost_text(&state, &cycling), "{2}, Discard this card");
     }
 
     #[test]
