@@ -474,3 +474,5 @@ mod x_minimum_offer_gate;
 
 mod energy_paid_or_lost_activation;
 mod another_target_player_trigger;
+
+mod lose_all_counters_energy;
