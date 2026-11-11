@@ -225,6 +225,7 @@ async function drainGameplayPreferenceSync(): Promise<void> {
           );
         } catch {
           // As above, a rejected dispatch must remain retryable.
+          if (!isCurrentSession(adapter, generation, claim, rewind, hostPreferences)) syncRequested = true;
           continue;
         }
         if (!applied) continue;
