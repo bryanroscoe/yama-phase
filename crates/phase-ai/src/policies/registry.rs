@@ -185,6 +185,8 @@ pub enum PolicyId {
     /// when nothing in reach can spend it in this window.
     RitualSink,
     RevealUntilNameChoice,
+    /// Hold a rehearsed combo's payoff until the rest of the combo is in place.
+    ComboHold,
 }
 
 /// Coarse routing kind for a candidate decision. Each policy declares which
@@ -453,6 +455,7 @@ impl Default for PolicyRegistry {
             Box::new(super::pile_partition::PilePartitionPolicy),
             Box::new(super::ritual_sink::RitualSinkPolicy),
             Box::new(super::reveal_until_name_choice::RevealUntilNameChoicePolicy),
+            Box::new(super::combo_hold::ComboHoldPolicy),
         ];
         Self::from_policies(policies)
     }
