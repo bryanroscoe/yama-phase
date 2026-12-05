@@ -561,6 +561,18 @@ fn declaration_offerable_reserving(
     declaration_offerable_with_payment_root(state, player, pending, cost, reserved_life)
 }
 
+/// What a payability judgment of a cast's total prices beside the total the
+/// cast has committed to so far.
+enum PricedDeclaration {
+    /// One more declaration of this additional cost.
+    Declare(AbilityCost),
+    /// Nothing more: the payments of this repeatable cost end. The committed
+    /// total is judged with the allowances the cost brings (its tap-to-pay
+    /// mode, the reduction an exile-this-way cost can earn), as each payment's
+    /// offer was.
+    EndPayments(AbilityCost),
+}
+
 fn declaration_offerable_with_payment_root(
     state: &GameState,
     player: PlayerId,
@@ -568,13 +580,53 @@ fn declaration_offerable_with_payment_root(
     cost: AbilityCost,
     reserved_life: u32,
 ) -> Result<bool, EngineError> {
+    priced_total_offerable(
+        state,
+        player,
+        pending,
+        PricedDeclaration::Declare(cost),
+        reserved_life,
+    )
+}
+
+/// CR 601.2f-h + CR 118.3: the single judgment of whether the total a cast
+/// locks in, with `priced` added to what it has declared so far, can be paid.
+/// Both a declaration's offer and the end of a repeatable cost's payments are
+/// judged here, so ending the payments never prices the total differently
+/// from the offer that made the last payment.
+fn priced_total_offerable(
+    state: &GameState,
+    player: PlayerId,
+    pending: &PendingCast,
+    priced: PricedDeclaration,
+    reserved_life: u32,
+) -> Result<bool, EngineError> {
     // CR 601.2a + CR 609.4b + CR 611.2f: the cast is priced under the terms of
     // the graveyard grant it is announced under (Whispersteel Dagger's
     // concession), which ride its ability until it becomes the pending cast.
     let terms_state = declaration_payment_terms_state(state, pending);
     let state = terms_state.as_ref().unwrap_or(state);
-    let exile_this_way_cost = is_exile_any_number_cost(&cost);
-    let split = split_declared_mana_addition_and_residual(Some(state), Some(pending), cost)?;
+    let (exile_this_way_cost, split) = match priced {
+        PricedDeclaration::Declare(cost) => (
+            is_exile_any_number_cost(&cost),
+            split_declared_mana_addition_and_residual(Some(state), Some(pending), cost)?,
+        ),
+        PricedDeclaration::EndPayments(cost) => {
+            // A cost that can't be split brings no allowance.
+            let payment_mode =
+                split_declared_mana_addition_and_residual(Some(state), Some(pending), cost.clone())
+                    .ok()
+                    .and_then(|split| split.payment_mode);
+            (
+                is_exile_any_number_cost(&cost),
+                DeclaredManaSplit {
+                    declared: Vec::new(),
+                    residual: None,
+                    payment_mode,
+                },
+            )
+        }
+    };
     if let Some(residual) = split.residual.as_ref() {
         if !residual.is_payable_for_spell(state, player, pending.object_id) {
             return Ok(false);
@@ -727,51 +779,27 @@ fn declaration_offerable_with_payment_root(
     Ok(found.unwrap_or_else(payable_unheld))
 }
 
-/// CR 601.2f-h + CR 118.3: whether the mana total `pending` locks in, with
-/// every mana addition declared so far, can be paid. `exile_this_way_cost`
-/// credits the largest reduction an optional exile-this-way cost could earn;
-/// `payment_mode` is a tap-to-pay allowance the declared cost brings with it.
-/// Used when a repeatable cost's payments end, to judge the total they
-/// committed the cast to.
-fn declared_mana_total_is_payable(
-    state: &GameState,
+/// CR 601.2h + CR 733.1 + CR 118.3: whether the total `pending`'s payments of
+/// the repeatable cost `cost` committed the cast to can still be paid, judged
+/// by [`priced_total_offerable`], the authority that offered each payment, with
+/// the cast published as the pending cast so cost modifiers that read the
+/// payments see them.
+fn committed_total_is_payable(
+    state: &mut GameState,
     player: PlayerId,
     pending: &PendingCast,
-    exile_this_way_cost: bool,
-    payment_mode: Option<ConvokeMode>,
-) -> bool {
-    let mut total = super::casting::recompute_pending_mana_total_with(
+    cost: &AbilityCost,
+) -> Result<bool, EngineError> {
+    let prior_pending = state.pending_cast.replace(Box::new(pending.clone()));
+    let payable = priced_total_offerable(
         state,
         player,
         pending,
-        pending.ability.chosen_x,
-        &super::casting::CostFinalizeContext::from_pending(pending),
+        PricedDeclaration::EndPayments(cost.clone()),
+        0,
     );
-    // CR 601.2f: An optional exile-this-way cost can make the announced X
-    // payable; account for the greatest legal generic reduction.
-    if exile_this_way_cost {
-        total = total.reduced_by_generic(exile_any_number_cost_reduction_capacity(
-            state,
-            player,
-            pending.object_id,
-        ));
-        if !cost_has_x(&total) {
-            super::casting::apply_cost_floor(state, player, pending.object_id, &mut total);
-        }
-    }
-    if total.is_without_paying_mana() {
-        return true;
-    }
-    super::casting::can_feasibly_pay_mana_cost(state, player, Some(pending.object_id), &total)
-        || payment_mode.is_some_and(|mode| {
-            super::casting::can_feasibly_pay_mana_cost_with_tap_payment_mode(
-                state,
-                player,
-                pending.object_id,
-                &total,
-                mode,
-            )
-        })
+    state.pending_cast = prior_pending;
+    payable
 }
 
 /// CR 118.3 + CR 601.2g-h: whether some hand or graveyard card `cost`, an
@@ -2968,22 +2996,8 @@ fn handle_decide_repeatable_additional_cost(
                 .instance_payment_count_for_ordinal(instance.origin, instance.origin_ordinal),
             None => pending.ability.context.additional_cost_payment_count,
         };
-        // The total is judged with the tap-to-pay allowance this cost brings,
-        // as each payment's offer was.
-        // A cost that can't be split has no allowance; declining never fails on it.
-        let tap_payment_mode =
-            split_declared_mana_addition_and_residual(Some(state), Some(&pending), cost.clone())
-                .ok()
-                .and_then(|split| split.payment_mode);
-        if payments_made > 0
-            && !declared_mana_total_is_payable(
-                state,
-                player,
-                &pending,
-                is_exile_any_number_cost(&cost),
-                tap_payment_mode,
-            )
-        {
+        // The total is judged by the authority that offered each payment.
+        if payments_made > 0 && !committed_total_is_payable(state, player, &pending, &cost)? {
             return Err(EngineError::SpellCastReversed {
                 player,
                 pending: Box::new(pending),
