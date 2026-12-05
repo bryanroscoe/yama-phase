@@ -1726,6 +1726,7 @@ fn fmt_player_is_poisoned(player: &PlayerScope) -> String {
         | PlayerScope::SourceChosenPlayer
         | PlayerScope::AnyTurn
         | PlayerScope::SpecificPlayer { .. }
+        | PlayerScope::ChosenPlayer { .. }
         | PlayerScope::ParentObjectTarget { .. }
         | PlayerScope::Opponent {
             aggregate: AggregateFunction::Min | AggregateFunction::Sum,

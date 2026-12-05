@@ -16,10 +16,7 @@ use engine::game::derived_views::{
 };
 use engine::game::game_object::GameObject;
 use engine::game::{casting, commander, mana_sources, players};
-use engine::types::ability::{
-    AbilityCost, CardSelectionMode, ControllerRef, QuantityExpr, StackAbilityKind, TargetRef,
-    TypeFilter,
-};
+use engine::types::ability::{StackAbilityKind, TargetRef};
 use engine::types::card_type::{CardType, LAND_SUBTYPES};
 use engine::types::game_state::{GameState, StackEntry, StackObjectClass};
 use engine::types::identifiers::ObjectId;
@@ -488,8 +485,9 @@ fn stack_facts(state: &GameState, detail: Option<&StackEntryDisplay>, viewer: Pl
             .iter()
             .map(|target| match target.target {
                 TargetRef::Player(player) => seat_label(player, viewer),
-                TargetRef::Object(id) => object_label(state, viewer, id)
-                    .unwrap_or_else(|| one_line(&target.label)),
+                TargetRef::Object(id) => {
+                    object_label(state, viewer, id).unwrap_or_else(|| one_line(&target.label))
+                }
             })
             .collect();
         facts.push(format!("targeting {}", targets.join(", ")));
@@ -505,7 +503,10 @@ fn stack_facts(state: &GameState, detail: Option<&StackEntryDisplay>, viewer: Pl
             StackPaidFactView::Kicked { count } => format!("kicked {count} times"),
             StackPaidFactView::AdditionalCostPaid => "additional cost paid".to_string(),
             StackPaidFactView::CastVariant { variant } => {
-                format!("cast {}", humanize_identifier(variant).to_lowercase())
+                format!(
+                    "cast {}",
+                    super::action::humanize_identifier(variant).to_lowercase()
+                )
             }
             StackPaidFactView::Convoked { count } => format!("convoked with {count}"),
         });
@@ -554,7 +555,7 @@ fn push_delayed_triggers(out: &mut String, state: &GameState, viewer: PlayerId) 
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| {
                 serde_json::to_value(&trigger.ability.effect)
-                    .map(|value| describe_tagged_for(state, &value, viewer))
+                    .map(|value| describe_tagged(state, &value))
                     .unwrap_or_default()
             });
         out.push_str(&format!(
@@ -2128,7 +2129,11 @@ mod tests {
             "Satya, Aetherflux Genius".to_string(),
             Zone::Command,
         );
-        state.objects.get_mut(&commander).expect("created").is_commander = true;
+        state
+            .objects
+            .get_mut(&commander)
+            .expect("created")
+            .is_commander = true;
         for id in [emblem, commander] {
             if !state.command_zone.contains(&id) {
                 state.command_zone.push_back(id);

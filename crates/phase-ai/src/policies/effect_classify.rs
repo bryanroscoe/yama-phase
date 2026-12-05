@@ -2733,6 +2733,7 @@ fn modification_rides_a_trick(modification: &ContinuousModification) -> bool {
             | ContinuousModification::AddAllCreatureTypes
             | ContinuousModification::AddAllBasicLandTypes
             | ContinuousModification::AddAllLandTypes
+            | ContinuousModification::AddAllNonbasicLandTypes
             | ContinuousModification::AddChosenSubtype { .. }
             | ContinuousModification::AddChosenColor { .. }
             | ContinuousModification::RemoveChosenKeyword

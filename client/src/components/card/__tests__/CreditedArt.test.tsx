@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreditedArt } from "../CreditedArt.tsx";
 
 const fetchArtist = vi.hoisted(() => vi.fn<(src: string) => Promise<string | null>>());
-vi.mock("../../../services/scryfall.ts", () => ({ fetchImageArtist: fetchArtist }));
+vi.mock("../../../services/scryfall.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../services/scryfall.ts")>()),
+  fetchImageArtist: fetchArtist,
+}));
 
 beforeEach(() => { vi.stubEnv("VITE_HOSTED_CARD_ART", "1"); fetchArtist.mockReset(); });
 afterEach(() => { cleanup(); vi.unstubAllEnvs(); });

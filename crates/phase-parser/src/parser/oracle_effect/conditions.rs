@@ -8342,7 +8342,8 @@ fn ability_condition_from_poisoned_player(player: &PlayerScope) -> Option<Abilit
         | PlayerScope::ParentObjectTarget { .. }
         | PlayerScope::SourceChosenPlayer
         | PlayerScope::AnyTurn
-        | PlayerScope::SpecificPlayer { .. } => return None,
+        | PlayerScope::SpecificPlayer { .. }
+        | PlayerScope::ChosenPlayer { .. } => return None,
     };
     Some(AbilityCondition::QuantityCheck {
         lhs: QuantityExpr::Ref {

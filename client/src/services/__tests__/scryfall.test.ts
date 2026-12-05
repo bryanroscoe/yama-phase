@@ -1591,9 +1591,12 @@ describe("Scryfall generation scripts — reversible cards (issue #2031)", () =>
 const hareOracle = "3ef02f2b-b611-40c3-a1d5-8b34989643cf";
 const delverOracle = "edd531b9-f615-4399-8c8c-1c5e18c4acbf";
 
+// Yama fork: each printed face also carries its image's artist (null when
+// the fixture card names none), for hosted illustration credits.
 const urls = (key: string) => ({
   normal: `https://img.example/${key}.jpg`,
   art_crop: `https://img.example/${key}-art.jpg`,
+  artist: null,
 });
 
 /** An adventure printing: Scryfall puts its single image on the card, and

@@ -3349,6 +3349,7 @@ pub(crate) fn optional_cost_choice_pay_offerable(state: &GameState) -> bool {
             AdditionalCost::Optional {
                 cost,
                 repeatability: crate::types::ability::AdditionalCostRepeatability::Repeatable,
+                ..
             },
         origin,
         pending_cast,
@@ -3446,7 +3447,7 @@ fn handle_decide_repeatable_additional_cost(
                 state,
                 player,
                 &pending,
-                is_exile_any_number_effect_cost(&cost),
+                is_exile_any_number_cost(&cost),
                 tap_payment_mode,
             )
         {

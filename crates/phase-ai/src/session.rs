@@ -21,10 +21,10 @@ use engine::types::game_state::GameState;
 use engine::types::player::PlayerId;
 use engine::util::Deadline;
 
-use crate::combo::{ComboLineId, ComboReachability};
 use crate::combo::certify::{PlannedLine, SearchMemo};
 use crate::combo::plan::DeckPlan;
 use crate::combo::{CatalogCombo, ComboCatalog, Rehearsal};
+use crate::combo::{ComboLineId, ComboReachability};
 use crate::deck_knowledge::{pool_holder, pool_seats};
 use crate::deck_profile::DeckProfile;
 use crate::features::DeckFeatures;
@@ -570,6 +570,13 @@ pub enum PolicyState {
         last_held_turn: u32,
     },
 }
+
+// A session is shared across threads (`Arc<AiSession>` in `auto_play` and the
+// hosts), so every field must stay `Send + Sync`.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<AiSession>();
+};
 
 #[cfg(test)]
 mod tests {

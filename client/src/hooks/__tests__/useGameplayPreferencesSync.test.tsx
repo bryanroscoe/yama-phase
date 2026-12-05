@@ -72,7 +72,7 @@ describe("useGameplayPreferencesSync", () => {
     useGameStore.setState({ adapter: serverAdapter, gameState, engineCommitEpoch: 1 });
     renderHook(() => useGameplayPreferencesSync());
     let finish!: () => void;
-    vi.mocked(dispatchActionForGameSession).mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    vi.mocked(dispatchActionForGameSession).mockImplementationOnce(() => new Promise<boolean>((resolve) => { finish = () => resolve(true); }));
     act(() => usePreferencesStore.getState().setPhaseStops([{ phase: "End", scope: "AllTurns" }]));
     await waitFor(() => expect(dispatchActionForGameSession).toHaveBeenCalledTimes(1));
     act(() => {
@@ -102,7 +102,7 @@ describe("useGameplayPreferencesSync", () => {
     useGameStore.setState({ adapter: serverAdapter, gameState, engineCommitEpoch: 1 });
     renderHook(() => useGameplayPreferencesSync());
     let finish!: () => void;
-    vi.mocked(dispatchActionForGameSession).mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    vi.mocked(dispatchActionForGameSession).mockImplementationOnce(() => new Promise<boolean>((resolve) => { finish = () => resolve(true); }));
     act(() => usePreferencesStore.getState().setPriorityPassingMode("SkipLowUseWindows"));
     await waitFor(() => expect(dispatchActionForGameSession).toHaveBeenCalledTimes(1));
     act(() => {
