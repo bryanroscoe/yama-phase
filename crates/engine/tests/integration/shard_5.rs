@@ -27,6 +27,7 @@ mod replacement_mill_double_application;
 mod replacement_mill_trigger_collection;
 mod replicate_non_mana_costs;
 mod repro_pilot_crew;
+mod required_life_cost_beside_phyrexian_mana;
 mod resolution_cast_triggered_mana_settlement;
 mod resolution_optional_payments;
 mod resolution_tap_x_binding;
