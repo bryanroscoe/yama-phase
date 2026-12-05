@@ -704,12 +704,14 @@ impl Search<'_> {
     /// The declaration the seat can make at its own shortcut offer. `None` when
     /// the offer is one to decline: a draw, somebody else's win, or more of a
     /// resource the line already holds.
-    fn declaration(&self, state: &GameState, path: &Path) -> Option<Declaration> {
+    fn declaration(&mut self, state: &GameState, path: &Path) -> Option<Declaration> {
         let Offer {
             certificate,
             schema,
             declaration,
         } = own_offer(state, self.player)?;
+        // The engine's own suggested declaration: no pin is built here.
+        let template = schema.suggestion(declaration).cloned();
         let resource = certificate.win_kind == Some(WinKind::Advantage);
         let (count, kinds) = if resource {
             let mut kinds: Vec<Discriminant<ResourceAxis>> =
@@ -736,11 +738,20 @@ impl Search<'_> {
                 IterationCount::WithoutEnd => return None,
             }
         };
+        // The engine suggests the most laps the seat survives, and a resource
+        // take is sized by the opponents' life; either may run past an
+        // opponent's elimination.
+        let (count, kinds) = match self.laps_to_first_elimination(state, count, template.clone()) {
+            // A take that eliminates an opponent is a kill, not a resource the
+            // line holds: the next opponent is a new stage, which may take the
+            // same kind of offer again.
+            Some(laps) => (laps, Vec::new()),
+            None => (count, kinds),
+        };
         (count > 0).then(|| Declaration {
             action: GameAction::DeclareShortcut {
                 count: IterationCount::Fixed(count),
-                // The engine's own suggested declaration: no pin is built here.
-                template: schema.suggestion(declaration).cloned(),
+                template,
             },
             kinds,
             // A count that ends the game, and a resource, are always worth
@@ -748,6 +759,80 @@ impl Search<'_> {
             // lap may need it aimed somewhere else.
             by_rule: resource || certificate.win_kind.is_some(),
         })
+    }
+
+    /// CR 732.2a + CR 800.4a: the fewest laps of a take of `laps` that eliminate
+    /// an opponent, or `None` when the take eliminates none (or wins the game).
+    ///
+    /// A shortcut is a sequence of choices that may be legally taken, and once
+    /// an opponent has left the game, a lap aimed at them is not one: its
+    /// choices, pinned for the board the offer was made on, land elsewhere (a
+    /// Walking Ballista left with no opponent to target shoots itself). So the
+    /// line takes laps only up to the first elimination, and the search goes on
+    /// from there as a new stage, which offers the loop again.
+    fn laps_to_first_elimination(
+        &mut self,
+        state: &GameState,
+        laps: u32,
+        template: Option<DecisionTemplate>,
+    ) -> Option<u32> {
+        let alive = self.opponents_alive(state);
+        if laps == 0 || alive < 2 {
+            // Eliminating the last opponent wins the game (CR 104.2a).
+            return None;
+        }
+        if !self.take_eliminates(state, laps, &template, alive)? {
+            return None;
+        }
+        // The fewest laps that still eliminate an opponent; `laps` does.
+        let (mut low, mut high) = (1, laps);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.take_eliminates(state, middle, &template, alive) == Some(true) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        Some(high)
+    }
+
+    /// Whether a take of `laps` at the seat's offer on `state`, accepted by the
+    /// opponents (CR 732.2c), leaves fewer than `alive` of them in a game that
+    /// goes on. `None` when the take is refused or the budget runs out.
+    fn take_eliminates(
+        &mut self,
+        state: &GameState,
+        laps: u32,
+        template: &Option<DecisionTemplate>,
+        alive: usize,
+    ) -> Option<bool> {
+        let mut probe = state.clone();
+        let declare = GameAction::DeclareShortcut {
+            count: IterationCount::Fixed(laps),
+            template: template.clone(),
+        };
+        if !self.apply(&mut probe, declare) {
+            return None;
+        }
+        loop {
+            if self.spent() {
+                return None;
+            }
+            match &probe.waiting_for {
+                WaitingFor::RespondToShortcut { player, .. } if *player != self.player => {
+                    let accept = GameAction::RespondToShortcut {
+                        response: ShortcutResponse::Accept,
+                    };
+                    if !self.apply(&mut probe, accept) {
+                        return None;
+                    }
+                }
+                WaitingFor::GameOver { .. } => return Some(false),
+                _ => break,
+            }
+        }
+        Some(self.opponents_alive(&probe) < alive)
     }
 
     /// Play everything that is not the seat's own choice: the opponents pass
@@ -866,7 +951,7 @@ impl Search<'_> {
     }
 
     /// The seat's options at `state`, most promising first.
-    fn options(&self, state: &GameState, path: &Path) -> Vec<GameAction> {
+    fn options(&mut self, state: &GameState, path: &Path) -> Vec<GameAction> {
         if own_offer(state, self.player).is_some() {
             // CR 732.2a: suggesting the shortcut is optional.
             return self
