@@ -53,6 +53,11 @@ git rebase upstream/main          # resolve conflicts commit by commit
 ```
 
 - Drop a commit when upstream has fixed the same thing (say so in the sync PR description).
+- A rebased stack conflicts with the old `main`, so GitHub runs no `pull_request` checks on a PR
+  into `main`. Push the upstream commit you rebased onto as `sync-base/<date>` and open a second,
+  check-only PR from the sync branch into it: CI and the AI gate run there, and their diff-based
+  gates compare against upstream as on any PR. Close it (and delete the `sync-base` branch) once
+  `main` is replaced.
 - Build and test the result. On Bryan's Mac, the engine's test build needs about 12 GiB, more
   than the default compiler guard. Type-check with `cargo +stable check -p phase-engine --test integration`
   and `-p phase-ai`. Run the full tests in one approved window, or on a larger host.

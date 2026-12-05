@@ -2,7 +2,8 @@ name: AI gate
 
 on:
   pull_request:
-    branches: [main]
+    # Yama fork: see ci.yml for `sync-base/**`.
+    branches: [main, 'sync-base/**']
     paths:
       - 'crates/phase-ai/**'
       - 'data/card-data.json'

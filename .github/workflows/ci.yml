@@ -21,7 +21,9 @@ on:
       - '.github/workflows/release.yml'
       - '.github/workflows/shell-release.yml'
   pull_request:
-    branches: [main]
+    # Yama fork: `sync-base/**` holds the upstream commit a sync rebases onto,
+    # so a rebased stack can run as a PR into it (docs/YAMA.md).
+    branches: [main, 'sync-base/**']
   merge_group:
 
 concurrency:
