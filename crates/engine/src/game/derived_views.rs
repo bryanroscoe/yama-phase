@@ -1856,6 +1856,14 @@ fn stack_entry_is_spell(state: &GameState, id: ObjectId) -> bool {
 /// Reusing `matches_target_filter` (rather than special-casing the
 /// `SpecificObject` filter copy effects usually carry) keeps the projection
 /// correct for any filter shape a future copy effect might use.
+/// CR 707.2 + CR 708.2: whether `object` is a copy as the board shows it, the
+/// classification behind `DerivedViews::copied_permanents`. A face-down
+/// permanent is never shown as one: its characteristics are only those the
+/// face-down rules grant, so "copy" on one would leak hidden information.
+pub fn is_copied_permanent(state: &GameState, object: &GameObject) -> bool {
+    !object.face_down && object_has_copy_effect(state, object.id)
+}
+
 fn object_has_copy_effect(state: &GameState, object_id: ObjectId) -> bool {
     let merge_layer_effect_id = state
         .objects
@@ -2113,7 +2121,7 @@ fn derive_views_with_authority(
         // pick a continuous effect's recipients, so this projection and the
         // effect that actually rewrote the object's characteristics can never
         // disagree about who is a copy.
-        if !obj.face_down && object_has_copy_effect(state, obj_id) {
+        if is_copied_permanent(state, obj) {
             views.copied_permanents.push(obj_id);
         }
         if let Some(AttachTarget::Player(host)) = obj.attached_to {

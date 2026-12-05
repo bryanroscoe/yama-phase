@@ -9,6 +9,8 @@
 //! authority binding, re-validation on submit) is untouched, so an LLM seat
 //! cannot reach an action a heuristic seat could not.
 
+use std::collections::HashMap;
+
 use engine::ai_support::AiDecisionContract;
 use engine::database::CardDatabase;
 use engine::game::match_flow::game_on_board;
@@ -314,7 +316,7 @@ fn candidate_lines(
     viewer: PlayerId,
     contract: &AiDecisionContract,
 ) -> Vec<String> {
-    contract
+    let lines = contract
         .candidates
         .iter()
         .map(|candidate| {
@@ -324,6 +326,31 @@ fn candidate_lines(
                 None => described,
             };
             option_value(&line)
+        })
+        .collect();
+    number_alike(lines)
+}
+
+/// Options that still read alike once every object is named as the board names
+/// it (two untapped Forests the board lists as one line) are numbered in the
+/// engine's order, `Tap Forest (controlled by You) #2`, so each line is one
+/// candidate. The numbers are the options' own: the board does not print them,
+/// and what reads alike there is interchangeable.
+fn number_alike(lines: Vec<String>) -> Vec<String> {
+    let mut alike: HashMap<String, usize> = HashMap::new();
+    for line in &lines {
+        *alike.entry(line.clone()).or_default() += 1;
+    }
+    let mut numbered: HashMap<String, usize> = HashMap::new();
+    lines
+        .into_iter()
+        .map(|line| {
+            if alike[&line] < 2 {
+                return line;
+            }
+            let number = numbered.entry(line.clone()).or_default();
+            *number += 1;
+            format!("{line} #{number}")
         })
         .collect()
 }
@@ -781,6 +808,17 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// Options that read alike are numbered in order; the others are left as
+    /// they are.
+    #[test]
+    fn options_that_read_alike_are_numbered() {
+        let lines = ["Tap Forest", "Pass", "Tap Forest"].map(str::to_string);
+        assert_eq!(
+            number_alike(lines.to_vec()),
+            ["Tap Forest #1", "Pass", "Tap Forest #2"]
+        );
     }
 
     fn two_option_contract() -> AiDecisionContract {
