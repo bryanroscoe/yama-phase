@@ -21,6 +21,7 @@ mod dathon_his_heart_open_counter_kind;
 mod dawnbreak_reclaimer;
 mod dawnhand_dissident;
 mod dazzling_beauty_become_blocked;
+mod deadly_dispute_sacrifice_castability;
 mod death_by_dragons;
 mod death_priest_myrkul_oxford_anthem;
 mod debug_create_intrinsic_counters;
