@@ -943,8 +943,10 @@ const fn parse_legacy_version_component(text: &str) -> u32 {
     value
 }
 
-/// Tripwire: fails to compile once the workspace ships past 0.140.x, the
-/// removal point for the legacy `ControlledCreatureDealtDamage` shape.
+/// Tripwire: fails to compile once the workspace ships past 0.141.x, the
+/// removal point for the legacy `ControlledCreatureDealtDamage` shape. (Yama
+/// fork: upstream's v0.141.0 release passed the original 0.140 boundary without
+/// retiring the compat; the fork moves the boundary until upstream does.)
 /// Clippy sees the version comparisons as constant; that is the point of a
 /// compile-time tripwire.
 #[allow(dead_code, clippy::absurd_extreme_comparisons)]
@@ -952,7 +954,7 @@ const _LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: () = {
     const MAJOR: u32 = parse_legacy_version_component(env!("CARGO_PKG_VERSION_MAJOR"));
     const MINOR: u32 = parse_legacy_version_component(env!("CARGO_PKG_VERSION_MINOR"));
     assert!(
-        !(MAJOR > 0 || MINOR > 140),
+        !(MAJOR > 0 || MINOR > 141),
         "LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: remove the legacy arm of TriggerCauseWire and this tripwire; see docs/LEGACY-COMPAT.md."
     );
 };

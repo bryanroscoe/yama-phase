@@ -14837,9 +14837,10 @@ const fn parse_version_component(s: &str) -> u32 {
 /// Tripwire for the legacy `SpellsCastLastTurn` tag arm in
 /// `quantity_ref_from_value` (and the `SpellsCastThisTurn` / `LifeLostThisTurn`
 /// serde aliases on `QuantityRef`): added at workspace version 0.127 and
-/// scheduled for removal once a release past 0.140 ships. Fails to compile at
-/// that boundary, forcing the maintainer to remove the compat or push the
-/// deadline.
+/// scheduled for removal once a release past 0.141 ships (Yama fork: upstream's
+/// v0.141.0 release passed the original 0.140 boundary without retiring the
+/// compat). Fails to compile at that boundary, forcing the maintainer to remove
+/// the compat or push the deadline.
 ///
 /// Grep token: `LEGACY_SPELLS_CAST_LAST_TURN_2026Q4`. See `docs/LEGACY-COMPAT.md`.
 #[allow(dead_code)]
@@ -14847,10 +14848,10 @@ const _LEGACY_SPELLS_CAST_LAST_TURN_2026Q4: () = {
     const MAJOR: u32 = parse_version_component(env!("CARGO_PKG_VERSION_MAJOR"));
     const MINOR: u32 = parse_version_component(env!("CARGO_PKG_VERSION_MINOR"));
     assert!(
-        MAJOR == 0 && MINOR <= 140,
+        MAJOR == 0 && MINOR <= 141,
         "LEGACY_SPELLS_CAST_LAST_TURN_2026Q4: remove the SpellsCastLastTurn tag arm in \
          quantity_ref_from_value, the SpellsCastThisTurn / LifeLostThisTurn serde \
-         aliases on QuantityRef, and this tripwire once we ship past 0.140. See \
+         aliases on QuantityRef, and this tripwire once we ship past 0.141. See \
          docs/LEGACY-COMPAT.md."
     );
 };

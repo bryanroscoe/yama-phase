@@ -49,7 +49,8 @@ created card definitions.
   card exports still load.
 - **Added in:** 0.126.0.
 - **Removal trigger:** the tripwire fails to compile once the workspace
-  version exceeds 0.140.x. Remove the legacy arm (or the whole
+  version exceeds 0.141.x (Yama fork: moved from 0.140.x because upstream's
+  v0.141.0 release passed it without retiring the compat). Remove the legacy arm (or the whole
   `TriggerCauseWire` mirror and `#[serde(from)]`) and the tripwire.
 - **Source:** `crates/phase-ast/src/types/statics.rs:870`
   (`_LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4`).
@@ -64,7 +65,8 @@ created card definitions.
   table-wide `spells_cast_last_turn` is refused at restore (`GameStateDecode`,
   `LEGACY_SPELLS_CAST_LAST_TURN_ERROR`): the per-player split of that turn cannot be recovered.
 - **Added in:** 0.127.
-- **Removal trigger:** the tripwire const fails the build once the workspace minor version passes 0.140.
+- **Removal trigger:** the tripwire const fails the build once the workspace minor version passes 0.141
+  (Yama fork: moved from 0.140, which upstream's v0.141.0 release passed without retiring the compat).
 - **Source:** `crates/phase-ast/src/types/ability.rs` (`_LEGACY_SPELLS_CAST_LAST_TURN_2026Q4`).
 
 ### `LEGACY_TAP_COUNT_X_2026Q4`
