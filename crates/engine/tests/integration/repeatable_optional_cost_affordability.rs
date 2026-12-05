@@ -7,10 +7,13 @@
 
 use engine::ai_support::legal_actions;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::types::ability::{AdditionalCostOrigin, Effect, TargetRef};
 use engine::types::actions::GameAction;
 use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
-use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
+use engine::types::mana::{
+    parse_mtgjson_mana_cost, ManaColor, ManaCost, ManaCostShard, ManaType, ManaUnit,
+};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
 
@@ -309,4 +312,228 @@ fn replicate_offers_only_the_payments_the_total_can_afford() {
         2,
         "the spell and its one copy each drew a card"
     );
+}
+
+// ---------------------------------------------------------------------------
+// CR 601.2h + CR 733.1: ending the payments judges the committed total by the
+// same authority that offered each payment, so a cost permission the offer
+// counted (a target-dependent discount, Assist, a granted convoke) is counted
+// when the caster stops paying too. Each board offers a second payment after
+// the first; stopping there must go on with the cast, not reverse it.
+// ---------------------------------------------------------------------------
+
+/// Pyromatics, Killian, Ink Duelist, Huddle Up, Djinn Illuminatus and Wand of
+/// the Worldsoul (Oracle text verified against Scryfall).
+const PYROMATICS: &str = "Replicate {1}{R} (When you cast this spell, copy it for each time you paid its replicate cost. You may choose new targets for the copies.)\nPyromatics deals 1 damage to any target.";
+const KILLIAN: &str = "Lifelink\nMenace (This creature can't be blocked except by two or more creatures.)\nSpells you cast that target a creature cost {2} less to cast.";
+const HUDDLE_UP: &str = "Assist (Another player can pay up to {2} of this spell's cost.)\nTwo target players each draw a card.";
+const DJINN_ILLUMINATUS: &str = "({U/R} can be paid with either {U} or {R}.)\nFlying\nEach instant and sorcery spell you cast has replicate. The replicate cost is equal to its mana cost. (When you cast it, copy it for each time you paid its replicate cost. You may choose new targets for the copies.)";
+const WAND_OF_THE_WORLDSOUL: &str =
+    "This artifact enters tapped.\n{T}: Add {W}.\n{T}: The next spell you cast this turn has convoke.";
+
+fn pool(
+    scenario: &mut GameScenario,
+    player: engine::types::player::PlayerId,
+    mana: ManaType,
+    count: usize,
+) {
+    scenario.with_mana_pool(
+        player,
+        (0..count)
+            .map(|_| ManaUnit::new(mana, ObjectId(0), false, vec![]))
+            .collect(),
+    );
+}
+
+fn replicate_offer(runner: &GameRunner, paid: u32) {
+    assert!(
+        matches!(
+            &runner.state().waiting_for,
+            WaitingFor::OptionalCostChoice { player: P0, origin: AdditionalCostOrigin::Replicate, times_kicked, .. }
+                if *times_kicked == paid
+        ),
+        "expected the replicate offer after {paid} payments, got {:?}",
+        runner.state().waiting_for
+    );
+}
+
+/// Pay once, see a second payment offered, then stop: the decline must be
+/// accepted and the cast go on, not be reversed.
+fn pay_once_then_stop(runner: &mut GameRunner, spell: ObjectId) {
+    runner
+        .act(GameAction::DecideOptionalCost { index: 0 })
+        .expect("first payment");
+    assert!(
+        pay_offered(runner),
+        "a second payment is offered, so the total after one is payable: {:?}",
+        runner.state().waiting_for
+    );
+    let declined = runner.act(GameAction::DecideOptionalCost { index: 1 });
+    assert!(
+        declined.is_ok(),
+        "stopping after one payment must not be refused: {declined:?}"
+    );
+    // CR 733.1: a reversed cast returns to priority with the spell in hand;
+    // this one goes on to its targets or its payment.
+    assert!(
+        !matches!(runner.state().waiting_for, WaitingFor::Priority { .. }),
+        "CR 601.2h: the committed total is payable, so the cast goes on"
+    );
+    let pending = runner
+        .state()
+        .waiting_for
+        .pending_cast_ref()
+        .or(runner.state().pending_cast.as_deref())
+        .map(|pending| pending.object_id);
+    assert_eq!(
+        pending,
+        Some(spell),
+        "the cast is still pending: {:?}",
+        runner.state().waiting_for
+    );
+}
+
+/// CR 601.2f + CR 702.56a: two Killians' target-dependent discounts take {4}
+/// off a Pyromatics that targets a creature. With three red mana, one
+/// replicate payment ({R}{R} after the discounts) and two ({R}{R}{R}) are both
+/// payable, though the targets are chosen only after the payments end.
+#[test]
+fn stopping_replicate_keeps_the_target_discount_the_offer_counted() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    // Two sources of the discount; the scenario does not make them legendary.
+    let killian = scenario
+        .add_creature_from_oracle(P0, "Killian, Ink Duelist", 2, 2, KILLIAN)
+        .with_mana_cost(parse_mtgjson_mana_cost("{W}{B}"))
+        .id();
+    scenario
+        .add_creature_from_oracle(P0, "Killian, Ink Duelist", 2, 2, KILLIAN)
+        .with_mana_cost(parse_mtgjson_mana_cost("{W}{B}"));
+    let spell = scenario
+        .add_spell_to_hand_from_oracle(P0, "Pyromatics", true, PYROMATICS)
+        .with_mana_cost(parse_mtgjson_mana_cost("{1}{R}"))
+        .id();
+    pool(&mut scenario, P0, ManaType::Red, 3);
+    let mut runner = scenario.build();
+    begin_cast(&mut runner, spell);
+    replicate_offer(&runner, 0);
+    pay_once_then_stop(&mut runner, spell);
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::TargetSelection { player: P0, .. }
+    ));
+    runner
+        .act(GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(killian)),
+        })
+        .expect("target a creature");
+    assert_eq!(
+        runner.state().players[0].mana_pool.total(),
+        1,
+        "{{R}}{{R}} paid after the discounts"
+    );
+    assert_eq!(runner.state().objects[&spell].zone, Zone::Stack);
+}
+
+/// CR 702.132a + CR 702.56a: Djinn Illuminatus gives Huddle Up replicate {2}{U}.
+/// Another player pays the generic mana through Assist, so one payment
+/// ({4}{U}{U}) and two ({6}{U}{U}{U}) are payable, though the caster alone
+/// can't pay either.
+#[test]
+fn stopping_replicate_keeps_the_assist_the_offer_counted() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario
+        .add_creature_from_oracle(P0, "Djinn Illuminatus", 3, 5, DJINN_ILLUMINATUS)
+        .with_mana_cost(parse_mtgjson_mana_cost("{5}{U/R}{U/R}"));
+    let spell = scenario
+        .add_spell_to_hand(P0, "Huddle Up", false)
+        .from_oracle_text_with_keywords(&["Assist"], HUDDLE_UP)
+        .with_mana_cost(parse_mtgjson_mana_cost("{2}{U}"))
+        .id();
+    for player in [P0, P1] {
+        scenario.with_library_top(player, &["Island", "Island", "Island"]);
+    }
+    pool(&mut scenario, P0, ManaType::Blue, 2);
+    scenario.add_basic_land(P0, ManaColor::Blue);
+    pool(&mut scenario, P1, ManaType::Colorless, 6);
+    let mut runner = scenario.build();
+    let card_id = runner.state().objects[&spell].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: spell,
+            card_id,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Manual,
+        })
+        .expect("begin the cast");
+    replicate_offer(&runner, 0);
+    pay_once_then_stop(&mut runner, spell);
+    for player in [P0, P1] {
+        if matches!(
+            runner.state().waiting_for,
+            WaitingFor::TargetSelection { .. }
+        ) {
+            runner
+                .act(GameAction::ChooseTarget {
+                    target: Some(TargetRef::Player(player)),
+                })
+                .expect("choose a target player");
+        }
+    }
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::AssistChoosePlayer { player: P0, .. }
+    ));
+    runner
+        .act(GameAction::ChooseAssistPlayer { player: Some(P1) })
+        .expect("choose the assisting player");
+    runner
+        .act(GameAction::CommitAssistPayment { generic: 4 })
+        .expect("the assisting player pays the generic mana");
+    if matches!(
+        runner.state().waiting_for,
+        WaitingFor::ManaPayment { player: P0, .. }
+    ) {
+        runner
+            .act(GameAction::PassPriority)
+            .expect("finish paying {U}{U}");
+    }
+    let state = runner.state();
+    assert_eq!(state.objects[&spell].zone, Zone::Stack);
+    assert_eq!(state.players[0].mana_pool.total(), 0);
+    assert_eq!(state.players[1].mana_pool.total(), 2);
+}
+
+/// CR 702.51a + CR 702.157a: Wand of the Worldsoul gives the next spell
+/// convoke. Six creatures and a Mountain pay Powder Ganger with one squad
+/// payment ({4}{R}) or two ({6}{R}); the Mountain alone pays neither.
+#[test]
+fn stopping_squad_keeps_the_granted_convoke_the_offer_counted() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let mut builder = scenario.add_creature_to_hand(P0, "Powder Ganger", 2, 2);
+    builder.with_mana_cost(ManaCost::Cost {
+        generic: 2,
+        shards: vec![ManaCostShard::Red],
+    });
+    builder.from_oracle_text_with_keywords(&["squad:{2}"], POWDER_GANGER);
+    let spell = builder.id();
+    let wand = scenario
+        .add_artifact_from_oracle(P0, "Wand of the Worldsoul", WAND_OF_THE_WORLDSOUL)
+        .id();
+    for _ in 0..6 {
+        scenario.add_vanilla(P0, 1, 1);
+    }
+    scenario.add_basic_land(P0, ManaColor::Red);
+    let mut runner = scenario.build();
+    let grant = runner.state().objects[&wand]
+        .abilities
+        .iter()
+        .position(|ability| matches!(*ability.effect, Effect::GrantNextSpellAbility { .. }))
+        .expect("the Wand's convoke grant parses");
+    runner.activate(wand, grant).resolve();
+    begin_cast(&mut runner, spell);
+    assert!(pay_offered(&runner), "{{4}}{{R}} is payable with convoke");
+    pay_once_then_stop(&mut runner, spell);
 }
