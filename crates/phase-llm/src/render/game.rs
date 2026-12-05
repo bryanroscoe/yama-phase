@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use engine::database::CardDatabase;
 use engine::game::combat::{self, AttackTarget, AttackerInfo, CombatParticipation};
 use engine::game::derived_views::{
-    derive_views, DerivedViews, StackEntryDisplay, StackPaidFactView,
+    derive_views, is_copied_permanent, DerivedViews, StackEntryDisplay, StackPaidFactView,
 };
 use engine::game::game_object::GameObject;
 use engine::game::{casting, commander, mana_sources, players};
@@ -916,20 +916,27 @@ fn permanent_line(
             one_line(&object.name)
         },
     ];
-    // CR 111.1: a token is not a card, which "nontoken" and "token" effects
-    // and the rules for leaving the battlefield (CR 111.7) turn on.
-    if object.is_token {
-        parts.push("token".to_string());
-    }
-    if is_copy {
-        parts.push("copy".to_string());
-    }
+    parts.extend(identity_marks(object, is_copy).into_iter().flatten());
     parts.extend(permanent_facts(state, object).into_iter().flatten());
     let mut line = parts.join(" | ");
     if let Some(text) = oracle_text(object.name.as_str(), db, options) {
         line.push_str(&format!(" | \"{text}\""));
     }
     line
+}
+
+/// What a battlefield line says a permanent is, right after its name: a token
+/// and a copy, one slot each, `None` where it is not. `is_copy` is the engine's
+/// copy classification ([`is_copied_permanent`]).
+///
+/// CR 111.1: a token is not a card, which "nontoken" and "token" effects and
+/// the rules for leaving the battlefield (CR 111.7) turn on. CR 707.2: a copy
+/// takes the copied object's name, so on its own it reads like the original.
+fn identity_marks(object: &GameObject, is_copy: bool) -> [Option<String>; 2] {
+    [
+        object.is_token.then(|| "token".to_string()),
+        is_copy.then(|| "copy".to_string()),
+    ]
 }
 
 /// How many facts a battlefield line can state between a permanent's name and
@@ -1050,7 +1057,8 @@ fn distinguishing_facts(
     name: &str,
 ) -> Vec<String> {
     let label_facts = |permanent: &GameObject| {
-        let mut facts = permanent_facts(state, permanent).to_vec();
+        let mut facts = identity_marks(permanent, is_copied_permanent(state, permanent)).to_vec();
+        facts.extend(permanent_facts(state, permanent));
         facts.push(combat_role(state, viewer, permanent.id));
         facts
     };
@@ -2107,6 +2115,56 @@ mod tests {
             "{board}"
         );
         assert!(board.contains("  - Construct | token | "), "{board}");
+    }
+
+    /// CR 111.1 + CR 707.2: an option names a token and a copy apart from the
+    /// card they share a name with, by the marks their battlefield lines carry.
+    #[test]
+    fn a_label_tells_a_token_and_a_copy_from_the_card_they_share_a_name_with() {
+        use engine::game::printed_cards::intrinsic_copiable_values;
+        use engine::types::ability::{ContinuousModification, Duration, TargetFilter};
+
+        let mut state = GameState::new(FormatConfig::standard(), 2, 3);
+        let bears = |state: &mut GameState| {
+            create_object(
+                state,
+                CardId(1),
+                PlayerId(0),
+                "Grizzly Bears".to_string(),
+                Zone::Battlefield,
+            )
+        };
+        let card = bears(&mut state);
+        let token = bears(&mut state);
+        state.objects.get_mut(&token).expect("created").is_token = true;
+        let copy = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Clone".to_string(),
+            Zone::Battlefield,
+        );
+        let values = intrinsic_copiable_values(state.objects.get(&card).expect("created"));
+        state.add_transient_continuous_effect(
+            copy,
+            PlayerId(0),
+            Duration::Permanent,
+            TargetFilter::SpecificObject { id: copy },
+            vec![ContinuousModification::CopyValues {
+                values: Box::new(values),
+                display: Default::default(),
+            }],
+            None,
+        );
+        // The layer engine's result: the copy wears the copied name.
+        state.objects.get_mut(&copy).expect("created").name = "Grizzly Bears".to_string();
+
+        let viewer = PlayerId(0);
+        let visible = filter_state_for_viewer(&state, viewer);
+        let label = |id| object_label(&visible, viewer, id).unwrap();
+        assert_eq!(label(card), "Grizzly Bears (controlled by You)");
+        assert_eq!(label(token), "Grizzly Bears (controlled by You, token)");
+        assert_eq!(label(copy), "Grizzly Bears (controlled by You, copy)");
     }
 
     /// CR 114.1 + CR 114.4: an emblem in the command zone is listed there; a
