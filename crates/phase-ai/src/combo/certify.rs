@@ -563,7 +563,6 @@ pub(crate) enum SearchOutcome {
 
 /// The parts of an open loop-shortcut offer the search reads.
 struct Offer<'a> {
-    predicted_winner: Option<PlayerId>,
     certificate: &'a LoopCertificate,
     schema: &'a ShortcutDecisionSchema,
     declaration: Option<&'a DecisionTemplate>,
@@ -577,13 +576,11 @@ fn own_offer(state: &GameState, player: PlayerId) -> Option<Offer<'_>> {
     match &state.waiting_for {
         WaitingFor::LoopShortcut {
             proposer,
-            predicted_winner,
             certificate,
             schema,
             declaration,
             ..
         } if *proposer == player => Some(Offer {
-            predicted_winner: *predicted_winner,
             certificate,
             schema,
             declaration: declaration.as_ref(),
@@ -709,23 +706,10 @@ impl Search<'_> {
     /// resource the line already holds.
     fn declaration(&self, state: &GameState, path: &Path) -> Option<Declaration> {
         let Offer {
-            predicted_winner,
             certificate,
             schema,
             declaration,
         } = own_offer(state, self.player)?;
-        // CR 732.2a: "until lethal" names no count, and the engine takes it only
-        // against an offer that measured no bound and names the seat the winner.
-        if predicted_winner == Some(self.player) && !schema.is_bounded() {
-            return Some(Declaration {
-                action: GameAction::DeclareShortcut {
-                    count: IterationCount::UntilLethal,
-                    template: None,
-                },
-                kinds: Vec::new(),
-                by_rule: true,
-            });
-        }
         let resource = certificate.win_kind == Some(WinKind::Advantage);
         let (count, kinds) = if resource {
             let mut kinds: Vec<Discriminant<ResourceAxis>> =
@@ -749,7 +733,7 @@ impl Search<'_> {
             match schema.iteration_count {
                 IterationCount::Fixed(count) => (count, Vec::new()),
                 // A draw, or a win that is somebody else's.
-                IterationCount::UntilLethal | IterationCount::WithoutEnd => return None,
+                IterationCount::WithoutEnd => return None,
             }
         };
         (count > 0).then(|| Declaration {
@@ -1100,10 +1084,9 @@ fn position_key(state: &GameState) -> u64 {
     let activations = state
         .activated_abilities_this_turn
         .iter()
-        .map(|((id, index), count)| {
+        .map(|(key, count)| {
             let mut one = DefaultHasher::new();
-            id.hash(&mut one);
-            index.hash(&mut one);
+            key.hash(&mut one);
             count.hash(&mut one);
             one.finish()
         })

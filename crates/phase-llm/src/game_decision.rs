@@ -750,9 +750,9 @@ fn choose_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::action::describe_waiting_for;
     use crate::format_guidance::GENERIC_STRATEGY;
     use crate::prompt::{UNTRUSTED_DATA_BEGIN, UNTRUSTED_DATA_END};
+    use crate::render::action::describe_waiting_for;
     use crate::wire::LlmReply;
     use engine::ai_support::{ActionMetadata, CandidateAction, TacticalClass};
     use engine::game::create_object;
@@ -1948,13 +1948,17 @@ mod tests {
     fn the_legend_rules_options_name_what_tells_the_legends_apart() {
         let mut state = GameState::new_two_player(7);
         let mut thalia = || {
-            create_object(
+            let id = create_object(
                 &mut state,
                 CardId(1),
                 PlayerId(0),
                 "Thalia, Guardian of Thraben".to_string(),
                 Zone::Battlefield,
-            )
+            );
+            // CR 302.6: summoning sickness is shown only on a creature.
+            state.objects.get_mut(&id).unwrap().card_types.core_types =
+                vec![engine::types::card_type::CoreType::Creature];
+            id
         };
         // The first attacked this turn; the second was just cast.
         let attacked = thalia();
@@ -3796,7 +3800,7 @@ mod tests {
         assert!(first.contains("Don't pay multikicker {2}"), "{first}");
 
         runner
-            .act(GameAction::DecideOptionalCost { pay: true })
+            .act(GameAction::DecideOptionalCost { index: 0 })
             .expect("the first kick is accepted");
         let second = prompt(&runner);
         assert!(

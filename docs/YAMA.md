@@ -100,7 +100,8 @@ The hosted stylesheet preserves card pixels through their ancestor containers:
 no opacity, filters, masks or blending are applied to the illustration or its
 ancestors. Separate readability washes remain. Classic position/scale motion
 remains; deaths use the existing text effect, and image-altering WebGL flights
-and meld texture morphs are disabled in this build mode. Compact designation
+and meld texture morphs are disabled in this build mode, as are upstream's foil
+finish overlays. Compact designation
 badges keep their glyphs, and report thumbnails show whole cards. Ordinary Phase builds
 do not enable this hosted policy. Missing back-face crops fall back to that face's
 full image, keeping the illustration and its credit together. Illustrations and mana symbols load from

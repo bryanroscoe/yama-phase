@@ -377,6 +377,7 @@ fn encode(key: Key, db: &CardDatabase) -> Option<Vec<u8>> {
         bracket_signals_by_name,
         creature_type_vocabulary,
         valid_subtypes: _,
+        card_names: _,
     } = db;
     // An export load leaves these three at these values; decode restores them.
     if !cards.is_empty() || !errors.is_empty() || *bracket_lists != BracketLists::bundled_revision()
@@ -672,6 +673,7 @@ fn decode(index: &[u8], text: Arc<String>) -> Option<CardDatabase> {
         bracket_signals_by_name,
         creature_type_vocabulary,
         valid_subtypes: OnceLock::new(),
+        card_names: OnceLock::new(),
     })
 }
 

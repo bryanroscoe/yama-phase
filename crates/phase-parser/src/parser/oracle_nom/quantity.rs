@@ -18237,10 +18237,11 @@ mod tests {
                 parse_quantity_ref(text),
                 Ok((
                     "",
-                    QuantityRef::LifeLostThisTurn {
+                    QuantityRef::LifeLost {
                         player: PlayerScope::Opponent {
                             aggregate: AggregateFunction::Sum,
                         },
+                        window: TurnWindow::ThisTurn,
                     }
                 )),
                 "{text}"

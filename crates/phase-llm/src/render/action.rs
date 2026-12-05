@@ -48,9 +48,9 @@ use engine::types::mana::{
     ManaSourceOutput, ManaSourcePenalty, ManaSourceQuantity, ManaSourceSelection,
 };
 use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
 use phase_ai::cast_facts::effective_activated_ability;
 use serde::Deserialize;
-use engine::types::zones::Zone;
 use serde_json::Value;
 
 use super::game::{mana_symbols, object_label, seat_label};
@@ -159,7 +159,11 @@ pub fn describe_action(state: &GameState, viewer: PlayerId, action: &GameAction)
 /// improvise and waterbend tap a permanent on the battlefield; the only one of
 /// them whose card is in a graveyard is delve, and that card is exiled, not
 /// tapped. `None` for every other action.
-fn describe_delve_payment(state: &GameState, viewer: PlayerId, action: &GameAction) -> Option<String> {
+fn describe_delve_payment(
+    state: &GameState,
+    viewer: PlayerId,
+    action: &GameAction,
+) -> Option<String> {
     let GameAction::TapForConvoke { object_id, .. } = action else {
         return None;
     };
@@ -1157,11 +1161,11 @@ fn optional_cost_progress(state: &GameState) -> Option<String> {
         AdditionalCost::Kicker { costs, .. } => {
             optional_cost_label(state, keyword, &costs.iter().collect::<Vec<_>>())
         }
-        AdditionalCost::Choice(first, second) => format!(
-            "{} or {}",
-            ability_cost_text(state, first),
-            ability_cost_text(state, second)
-        ),
+        AdditionalCost::Choice(costs) => costs
+            .iter()
+            .map(|cost| ability_cost_text(state, cost))
+            .collect::<Vec<_>>()
+            .join(" or "),
     };
     if !repeatable(cost) {
         return Some(format!("offered: {offered}"));
@@ -1181,10 +1185,9 @@ fn optional_cost_progress(state: &GameState) -> Option<String> {
 fn describe_optional_cost_choice(state: &GameState, action: &GameAction) -> Option<String> {
     use engine::types::ability::{AbilityCost, AdditionalCost};
 
-    let GameAction::DecideOptionalCost { pay } = action else {
+    let GameAction::DecideOptionalCost { index } = action else {
         return None;
     };
-    let pay = *pay;
     let WaitingFor::OptionalCostChoice {
         cost,
         times_kicked,
@@ -1201,27 +1204,29 @@ fn describe_optional_cost_choice(state: &GameState, action: &GameAction) -> Opti
     let again = repeatable(cost) && *times_kicked > 0;
     let keyword = cost_keyword(cost, *origin);
     let offered = |costs: &[&AbilityCost]| optional_cost_label(state, keyword, costs);
-    let paid_or_skipped = |costs: &[&AbilityCost]| match (pay, again) {
+    // An optional cost and a kicker present "pay" at index 0 and "decline" at
+    // index 1, the engine's option order for those prompts.
+    let paid_or_skipped = |costs: &[&AbilityCost]| match (*index == 0, again) {
         (true, true) => format!("Pay {} again", offered(costs)),
         (true, false) => format!("Pay {}", offered(costs)),
         (false, true) => format!("Stop paying {}", offered(costs)),
         (false, false) => format!("Don't pay {}", offered(costs)),
     };
-    let described = match (cost, pay) {
-        // "[cost A] or [cost B]": paying the first is `pay`, the second is not.
-        (AdditionalCost::Choice(first, _), true) => {
-            format!("Pay {}", ability_cost_text(state, first))
+    let described = match cost {
+        // "[cost A] or [cost B]": each index pays its own cost.
+        AdditionalCost::Choice(costs) => {
+            format!("Pay {}", ability_cost_text(state, costs.get(*index)?))
         }
-        (AdditionalCost::Choice(_, second), false) => {
-            format!("Pay {}", ability_cost_text(state, second))
-        }
-        (AdditionalCost::Required(_), false) => return None,
-        (AdditionalCost::Required(required), true) => {
+        AdditionalCost::Required(required) => {
+            if *index != 0 {
+                return None;
+            }
             format!("Pay {}", offered(&[required]))
         }
-        (AdditionalCost::Optional { cost, .. }, _) => paid_or_skipped(&[cost]),
-        (AdditionalCost::Kicker { costs, .. }, _) => {
-            paid_or_skipped(&costs.iter().collect::<Vec<_>>())
+        AdditionalCost::Optional { cost, .. } => paid_or_skipped(&[cost]),
+        // A kicker prompt presents one live cost at a time.
+        AdditionalCost::Kicker { costs, .. } => {
+            paid_or_skipped(&costs.iter().take(1).collect::<Vec<_>>())
         }
     };
     Some(described)
@@ -1278,7 +1283,8 @@ fn cost_keyword(
         AdditionalCostOrigin::Bargain => Some("bargain"),
         AdditionalCostOrigin::Teamwork => Some("teamwork"),
         AdditionalCostOrigin::Gift => Some("gift"),
-        AdditionalCostOrigin::Other => None,
+        AdditionalCostOrigin::Conspire => Some("conspire"),
+        AdditionalCostOrigin::Printed | AdditionalCostOrigin::Other => None,
     }
 }
 
@@ -1402,9 +1408,10 @@ fn decision_subject(state: &GameState) -> Option<String> {
     match pending.activation_ability_index {
         // CR 602.2: an activation in progress belongs to its source's ability.
         Some(index) => {
-            let ability = engine::game::casting::activated_ability_definitions(state, pending.object_id)
-                .into_iter()
-                .find_map(|(position, ability)| (position == index).then_some(ability));
+            let ability =
+                engine::game::casting::activated_ability_definitions(state, pending.object_id)
+                    .into_iter()
+                    .find_map(|(position, ability)| (position == index).then_some(ability));
             let text = pending
                 .ability
                 .description
@@ -1754,6 +1761,7 @@ mod tests {
             cost: AdditionalCost::Optional {
                 cost: squad.clone(),
                 repeatability: AdditionalCostRepeatability::Repeatable,
+                printed_additional_cost_ordinal: None,
             },
             times_kicked,
             origin: AdditionalCostOrigin::Squad,
@@ -1765,18 +1773,15 @@ mod tests {
                 ManaCost::generic(5),
             )),
         };
-        let pay = GameAction::DecideOptionalCost { pay: true };
-        let skip = GameAction::DecideOptionalCost { pay: false };
+        let pay = GameAction::DecideOptionalCost { index: 0 };
+        let skip = GameAction::DecideOptionalCost { index: 1 };
 
         state.waiting_for = prompt(0);
         assert_eq!(
             describe_decision(&state),
             "Optional Cost Choice for Securitron Squadron — offered: squad {3}, not paid yet"
         );
-        assert_eq!(
-            describe_action(&state, PlayerId(0), &pay),
-            "Pay squad {3}"
-        );
+        assert_eq!(describe_action(&state, PlayerId(0), &pay), "Pay squad {3}");
         assert_eq!(
             describe_action(&state, PlayerId(0), &skip),
             "Don't pay squad {3}"
@@ -1834,8 +1839,8 @@ mod tests {
                 generic: 0,
             },
         };
-        let pay = GameAction::DecideOptionalCost { pay: true };
-        let skip = GameAction::DecideOptionalCost { pay: false };
+        let pay = GameAction::DecideOptionalCost { index: 0 };
+        let skip = GameAction::DecideOptionalCost { index: 1 };
         for costs in [
             vec![pip(ManaCostShard::Red)],
             vec![pip(ManaCostShard::Black), pip(ManaCostShard::Red)],
@@ -1904,7 +1909,10 @@ mod tests {
         };
         let described = describe_action(&state, PlayerId(0), &equip);
         assert!(described.contains("Equip ({1})"), "{described}");
-        assert!(!described.contains("Ability Index"), "{described}");
+        assert!(
+            !described.contains(&format!("Ability Index: {index}")),
+            "{described}"
+        );
 
         // Cycling's synthesized cost reads as printed.
         let cycling = AbilityCost::Composite {
@@ -1920,7 +1928,10 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(ability_cost_text(&state, &cycling), "{2}, Discard this card");
+        assert_eq!(
+            ability_cost_text(&state, &cycling),
+            "{2}, Discard this card"
+        );
     }
 
     #[test]

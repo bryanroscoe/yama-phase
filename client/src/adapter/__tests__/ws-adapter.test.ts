@@ -406,15 +406,19 @@ describe("WebSocketAdapter", () => {
       gameCode: "GAME01", playerToken: "token", fullKey: REPLY_OWNERSHIP_FULL_KEY,
       serverUrl: "wss://localhost:9374/ws", timestamp: Date.now(),
     })).toBe(true);
-    ws = await completeHandshake(adapter);
     const preferences = { phase_stops: [], priority_passing_mode: "Standard", full_control: true };
     const observed: unknown[] = [];
     adapter.onEvent((event) => { if (event.type === "reconnected") observed.push(adapter.initialGameplayPreferences); });
-    ws.dispatchSynthetic("message", JSON.stringify({
+    // The reconnect's own bootstrap frame carries the preferences: it is the
+    // frame that completes the reconnect and emits `reconnected`.
+    ws = await completeHandshake(adapter, SERVER_HELLO, JSON.stringify({
       type: "GameStarted", gameplay_preferences: preferences,
-      data: { state: createMockState(), your_player: 0, full_key: REPLY_OWNERSHIP_FULL_KEY },
+      data: {
+        state_revision: 1, state: createMockState(), your_player: 0,
+        player_token: "accepted-full-session-token", full_key: REPLY_OWNERSHIP_FULL_KEY,
+      },
     }));
-    expect(observed).toEqual([preferences]);
+    await vi.waitFor(() => expect(observed).toEqual([preferences]));
   });
 
   it("replaces host preferences only for an accepted reconnect identity", () => {

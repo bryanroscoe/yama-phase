@@ -61,6 +61,7 @@ fn departing_representative_keeps_the_correct_priority(
     format: engine::types::format::FormatConfig,
     direction: engine::types::phase::TurnDirection,
     expected: PlayerId,
+    expected_active: PlayerId,
 ) {
     let db = shared_card_db().unwrap();
     let p1 = PlayerId(1);
@@ -109,9 +110,11 @@ fn departing_representative_keeps_the_correct_priority(
         r.state().stack.is_empty(),
         "the lethal spell finished resolving"
     );
+    // CR 800.4j: the turn is not handed to the next player. In a team format the
+    // team's turn continues with its surviving member.
     assert_eq!(
         r.state().active_player,
-        p1,
+        expected_active,
         "departure preserves the current turn"
     );
     assert!(
@@ -131,6 +134,7 @@ fn active_team_survivor_receives_priority_in_both_turn_directions() {
             FormatConfig::archenemy(),
             direction,
             PlayerId(2),
+            PlayerId(2),
         );
     }
 }
@@ -146,6 +150,7 @@ fn departed_free_for_all_player_uses_next_seat_in_turn_direction() {
             FormatConfig::standard(),
             direction,
             expected,
+            PlayerId(1),
         );
     }
 }

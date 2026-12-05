@@ -59,6 +59,7 @@ pub(crate) fn assert_same_database(expected: &CardDatabase, actual: &CardDatabas
         bracket_signals_by_name,
         creature_type_vocabulary,
         valid_subtypes: _,
+        card_names: _,
     } = expected;
     assert!(!face_index.is_empty(), "face_index is empty");
     assert!(!name_alias_index.is_empty(), "name_alias_index is empty");

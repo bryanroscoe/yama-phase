@@ -18,6 +18,10 @@
 //! Run it with
 //! `cargo test -p phase-ai --test combo_execution -- --ignored --nocapture`.
 
+// `AiSession` is `Send + Sync` (a compile-time assertion in `session.rs` holds that);
+// the pinned nightly Clippy still reports `Arc::new(session)` here as non-`Send`.
+#![allow(clippy::arc_with_non_send_sync)]
+
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -57,11 +61,7 @@ const SEED: u64 = 7;
 const OPPONENT_LIFE: i32 = 40;
 
 fn integration_card_db() -> CardDatabase {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../engine/tests/fixtures/integration_cards.json.gz");
-    let file = std::fs::File::open(path).expect("integration fixture should open");
-    let decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
-    CardDatabase::from_export_reader(decoder).expect("integration fixture should load")
+    CardDatabase::from_integration_fixture_cached().expect("integration fixture should load")
 }
 
 /// A board under construction: P0 to act in the first main phase, both libraries stocked.
@@ -392,7 +392,7 @@ fn play_turn(
             state.deck_pools.push(PlayerDeckPool {
                 player,
                 current_main: Arc::new(vec![entry.clone()]),
-                bracket_tier,
+                bracket_tier: Some(bracket_tier),
                 ..PlayerDeckPool::default()
             });
         }
@@ -450,7 +450,7 @@ fn play_turn(
                 certificate.win_kind,
                 certificate.win_kind_at,
                 schema.iteration_count,
-                schema.measured_repetition_bound,
+                schema.repetition_bound,
                 schema.deliverable_capacity,
                 certificate.unbounded,
             ));
@@ -1201,14 +1201,11 @@ impl Search<'_> {
                         schema.deliverable_capacity,
                         certificate.unbounded,
                     ));
-                    // A win is taken to the end where the offer has no measured bound
-                    // (the engine refuses "until lethal" against one that has), an unbounded
-                    // resource for a fixed number of repetitions, and anything else for the
-                    // count the engine suggests, with the engine's own suggested declaration.
+                    // An unbounded resource is taken for a fixed number of repetitions, and
+                    // anything else (a win included) for the count the engine suggests, with
+                    // the engine's own suggested declaration.
                     let resource = certificate.win_kind == Some(WinKind::Advantage);
-                    let count = if *predicted_winner == Some(P0) && !schema.is_bounded() {
-                        IterationCount::UntilLethal
-                    } else if resource {
+                    let count = if resource {
                         IterationCount::Fixed(
                             ADVANTAGE_REPETITIONS.min(schema.deliverable_capacity),
                         )
@@ -1631,6 +1628,7 @@ fn whole_game(db: &CardDatabase, seed: u64, knowledge: Knowledge) -> WholeGame {
 
     let payload = resolve_deck_list(
         db,
+        &engine::database::ComboTable::default(),
         &DeckList {
             player: PlayerDeckList {
                 main_deck: knowledge_combo_deck(),

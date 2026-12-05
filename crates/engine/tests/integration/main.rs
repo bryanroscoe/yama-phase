@@ -424,6 +424,7 @@ mod through_the_forest_gate;
 mod resolution_progress_contract;
 mod reveal_hand_choose_single_prompt_9841;
 
+mod hashep_oasis_sacrifices_itself;
 mod ignite_memories_random_reveal;
 mod issue_8115_temporal_extortion_extra_turn;
 mod niambi_granted_trigger_once_each_turn;
@@ -435,7 +436,6 @@ mod two_player_terminal_board_preserved_11477;
 mod unless_sacrifice_cant_be_sacrificed;
 mod venat_heros_sundering_transform_8071;
 mod xira_death_payload_draws_and_tokens;
-mod hashep_oasis_sacrifices_itself;
 
 mod planar_nexus_every_nonbasic_land_type;
 mod zaffai_thunder_conductor_magecraft;
@@ -472,7 +472,7 @@ mod priority_after_active_departure;
 mod repeatable_optional_cost_affordability;
 mod x_minimum_offer_gate;
 
-mod energy_paid_or_lost_activation;
 mod another_target_player_trigger;
+mod energy_paid_or_lost_activation;
 
 mod lose_all_counters_energy;
