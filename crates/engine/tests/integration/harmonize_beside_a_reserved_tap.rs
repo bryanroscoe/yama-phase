@@ -9,10 +9,11 @@
 //! Songcrafter Mage.
 
 use engine::ai_support::legal_actions;
+use engine::game::casting::can_cast_object_now;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::types::ability::{ContinuousModification, Duration, TargetFilter, TargetRef};
 use engine::types::actions::GameAction;
-use engine::types::game_state::{CastingVariant, WaitingFor};
+use engine::types::game_state::{CastPaymentMode, CastingVariant, WaitingFor};
 use engine::types::keywords::Keyword;
 use engine::types::mana::{parse_mtgjson_mana_cost, ManaColor, ManaCost};
 use engine::types::phase::Phase;
@@ -59,11 +60,19 @@ fn harmonize_and_replicate_cant_both_tap_the_only_dalek() {
         );
         state.layers_dirty.mark_full();
     }
-    let cast = legal_actions(runner.state())
-        .into_iter()
-        .find(|a| matches!(a, GameAction::CastSpell { object_id, .. } if *object_id == spell))
-        .expect("the harmonize cast is offered");
-    runner.act(cast).expect("the offered cast is accepted");
+    assert!(
+        can_cast_object_now(runner.state(), P0, spell),
+        "the harmonize cast is castable"
+    );
+    let card_id = runner.state().objects[&spell].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: spell,
+            card_id,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("the cast starts");
 
     let mut replicate_offered = None;
     let mut harmonize_offer = None;
