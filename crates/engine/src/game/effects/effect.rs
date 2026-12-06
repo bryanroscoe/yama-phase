@@ -67,11 +67,7 @@ pub fn resolve(
         // mints whole-line item spans, with no sub-line or sentence addressing to scope
         // the distribution to. Task #144 tracks the remaining work: that distribution
         // plus the CR 611.2a default flip to Duration::Permanent.
-        let dur = ability
-            .duration
-            .clone()
-            .or(duration.clone())
-            .unwrap_or(Duration::UntilEndOfTurn);
+        let dur = super::animate::registered_duration(ability.duration.as_ref(), &ability.effect);
 
         // CR 611.2a: The `UntilEndOfTurn` above is only a fallback for a
         // stated-duration-less grant. A grant that states NO duration and grants
