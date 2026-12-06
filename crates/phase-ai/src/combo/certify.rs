@@ -529,7 +529,6 @@ impl<'a> Search<'a> {
             cut_short: false,
             held_resource: false,
             probe_takes: HashMap::new(),
-            probed: HashMap::new(),
             stage_baseline: None,
             #[cfg(test)]
             take_stats: TakeStats::default(),
@@ -542,9 +541,6 @@ impl<'a> Search<'a> {
         let ai_player = search.player;
         for depth in DEPTHS {
             search.seen.clear();
-            // A pass weighs each declaration afresh: what an earlier pass probed
-            // is not carried into the next one.
-            search.probed.clear();
             #[cfg(test)]
             search.take_stats.probed.clear();
             search.stage_depth = depth;
@@ -620,6 +616,12 @@ struct Declaration {
     kinds: Vec<Discriminant<ResourceAxis>>,
     /// Whether the search takes it without weighing the alternative.
     by_rule: bool,
+    /// The take of `action` the elimination probe already played to the
+    /// table's acceptance on this very position, when it played one: the
+    /// declaration made from this value uses it rather than playing the take
+    /// again. Handed on only with the position it was played on, never looked
+    /// up by a key.
+    accepted: Option<Box<GameState>>,
 }
 
 /// The line under construction and the resources it has taken.
@@ -662,50 +664,12 @@ struct Search<'a> {
     /// The takes the probe running now played to the table's acceptance, by
     /// count.
     probe_takes: HashMap<u32, Box<GameState>>,
-    /// The declarations the elimination probe weighed this pass, bucketed by
-    /// [`position_key`] of the position each was offered at. A bucket is only
-    /// a shortlist: an entry answers a declaration only for the exact same
-    /// position and template ([`ProbedDeclaration::answers`]), since the key
-    /// leaves out characteristics that tell two boards apart.
-    probed: HashMap<u64, Vec<ProbedDeclaration>>,
     /// The living opponents before a reused take, for the `settle` it hands
     /// its accepted state to: that take's eliminations already happened, and
     /// they still start a new stage.
     stage_baseline: Option<usize>,
     #[cfg(test)]
     take_stats: TakeStats,
-}
-
-/// A declaration the elimination probe weighed: the position it was offered
-/// at, its template, the count asked for, the count it is declared at, and the
-/// take of that count the probe played to the table's acceptance.
-struct ProbedDeclaration {
-    before: Box<GameState>,
-    template: Option<DecisionTemplate>,
-    asked: u32,
-    found: Option<u32>,
-    take: Option<Box<GameState>>,
-}
-
-impl ProbedDeclaration {
-    /// Whether this is the declaration of `template` at exactly `state`.
-    /// `GameState`'s equality compares only how many objects there are, so the
-    /// objects themselves, every characteristic included, are compared too.
-    fn answers(&self, state: &GameState, template: &Option<DecisionTemplate>) -> bool {
-        self.template == *template
-            && *self.before == *state
-            && self.before.objects.len() == state.objects.len()
-            && self
-                .before
-                .objects
-                .iter()
-                .all(|(id, object)| state.objects.get(id) == Some(object))
-    }
-
-    /// The count the declaration is made at.
-    fn declared(&self) -> u32 {
-        self.found.unwrap_or(self.asked)
-    }
 }
 
 /// Test-only counts of the takes a search played: by the elimination probe, and
@@ -729,6 +693,9 @@ enum Settled {
     Choice {
         state: Box<GameState>,
         new_stage: bool,
+        /// The seat's declaration at its own offer on `state`, when `settle`
+        /// stopped there to let the search weigh it.
+        offer: Option<Declaration>,
     },
 }
 
@@ -834,7 +801,8 @@ impl Search<'_> {
         // The engine suggests the most laps the seat survives, and a resource
         // take is sized by the opponents' life; either may run past an
         // opponent's elimination.
-        let (count, kinds) = match self.laps_to_first_elimination(state, count, template.clone()) {
+        let (trimmed, accepted) = self.laps_to_first_elimination(state, count, template.clone());
+        let (count, kinds) = match trimmed {
             // A take that eliminates an opponent is a kill, not a resource the
             // line holds: the next opponent is a new stage, which may take the
             // same kind of offer again.
@@ -851,6 +819,7 @@ impl Search<'_> {
             // taking. A plain repeat of what the seat just did is not: the next
             // lap may need it aimed somewhere else.
             by_rule: resource || certificate.win_kind.is_some(),
+            accepted,
         })
     }
 
@@ -868,37 +837,21 @@ impl Search<'_> {
         state: &GameState,
         laps: u32,
         template: Option<DecisionTemplate>,
-    ) -> Option<u32> {
+    ) -> (Option<u32>, Option<Box<GameState>>) {
         let alive = self.opponents_alive(state);
         if laps == 0 || alive < 2 {
             // Eliminating the last opponent wins the game (CR 104.2a).
-            return None;
-        }
-        let key = position_key(state);
-        if let Some(entry) = self.probed.get(&key).and_then(|entries| {
-            entries
-                .iter()
-                .find(|entry| entry.asked == laps && entry.answers(state, &template))
-        }) {
-            return entry.found;
+            return (None, None);
         }
         self.probe_takes.clear();
-        let found = self.probe_first_elimination(state, laps, template.clone(), alive);
-        // Only the take of the count declared here is kept for its declaration.
-        let take = self.probe_takes.remove(&found.unwrap_or(laps));
+        let found = self.probe_first_elimination(state, laps, template, alive);
+        // The probe's take of the count declared here goes with the declaration.
+        let accepted = self.probe_takes.remove(&found.unwrap_or(laps));
         self.probe_takes.clear();
-        self.probed.entry(key).or_default().push(ProbedDeclaration {
-            before: Box::new(state.clone()),
-            template,
-            asked: laps,
-            found,
-            take,
-        });
-        found
+        (found, accepted)
     }
 
-    /// [`Self::laps_to_first_elimination`]'s probe of a declaration not
-    /// weighed yet.
+    /// [`Self::laps_to_first_elimination`]'s probe: the bisection over takes.
     fn probe_first_elimination(
         &mut self,
         state: &GameState,
@@ -924,8 +877,8 @@ impl Search<'_> {
 
     /// Whether a take of `laps` at the seat's offer on `state`, accepted by the
     /// opponents (CR 732.2c), leaves fewer than `alive` of them in a game that
-    /// goes on. The accepted take is kept for the declaration that follows
-    /// ([`Self::accepted_take`]), whatever it did. `None` when the take is
+    /// goes on. The accepted take is kept, whatever it did, for the declaration
+    /// [`Self::laps_to_first_elimination`] hands it to. `None` when the take is
     /// refused or the budget runs out.
     fn take_eliminates(
         &mut self,
@@ -977,25 +930,6 @@ impl Search<'_> {
         Some(eliminates)
     }
 
-    /// The accepted take the elimination probe already played for `action` at
-    /// `state`, if it did: the line declares it without playing it again.
-    fn accepted_take(&mut self, state: &GameState, action: &GameAction) -> Option<GameState> {
-        let GameAction::DeclareShortcut {
-            count: IterationCount::Fixed(laps),
-            template,
-        } = action
-        else {
-            return None;
-        };
-        self.probed
-            .get(&position_key(state))?
-            .iter()
-            .find(|entry| entry.declared() == *laps && entry.answers(state, template))?
-            .take
-            .as_deref()
-            .cloned()
-    }
-
     /// Play everything that is not the seat's own choice: the opponents pass
     /// and accept, the seat's stack resolves, and the seat's shortcut offers are
     /// answered by rule.
@@ -1010,6 +944,8 @@ impl Search<'_> {
         // repetition, so the resource counts as taken only once the board shows
         // it.
         let mut awaited: Option<(Vec<Discriminant<ResourceAxis>>, u64)> = None;
+        // The declaration `settle` stops at for the search to weigh.
+        let mut held_offer: Option<Declaration> = None;
         loop {
             // CR 104.2: only a game the seat won certifies a line. Read before the
             // budget, so the apply that won the game is not thrown away.
@@ -1028,11 +964,13 @@ impl Search<'_> {
                     let offer = self.declaration(&state, path);
                     if offer.as_ref().is_some_and(|offer| !offer.by_rule) {
                         // To repeat or not is the seat's choice.
+                        held_offer = offer;
                         break;
                     }
                     if let Some(Declaration {
                         action: declare,
                         kinds,
+                        accepted,
                         ..
                     }) = offer
                     {
@@ -1040,7 +978,7 @@ impl Search<'_> {
                         // players' window or ends the game. One it refuses hands
                         // priority back and still returns `Ok`, so the result is
                         // read, not assumed.
-                        let taken = self.accepted_take(&state, &declare).or_else(|| {
+                        let taken = accepted.map(|take| *take).or_else(|| {
                             let mut taken = state.clone();
                             (self.apply(&mut taken, declare.clone())
                                 && matches!(
@@ -1115,19 +1053,34 @@ impl Search<'_> {
         Settled::Choice {
             state: Box::new(state),
             new_stage,
+            offer: held_offer,
         }
     }
 
-    /// The seat's options at `state`, most promising first.
-    fn options(&mut self, state: &GameState, path: &Path) -> Vec<GameAction> {
+    /// The seat's options at `state`, most promising first, and the probe's
+    /// accepted take for the declaration among them, if it played one. `known`
+    /// is the declaration `settle` already weighed on this same `state`.
+    fn options(
+        &mut self,
+        state: &GameState,
+        path: &Path,
+        known: Option<Declaration>,
+    ) -> (Vec<GameAction>, Option<(GameAction, Box<GameState>)>) {
         if own_offer(state, self.player).is_some() {
             // CR 732.2a: suggesting the shortcut is optional.
-            return self
-                .declaration(state, path)
+            let offer = known.or_else(|| self.declaration(state, path));
+            let handoff = offer.as_ref().and_then(|offer| {
+                offer
+                    .accepted
+                    .clone()
+                    .map(|take| (offer.action.clone(), take))
+            });
+            let actions = offer
                 .map(|offer| offer.action)
                 .into_iter()
                 .chain([GameAction::DeclineShortcut])
                 .collect();
+            return (actions, handoff);
         }
         let holds_resource = !path.taken.is_empty();
         let at_priority = matches!(state.waiting_for, WaitingFor::Priority { .. });
@@ -1220,7 +1173,7 @@ impl Search<'_> {
         if !at_priority {
             ranked.truncate(PROMPT_BRANCHES);
         }
-        ranked.into_iter().map(|(_, action)| action).collect()
+        (ranked.into_iter().map(|(_, action)| action).collect(), None)
     }
 
     fn descend(
@@ -1232,13 +1185,17 @@ impl Search<'_> {
         path: &mut Path,
     ) -> bool {
         let mark = path.mark();
-        let (state, new_stage) = match self.settle(state, path) {
+        let (state, new_stage, offer) = match self.settle(state, path) {
             Settled::Won => return true,
             Settled::Dead => {
                 path.rewind(mark);
                 return false;
             }
-            Settled::Choice { state, new_stage } => (*state, new_stage),
+            Settled::Choice {
+                state,
+                new_stage,
+                offer,
+            } => (*state, new_stage, offer),
         };
         // Finding a loop and spending what it makes are two searches: the second
         // starts from the board the first one reached, with its own depth. So is
@@ -1277,7 +1234,8 @@ impl Search<'_> {
             }
             self.seen.insert(key, depth);
         }
-        for action in self.options(&state, path) {
+        let (options, mut handoff) = self.options(&state, path, offer);
+        for action in options {
             if self.spent() {
                 break;
             }
@@ -1295,9 +1253,13 @@ impl Search<'_> {
             } else {
                 (depth - 1, 0)
             };
-            let applied = match self.accepted_take(&state, &action) {
-                Some(accepted) => {
-                    next = accepted;
+            // The probe's take of this very declaration on this very state.
+            let accepted = handoff
+                .take_if(|(declared, _)| *declared == action)
+                .map(|(_, take)| take);
+            let applied = match accepted {
+                Some(take) => {
+                    next = *take;
                     self.stage_baseline = Some(self.opponents_alive(&state));
                     true
                 }
@@ -1446,80 +1408,6 @@ mod tests {
             "a probed take was played or probed again"
         );
         assert!(matches!(outcome, SearchOutcome::Found(_)));
-    }
-
-    /// Two branches of a Kiki-Jiki, Mirror Breaker line, one copying Corridor
-    /// Monitor and one Deceiver Exarch, leave 1/4 tokens with the same object
-    /// id that [`position_key`] can't tell apart; only the Monitor's is an
-    /// artifact. A declaration the probe weighed on one board answers that
-    /// board only: the other is probed afresh, and is never handed the first
-    /// one's take.
-    #[test]
-    fn a_probed_declaration_answers_only_its_own_board() {
-        use engine::types::card_type::CoreType;
-        use engine::types::identifiers::CardId;
-
-        let board = |artifact: bool| {
-            let (mut state, _) =
-                table(&[("Kiki-Jiki, Mirror Breaker", Zone::Battlefield)], [40; 4]);
-            let token = engine::game::create_object(
-                &mut state,
-                CardId(9000),
-                P0,
-                "Token".to_string(),
-                Zone::Battlefield,
-            );
-            let object = state.objects.get_mut(&token).expect("the token");
-            object.is_token = true;
-            object.power = Some(1);
-            object.toughness = Some(4);
-            object.card_types.core_types.push(CoreType::Creature);
-            if artifact {
-                object.card_types.core_types.push(CoreType::Artifact);
-            }
-            state
-        };
-        let (monitor, exarch) = (board(true), board(false));
-        assert_eq!(
-            position_key(&monitor),
-            position_key(&exarch),
-            "reach: the key alone can't tell the branches apart"
-        );
-        assert!(
-            monitor
-                .objects
-                .iter()
-                .any(|(id, object)| exarch.objects.get(id) != Some(object)),
-            "reach: the boards differ"
-        );
-
-        let pieces: Vec<String> = Vec::new();
-        let mut search = Search::new(P0, &pieces, Deadline::none(), MAX_WORK);
-        search
-            .probed
-            .entry(position_key(&monitor))
-            .or_default()
-            .push(ProbedDeclaration {
-                before: Box::new(monitor.clone()),
-                template: None,
-                asked: 10,
-                found: Some(3),
-                take: Some(Box::new(monitor.clone())),
-            });
-        let declare = |laps| GameAction::DeclareShortcut {
-            count: IterationCount::Fixed(laps),
-            template: None,
-        };
-        // The board the declaration was weighed on is answered from the record.
-        assert_eq!(
-            search.laps_to_first_elimination(&monitor, 10, None),
-            Some(3)
-        );
-        assert!(search.accepted_take(&monitor, &declare(3)).is_some());
-        // The other branch is not: no take is handed over, and its own probe
-        // (no offer stands on this board) finds nothing to trim.
-        assert!(search.accepted_take(&exarch, &declare(3)).is_none());
-        assert_eq!(search.laps_to_first_elimination(&exarch, 10, None), None);
     }
 
     /// CR 104.2a + CR 732.2a: Phyrexian Altar, Gravecrawler and Walking Corpse
