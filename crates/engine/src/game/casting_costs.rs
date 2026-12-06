@@ -550,15 +550,49 @@ fn declaration_offerable_reserving(
     // CR 601.2h: creatures this cast already holds for a deferred tap cost can't
     // pay the declaration too. Before payment the in-hand pending carries the
     // reservation, so the checks below run with it published.
-    let reserved_root_state = (!pending.deferred_tapped_permanents.is_empty()
-        || pending.unpaid_replicate_energy != 0)
-        .then(|| {
+    let reserved_root_state = reserved_payment_root(state, pending);
+    let state = reserved_root_state.as_ref().unwrap_or(state);
+    declaration_offerable_with_payment_root(state, player, pending, cost, reserved_life)
+}
+
+/// CR 601.2h: the state a declaration is judged on when the cast already holds
+/// creatures for a deferred tap cost or energy for Replicate: the pending cast
+/// published, so the checks see the reservation. `None` when it holds neither.
+fn reserved_payment_root(state: &GameState, pending: &PendingCast) -> Option<GameState> {
+    (!pending.deferred_tapped_permanents.is_empty() || pending.unpaid_replicate_energy != 0).then(
+        || {
             let mut scratch = state.clone();
             scratch.pending_cast = Some(Box::new(pending.clone()));
             scratch
-        });
-    let state = reserved_root_state.as_ref().unwrap_or(state);
-    declaration_offerable_with_payment_root(state, player, pending, cost, reserved_life)
+        },
+    )
+}
+
+/// CR 601.2f-h + CR 118.3 + CR 119.4: whether the required cost `cost` can be
+/// declared beside the best total any assignment of `pending`'s targets
+/// reaches (its target-dependent discounts, none of its target-dependent
+/// raises), its mana additions priced in and its life and kept sacrifice
+/// reserved as [`required_declaration_offerable`] does: a lower bound for a
+/// spell with too many assignments to judge one by one.
+pub(super) fn required_declaration_offerable_at_best_targets(
+    state: &GameState,
+    player: PlayerId,
+    pending: &PendingCast,
+    cost: &AbilityCost,
+) -> bool {
+    if matches!(cost, AbilityCost::Unimplemented { .. }) {
+        return false;
+    }
+    let reserved_root_state = reserved_payment_root(state, pending);
+    priced_total_offerable(
+        reserved_root_state.as_ref().unwrap_or(state),
+        player,
+        pending,
+        PricedDeclaration::Declare(cost.clone()),
+        0,
+        super::casting::SpellCostTargets::Any,
+    )
+    .unwrap_or(false)
 }
 
 /// What a payability judgment of a cast's total prices beside the total the
@@ -586,6 +620,7 @@ fn declaration_offerable_with_payment_root(
         pending,
         PricedDeclaration::Declare(cost),
         reserved_life,
+        super::casting::SpellCostTargets::Chosen(&pending.ability),
     )
 }
 
@@ -600,6 +635,7 @@ fn priced_total_offerable(
     pending: &PendingCast,
     priced: PricedDeclaration,
     reserved_life: u32,
+    targets: super::casting::SpellCostTargets<'_>,
 ) -> Result<bool, EngineError> {
     // CR 601.2a + CR 609.4b + CR 611.2f: the cast is priced under the terms of
     // the graveyard grant it is announced under (Whispersteel Dagger's
@@ -668,7 +704,16 @@ fn priced_total_offerable(
         && split.residual.as_ref().is_some_and(|residual| {
             sacrifice_leg_contends(state, player, pending.object_id, residual)
         });
-    let preview = if keeps_contended_sacrifice
+    // `SpellCostTargets::Any` asks for that best total whatever the targets: the
+    // lower bound a judgment past the target-assignment budget reads.
+    // `Chosen` prices the targets the cast has chosen.
+    let any_targets = match targets {
+        super::casting::SpellCostTargets::Any => true,
+        super::casting::SpellCostTargets::Chosen(_)
+        | super::casting::SpellCostTargets::Unchosen => false,
+    };
+    let preview = if any_targets
+        || keeps_contended_sacrifice
         || pending.deferred_target_selection
             && pending
                 .additional_cost_queue
@@ -724,25 +769,24 @@ fn priced_total_offerable(
         )
     });
     let payable = |probe: &GameState| {
-        super::casting::can_feasibly_pay_mana_cost(probe, player, Some(pending.object_id), &total)
-            // CR 702.132a: Assist applies to the generic portion of the total.
-            || super::casting::can_feasibly_pay_mana_cost_with_assist(
+        // The cast's own payability checker: plain payment, Assist on the
+        // generic portion (CR 702.132a) and harmonize's creature tap.
+        super::casting::can_feasibly_pay_harmonize_mana_cost_with_probe(
+            probe,
+            player,
+            pending.object_id,
+            pending.casting_variant,
+            &total,
+            None,
+        ) || payment_mode.is_some_and(|mode| {
+            super::casting::can_feasibly_pay_mana_cost_with_tap_payment_mode(
                 probe,
                 player,
                 pending.object_id,
-                pending.casting_variant == CastingVariant::Fuse,
                 &total,
-                None,
+                mode,
             )
-            || payment_mode.is_some_and(|mode| {
-                super::casting::can_feasibly_pay_mana_cost_with_tap_payment_mode(
-                    probe,
-                    player,
-                    pending.object_id,
-                    &total,
-                    mode,
-                )
-            })
+        })
     };
     // CR 601.2g-h + CR 118.3: a permanent the declared cost keeps for its
     // sacrifice is reserved before mana abilities are activated, so the mana is
@@ -826,6 +870,7 @@ fn committed_total_is_payable(
         pending,
         PricedDeclaration::EndPayments(cost.clone()),
         0,
+        super::casting::SpellCostTargets::Chosen(&pending.ability),
     );
     state.pending_cast = prior_pending;
     payable
@@ -17330,17 +17375,7 @@ pub(super) fn pay_and_push_with_lock(
                 state
                     .objects
                     .values()
-                    .filter(|o| {
-                        o.controller == player
-                            && o.zone == Zone::Battlefield
-                            && !o.tapped
-                            && o.card_types
-                                .core_types
-                                .contains(&crate::types::card_type::CoreType::Creature)
-                            && o.power.is_some_and(|p| p > 0)
-                            && !crate::game::restrictions::object_cant_tap(state, o.id)
-                            && !crate::game::restrictions::payment_tap_reserved(state, o.id)
-                    })
+                    .filter(|o| super::casting::harmonize_tap_eligible(state, o, player))
                     .map(|o| o.id)
                     .collect()
             });

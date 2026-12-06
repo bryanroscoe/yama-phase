@@ -14694,7 +14694,7 @@ fn collect_self_spell_cost_modifiers(
 /// CR 601.2c + CR 601.2f: which targets the spell cost collectors read a
 /// target-gated modifier's `spell_filter` against.
 #[derive(Clone, Copy)]
-enum SpellCostTargets<'a> {
+pub(super) enum SpellCostTargets<'a> {
     /// Targets are not chosen yet, so target-gated modifiers are skipped.
     Unchosen,
     /// The targets chosen for this ability.
@@ -25213,7 +25213,7 @@ fn reduce_harmonize_cost_for_creature_power(cost: &ManaCost, power: u32) -> Mana
 /// so the affordability check runs against a simulated state with that
 /// creature already tapped rather than assuming the same creature can also pay
 /// the remaining mana cost.
-fn can_feasibly_pay_harmonize_mana_cost_with_probe(
+pub(super) fn can_feasibly_pay_harmonize_mana_cost_with_probe(
     state: &GameState,
     player: PlayerId,
     source_id: ObjectId,
@@ -25244,21 +25244,8 @@ fn can_feasibly_pay_harmonize_mana_cost_with_probe(
     state
         .objects
         .values()
-        .filter_map(|o| {
-            if o.controller == player
-                && o.zone == Zone::Battlefield
-                && !o.tapped
-                && o.card_types
-                    .core_types
-                    .contains(&crate::types::card_type::CoreType::Creature)
-                && o.power.is_some_and(|power| power > 0)
-                && !crate::game::restrictions::object_cant_tap(state, o.id)
-            {
-                Some((o.id, o.power.unwrap_or(0) as u32))
-            } else {
-                None
-            }
-        })
+        .filter(|o| harmonize_tap_eligible(state, o, player))
+        .map(|o| (o.id, o.power.unwrap_or(0).max(0) as u32))
         .any(|(creature_id, power)| {
             let reduced_cost = reduce_harmonize_cost_for_creature_power(cost, power);
             let mut simulated = state.clone();
@@ -25879,16 +25866,13 @@ fn can_cast_prepared_now_with_probe(
     // CR 119.4 + CR 601.2h: a required additional cost's life is paid beside
     // the mana, so the mana is judged with that life spoken for: a Phyrexian
     // symbol or K'rrik's permission can't spend it again.
-    let required_life = match state
-        .objects
-        .get(&prepared.object_id)
-        .and_then(|o| o.additional_cost.as_ref())
-    {
-        Some(AdditionalCost::Required(cost)) => {
-            find_pay_life_cost(cost, state, player, prepared.object_id).unwrap_or(0)
-        }
-        _ => 0,
-    };
+    let required_life = casting_costs::committed_life_besides_defiler(
+        state,
+        player,
+        prepared.object_id,
+        None,
+        committed_required_cost(state, player, prepared, None).as_ref(),
+    );
     let life_reserved =
         reserved_payment_state(state, player, &PaymentReservation::life(required_life));
     let mana_payable = can_feasibly_pay_harmonize_mana_cost_with_probe(
@@ -26160,11 +26144,30 @@ fn target_dependent_reduction_makes_payable(
         {
             return false;
         }
+        // CR 118.3 + CR 119.4 + CR 601.2f-h: the required costs an assignment
+        // commits the cast to (the object's own, those its casting permission
+        // imposes, and those its targets impose, as Terror of the Peaks' life)
+        // are paid beside its total, so the declaration authority
+        // (`required_declaration_offerable`) judges them with the total: their
+        // mana additions priced in, their life and kept permanents reserved, the
+        // spell's payment routes (Assist, harmonize) and the Defiler offer
+        // weighed as the declaration weighs them. The probe only enumerates
+        // assignments.
+        let min_x = prepared_spell_min_x(prepared);
+        let declaration_pending = |chosen: &ResolvedAbility| {
+            let mut pending = plain_cast.0.clone();
+            *pending.ability = chosen.clone();
+            stamp_prepared_graveyard_authority(prepared, &mut pending.ability);
+            if min_x > 0 {
+                pending.ability.chosen_x = Some(min_x);
+            }
+            pending
+        };
         // CR 700.2a + CR 601.2b-c: every chain's assignments share one budget,
         // so a modal spell prices no more assignments than a plain one.
         let mut budget = TARGET_DEPENDENT_PRICING_ASSIGNMENT_LIMIT;
         let mut overflowed = false;
-        let mut checked: Vec<(ManaCost, Option<ManaCost>)> = Vec::new();
+        let mut checked: Vec<(ManaCost, Option<ManaCost>, Option<AbilityCost>)> = Vec::new();
         let assignments = chains.iter().flat_map(|(chain, slots, constraints)| {
             build_target_assignments_for_ability_with_limit(
                 flushed,
@@ -26198,21 +26201,83 @@ fn target_dependent_reduction_makes_payable(
             let with_defiler = defiler_cast
                 .as_ref()
                 .map(|cast| price(cast, &chosen, &target_dependent));
-            // Payability depends only on the priced pair, so assignments that
-            // price identically are checked once.
-            if checked
-                .iter()
-                .any(|(plain, stacked)| *plain == priced && *stacked == with_defiler)
-            {
+            let committed = committed_required_cost(flushed, player, prepared, Some(&chosen));
+            // Payability depends only on the priced pair and the committed
+            // costs, so assignments alike in all three are checked once.
+            if checked.iter().any(|(plain, stacked, required)| {
+                *plain == priced && *stacked == with_defiler && *required == committed
+            }) {
                 continue;
             }
-            if payable(&priced) || with_defiler.as_ref().is_some_and(defiler_payable) {
+            let assignment_payable = match &committed {
+                Some(cost) => casting_costs::required_declaration_offerable(
+                    flushed,
+                    player,
+                    &declaration_pending(&chosen),
+                    cost,
+                    None,
+                )
+                .unwrap_or(false),
+                None => payable(&priced) || with_defiler.as_ref().is_some_and(defiler_payable),
+            };
+            if assignment_payable {
                 return true;
             }
-            checked.push((priced, with_defiler));
+            checked.push((priced, with_defiler, committed));
         }
+        // CR 601.2f-h: past the assignment budget the spell is judged against a
+        // lower bound on what any assignment costs: the best target-dependent
+        // discount, with every required cost no target imposes (the object's,
+        // the permission's, a waterbend addition, a Sphere of Resistance tax)
+        // priced and reserved by the declaration authority. Costs a target
+        // imposes (Terror of the Peaks) are judged only for exact assignments.
+        // A lower bound leans toward offering the cast: the gate must never
+        // refuse a legal one, and the payment decides.
         overflowed
+            && committed_required_cost(flushed, player, prepared, None)
+                .as_ref()
+                .is_none_or(|cost| {
+                    casting_costs::required_declaration_offerable_at_best_targets(
+                        flushed,
+                        player,
+                        &declaration_pending(&resolved),
+                        cost,
+                    )
+                })
     })
+}
+
+/// CR 601.2f + CR 601.2h: the required non-mana costs the prepared cast
+/// commits to, through `casting_costs::committed_required_cast_cost`: the
+/// object's own, those its casting permission imposes, and, given `chosen`
+/// (an assignment of its targets), those its targets impose.
+fn committed_required_cost(
+    state: &GameState,
+    player: PlayerId,
+    prepared: &PreparedSpellCast,
+    chosen: Option<&ResolvedAbility>,
+) -> Option<AbilityCost> {
+    let mut pricing = chosen.cloned().unwrap_or_else(|| {
+        ResolvedAbility::new(Effect::NoOp, Vec::new(), prepared.object_id, player)
+    });
+    stamp_prepared_graveyard_authority(prepared, &mut pricing);
+    casting_costs::committed_required_cast_cost(
+        state,
+        player,
+        prepared.object_id,
+        &pricing,
+        prepared.casting_variant,
+        prepared.casting_permission_index,
+    )
+}
+
+/// CR 601.2a + CR 609.4b: the graveyard permission a prepared cast is
+/// announced under, stamped on an ability that prices it, leaving its targets
+/// as they are.
+fn stamp_prepared_graveyard_authority(prepared: &PreparedSpellCast, ability: &mut ResolvedAbility) {
+    if let Some(GraveyardAuthorityResolution::Complete(authority)) = &prepared.graveyard_authority {
+        stamp_graveyard_authority(ability, authority);
+    }
 }
 
 /// CR 700.2a + CR 601.2b-c: the targeted spell-ability chains whose target
@@ -31985,6 +32050,29 @@ pub(crate) fn find_eligible_remove_counter_for_cost_targets(
             })
         })
         .collect()
+}
+
+/// CR 702.180a + CR 302.6 + CR 601.2h: whether `obj` can be tapped to reduce a
+/// harmonize cast's generic mana: an untapped creature `player` controls with
+/// power above 0 that can be tapped, and not one the in-flight spell holds for
+/// another cost (`restrictions::payment_tap_reserved`, the Dalek Exterminate!'s
+/// replicate taps). The one eligibility the harmonize prompt offers and the
+/// affordability check counts, so neither counts a creature the other refuses.
+pub(crate) fn harmonize_tap_eligible(
+    state: &GameState,
+    obj: &crate::game::game_object::GameObject,
+    player: PlayerId,
+) -> bool {
+    obj.controller == player
+        && obj.zone == Zone::Battlefield
+        && !obj.tapped
+        && obj
+            .card_types
+            .core_types
+            .contains(&crate::types::card_type::CoreType::Creature)
+        && obj.power.is_some_and(|power| power > 0)
+        && !super::restrictions::object_cant_tap(state, obj.id)
+        && !super::restrictions::payment_tap_reserved(state, obj.id)
 }
 
 /// CR 702.51a + CR 702.126a + CR 701.67a + CR 601.2h: whether `obj` can be

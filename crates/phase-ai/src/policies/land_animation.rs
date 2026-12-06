@@ -124,19 +124,28 @@ impl TacticalPolicy for LandAnimationPolicy {
 
         let mut delta = 0.0;
 
+        // CR 508.1a + CR 509.1a: a man-land's animation lasts until end of
+        // turn, so it only pays off if the creature can attack or block this
+        // turn, unless the ability's payoff outlasts the turn: counters left
+        // behind (CR 122.1) or an animation with no end (CR 611.2a). The
+        // combat checks below apply only to a temporary payoff.
+        let temporary_payoff_only = !crate::manland::has_lasting_payoff(ability_def);
+
         // CR 508.1a / CR 509.1a: an animated land that ends up tapped can
         // neither attack nor block this turn, so animating it has no combat
         // value. This is the Shambling Vent failure mode — the AI taps the
         // manland for mana to help pay its own {1}{W}{B} animation cost and
         // turns it into a useless tapped creature. Strongly disprefer any
         // activation that leaves the source tapped.
-        if crate::manland::activation_leaves_source_tapped(
-            ctx.state,
-            ctx.ai_player,
-            *source_id,
-            *ability_index,
-            ability_def,
-        ) {
+        if temporary_payoff_only
+            && crate::manland::activation_leaves_source_tapped(
+                ctx.state,
+                ctx.ai_player,
+                *source_id,
+                *ability_index,
+                ability_def,
+            )
+        {
             // Route the critical penalty through the band helper (CR-equivalent
             // score contract) rather than a raw Score literal so the delta stays
             // clamped to the critical band before `activation` scaling.
@@ -146,11 +155,8 @@ impl TacticalPolicy for LandAnimationPolicy {
             );
         }
 
-        // CR 508.1a + CR 509.1a: a man-land's animation lasts until end of
-        // turn, so it only pays off if the creature can attack or block this
-        // turn, unless the ability's payoff outlasts the turn: counters left
-        // behind (CR 122.1) or an animation with no end (CR 611.2a).
-        let temporary_payoff_only = !crate::manland::has_lasting_payoff(ability_def);
+        // CR 508.1a + CR 509.1a: a temporary animation pays off only if the
+        // creature can attack or block this turn.
         if temporary_payoff_only
             && !obj.card_types.core_types.contains(&CoreType::Creature)
             && ctx.state.stack.is_empty()
@@ -651,35 +657,31 @@ mod tests {
     }
 
     /// {1}{W}{B} animation ability (mana value 3), mirroring Shambling Vent.
-    /// {1}{W}{B}: this land becomes a 2/2 creature until end of turn.
+    /// {1}{W}{B}: this land becomes a 2/2 creature. No duration is stated, so
+    /// the resolver registers it until end of turn
+    /// (`effects::animate::registered_duration`); these fixtures keep that
+    /// fallback covered.
     fn animate_ability_with_mana_cost() -> AbilityDefinition {
-        let mut ability = AbilityDefinition::new(AbilityKind::Activated, animate_effect()).cost(
-            AbilityCost::Mana {
-                cost: ManaCost::Cost {
-                    shards: vec![ManaCostShard::White, ManaCostShard::Black],
-                    generic: 1,
-                },
+        AbilityDefinition::new(AbilityKind::Activated, animate_effect()).cost(AbilityCost::Mana {
+            cost: ManaCost::Cost {
+                shards: vec![ManaCostShard::White, ManaCostShard::Black],
+                generic: 1,
             },
-        );
-        ability.duration = Some(Duration::UntilEndOfTurn);
-        ability
+        })
     }
 
     /// {1}{W}{B} animation via the `GenericEffect` + `AddType Creature` shape
     /// that real man-lands (Shambling Vent) actually use, not the synthetic
     /// `Effect::Animate`. Locks the production code path through the guard.
     fn generic_animate_ability_with_mana_cost() -> AbilityDefinition {
-        let mut ability =
-            AbilityDefinition::new(AbilityKind::Activated, generic_creature_type_effect()).cost(
-                AbilityCost::Mana {
-                    cost: ManaCost::Cost {
-                        shards: vec![ManaCostShard::White, ManaCostShard::Black],
-                        generic: 1,
-                    },
+        AbilityDefinition::new(AbilityKind::Activated, generic_creature_type_effect()).cost(
+            AbilityCost::Mana {
+                cost: ManaCost::Cost {
+                    shards: vec![ManaCostShard::White, ManaCostShard::Black],
+                    generic: 1,
                 },
-            );
-        ability.duration = Some(Duration::UntilEndOfTurn);
-        ability
+            },
+        )
     }
 
     /// An untapped basic-style land: `{T}: Add {color}`.
@@ -1084,6 +1086,37 @@ mod tests {
             ),
             "got {verdict:?}"
         );
+    }
+
+    /// A tapped man-land whose payoff outlasts the turn is still worth idle
+    /// mana in the opponent's end step: neither the tapped-source penalty nor a
+    /// combat-window one applies (Crawling Barrens' counters, Stalking Stones'
+    /// indefinite animation).
+    #[test]
+    fn a_tapped_man_land_with_a_lasting_payoff_is_not_penalized() {
+        for (name, oracle, mana) in [
+            ("Crawling Barrens", CRAWLING_BARRENS, 4),
+            ("Stalking Stones", STALKING_STONES, 6),
+        ] {
+            let (mut runner, land, index) = oracle_board(name, oracle, &[(ManaColor::Green, mana)]);
+            {
+                let s = runner.state_mut();
+                s.active_player = P1;
+                s.phase = Phase::End;
+                s.objects.get_mut(&land).expect("the land").tapped = true;
+            }
+            let verdict = verdict_at(runner.state(), land, index);
+            assert!(
+                !matches!(
+                    &verdict,
+                    PolicyVerdict::Score { reason, .. }
+                        if reason.kind == "land_animation_tapped"
+                            || reason.kind == "land_animation_no_combat_window"
+                            || reason.kind == "land_animation_would_not_attack"
+                ),
+                "{name}: got {verdict:?}"
+            );
+        }
     }
 
     /// CR 611.2a: a parsed "until end of turn" animation (Mutavault, and

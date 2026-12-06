@@ -44154,6 +44154,9 @@ impl GameState {
                 .objects
                 .get(&object_id)
                 .is_some_and(|object| object.is_delve_eligible(self, player))
+            // CR 601.2h + CR 118.3: a card held for another of the cast's costs
+            // can't also be exiled to delve.
+            && !crate::game::casting::is_held_by_payment_probe(self, object_id)
     }
 
     /// CR 702.66a: A graveyard card the caster may still select to pay generic
@@ -44164,10 +44167,12 @@ impl GameState {
                 self.is_delve_fuel_for(player, pending.object_id, object_id)
                     && !pending.delved_cards.contains(&object_id)
             }
-            None => self
-                .objects
-                .get(&object_id)
-                .is_some_and(|object| object.is_delve_eligible(self, player)),
+            None => {
+                self.objects
+                    .get(&object_id)
+                    .is_some_and(|object| object.is_delve_eligible(self, player))
+                    && !crate::game::casting::is_held_by_payment_probe(self, object_id)
+            }
         }
     }
 
