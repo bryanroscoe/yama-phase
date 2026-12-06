@@ -656,19 +656,17 @@ fn priced_total_offerable(
     // already earned, so an optional cost the pool pays beside the reduced
     // total is offered.
     let ctx = super::casting::CostFinalizeContext::from_pending(&pending);
-    // CR 601.2c + CR 601.2f: a sacrifice kept from the mana abilities
-    // ([`ContendedSacrifice`]) can be declared before the spell's targets are
-    // chosen (Fling sacrificing Killian, Ink Duelist, whose discount for
-    // targeting a creature is locked in with the total before Killian is
-    // sacrificed), so that judgment, like Replicate's, is priced at the best
-    // total a target assignment reaches.
+    // CR 601.2c + CR 601.2f: a required cost can be declared before the
+    // spell's targets are chosen (Fling sacrificing Killian, Ink Duelist, whose
+    // discount for targeting a creature is locked in with the total before
+    // Killian is sacrificed), so that judgment, like Replicate's, is priced at
+    // the best total a target assignment reaches, with the cost's own
+    // reservations (its life, a kept sacrifice) applied below. With no
+    // target-dependent reduction there is no preview and nothing changes.
     let targets_to_choose = pending.ability.targets.is_empty()
         && super::ability_utils::node_has_stack_target_declaration(&pending.ability);
-    let keeps_contended_sacrifice = targets_to_choose
-        && split.residual.as_ref().is_some_and(|residual| {
-            sacrifice_leg_contends(state, player, pending.object_id, residual)
-        });
-    let preview = if keeps_contended_sacrifice
+    let declared_before_targets = targets_to_choose && split.residual.is_some();
+    let preview = if declared_before_targets
         || pending.deferred_target_selection
             && pending
                 .additional_cost_queue

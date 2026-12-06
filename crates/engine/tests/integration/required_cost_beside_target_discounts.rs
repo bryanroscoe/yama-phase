@@ -9,7 +9,7 @@
 //! beside a control one resource away.
 //!
 //! Oracle text verified against Scryfall: Fling, Fumarole, Killian, Ink
-//! Duelist, K'rrik, Son of Yawgmoth and Phyrexian Altar.
+//! Duelist, K'rrik, Son of Yawgmoth, Phyrexian Altar and Festival of Embers.
 
 use engine::ai_support::legal_actions;
 use engine::game::casting::can_cast_object_now;
@@ -25,6 +25,7 @@ const FUMAROLE: &str =
 const KILLIAN: &str = "Lifelink\nMenace (This creature can't be blocked except by two or more creatures.)\nSpells you cast that target a creature cost {2} less to cast.";
 const KRRIK: &str = "({B/P} can be paid with either {B} or 2 life.)\nLifelink\nFor each {B} in a cost, you may pay 2 life rather than pay that mana.\nWhenever you cast a black spell, put a +1/+1 counter on K'rrik.";
 const PHYREXIAN_ALTAR: &str = "Sacrifice a creature: Add one mana of any color.";
+const FESTIVAL_OF_EMBERS: &str = "During your turn, you may cast instant and sorcery spells from your graveyard by paying 1 life in addition to their other costs.\nIf a card or token would be put into your graveyard from anywhere, exile it instead.\n{1}{R}: Sacrifice this enchantment.";
 
 /// The offer and the castability authority agree on `spell`, and that answer
 /// is returned.
@@ -79,8 +80,8 @@ fn fling_with_a_mountain_sacrifices_killian_once() {
 
 /// Fumarole under Killian (aimed at a creature: {1}{B}{R}) with K'rrik's
 /// permission to pay its {B} with 2 life, two Mountains and `life` life; an
-/// opposing creature and land to aim at.
-fn fumarole_board(life: i32) -> (GameRunner, ObjectId) {
+/// opposing creature and land to aim at, and `crowd` more of each.
+fn fumarole_board(life: i32, crowd: usize) -> (GameRunner, ObjectId) {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
     scenario.with_life(P0, life);
@@ -95,8 +96,10 @@ fn fumarole_board(life: i32) -> (GameRunner, ObjectId) {
     scenario.add_creature_from_oracle(P0, "K'rrik, Son of Yawgmoth", 2, 2, KRRIK);
     scenario.add_basic_land(P0, ManaColor::Red);
     scenario.add_basic_land(P0, ManaColor::Red);
-    scenario.add_creature(P1, "Grizzly Bears", 2, 2);
-    scenario.add_basic_land(P1, ManaColor::Green);
+    for _ in 0..=crowd {
+        scenario.add_creature(P1, "Grizzly Bears", 2, 2);
+        scenario.add_basic_land(P1, ManaColor::Green);
+    }
     (scenario.build(), fumarole)
 }
 
@@ -104,13 +107,69 @@ fn fumarole_board(life: i32) -> (GameRunner, ObjectId) {
 /// come out of one total: 5, more than 4.
 #[test]
 fn fumarole_cant_pay_its_life_and_krriks_from_four() {
-    let (runner, fumarole) = fumarole_board(4);
+    let (runner, fumarole) = fumarole_board(4, 0);
     assert!(!castable(&runner, fumarole));
 }
 
 /// Control: at 5 life both are paid, down to exactly 0 (CR 119.4).
 #[test]
 fn fumarole_pays_its_life_and_krriks_from_five() {
-    let (runner, fumarole) = fumarole_board(5);
+    let (runner, fumarole) = fumarole_board(5, 0);
+    assert!(castable(&runner, fumarole));
+}
+
+/// Fumarole in the graveyard under Festival of Embers, which adds 1 life to its
+/// cost, with Killian, K'rrik, two Mountains and `life` life; an opposing
+/// creature and land to aim at.
+fn festival_board(life: i32) -> (GameRunner, ObjectId) {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.with_life(P0, life);
+    let mut builder = scenario.add_spell_to_graveyard(P0, "Fumarole", false);
+    builder.from_oracle_text(FUMAROLE);
+    builder.with_mana_cost(ManaCost::Cost {
+        shards: vec![ManaCostShard::Black, ManaCostShard::Red],
+        generic: 3,
+    });
+    let fumarole = builder.id();
+    scenario.add_enchantment_from_oracle(P0, "Festival of Embers", FESTIVAL_OF_EMBERS);
+    scenario.add_creature_from_oracle(P0, "Killian, Ink Duelist", 2, 2, KILLIAN);
+    scenario.add_creature_from_oracle(P0, "K'rrik, Son of Yawgmoth", 2, 2, KRRIK);
+    scenario.add_basic_land(P0, ManaColor::Red);
+    scenario.add_basic_land(P0, ManaColor::Red);
+    scenario.add_creature(P1, "Grizzly Bears", 2, 2);
+    scenario.add_basic_land(P1, ManaColor::Green);
+    (scenario.build(), fumarole)
+}
+
+/// CR 601.2f + CR 119.4: cast from the graveyard, Fumarole commits 3 life,
+/// Festival's 1 and K'rrik's 2 for the {B}: 6, more than 5.
+#[test]
+fn a_permissions_life_is_reserved_with_the_spells() {
+    let (runner, fumarole) = festival_board(5);
+    assert!(!castable(&runner, fumarole));
+}
+
+/// Control: at 6 life all three are paid.
+#[test]
+fn a_permissions_life_is_paid_from_six() {
+    let (runner, fumarole) = festival_board(6);
+    assert!(castable(&runner, fumarole));
+}
+
+/// CR 119.4 + CR 601.2f-h: with 65 opposing creatures and 65 opposing lands,
+/// more target assignments than the pricing judges one by one, the spell is
+/// judged at its best total with the required cost's life still reserved: not
+/// castable at 4 life.
+#[test]
+fn a_crowded_board_still_reserves_the_required_life() {
+    let (runner, fumarole) = fumarole_board(4, 64);
+    assert!(!castable(&runner, fumarole));
+}
+
+/// Control: the same crowd at 5 life.
+#[test]
+fn a_crowded_board_pays_the_required_life_from_five() {
+    let (runner, fumarole) = fumarole_board(5, 64);
     assert!(castable(&runner, fumarole));
 }

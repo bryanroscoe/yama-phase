@@ -25879,16 +25879,13 @@ fn can_cast_prepared_now_with_probe(
     // CR 119.4 + CR 601.2h: a required additional cost's life is paid beside
     // the mana, so the mana is judged with that life spoken for: a Phyrexian
     // symbol or K'rrik's permission can't spend it again.
-    let required_life = match state
-        .objects
-        .get(&prepared.object_id)
-        .and_then(|o| o.additional_cost.as_ref())
-    {
-        Some(AdditionalCost::Required(cost)) => {
-            find_pay_life_cost(cost, state, player, prepared.object_id).unwrap_or(0)
-        }
-        _ => 0,
-    };
+    let required_life = casting_costs::committed_life_besides_defiler(
+        state,
+        player,
+        prepared.object_id,
+        None,
+        committed_required_cost(state, player, prepared).as_ref(),
+    );
     let life_reserved =
         reserved_payment_state(state, player, &PaymentReservation::life(required_life));
     let mana_payable = can_feasibly_pay_harmonize_mana_cost_with_probe(
@@ -26165,18 +26162,14 @@ fn target_dependent_reduction_makes_payable(
         // are reserved before that total's mana is judged. The declaration
         // authority (`required_declaration_offerable`) judges both, with the
         // assignment's targets chosen and the Defiler offer it already weighs.
-        let required = match flushed
-            .objects
-            .get(&prepared.object_id)
-            .and_then(|object| object.additional_cost.as_ref())
-        {
-            Some(AdditionalCost::Required(cost)) => Some(cost.clone()),
-            _ => None,
-        };
+        // The required costs are the ones the cast commits to: the object's own
+        // and those its casting permission imposes (Festival of Embers' life).
+        let required = committed_required_cost(flushed, player, prepared);
         let min_x = prepared_spell_min_x(prepared);
         let required_payable = |cost: &AbilityCost, chosen: &ResolvedAbility| {
             let mut pending = plain_cast.0.clone();
             *pending.ability = chosen.clone();
+            stamp_prepared_graveyard_authority(prepared, &mut pending.ability);
             if min_x > 0 {
                 pending.ability.chosen_x = Some(min_x);
             }
@@ -26238,8 +26231,44 @@ fn target_dependent_reduction_makes_payable(
             }
             checked.push((priced, with_defiler));
         }
+        // CR 601.2f-h: past the assignment budget the spell is judged at the best
+        // total any assignment reaches, which the declaration authority prices
+        // for a declaration made before targets, with the required cost's
+        // reservations still applied.
         overflowed
+            && required
+                .as_ref()
+                .is_none_or(|cost| required_payable(cost, &resolved))
     })
+}
+
+/// CR 601.2f + CR 601.2h: the required non-mana costs the prepared cast
+/// commits to, the object's own and those its casting permission imposes,
+/// through `casting_costs::committed_required_cast_cost`.
+fn committed_required_cost(
+    state: &GameState,
+    player: PlayerId,
+    prepared: &PreparedSpellCast,
+) -> Option<AbilityCost> {
+    let mut pricing = ResolvedAbility::new(Effect::NoOp, Vec::new(), prepared.object_id, player);
+    stamp_prepared_graveyard_authority(prepared, &mut pricing);
+    casting_costs::committed_required_cast_cost(
+        state,
+        player,
+        prepared.object_id,
+        &pricing,
+        prepared.casting_variant,
+        prepared.casting_permission_index,
+    )
+}
+
+/// CR 601.2a + CR 609.4b: the graveyard permission a prepared cast is
+/// announced under, stamped on an ability that prices it, leaving its targets
+/// as they are.
+fn stamp_prepared_graveyard_authority(prepared: &PreparedSpellCast, ability: &mut ResolvedAbility) {
+    if let Some(GraveyardAuthorityResolution::Complete(authority)) = &prepared.graveyard_authority {
+        stamp_graveyard_authority(ability, authority);
+    }
 }
 
 /// CR 700.2a + CR 601.2b-c: the targeted spell-ability chains whose target
