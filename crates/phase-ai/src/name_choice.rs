@@ -19,6 +19,7 @@
 
 use engine::ai_support::absent_card_name;
 use engine::types::ability::ChoiceType;
+use engine::types::format::ZoneScope;
 use engine::types::game_state::{GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::player::PlayerId;
@@ -36,14 +37,18 @@ fn owes_open_name_prompt(state: &GameState, player: PlayerId) -> bool {
     )
 }
 
-/// The cards in `player`'s own library. A pile the players share holds no card
-/// that is `player`'s own deck unless `player` owns it.
+/// The cards in `player`'s own library. Empty where the library is one pile
+/// every seat shares (CR 400.1): no seat knows which of its cards are still in
+/// it rather than in another player's hand, so the line keeps to the absent
+/// name and the engine's registered-pool sample there.
 fn own_library(state: &GameState, player: PlayerId) -> impl Iterator<Item = ObjectId> + '_ {
+    let per_player = state.format_config.format.shared_zones().library == ZoneScope::PerPlayer;
     state.library_of(player).iter().copied().filter(move |id| {
-        state
-            .objects
-            .get(id)
-            .is_some_and(|object| object.owner == player && object.zone == Zone::Library)
+        per_player
+            && state
+                .objects
+                .get(id)
+                .is_some_and(|object| object.owner == player && object.zone == Zone::Library)
     })
 }
 
