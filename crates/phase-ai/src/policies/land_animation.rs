@@ -662,31 +662,26 @@ mod tests {
     /// (`effects::animate::registered_duration`); these fixtures keep that
     /// fallback covered.
     fn animate_ability_with_mana_cost() -> AbilityDefinition {
-        let ability = AbilityDefinition::new(AbilityKind::Activated, animate_effect()).cost(
-            AbilityCost::Mana {
-                cost: ManaCost::Cost {
-                    shards: vec![ManaCostShard::White, ManaCostShard::Black],
-                    generic: 1,
-                },
+        AbilityDefinition::new(AbilityKind::Activated, animate_effect()).cost(AbilityCost::Mana {
+            cost: ManaCost::Cost {
+                shards: vec![ManaCostShard::White, ManaCostShard::Black],
+                generic: 1,
             },
-        );
-        ability
+        })
     }
 
     /// {1}{W}{B} animation via the `GenericEffect` + `AddType Creature` shape
     /// that real man-lands (Shambling Vent) actually use, not the synthetic
     /// `Effect::Animate`. Locks the production code path through the guard.
     fn generic_animate_ability_with_mana_cost() -> AbilityDefinition {
-        let ability =
-            AbilityDefinition::new(AbilityKind::Activated, generic_creature_type_effect()).cost(
-                AbilityCost::Mana {
-                    cost: ManaCost::Cost {
-                        shards: vec![ManaCostShard::White, ManaCostShard::Black],
-                        generic: 1,
-                    },
+        AbilityDefinition::new(AbilityKind::Activated, generic_creature_type_effect()).cost(
+            AbilityCost::Mana {
+                cost: ManaCost::Cost {
+                    shards: vec![ManaCostShard::White, ManaCostShard::Black],
+                    generic: 1,
                 },
-            );
-        ability
+            },
+        )
     }
 
     /// An untapped basic-style land: `{T}: Add {color}`.
