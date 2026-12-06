@@ -451,6 +451,13 @@ fn choose_action_with_session_inner(
         {
             return direct(Some(action));
         }
+        // CR 201.4: a name with a reason (a tutor names a card still in the
+        // library) is answered by rule; any other is left to the scored path.
+        if let Some(action) =
+            crate::name_choice::decide(state, ai_player, session).and_then(bind_specialist)
+        {
+            return direct(Some(action));
+        }
     }
 
     // CR 702.104a: Tribute prompt — the AI's pay/decline decision has a

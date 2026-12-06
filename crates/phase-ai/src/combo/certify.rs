@@ -1108,6 +1108,15 @@ impl Search<'_> {
                     .iter()
                     .any(|seat| seat.id == *player && !seat.is_eliminated)
         };
+        // CR 201.4: at an open card-name prompt the line's own names come first,
+        // in their order (a name the seat owns no card of, the combo's cards
+        // still in the library, the best library card); the decision contract
+        // admits any name in the Oracle card reference. The reducer decides
+        // which one wins.
+        let named = crate::name_choice::line_answers(state, self.player, self.pieces);
+        actions.retain(|action| {
+            !matches!(action, GameAction::ChooseOption { choice } if named.contains(choice))
+        });
         let mut ranked: Vec<((u8, u32), GameAction)> = actions
             .into_iter()
             .filter_map(|action| {
@@ -1169,6 +1178,12 @@ impl Search<'_> {
                 Some(((rank, 0), action))
             })
             .collect();
+        ranked.extend(
+            named
+                .into_iter()
+                .zip(0..)
+                .map(|(choice, order)| ((0, order), GameAction::ChooseOption { choice })),
+        );
         ranked.sort_by_key(|(rank, _)| *rank);
         if !at_priority {
             ranked.truncate(PROMPT_BRANCHES);
