@@ -695,7 +695,7 @@ enum Settled {
         new_stage: bool,
         /// The seat's declaration at its own offer on `state`, when `settle`
         /// stopped there to let the search weigh it.
-        offer: Option<Declaration>,
+        offer: Option<Box<Declaration>>,
     },
 }
 
@@ -945,7 +945,7 @@ impl Search<'_> {
         // it.
         let mut awaited: Option<(Vec<Discriminant<ResourceAxis>>, u64)> = None;
         // The declaration `settle` stops at for the search to weigh.
-        let mut held_offer: Option<Declaration> = None;
+        let mut held_offer: Option<Box<Declaration>> = None;
         loop {
             // CR 104.2: only a game the seat won certifies a line. Read before the
             // budget, so the apply that won the game is not thrown away.
@@ -964,7 +964,7 @@ impl Search<'_> {
                     let offer = self.declaration(&state, path);
                     if offer.as_ref().is_some_and(|offer| !offer.by_rule) {
                         // To repeat or not is the seat's choice.
-                        held_offer = offer;
+                        held_offer = offer.map(Box::new);
                         break;
                     }
                     if let Some(Declaration {
@@ -1195,7 +1195,7 @@ impl Search<'_> {
                 state,
                 new_stage,
                 offer,
-            } => (*state, new_stage, offer),
+            } => (*state, new_stage, offer.map(|offer| *offer)),
         };
         // Finding a loop and spending what it makes are two searches: the second
         // starts from the board the first one reached, with its own depth. So is
