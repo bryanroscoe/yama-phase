@@ -6125,12 +6125,23 @@ fn named_choice_actions(
         .collect()
 }
 
+/// A sample of the open card-name domain (CR 201.4) small enough for the
+/// search to score, with a share for each source of names that can matter:
+/// the prompt's own source; one name the chooser owns no card of
+/// ([`absent_card_name`]: a name a "reveal until" over its own library never
+/// finds, CR 400.3); the chooser's own library (a name tutor's answers); other
+/// players' permanents and graveyards (a Pithing Needle's or a Meddling Mage's);
+/// and the chooser's hand, graveyard, battlefield and the exile. Each share is
+/// capped at `NAMES_PER_SOURCE` so a wide board cannot crowd the chooser's
+/// library out; the cap's room left over is filled from the same sources in the
+/// same order.
 fn card_name_choice_candidates(
     state: &GameState,
     player: PlayerId,
     source_display_name: Option<&str>,
 ) -> Vec<String> {
     const MAX_CARD_NAME_CANDIDATES: usize = 24;
+    const NAMES_PER_SOURCE: usize = 8;
 
     if state.all_card_names.is_empty() {
         return Vec::new();
@@ -6144,56 +6155,80 @@ fn card_name_choice_candidates(
     let mut seen = HashSet::new();
     let mut choices = Vec::new();
 
-    fn push_name(
-        name: &str,
-        legal_names: &HashSet<String>,
-        seen: &mut HashSet<String>,
-        choices: &mut Vec<String>,
-    ) {
-        let key = name.to_ascii_lowercase();
-        if !legal_names.contains(&key) || !seen.insert(key) {
-            return;
-        }
-        choices.push(name.to_string());
-    }
-
-    if let Some(source_display_name) = source_display_name {
-        push_name(source_display_name, &legal_names, &mut seen, &mut choices);
-    }
-
-    fn object_names<'a>(
-        state: &'a GameState,
-        ids: &'a im::Vector<ObjectId>,
-    ) -> impl Iterator<Item = &'a str> {
-        ids.iter()
-            .filter_map(|id| state.objects.get(id))
+    let names_of = |ids: &mut dyn Iterator<Item = &ObjectId>| -> Vec<&str> {
+        ids.filter_map(|id| state.objects.get(id))
             .map(|obj| obj.name.as_str())
-    }
-
-    let mut push_candidate = |name: &str| {
-        if choices.len() < MAX_CARD_NAME_CANDIDATES {
-            push_name(name, &legal_names, &mut seen, &mut choices);
-        }
+            .collect()
+    };
+    let controlled_by_chooser = |id: &&ObjectId| {
+        state
+            .objects
+            .get(*id)
+            .is_some_and(|obj| obj.controller == player)
+    };
+    let chooser = state.players.iter().find(|p| p.id == player);
+    let absent = absent_card_name(state, player);
+    // CR 400.2: the library is a hidden zone, so the chooser's domain is the
+    // pile's registered pool names when the pile is shared, and its own
+    // library's names (the deck it knows) otherwise.
+    let library: Vec<&str> = match (chooser, state.shared_zone_holder(Zone::Library)) {
+        (None, _) => Vec::new(),
+        (Some(_), Some(_)) => state
+            .deck_pool_of(player)
+            .into_iter()
+            .flat_map(|pool| pool.current_main.iter())
+            .map(|entry| entry.card.name.as_str())
+            .collect(),
+        (Some(_), None) => names_of(&mut state.library_of(player).iter()),
+    };
+    let others: Vec<&str> = names_of(
+        &mut state
+            .battlefield
+            .iter()
+            .filter(|id| !controlled_by_chooser(id))
+            .chain(
+                state
+                    .players
+                    .iter()
+                    .filter(|seat| seat.id != player)
+                    .flat_map(|seat| state.graveyard_of(seat.id).iter()),
+            ),
+    );
+    let own_visible: Vec<&str> = match chooser {
+        None => names_of(&mut state.exile.iter()),
+        Some(seat) => names_of(
+            &mut seat
+                .hand
+                .iter()
+                .chain(state.graveyard_of(seat.id).iter())
+                .chain(state.battlefield.iter().filter(controlled_by_chooser))
+                .chain(state.exile.iter()),
+        ),
     };
 
-    object_names(state, &state.battlefield).for_each(&mut push_candidate);
-    if let Some(controller) = state.players.iter().find(|p| p.id == player) {
-        object_names(state, &controller.hand).for_each(&mut push_candidate);
-        object_names(state, state.graveyard_of(controller.id)).for_each(&mut push_candidate);
-        // CR 400.2: the library is a hidden zone, so the chooser's domain is the pile's
-        // registered pool names, not its live identities.
-        match state.shared_zone_holder(Zone::Library) {
-            Some(_) => state
-                .deck_pool_of(controller.id)
-                .into_iter()
-                .flat_map(|pool| pool.current_main.iter())
-                .for_each(|entry| push_candidate(&entry.card.name)),
-            None => {
-                object_names(state, state.library_of(controller.id)).for_each(&mut push_candidate)
+    // Adds up to `quota` new legal names from `names`, never past the cap.
+    let mut push_names = |names: &[&str], quota: usize| {
+        let mut added = 0;
+        for name in names {
+            if added == quota || choices.len() == MAX_CARD_NAME_CANDIDATES {
+                break;
+            }
+            let key = name.to_ascii_lowercase();
+            if legal_names.contains(&key) && seen.insert(key) {
+                choices.push((*name).to_string());
+                added += 1;
             }
         }
+    };
+    push_names(source_display_name.as_slice(), 1);
+    push_names(absent.as_deref().as_slice(), 1);
+    push_names(&library, NAMES_PER_SOURCE);
+    push_names(&others, NAMES_PER_SOURCE);
+    push_names(&own_visible, NAMES_PER_SOURCE);
+    // The room the shares left: the same sources again, uncapped.
+    for names in [&library, &others, &own_visible] {
+        push_names(names, MAX_CARD_NAME_CANDIDATES);
     }
-    object_names(state, &state.exile).for_each(&mut push_candidate);
 
     if choices.is_empty() {
         let fallback = state
@@ -6206,8 +6241,53 @@ fn card_name_choice_candidates(
         }
     }
 
-    choices.truncate(MAX_CARD_NAME_CANDIDATES);
     choices
+}
+
+/// A card name in the Oracle card reference (CR 201.4) that `player` owns no card
+/// of, if the reference holds one. A card is put into its owner's library
+/// (CR 400.3), so no card with this name can be in `player`'s library: an
+/// instruction that reveals that library until it finds the name reveals all of
+/// it. Read from the cards `player` owns, which it knows whatever zone they are
+/// in, never from another player's hidden cards. Where the library is a shared
+/// pile, the pile's registered pool is what `player` owns for this purpose. A
+/// name some other player's permanent has is preferred, as one an opponent-facing
+/// name choice can also use; otherwise the reference's first name `player`
+/// lacks.
+pub fn absent_card_name(state: &GameState, player: PlayerId) -> Option<String> {
+    let mut owned: HashSet<String> = HashSet::new();
+    for obj in state.objects.values().filter(|obj| obj.owner == player) {
+        // CR 709.4: a split card has both halves' names outside the stack.
+        owned.insert(obj.name.to_lowercase());
+        if let Some(back) = &obj.back_face {
+            owned.insert(back.name.to_lowercase());
+        }
+    }
+    if state.shared_zone_holder(Zone::Library).is_some() {
+        owned.extend(
+            state
+                .deck_pool_of(player)
+                .into_iter()
+                .flat_map(|pool| pool.current_main.iter())
+                .map(|entry| entry.card.name.to_lowercase()),
+        );
+    }
+    let lacks = |name: &str| !name.is_empty() && !owned.contains(&name.to_lowercase());
+    state
+        .battlefield
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .filter(|obj| obj.controller != player)
+        .map(|obj| obj.name.as_str())
+        .find(|name| lacks(name) && crate::game::filter::is_oracle_card_name(state, name))
+        .map(str::to_string)
+        .or_else(|| {
+            state
+                .all_card_names
+                .iter()
+                .find(|name| lacks(name))
+                .cloned()
+        })
 }
 
 fn bottom_card_actions(
@@ -9164,16 +9244,13 @@ mod tests {
             persist_player: None,
         };
 
-        let actions = candidate_actions(&state);
-        assert_eq!(actions.len(), 2);
-        assert!(matches!(
-            actions[0].action,
-            GameAction::ChooseOption { ref choice } if choice == "Petrified Hamlet"
-        ));
-        assert!(matches!(
-            actions[1].action,
-            GameAction::ChooseOption { ref choice } if choice == "Forest"
-        ));
+        // The 10,000 names P0 owns no card of are one candidate, not 10,000: the
+        // sample adds the first of them, a name its library cannot hold
+        // (CR 400.3), beside the names in the game.
+        assert_eq!(
+            issued_names(&state),
+            ["Bulk Card 0", "Petrified Hamlet", "Forest"].map(String::from)
+        );
     }
 
     fn card_name_prompt(mut state: GameState, names: Vec<String>) -> GameState {
@@ -9240,12 +9317,69 @@ mod tests {
             "Theirs".to_string(),
             Zone::Library,
         );
-        let names = ["Field", "Held", "Grave", "Deep", "Exiled", "Theirs"].map(String::from);
+        // "Unowned" leads the reference so the absent-name share takes it; "Theirs"
+        // is P1's hidden library card and stays out.
+        let names = [
+            "Unowned", "Field", "Held", "Grave", "Deep", "Exiled", "Theirs",
+        ]
+        .map(String::from);
         let state = card_name_prompt(state, names.to_vec());
         assert_eq!(
             issued_names(&state),
-            ["Field", "Held", "Grave", "Deep", "Exiled"].map(String::from)
+            ["Unowned", "Deep", "Held", "Grave", "Field", "Exiled"].map(String::from)
         );
+    }
+
+    /// A four-player board wide enough that first-come sampling filled the cap with
+    /// battlefield names: the chooser's library still gets its share, and one name
+    /// the chooser owns no card of is offered.
+    #[test]
+    fn the_name_sample_offers_the_choosers_library_and_an_absent_name() {
+        let mut state = GameState::new(FormatConfig::commander(), 4, 42);
+        let mut names: Vec<String> = Vec::new();
+        for seat in 1..4u8 {
+            for i in 0..12 {
+                let name = format!("Seat {seat} Permanent {i}");
+                create_object(
+                    &mut state,
+                    CardId(1000 + u64::from(seat) * 100 + i),
+                    PlayerId(seat),
+                    name.clone(),
+                    Zone::Battlefield,
+                );
+                names.push(name);
+            }
+        }
+        let library: Vec<String> = (0..6).map(|i| format!("Library Card {i}")).collect();
+        for (i, name) in library.iter().enumerate() {
+            create_object(
+                &mut state,
+                CardId(2000 + i as u64),
+                PlayerId(0),
+                name.clone(),
+                Zone::Library,
+            );
+        }
+        names.extend(library.iter().cloned());
+        names.push("Nobody's Card".to_string());
+        let state = card_name_prompt(state, names);
+
+        let issued = issued_names(&state);
+        assert_eq!(issued.len(), 24, "the cap holds");
+        for name in &library {
+            assert!(issued.contains(name), "{name} is offered: {issued:?}");
+        }
+        let absent = absent_card_name(&state, PlayerId(0)).expect("a name P0 owns none of");
+        assert!(issued.contains(&absent));
+        assert!(
+            !state
+                .objects
+                .values()
+                .any(|obj| obj.owner == PlayerId(0) && obj.name == absent),
+            "P0 owns no card named {absent}"
+        );
+        // An opponent's permanent is preferred: it serves an opponent-facing name too.
+        assert_eq!(absent, "Seat 1 Permanent 0");
     }
 
     #[test]
