@@ -529,6 +529,7 @@ impl<'a> Search<'a> {
             cut_short: false,
             held_resource: false,
             takes: HashMap::new(),
+            eliminations: HashMap::new(),
             stage_baseline: None,
             #[cfg(test)]
             take_stats: TakeStats::default(),
@@ -541,6 +542,12 @@ impl<'a> Search<'a> {
         let ai_player = search.player;
         for depth in DEPTHS {
             search.seen.clear();
+            // A pass weighs each declaration afresh: what an earlier pass probed
+            // is not carried into the next one.
+            search.takes.clear();
+            search.eliminations.clear();
+            #[cfg(test)]
+            search.take_stats.probed.clear();
             search.stage_depth = depth;
             search.cut_short = false;
             let mut path = Path::default();
@@ -657,6 +664,10 @@ struct Search<'a> {
     /// position they were declared at and their count, so the declaration
     /// that follows reuses one instead of playing it again.
     takes: HashMap<(u64, u32), Box<GameState>>,
+    /// What the elimination probe found for a declaration, by the position it
+    /// is offered at and the count asked for, so `options` asking for the
+    /// declaration `settle` already weighed doesn't probe it again.
+    eliminations: HashMap<(u64, u32), Option<u32>>,
     /// The living opponents before a reused take, for the `settle` it hands
     /// its accepted state to: that take's eliminations already happened, and
     /// they still start a new stage.
@@ -666,7 +677,8 @@ struct Search<'a> {
 }
 
 /// Test-only counts of the takes a search played: by the elimination probe, and
-/// again by a declaration the probe had already played at that position.
+/// again, by a probe or a declaration, at a position and count the probe had
+/// already played.
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct TakeStats {
@@ -704,10 +716,12 @@ impl Search<'_> {
             #[cfg(test)]
             {
                 let key = (position_key(state), *count);
-                if self.take_stats.probing {
-                    self.take_stats.probed.insert(key);
-                } else if self.take_stats.probed.contains(&key) {
+                // A take played again, by a probe or a declaration, at a
+                // position and count the probe already played.
+                if self.take_stats.probed.contains(&key) {
                     self.take_stats.replayed += 1;
+                } else if self.take_stats.probing {
+                    self.take_stats.probed.insert(key);
                 }
             }
         }
@@ -823,12 +837,33 @@ impl Search<'_> {
         laps: u32,
         template: Option<DecisionTemplate>,
     ) -> Option<u32> {
-        self.takes.clear();
         let alive = self.opponents_alive(state);
         if laps == 0 || alive < 2 {
             // Eliminating the last opponent wins the game (CR 104.2a).
             return None;
         }
+        let declaration = (position_key(state), laps);
+        if let Some(found) = self.eliminations.get(&declaration) {
+            return *found;
+        }
+        let found = self.probe_first_elimination(state, laps, template, alive);
+        self.eliminations.insert(declaration, found);
+        // Only the take of the count declared here is kept for its declaration.
+        let declared = found.unwrap_or(laps);
+        self.takes
+            .retain(|(position, count), _| *position != declaration.0 || *count == declared);
+        found
+    }
+
+    /// [`Self::laps_to_first_elimination`]'s probe of a declaration not
+    /// weighed yet.
+    fn probe_first_elimination(
+        &mut self,
+        state: &GameState,
+        laps: u32,
+        template: Option<DecisionTemplate>,
+        alive: usize,
+    ) -> Option<u32> {
         if !self.take_eliminates(state, laps, &template, alive)? {
             return None;
         }
@@ -912,8 +947,8 @@ impl Search<'_> {
             return None;
         };
         self.takes
-            .remove(&(position_key(state), *laps))
-            .map(|take| *take)
+            .get(&(position_key(state), *laps))
+            .map(|take| (**take).clone())
     }
 
     /// Play everything that is not the seat's own choice: the opponents pass
@@ -1331,6 +1366,40 @@ mod tests {
         let (outcome, stats) = search(&state, &["Basalt Monolith", "Power Artifact"]);
         assert!(!stats.probed.is_empty(), "reach: a take was probed");
         assert_eq!(stats.replayed, 0, "a probed take was played again");
+        assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// CR 732.2a + CR 800.4a: Heliod, Sun-Crowned and Walking Ballista against
+    /// three opponents at 40. Each stage's take is trimmed to the laps that
+    /// eliminate one opponent; the declaration `settle` weighs and the one
+    /// `options` offers are the same, so its probe runs once and the take it
+    /// played is the one declared.
+    #[test]
+    fn an_eliminating_take_is_probed_once_and_played_once() {
+        let (mut state, ids) = table(
+            &[
+                ("Heliod, Sun-Crowned", Zone::Battlefield),
+                ("Walking Ballista", Zone::Battlefield),
+                ("Plains", Zone::Battlefield),
+                ("Plains", Zone::Battlefield),
+                ("Plains", Zone::Battlefield),
+                ("Plains", Zone::Battlefield),
+            ],
+            [40; 4],
+        );
+        state
+            .objects
+            .get_mut(&ids[1])
+            .expect("Walking Ballista")
+            .counters
+            .insert(engine::types::counter::CounterType::Plus1Plus1, 2);
+        state.layers_dirty.mark_full();
+        let (outcome, stats) = search(&state, &["Heliod, Sun-Crowned", "Walking Ballista"]);
+        assert!(!stats.probed.is_empty(), "reach: a take was probed");
+        assert_eq!(
+            stats.replayed, 0,
+            "a probed take was played or probed again"
+        );
         assert!(matches!(outcome, SearchOutcome::Found(_)));
     }
 
