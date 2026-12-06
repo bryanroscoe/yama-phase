@@ -685,6 +685,29 @@ fn a_seat_wins_a_four_player_game_with_a_catalogued_damage_loop() {
     assert_eq!(report.outcome, "WON", "{:?}", report.line);
 }
 
+/// CR 104.2a + CR 732.2a: a mana loop with three opponents. Basalt Monolith under Power
+/// Artifact makes the mana and Exsanguinate ("Each opponent loses X life.") spends it on the
+/// whole table. The take is sized by the opponents' life (240 laps), and the search checks
+/// whether it eliminates anyone before declaring it; that check's accepted take is the one
+/// declared, not played a second time, so the search still has the budget for the payoff.
+#[test]
+fn a_seat_wins_a_four_player_game_with_a_catalogued_mana_loop_and_its_payoff() {
+    let db = integration_card_db();
+    let mut board = Board::for_players(&db, 4);
+    let monolith = board.battlefield("Basalt Monolith");
+    let artifact = board.battlefield("Power Artifact");
+    board.attach(artifact, monolith);
+    board.hand("Exsanguinate");
+    board.lands("Swamp", 2);
+    let report = play_turn(
+        board.build(),
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &["Basalt Monolith", "Power Artifact"],
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+}
+
 /// The catalog is what changes the play: the same board with no catalog is not won.
 #[test]
 fn a_seat_without_a_catalog_does_not_find_the_loop() {
