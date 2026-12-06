@@ -656,11 +656,24 @@ fn priced_total_offerable(
     // already earned, so an optional cost the pool pays beside the reduced
     // total is offered.
     let ctx = super::casting::CostFinalizeContext::from_pending(&pending);
-    let preview = if pending.deferred_target_selection
-        && pending
-            .additional_cost_queue
-            .first()
-            .is_some_and(|instance| instance.origin == AdditionalCostOrigin::Replicate)
+    // CR 601.2c + CR 601.2f: a sacrifice kept from the mana abilities
+    // ([`ContendedSacrifice`]) can be declared before the spell's targets are
+    // chosen (Fling sacrificing Killian, Ink Duelist, whose discount for
+    // targeting a creature is locked in with the total before Killian is
+    // sacrificed), so that judgment, like Replicate's, is priced at the best
+    // total a target assignment reaches.
+    let targets_to_choose = pending.ability.targets.is_empty()
+        && super::ability_utils::node_has_stack_target_declaration(&pending.ability);
+    let keeps_contended_sacrifice = targets_to_choose
+        && split.residual.as_ref().is_some_and(|residual| {
+            sacrifice_leg_contends(state, player, pending.object_id, residual)
+        });
+    let preview = if keeps_contended_sacrifice
+        || pending.deferred_target_selection
+            && pending
+                .additional_cost_queue
+                .first()
+                .is_some_and(|instance| instance.origin == AdditionalCostOrigin::Replicate)
     {
         super::casting::replicate_mana_total_with_unchosen_targets(state, player, &pending, &ctx)
     } else {
@@ -829,7 +842,6 @@ pub(super) fn cost_contends_with_mana_abilities(
     cost: &AbilityCost,
 ) -> bool {
     contended_declaration_legs(state, player, object_id, cost).is_some()
-        || sacrifice_leg_contends(state, player, object_id, cost)
 }
 
 /// CR 118.3 + CR 601.2g-h + CR 701.21a: whether a permanent the battlefield
@@ -837,7 +849,7 @@ pub(super) fn cost_contends_with_mana_abilities(
 /// take is one a mana ability of `player` could also sacrifice (a Treasure, or
 /// a creature beside Ashnod's Altar), so the two are judged together
 /// ([`ContendedSacrifice`]).
-fn sacrifice_leg_contends(
+pub(super) fn sacrifice_leg_contends(
     state: &GameState,
     player: PlayerId,
     object_id: ObjectId,

@@ -25748,8 +25748,17 @@ fn can_cast_prepared_now_with_probe(
         // Rouser's graveyard exile beside Abhorrent Oculus, Skirge Familiar's
         // discard beside Thrill of Possibility), the two are judged together
         // by the declaration-time authority. The contention gate keeps every
-        // other spell, and every battlefield leg, on the checks above.
+        // other spell on the checks above and below.
+        // CR 118.3 + CR 601.2g-h + CR 701.21a: so is a sacrifice leg one of whose
+        // permanents a mana ability could also sacrifice (a Treasure, or a
+        // creature beside Ashnod's Altar): the kept permanent can tap for mana
+        // but not be sacrificed for it. The joint judgment prices the spell
+        // before its targets are chosen, so a cast a target-dependent discount
+        // makes payable (Fling sacrificing Killian, Ink Duelist) is left to the
+        // mana check below; its own declaration, after its targets, judges both.
         if casting_costs::cost_contends_with_mana_abilities(state, player, prepared.object_id, cost)
+            || (casting_costs::sacrifice_leg_contends(state, player, prepared.object_id, cost)
+                && !target_dependent_reduction_makes_payable(state, player, prepared, probe))
         {
             let pending = prepared_declaration_pending(prepared, player);
             // CR 118.9d: additional costs apply to an alternative cost, which

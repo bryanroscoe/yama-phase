@@ -15,7 +15,7 @@
 use super::support::shared_card_db;
 use engine::ai_support::legal_actions;
 use engine::game::casting::can_cast_object_now;
-use engine::game::scenario::{GameRunner, GameScenario, P0};
+use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
 use engine::types::identifiers::ObjectId;
@@ -131,4 +131,36 @@ fn an_altar_pays_with_the_creature_and_is_itself_sacrificed() {
     b.scenario.add_creature(P0, "Grizzly Bears", 2, 2);
     let runner = b.scenario.build();
     assert!(castable(&runner, b.dispute));
+}
+
+/// Fling and Killian, Ink Duelist (Oracle text verified against Scryfall).
+const FLING: &str = "As an additional cost to cast this spell, sacrifice a creature.\nFling deals damage equal to the sacrificed creature's power to any target.";
+const KILLIAN: &str = "Lifelink\nMenace (This creature can't be blocked except by two or more creatures.)\nSpells you cast that target a creature cost {2} less to cast.";
+
+/// CR 601.2f-h: Fling aimed at a creature costs {R} under Killian, whose
+/// discount is locked in with the total before Killian is sacrificed for the
+/// additional cost. With Ashnod's Altar beside it and one red mana, the cast
+/// is offered, though the Altar can't also sacrifice Killian.
+///
+/// Only the offer is pinned here: completing this cast fails at mana payment
+/// ("Cannot pay mana cost"), on upstream's gate as on this one, which is a
+/// separate pricing question (follow-up in the sync PR).
+#[test]
+fn fling_sacrificing_killian_keeps_killians_target_discount() {
+    let db = shared_card_db().expect("integration fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let fling = scenario
+        .add_spell_to_hand_from_oracle(P0, "Fling", true, FLING)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 1,
+        })
+        .id();
+    scenario.add_creature_from_oracle(P0, "Killian, Ink Duelist", 2, 2, KILLIAN);
+    scenario.add_real_card(P0, "Ashnod's Altar", Zone::Battlefield, db);
+    scenario.add_basic_land(P0, ManaColor::Red);
+    scenario.add_creature(P1, "Grizzly Bears", 2, 2);
+    let runner = scenario.build();
+    assert!(castable(&runner, fling));
 }
