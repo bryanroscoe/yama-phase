@@ -27062,11 +27062,7 @@ fn can_pay_with_tap_payment_mode(
             // like Improvise, so a spell castable only with delve is offered.
             let mut pool = payment_pool;
             for &object_id in state.objects.keys() {
-                // CR 601.2h + CR 118.3: a card held for another of the cast's
-                // costs can't also be exiled to delve.
-                if state.is_delve_fuel_for(player, spell_id, object_id)
-                    && !is_held_by_payment_probe(state, object_id)
-                {
+                if state.is_delve_fuel_for(player, spell_id, object_id) {
                     pool.add(crate::types::mana::ManaUnit::convoke_payment(
                         crate::types::mana::ManaType::Colorless,
                         object_id,

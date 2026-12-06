@@ -64416,3 +64416,38 @@ fn rider_zone_authority_index_reads_only_budgeted_normal_cost_grants() {
         "a spent budget no longer authorizes a cast"
     );
 }
+
+/// CR 702.66a + CR 702.51a + CR 601.2h + CR 118.3: a graveyard card held for
+/// another of the cast's costs can't also be exiled to delve. Hogaak, Arisen
+/// Necropolis (convoke and delve; Oracle text verified against Scryfall), its
+/// cost set to {3}, is paid by one creature tapped for convoke and two
+/// graveyard cards exiled for delve: the combined route. With one of those
+/// cards held by the payment probe it can't be paid, and the delve prompt's
+/// selector refuses the held card.
+#[test]
+fn delve_fuel_excludes_a_card_held_for_another_cost() {
+    const HOGAAK: &str = "You can't spend mana to cast this spell.\nConvoke, delve (Each creature you tap while casting this spell pays for {1} or one mana of that creature's color. Each card you exile from your graveyard pays for {1}.)\nYou may cast this card from your graveyard.\nTrample";
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let hogaak = scenario
+        .add_creature_to_hand_from_oracle(P0, "Hogaak, Arisen Necropolis", 8, 8, HOGAAK)
+        .with_mana_cost(ManaCost::generic(3))
+        .id();
+    scenario.add_creature(P0, "Bear", 2, 2);
+    let fuel = [
+        scenario.add_creature_to_graveyard(P0, "Card A", 1, 1).id(),
+        scenario.add_creature_to_graveyard(P0, "Card B", 1, 1).id(),
+    ];
+    let runner = scenario.build();
+    let state = runner.state();
+    assert!(
+        can_cast_object_now(state, P0, hogaak),
+        "reach: one convoke tap and two delved cards pay {{3}}"
+    );
+
+    let mut held = state.clone();
+    held.players[0].probe_held_cards.push(fuel[0]);
+    assert!(!can_cast_object_now(&held, P0, hogaak));
+    assert!(!held.is_delve_selectable(P0, fuel[0]));
+    assert!(held.is_delve_selectable(P0, fuel[1]));
+}
