@@ -66,7 +66,6 @@ finished resolution had opened.
 | feat(ai): a seat rehearses its combos, tutors for the missing cards and holds the payoff | work | After the two above. Whole-game measurement in `AI-COMBOS.md`; `cargo ai-gate` report |
 | feat(engine): the AI's decision contract admits any Oracle card name at an open name prompt | work | One validator (`filter::is_oracle_card_name`) for the reducer, secret agendas and the contract; goes with the contract-arm commit above. Run through `/engine-implementer` |
 | feat(engine): the card-name sample gives each source a share and offers a name the chooser owns none of | work | Stands alone; helps every open name prompt. Run through `/engine-implementer` |
-| feat(ai): a name tutor names a card still in its library (`name_choice`) | work | Stands alone ("never empty your own library with a tutor"); `cargo ai-gate` report |
 
 ## Rules and parser
 

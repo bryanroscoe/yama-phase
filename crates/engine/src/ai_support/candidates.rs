@@ -6155,11 +6155,11 @@ fn card_name_choice_candidates(
     let mut seen = HashSet::new();
     let mut choices = Vec::new();
 
-    let names_of = |ids: &mut dyn Iterator<Item = &ObjectId>| -> Vec<&str> {
+    fn names_of<'a>(state: &'a GameState, ids: impl Iterator<Item = &'a ObjectId>) -> Vec<&'a str> {
         ids.filter_map(|id| state.objects.get(id))
             .map(|obj| obj.name.as_str())
             .collect()
-    };
+    }
     let controlled_by_chooser = |id: &&ObjectId| {
         state
             .objects
@@ -6179,10 +6179,11 @@ fn card_name_choice_candidates(
             .flat_map(|pool| pool.current_main.iter())
             .map(|entry| entry.card.name.as_str())
             .collect(),
-        (Some(_), None) => names_of(&mut state.library_of(player).iter()),
+        (Some(_), None) => names_of(state, state.library_of(player).iter()),
     };
     let others: Vec<&str> = names_of(
-        &mut state
+        state,
+        state
             .battlefield
             .iter()
             .filter(|id| !controlled_by_chooser(id))
@@ -6195,10 +6196,10 @@ fn card_name_choice_candidates(
             ),
     );
     let own_visible: Vec<&str> = match chooser {
-        None => names_of(&mut state.exile.iter()),
+        None => names_of(state, state.exile.iter()),
         Some(seat) => names_of(
-            &mut seat
-                .hand
+            state,
+            seat.hand
                 .iter()
                 .chain(state.graveyard_of(seat.id).iter())
                 .chain(state.battlefield.iter().filter(controlled_by_chooser))

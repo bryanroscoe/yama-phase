@@ -211,11 +211,11 @@ its domain. Three gaps kept the Oracle line from being found:
   seam accepts (`filter::is_oracle_card_name`, one validator for both), so a line or a rule
   can answer with a name the sample left out.
 
-On top of that, `phase-ai`'s `name_choice` reads what a name is for from the prompt source's
-abilities. A name tutor (a reveal of the chooser's library until the name) names, in ordinary
-play, the card a pursued combo is missing, else its best library card, never one it has no
-copy of. A certified line tries the absent name first, then the combo's cards still in the
-library, then the best library card, and lets the reducer decide.
+In ordinary play `policies/reveal_until_name_choice.rs` scores the sample, as before: it looks
+for a hit when tutoring and a miss when an empty-library win is set up, and the absent name is
+now always there for the second case. A certified line (`name_choice::line_answers`) tries the
+absent name first, then the combo's cards still in the library, then the best library card,
+and lets the reducer decide.
 
 Bench, catalogued: Oracle + Consultation 0 of 4 before, 4 of 4 after. Tainted Pact ("may put
 that card into your hand", repeated until a card is taken) is a row of its own and still 0 of
