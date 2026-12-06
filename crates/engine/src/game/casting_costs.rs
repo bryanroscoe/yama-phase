@@ -590,7 +590,7 @@ pub(super) fn required_declaration_offerable_at_best_targets(
         pending,
         PricedDeclaration::Declare(cost.clone()),
         0,
-        true,
+        super::casting::SpellCostTargets::Any,
     )
     .unwrap_or(false)
 }
@@ -620,7 +620,7 @@ fn declaration_offerable_with_payment_root(
         pending,
         PricedDeclaration::Declare(cost),
         reserved_life,
-        false,
+        super::casting::SpellCostTargets::Chosen(&pending.ability),
     )
 }
 
@@ -635,7 +635,7 @@ fn priced_total_offerable(
     pending: &PendingCast,
     priced: PricedDeclaration,
     reserved_life: u32,
-    best_case_targets: bool,
+    targets: super::casting::SpellCostTargets<'_>,
 ) -> Result<bool, EngineError> {
     // CR 601.2a + CR 609.4b + CR 611.2f: the cast is priced under the terms of
     // the graveyard grant it is announced under (Whispersteel Dagger's
@@ -704,9 +704,15 @@ fn priced_total_offerable(
         && split.residual.as_ref().is_some_and(|residual| {
             sacrifice_leg_contends(state, player, pending.object_id, residual)
         });
-    // `best_case_targets` asks for that best total whatever the targets: the
+    // `SpellCostTargets::Any` asks for that best total whatever the targets: the
     // lower bound a judgment past the target-assignment budget reads.
-    let preview = if best_case_targets
+    // `Chosen` prices the targets the cast has chosen.
+    let any_targets = match targets {
+        super::casting::SpellCostTargets::Any => true,
+        super::casting::SpellCostTargets::Chosen(_)
+        | super::casting::SpellCostTargets::Unchosen => false,
+    };
+    let preview = if any_targets
         || keeps_contended_sacrifice
         || pending.deferred_target_selection
             && pending
@@ -864,7 +870,7 @@ fn committed_total_is_payable(
         pending,
         PricedDeclaration::EndPayments(cost.clone()),
         0,
-        false,
+        super::casting::SpellCostTargets::Chosen(&pending.ability),
     );
     state.pending_cast = prior_pending;
     payable

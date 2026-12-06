@@ -14694,7 +14694,7 @@ fn collect_self_spell_cost_modifiers(
 /// CR 601.2c + CR 601.2f: which targets the spell cost collectors read a
 /// target-gated modifier's `spell_filter` against.
 #[derive(Clone, Copy)]
-enum SpellCostTargets<'a> {
+pub(super) enum SpellCostTargets<'a> {
     /// Targets are not chosen yet, so target-gated modifiers are skipped.
     Unchosen,
     /// The targets chosen for this ability.
