@@ -455,13 +455,46 @@ fn live_pieces(
         _ => object.owner == ai_player,
     };
     let usable = |name: &str| usable(state, ai_player, name);
+    let in_library = |name: &str| {
+        state.objects.values().any(|object| {
+            object.owner == ai_player
+                && object.zone == Zone::Library
+                && object.name.eq_ignore_ascii_case(name)
+        })
+    };
+    // CR 701.20a: a name tutor in reach (Demonic Consultation) reveals the seat's
+    // library until the card it names, so each one brings one card the combo
+    // lacks within reach of the line. The line names it (`name_choice`).
+    let tutors: Vec<&GameObject> = state
+        .objects
+        .values()
+        .filter(|object| {
+            mine(object)
+                && object
+                    .abilities
+                    .iter()
+                    .any(crate::policies::reveal_until_name_choice::is_name_tutor)
+        })
+        .collect();
     let mut pieces: Vec<String> = Vec::new();
+    let mut add = |pieces: &mut Vec<String>, card: &str| {
+        if !pieces.iter().any(|piece| piece.eq_ignore_ascii_case(card)) {
+            pieces.push(card.to_string());
+        }
+    };
     for combo in combos {
-        if combo.cards.iter().all(|card| usable(card)) {
-            for card in &combo.cards {
-                if !pieces.iter().any(|piece| piece.eq_ignore_ascii_case(card)) {
-                    pieces.push(card.clone());
-                }
+        let missing: Vec<&String> = combo.cards.iter().filter(|card| !usable(card)).collect();
+        let live = missing.is_empty()
+            || (missing.len() <= tutors.len() && missing.iter().all(|card| in_library(card)));
+        if !live {
+            continue;
+        }
+        for card in &combo.cards {
+            add(&mut pieces, card);
+        }
+        if !missing.is_empty() {
+            for tutor in &tutors {
+                add(&mut pieces, &tutor.name);
             }
         }
     }

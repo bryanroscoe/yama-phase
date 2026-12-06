@@ -2024,3 +2024,76 @@ fn a_seat_wins_with_thassas_oracle_and_demonic_consultation() {
     );
     assert_eq!(report.p0_library, 0, "Consultation exiled the library");
 }
+
+/// Thassa's Oracle with Demonic Consultation where the seat's own library holds the first
+/// names of the card reference: the absent name sorts after at least five names the seat owns,
+/// at the bottom of its library, so the engine's sample in its sorted order would put those
+/// first, and naming one of them would leave cards in the library. The line still wins: it
+/// tries the absent name first by rule, not by where it sorts.
+#[test]
+fn the_oracle_line_names_the_absent_card_whatever_sorts_first() {
+    let db = integration_card_db();
+    let reference = db.shared_card_names();
+    let owned_first: Vec<&str> = reference.iter().take(6).map(String::as_str).collect();
+    // Below the six cards Consultation exiles first, with three Wastes under them: naming
+    // any owned card finds it and leaves more cards than the Oracle's devotion of two.
+    let library: Vec<&str> = std::iter::repeat_n("Wastes", 21)
+        .chain(owned_first.iter().copied())
+        .chain(std::iter::repeat_n("Wastes", 3))
+        .collect();
+    let mut board = Board::with_p0_library(&db, 2, &library);
+    board.hand("Thassa's Oracle");
+    board.hand("Demonic Consultation");
+    board.lands("Island", 2);
+    board.lands("Swamp", 1);
+    let state = board.build();
+    let absent = engine::ai_support::absent_card_name(&state, P0).expect("an absent name");
+    let sorting_before = owned_first
+        .iter()
+        .filter(|name| name.to_string() < absent)
+        .count();
+    // Reach guard: the absent name is not the first a sorted sample would try.
+    assert!(
+        sorting_before >= 5,
+        "{absent} sorts after only {sorting_before} owned names"
+    );
+
+    let report = play_turn(
+        state,
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &["Thassa's Oracle", "Demonic Consultation"],
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+    assert_eq!(report.named, [absent]);
+}
+
+/// Thassa's Oracle and Demonic Consultation catalogued, with the Oracle's only copy at the
+/// bottom of the library and Consultation in hand: the tutor brings the missing piece within
+/// reach, so the line casts Consultation and names the Oracle. The reveal stops at it (CR
+/// 701.20a), every card above it is exiled, and the Oracle then wins on an empty library.
+#[test]
+fn a_name_tutor_brings_a_library_piece_into_the_line() {
+    let db = integration_card_db();
+    let mut board = Board::new(&db);
+    board.hand("Demonic Consultation");
+    board.library("Thassa's Oracle");
+    board.lands("Island", 2);
+    board.lands("Swamp", 1);
+    let state = board.build();
+    // Reach guard: the Oracle is the library's bottom card, below the six Consultation exiles.
+    let library = state.library_of(P0);
+    assert!(library.len() > 6);
+    assert_eq!(
+        object_name(&state, *library.last().unwrap()),
+        "Thassa's Oracle"
+    );
+    let report = play_turn(
+        state,
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &["Thassa's Oracle", "Demonic Consultation"],
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+    assert_eq!(report.named, ["Thassa's Oracle"]);
+}
