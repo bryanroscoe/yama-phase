@@ -13461,6 +13461,19 @@ pub(crate) fn card_names_match(a: &str, b: &str) -> bool {
     }
 }
 
+/// CR 201.4: whether `name` is a card name in the Oracle card reference this
+/// game loaded (`GameState::all_card_names`), compared as `card_names_match`
+/// compares names. This is the whole domain of an open "choose a card name"
+/// prompt, and the one membership test for it: the resolution seam, the secret
+/// agenda seam and the AI's decision contract all ask it. An empty reference
+/// (a host that never seeded it) admits no name.
+pub fn is_oracle_card_name(state: &GameState, name: &str) -> bool {
+    state
+        .all_card_names
+        .iter()
+        .any(|known| card_names_match(known, name))
+}
+
 /// CR 709.4a: the right half's name is a split card's second name.
 fn right_half_has_name(obj: &GameObject, chosen: &str) -> bool {
     obj.back_face

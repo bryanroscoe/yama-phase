@@ -10398,12 +10398,7 @@ pub(super) fn handle_resolution_choice(
             } = &choice_type
             {
                 if domain.is_empty() {
-                    let lower = choice.to_lowercase();
-                    if !state
-                        .all_card_names
-                        .iter()
-                        .any(|name| name.to_lowercase() == lower)
-                    {
+                    if !crate::game::filter::is_oracle_card_name(state, &choice) {
                         return Err(EngineError::InvalidAction(format!(
                             "Invalid card name '{}'",
                             choice
