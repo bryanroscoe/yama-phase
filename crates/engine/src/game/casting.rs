@@ -26160,6 +26160,29 @@ fn target_dependent_reduction_makes_payable(
         {
             return false;
         }
+        // CR 118.3 + CR 119.4 + CR 601.2f-h: a required additional cost is paid
+        // beside the assignment's total, so its life and the permanents it keeps
+        // are reserved before that total's mana is judged. The declaration
+        // authority (`required_declaration_offerable`) judges both, with the
+        // assignment's targets chosen and the Defiler offer it already weighs.
+        let required = match flushed
+            .objects
+            .get(&prepared.object_id)
+            .and_then(|object| object.additional_cost.as_ref())
+        {
+            Some(AdditionalCost::Required(cost)) => Some(cost.clone()),
+            _ => None,
+        };
+        let min_x = prepared_spell_min_x(prepared);
+        let required_payable = |cost: &AbilityCost, chosen: &ResolvedAbility| {
+            let mut pending = plain_cast.0.clone();
+            *pending.ability = chosen.clone();
+            if min_x > 0 {
+                pending.ability.chosen_x = Some(min_x);
+            }
+            casting_costs::required_declaration_offerable(flushed, player, &pending, cost, None)
+                .unwrap_or(false)
+        };
         // CR 700.2a + CR 601.2b-c: every chain's assignments share one budget,
         // so a modal spell prices no more assignments than a plain one.
         let mut budget = TARGET_DEPENDENT_PRICING_ASSIGNMENT_LIMIT;
@@ -26206,7 +26229,11 @@ fn target_dependent_reduction_makes_payable(
             {
                 continue;
             }
-            if payable(&priced) || with_defiler.as_ref().is_some_and(defiler_payable) {
+            let assignment_payable = match &required {
+                Some(cost) => required_payable(cost, &chosen),
+                None => payable(&priced) || with_defiler.as_ref().is_some_and(defiler_payable),
+            };
+            if assignment_payable {
                 return true;
             }
             checked.push((priced, with_defiler));
