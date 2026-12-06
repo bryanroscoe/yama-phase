@@ -51,24 +51,21 @@ pub(crate) fn animates_source(ability: &AbilityDefinition) -> bool {
 ///
 /// - CR 122.1 + CR 122.6: it places counters (Crawling Barrens' "Put two +1/+1
 ///   counters on this land" before its optional animation);
-/// - CR 611.2a: its self-animation states no duration, or a permanent one, and
-///   so lasts until the end of the game (Stalking Stones).
+/// - CR 611.2a: its self-animation is registered with a permanent duration
+///   (Stalking Stones' "This effect lasts indefinitely"). One that states no
+///   duration is registered until end of turn, as the resolver does.
 pub(crate) fn has_lasting_payoff(ability: &AbilityDefinition) -> bool {
     let places_counters = matches!(
         &*ability.effect,
         Effect::PutCounter { .. } | Effect::PutCounterAll { .. } | Effect::MultiplyCounter { .. }
     );
-    // The duration is stated on the definition ("until end of turn" on an
-    // `Animate`) or on a `GenericEffect`'s own continuous effect.
-    let lasting =
-        |duration: Option<&Duration>| matches!(duration, None | Some(Duration::Permanent));
-    let own_duration = match &*ability.effect {
-        Effect::GenericEffect { duration, .. } => duration.as_ref(),
-        _ => None,
-    };
+    // CR 611.2a: the duration the resolver registers the animation with, read
+    // from the same function it uses.
     let lasting_animation = effect_animates_self(&ability.effect)
-        && lasting(ability.duration.as_ref())
-        && lasting(own_duration);
+        && engine::game::effects::animate::registered_duration(
+            ability.duration.as_ref(),
+            &ability.effect,
+        ) == Duration::Permanent;
     places_counters
         || lasting_animation
         || ability
