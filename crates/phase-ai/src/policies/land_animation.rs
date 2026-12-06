@@ -148,8 +148,11 @@ impl TacticalPolicy for LandAnimationPolicy {
 
         // CR 508.1a + CR 509.1a: a man-land's animation lasts until end of
         // turn, so it only pays off if the creature can attack or block this
-        // turn.
-        if !obj.card_types.core_types.contains(&CoreType::Creature)
+        // turn, unless the ability's payoff outlasts the turn: counters left
+        // behind (CR 122.1) or an animation with no end (CR 611.2a).
+        let temporary_payoff_only = !crate::manland::has_lasting_payoff(ability_def);
+        if temporary_payoff_only
+            && !obj.card_types.core_types.contains(&CoreType::Creature)
             && ctx.state.stack.is_empty()
             && !has_combat_window(ctx.state, ctx.ai_player, obj, ability_def)
         {
@@ -162,7 +165,8 @@ impl TacticalPolicy for LandAnimationPolicy {
         // CR 508.1: on its own turn the AI animates a man-land to attack with
         // it, so ask the combat AI whether it would attack with the animated
         // body on this board.
-        if !obj.card_types.core_types.contains(&CoreType::Creature)
+        if temporary_payoff_only
+            && !obj.card_types.core_types.contains(&CoreType::Creature)
             && ctx.state.stack.is_empty()
             && ctx.state.active_player == ctx.ai_player
             && !animated_land_would_attack(ctx.state, ctx.ai_player, *source_id, ability_def)
@@ -647,27 +651,35 @@ mod tests {
     }
 
     /// {1}{W}{B} animation ability (mana value 3), mirroring Shambling Vent.
+    /// {1}{W}{B}: this land becomes a 2/2 creature until end of turn.
     fn animate_ability_with_mana_cost() -> AbilityDefinition {
-        AbilityDefinition::new(AbilityKind::Activated, animate_effect()).cost(AbilityCost::Mana {
-            cost: ManaCost::Cost {
-                shards: vec![ManaCostShard::White, ManaCostShard::Black],
-                generic: 1,
-            },
-        })
-    }
-
-    /// {1}{W}{B} animation via the `GenericEffect` + `AddType Creature` shape
-    /// that real man-lands (Shambling Vent) actually use, not the synthetic
-    /// `Effect::Animate`. Locks the production code path through the guard.
-    fn generic_animate_ability_with_mana_cost() -> AbilityDefinition {
-        AbilityDefinition::new(AbilityKind::Activated, generic_creature_type_effect()).cost(
+        let mut ability = AbilityDefinition::new(AbilityKind::Activated, animate_effect()).cost(
             AbilityCost::Mana {
                 cost: ManaCost::Cost {
                     shards: vec![ManaCostShard::White, ManaCostShard::Black],
                     generic: 1,
                 },
             },
-        )
+        );
+        ability.duration = Some(Duration::UntilEndOfTurn);
+        ability
+    }
+
+    /// {1}{W}{B} animation via the `GenericEffect` + `AddType Creature` shape
+    /// that real man-lands (Shambling Vent) actually use, not the synthetic
+    /// `Effect::Animate`. Locks the production code path through the guard.
+    fn generic_animate_ability_with_mana_cost() -> AbilityDefinition {
+        let mut ability =
+            AbilityDefinition::new(AbilityKind::Activated, generic_creature_type_effect()).cost(
+                AbilityCost::Mana {
+                    cost: ManaCost::Cost {
+                        shards: vec![ManaCostShard::White, ManaCostShard::Black],
+                        generic: 1,
+                    },
+                },
+            );
+        ability.duration = Some(Duration::UntilEndOfTurn);
+        ability
     }
 
     /// An untapped basic-style land: `{T}: Add {color}`.
@@ -1039,6 +1051,92 @@ mod tests {
         let verdict = verdict_at(runner.state(), barrens, index);
         assert!(
             matches!(verdict, PolicyVerdict::Score { .. }),
+            "got {verdict:?}"
+        );
+    }
+
+    /// CR 122.1: in the opponent's end step, with nothing to attack or block,
+    /// Crawling Barrens' counters are still worth the mana: the combat-window
+    /// penalty is for activations whose only payoff is the animation.
+    #[test]
+    fn counter_placing_animation_has_no_combat_window_penalty() {
+        let (mut runner, barrens, index) = oracle_board(
+            "Crawling Barrens",
+            CRAWLING_BARRENS,
+            &[(ManaColor::Green, 6)],
+        );
+        {
+            let s = runner.state_mut();
+            s.active_player = P1;
+            s.phase = Phase::End;
+        }
+        assert!(
+            !is_creature(runner.state(), barrens),
+            "reach guard: the Barrens is still a noncreature land"
+        );
+        let verdict = verdict_at(runner.state(), barrens, index);
+        assert!(
+            !matches!(
+                &verdict,
+                PolicyVerdict::Score { reason, .. }
+                    if reason.kind == "land_animation_no_combat_window"
+                        || reason.kind == "land_animation_would_not_attack"
+            ),
+            "got {verdict:?}"
+        );
+    }
+
+    /// CR 611.2a: a parsed "until end of turn" animation (Mutavault, and
+    /// Raging Ravine's leading "Until end of turn") is temporary, so with
+    /// nothing to block in the opponent's end step the combat-window penalty
+    /// still applies.
+    #[test]
+    fn an_end_of_turn_animation_keeps_its_combat_window_penalty() {
+        for (name, oracle) in [("Mutavault", MUTAVAULT), ("Raging Ravine", RAGING_RAVINE)] {
+            let (mut runner, land, index) =
+                oracle_board(name, oracle, &[(ManaColor::Red, 4), (ManaColor::Green, 4)]);
+            {
+                let s = runner.state_mut();
+                s.active_player = P1;
+                s.phase = Phase::End;
+            }
+            let ability = &runner.state().objects[&land].abilities[index];
+            assert!(
+                !crate::manland::has_lasting_payoff(ability),
+                "{name}: the animation ends with the turn"
+            );
+            assert_eq!(
+                reason_kind(&verdict_at(runner.state(), land, index)),
+                "land_animation_no_combat_window",
+                "{name}"
+            );
+        }
+    }
+
+    /// CR 611.2a: Stalking Stones' animation lasts indefinitely, so in the
+    /// opponent's end step it is still worth idle mana: neither combat-window
+    /// penalty applies.
+    #[test]
+    fn an_indefinite_animation_has_no_combat_window_penalty() {
+        let (mut runner, stones, index) =
+            oracle_board("Stalking Stones", STALKING_STONES, &[(ManaColor::Green, 6)]);
+        {
+            let s = runner.state_mut();
+            s.active_player = P1;
+            s.phase = Phase::End;
+        }
+        assert!(
+            !is_creature(runner.state(), stones),
+            "reach guard: the Stones are still a noncreature land"
+        );
+        let verdict = verdict_at(runner.state(), stones, index);
+        assert!(
+            !matches!(
+                &verdict,
+                PolicyVerdict::Score { reason, .. }
+                    if reason.kind == "land_animation_no_combat_window"
+                        || reason.kind == "land_animation_would_not_attack"
+            ),
             "got {verdict:?}"
         );
     }
