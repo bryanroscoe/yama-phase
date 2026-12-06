@@ -18,7 +18,7 @@ pub fn resolve(
 ) -> Result<(), EffectError> {
     let targets = resolve_animate_targets(state, ability);
 
-    let duration = ability.duration.clone().unwrap_or(Duration::UntilEndOfTurn);
+    let duration = registered_duration(ability.duration.as_ref(), &ability.effect);
 
     let modifications = animate_modifications(state, ability);
 
@@ -45,6 +45,21 @@ pub fn resolve(
     });
 
     Ok(())
+}
+
+/// CR 611.2a: the duration a characteristic-changing instruction's continuous
+/// effect is registered with: the one stated on the ability, else a
+/// `GenericEffect`'s own, else until end of turn. The end-of-turn fallback is a
+/// known deviation from CR 611.2a's "until the end of the game" for a stated
+/// duration the parser may have dropped (see `effects::effect`); the
+/// `Animate` and `GenericEffect` resolvers share it through this function, and
+/// anything that predicts how long an animation lasts reads it here.
+pub fn registered_duration(stated: Option<&Duration>, effect: &Effect) -> Duration {
+    let own = match effect {
+        Effect::GenericEffect { duration, .. } => duration.as_ref(),
+        _ => None,
+    };
+    stated.or(own).cloned().unwrap_or(Duration::UntilEndOfTurn)
 }
 
 /// CR 613.1: the layer-appropriate modifications an `Animate` instruction applies to each
