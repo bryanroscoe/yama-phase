@@ -511,45 +511,61 @@ pub(crate) fn search_line(
     deadline: Deadline,
     max_work: usize,
 ) -> (SearchOutcome, bool) {
-    let mut search = Search {
-        player: ai_player,
-        pieces,
-        work: 0,
-        max_work,
-        deadline,
-        seen: HashMap::new(),
-        stage_depth: 0,
-        cut_short: false,
-        held_resource: false,
-        takes: HashMap::new(),
-    };
-    for depth in DEPTHS {
-        search.seen.clear();
-        search.stage_depth = depth;
-        search.cut_short = false;
-        let mut path = Path::default();
-        let found = search.descend(state.clone(), depth, STAGES, 0, &mut path);
-        tracing::debug!(
-            player = ?ai_player,
-            depth,
-            found,
-            work = search.work,
-            steps = path.steps.len(),
-            "combo line search pass"
-        );
-        if found {
-            return (SearchOutcome::Found(path.steps), search.held_resource);
-        }
-        if search.spent() {
-            return (SearchOutcome::OutOfBudget, search.held_resource);
-        }
-        // A pass that tried every line without stopping at its depth has shown
-        // there is none; a deeper pass would walk the same tree.
-        if !search.cut_short {
-            return (SearchOutcome::NoLine, search.held_resource);
+    let mut search = Search::new(ai_player, pieces, deadline, max_work);
+    let outcome = search.run(state);
+    (outcome, search.held_resource)
+}
+
+impl<'a> Search<'a> {
+    fn new(player: PlayerId, pieces: &'a [String], deadline: Deadline, max_work: usize) -> Self {
+        Search {
+            player,
+            pieces,
+            work: 0,
+            max_work,
+            deadline,
+            seen: HashMap::new(),
+            stage_depth: 0,
+            cut_short: false,
+            held_resource: false,
+            takes: HashMap::new(),
+            #[cfg(test)]
+            take_stats: TakeStats::default(),
         }
     }
-    (SearchOutcome::OutOfBudget, search.held_resource)
+
+    /// The iterative-deepening passes of a search from `state`.
+    fn run(&mut self, state: &GameState) -> SearchOutcome {
+        let search = self;
+        let ai_player = search.player;
+        for depth in DEPTHS {
+            search.seen.clear();
+            search.stage_depth = depth;
+            search.cut_short = false;
+            let mut path = Path::default();
+            let found = search.descend(state.clone(), depth, STAGES, 0, &mut path);
+            tracing::debug!(
+                player = ?ai_player,
+                depth,
+                found,
+                work = search.work,
+                steps = path.steps.len(),
+                "combo line search pass"
+            );
+            if found {
+                return SearchOutcome::Found(path.steps);
+            }
+            if search.spent() {
+                return SearchOutcome::OutOfBudget;
+            }
+            // A pass that tried every line without stopping at its depth has shown
+            // there is none; a deeper pass would walk the same tree.
+            if !search.cut_short {
+                return SearchOutcome::NoLine;
+            }
+        }
+        SearchOutcome::OutOfBudget
+    }
 }
 
 /// How a search ended.
@@ -640,6 +656,18 @@ struct Search<'a> {
     /// position they were declared at and their count, so the declaration
     /// that follows reuses one instead of playing it again.
     takes: HashMap<(u64, u32), Box<GameState>>,
+    #[cfg(test)]
+    take_stats: TakeStats,
+}
+
+/// Test-only counts of the takes a search played: by the elimination probe, and
+/// again by a declaration the probe had already played at that position.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct TakeStats {
+    probing: bool,
+    probed: std::collections::HashSet<(u64, u32)>,
+    replayed: usize,
 }
 
 /// Where a position stands once everything that is not the seat's own choice
@@ -668,6 +696,15 @@ impl Search<'_> {
         } = &action
         {
             self.work += (count / REPETITIONS_PER_WORK) as usize;
+            #[cfg(test)]
+            {
+                let key = (position_key(state), *count);
+                if self.take_stats.probing {
+                    self.take_stats.probed.insert(key);
+                } else if self.take_stats.probed.contains(&key) {
+                    self.take_stats.replayed += 1;
+                }
+            }
         }
         apply_as_current_for_simulation(state, action).is_ok()
     }
@@ -805,7 +842,9 @@ impl Search<'_> {
 
     /// Whether a take of `laps` at the seat's offer on `state`, accepted by the
     /// opponents (CR 732.2c), leaves fewer than `alive` of them in a game that
-    /// goes on. `None` when the take is refused or the budget runs out.
+    /// goes on. The accepted take is kept for the declaration that follows
+    /// ([`Self::accepted_take`]), whatever it did. `None` when the take is
+    /// refused or the budget runs out.
     fn take_eliminates(
         &mut self,
         state: &GameState,
@@ -818,8 +857,18 @@ impl Search<'_> {
             count: IterationCount::Fixed(laps),
             template: template.clone(),
         };
-        // CR 732.2b: a declaration the engine refuses hands priority back.
-        if !self.apply(&mut probe, declare)
+        #[cfg(test)]
+        {
+            self.take_stats.probing = true;
+        }
+        let declared = self.apply(&mut probe, declare);
+        #[cfg(test)]
+        {
+            self.take_stats.probing = false;
+        }
+        // The engine refuses a declaration by handing priority back (the apply
+        // still succeeds), so what follows the apply is read, not assumed.
+        if !declared
             || !matches!(
                 probe.waiting_for,
                 WaitingFor::RespondToShortcut { .. } | WaitingFor::GameOver { .. }
@@ -827,24 +876,21 @@ impl Search<'_> {
         {
             return None;
         }
-        loop {
-            if self.spent() {
+        while let WaitingFor::RespondToShortcut { player, .. } = &probe.waiting_for {
+            if *player == self.player || self.spent() {
                 return None;
             }
-            match &probe.waiting_for {
-                WaitingFor::RespondToShortcut { player, .. } if *player != self.player => {
-                    let accept = GameAction::RespondToShortcut {
-                        response: ShortcutResponse::Accept,
-                    };
-                    if !self.apply(&mut probe, accept) {
-                        return None;
-                    }
-                }
-                WaitingFor::GameOver { .. } => return Some(false),
-                _ => break,
+            let accept = GameAction::RespondToShortcut {
+                response: ShortcutResponse::Accept,
+            };
+            if !self.apply(&mut probe, accept) {
+                return None;
             }
         }
-        let eliminates = self.opponents_alive(&probe) < alive;
+        // A take that ends the game eliminates no one the line goes on from; it
+        // is kept like any other, so its declaration doesn't play it again.
+        let eliminates = !matches!(probe.waiting_for, WaitingFor::GameOver { .. })
+            && self.opponents_alive(&probe) < alive;
         self.takes
             .insert((position_key(state), laps), Box::new(probe));
         Some(eliminates)
@@ -1217,4 +1263,95 @@ fn position_key(state: &GameState) -> u64 {
         .fold(0u64, u64::wrapping_add);
     activations.hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::game::scenario::{GameScenario, P0};
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::zones::Zone;
+
+    /// A four-seat game, P0 in its first main phase with `own` on its battlefield
+    /// (each `(name, zone)`), every seat at `lives`, libraries stocked.
+    fn table(own: &[(&str, Zone)], lives: [i32; 4]) -> (GameState, Vec<ObjectId>) {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new_n_player(4, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        for (seat, life) in lives.iter().enumerate() {
+            let seat = PlayerId(seat as u8);
+            scenario.with_life(seat, *life);
+            scenario.with_library_top(seat, &["Wastes"; 30]);
+        }
+        let ids = own
+            .iter()
+            .map(|(name, zone)| scenario.add_real_card(P0, name, *zone, db))
+            .collect();
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.loop_detection = LoopDetectionMode::Interactive;
+        (runner.state().clone(), ids)
+    }
+
+    fn search(state: &GameState, pieces: &[&str]) -> (SearchOutcome, TakeStats) {
+        let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
+        let mut search = Search::new(P0, &pieces, Deadline::none(), MAX_WORK);
+        let outcome = search.run(state);
+        (outcome, search.take_stats)
+    }
+
+    /// CR 732.2a: Basalt Monolith under Power Artifact against three opponents
+    /// at 40: the mana take (240 laps) is probed for eliminations, finds none,
+    /// and is declared from the probe's accepted state, not played again;
+    /// Exsanguinate then spends the mana.
+    #[test]
+    fn a_probed_mana_take_is_not_played_again() {
+        let (mut state, ids) = table(
+            &[
+                ("Basalt Monolith", Zone::Battlefield),
+                ("Power Artifact", Zone::Battlefield),
+                ("Exsanguinate", Zone::Hand),
+                ("Swamp", Zone::Battlefield),
+                ("Swamp", Zone::Battlefield),
+            ],
+            [40; 4],
+        );
+        engine::game::effects::attach::attach_to(&mut state, ids[1], ids[0]);
+        let (outcome, stats) = search(&state, &["Basalt Monolith", "Power Artifact"]);
+        assert!(!stats.probed.is_empty(), "reach: a take was probed");
+        assert_eq!(stats.replayed, 0, "a probed take was played again");
+        assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// CR 104.2a + CR 732.2a: Phyrexian Altar, Gravecrawler and Walking Corpse
+    /// with Zulaport Cutthroat drain three opponents at 7 together, so the take
+    /// that kills them ends the game. That take is probed and declared from the
+    /// probe's state, not played again.
+    #[test]
+    fn a_probed_take_that_wins_is_not_played_again() {
+        let (state, _) = table(
+            &[
+                ("Phyrexian Altar", Zone::Battlefield),
+                ("Walking Corpse", Zone::Battlefield),
+                ("Gravecrawler", Zone::Graveyard),
+                ("Swamp", Zone::Battlefield),
+                ("Zulaport Cutthroat", Zone::Battlefield),
+            ],
+            [20, 7, 7, 7],
+        );
+        let (outcome, stats) = search(
+            &state,
+            &[
+                "Phyrexian Altar",
+                "Gravecrawler",
+                "Walking Corpse",
+                "Zulaport Cutthroat",
+            ],
+        );
+        assert!(!stats.probed.is_empty(), "reach: a take was probed");
+        assert_eq!(stats.replayed, 0, "a probed take was played again");
+        assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
 }
