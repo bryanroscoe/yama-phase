@@ -529,6 +529,7 @@ impl<'a> Search<'a> {
             cut_short: false,
             held_resource: false,
             takes: HashMap::new(),
+            stage_baseline: None,
             #[cfg(test)]
             take_stats: TakeStats::default(),
         }
@@ -656,6 +657,10 @@ struct Search<'a> {
     /// position they were declared at and their count, so the declaration
     /// that follows reuses one instead of playing it again.
     takes: HashMap<(u64, u32), Box<GameState>>,
+    /// The living opponents before a reused take, for the `settle` it hands
+    /// its accepted state to: that take's eliminations already happened, and
+    /// they still start a new stage.
+    stage_baseline: Option<usize>,
     #[cfg(test)]
     take_stats: TakeStats,
 }
@@ -915,7 +920,10 @@ impl Search<'_> {
     /// and accept, the seat's stack resolves, and the seat's shortcut offers are
     /// answered by rule.
     fn settle(&mut self, mut state: GameState, path: &mut Path) -> Settled {
-        let opponents = self.opponents_alive(&state);
+        let opponents = self
+            .stage_baseline
+            .take()
+            .unwrap_or_else(|| self.opponents_alive(&state));
         let mut new_stage = false;
         // A resource the line has declared for, and the position a refused take
         // would leave. The engine can accept a declaration and still deliver no
@@ -1210,6 +1218,7 @@ impl Search<'_> {
             let applied = match self.accepted_take(&state, &action) {
                 Some(accepted) => {
                     next = accepted;
+                    self.stage_baseline = Some(self.opponents_alive(&state));
                     true
                 }
                 None => self.apply(&mut next, action),
