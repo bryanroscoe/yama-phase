@@ -521,6 +521,7 @@ pub(crate) fn search_line(
         stage_depth: 0,
         cut_short: false,
         held_resource: false,
+        takes: HashMap::new(),
     };
     for depth in DEPTHS {
         search.seen.clear();
@@ -635,6 +636,10 @@ struct Search<'a> {
     cut_short: bool,
     /// Whether any line tried took an unbounded resource.
     held_resource: bool,
+    /// Takes the elimination probe played to the table's acceptance, by the
+    /// position they were declared at and their count, so the declaration
+    /// that follows reuses one instead of playing it again.
+    takes: HashMap<(u64, u32), Box<GameState>>,
 }
 
 /// Where a position stands once everything that is not the seat's own choice
@@ -776,6 +781,7 @@ impl Search<'_> {
         laps: u32,
         template: Option<DecisionTemplate>,
     ) -> Option<u32> {
+        self.takes.clear();
         let alive = self.opponents_alive(state);
         if laps == 0 || alive < 2 {
             // Eliminating the last opponent wins the game (CR 104.2a).
@@ -812,7 +818,13 @@ impl Search<'_> {
             count: IterationCount::Fixed(laps),
             template: template.clone(),
         };
-        if !self.apply(&mut probe, declare) {
+        // CR 732.2b: a declaration the engine refuses hands priority back.
+        if !self.apply(&mut probe, declare)
+            || !matches!(
+                probe.waiting_for,
+                WaitingFor::RespondToShortcut { .. } | WaitingFor::GameOver { .. }
+            )
+        {
             return None;
         }
         loop {
@@ -832,7 +844,25 @@ impl Search<'_> {
                 _ => break,
             }
         }
-        Some(self.opponents_alive(&probe) < alive)
+        let eliminates = self.opponents_alive(&probe) < alive;
+        self.takes
+            .insert((position_key(state), laps), Box::new(probe));
+        Some(eliminates)
+    }
+
+    /// The accepted take the elimination probe already played for `action` at
+    /// `state`, if it did: the line declares it without playing it again.
+    fn accepted_take(&mut self, state: &GameState, action: &GameAction) -> Option<GameState> {
+        let GameAction::DeclareShortcut {
+            count: IterationCount::Fixed(laps),
+            ..
+        } = action
+        else {
+            return None;
+        };
+        self.takes
+            .remove(&(position_key(state), *laps))
+            .map(|take| *take)
     }
 
     /// Play everything that is not the seat's own choice: the opponents pass
@@ -876,13 +906,17 @@ impl Search<'_> {
                         // players' window or ends the game. One it refuses hands
                         // priority back and still returns `Ok`, so the result is
                         // read, not assumed.
-                        let mut taken = state.clone();
-                        if self.apply(&mut taken, declare.clone())
-                            && matches!(
-                                taken.waiting_for,
-                                WaitingFor::RespondToShortcut { .. } | WaitingFor::GameOver { .. }
-                            )
-                        {
+                        let taken = self.accepted_take(&state, &declare).or_else(|| {
+                            let mut taken = state.clone();
+                            (self.apply(&mut taken, declare.clone())
+                                && matches!(
+                                    taken.waiting_for,
+                                    WaitingFor::RespondToShortcut { .. }
+                                        | WaitingFor::GameOver { .. }
+                                ))
+                            .then_some(taken)
+                        });
+                        if let Some(taken) = taken {
                             if !kinds.is_empty() {
                                 // A second offer arises only from a board the first
                                 // take changed.
@@ -1127,9 +1161,14 @@ impl Search<'_> {
             } else {
                 (depth - 1, 0)
             };
-            if self.apply(&mut next, action)
-                && self.descend(next, below, stages_left, declarations, path)
-            {
+            let applied = match self.accepted_take(&state, &action) {
+                Some(accepted) => {
+                    next = accepted;
+                    true
+                }
+                None => self.apply(&mut next, action),
+            };
+            if applied && self.descend(next, below, stages_left, declarations, path) {
                 return true;
             }
             path.rewind(step);
