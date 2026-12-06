@@ -569,15 +569,16 @@ fn reserved_payment_root(state: &GameState, pending: &PendingCast) -> Option<Gam
 }
 
 /// CR 601.2f-h + CR 118.3 + CR 119.4: whether the required cost `cost` can be
-/// declared beside `total`, a mana total the caller priced (the best one any
-/// target assignment reaches), with the cost's own life and kept sacrifice
-/// reserved as [`required_declaration_offerable`] reserves them.
-pub(super) fn required_declaration_offerable_at_total(
+/// declared beside the best total any assignment of `pending`'s targets
+/// reaches (its target-dependent discounts, none of its target-dependent
+/// raises), its mana additions priced in and its life and kept sacrifice
+/// reserved as [`required_declaration_offerable`] does: a lower bound for a
+/// spell with too many assignments to judge one by one.
+pub(super) fn required_declaration_offerable_at_best_targets(
     state: &GameState,
     player: PlayerId,
     pending: &PendingCast,
     cost: &AbilityCost,
-    total: ManaCost,
 ) -> bool {
     if matches!(cost, AbilityCost::Unimplemented { .. }) {
         return false;
@@ -589,7 +590,7 @@ pub(super) fn required_declaration_offerable_at_total(
         pending,
         PricedDeclaration::Declare(cost.clone()),
         0,
-        Some(total),
+        true,
     )
     .unwrap_or(false)
 }
@@ -619,7 +620,7 @@ fn declaration_offerable_with_payment_root(
         pending,
         PricedDeclaration::Declare(cost),
         reserved_life,
-        None,
+        false,
     )
 }
 
@@ -634,7 +635,7 @@ fn priced_total_offerable(
     pending: &PendingCast,
     priced: PricedDeclaration,
     reserved_life: u32,
-    total_override: Option<ManaCost>,
+    best_case_targets: bool,
 ) -> Result<bool, EngineError> {
     // CR 601.2a + CR 609.4b + CR 611.2f: the cast is priced under the terms of
     // the graveyard grant it is announced under (Whispersteel Dagger's
@@ -703,7 +704,10 @@ fn priced_total_offerable(
         && split.residual.as_ref().is_some_and(|residual| {
             sacrifice_leg_contends(state, player, pending.object_id, residual)
         });
-    let preview = if total_override.is_none() && keeps_contended_sacrifice
+    // `best_case_targets` asks for that best total whatever the targets: the
+    // lower bound a judgment past the target-assignment budget reads.
+    let preview = if best_case_targets
+        || keeps_contended_sacrifice
         || pending.deferred_target_selection
             && pending
                 .additional_cost_queue
@@ -714,7 +718,7 @@ fn priced_total_offerable(
     } else {
         None
     };
-    let mut total = total_override.or(preview).unwrap_or_else(|| {
+    let mut total = preview.unwrap_or_else(|| {
         super::casting::recompute_pending_mana_total_with(
             state,
             player,
@@ -759,25 +763,24 @@ fn priced_total_offerable(
         )
     });
     let payable = |probe: &GameState| {
-        super::casting::can_feasibly_pay_mana_cost(probe, player, Some(pending.object_id), &total)
-            // CR 702.132a: Assist applies to the generic portion of the total.
-            || super::casting::can_feasibly_pay_mana_cost_with_assist(
+        // The cast's own payability checker: plain payment, Assist on the
+        // generic portion (CR 702.132a) and harmonize's creature tap.
+        super::casting::can_feasibly_pay_harmonize_mana_cost_with_probe(
+            probe,
+            player,
+            pending.object_id,
+            pending.casting_variant,
+            &total,
+            None,
+        ) || payment_mode.is_some_and(|mode| {
+            super::casting::can_feasibly_pay_mana_cost_with_tap_payment_mode(
                 probe,
                 player,
                 pending.object_id,
-                pending.casting_variant == CastingVariant::Fuse,
                 &total,
-                None,
+                mode,
             )
-            || payment_mode.is_some_and(|mode| {
-                super::casting::can_feasibly_pay_mana_cost_with_tap_payment_mode(
-                    probe,
-                    player,
-                    pending.object_id,
-                    &total,
-                    mode,
-                )
-            })
+        })
     };
     // CR 601.2g-h + CR 118.3: a permanent the declared cost keeps for its
     // sacrifice is reserved before mana abilities are activated, so the mana is
@@ -861,7 +864,7 @@ fn committed_total_is_payable(
         pending,
         PricedDeclaration::EndPayments(cost.clone()),
         0,
-        None,
+        false,
     );
     state.pending_cast = prior_pending;
     payable
