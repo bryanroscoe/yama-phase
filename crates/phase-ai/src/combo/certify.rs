@@ -689,8 +689,17 @@ struct ProbedDeclaration {
 
 impl ProbedDeclaration {
     /// Whether this is the declaration of `template` at exactly `state`.
+    /// `GameState`'s equality compares only how many objects there are, so the
+    /// objects themselves, every characteristic included, are compared too.
     fn answers(&self, state: &GameState, template: &Option<DecisionTemplate>) -> bool {
-        self.template == *template && *self.before == *state
+        self.template == *template
+            && *self.before == *state
+            && self.before.objects.len() == state.objects.len()
+            && self
+                .before
+                .objects
+                .iter()
+                .all(|(id, object)| state.objects.get(id) == Some(object))
     }
 
     /// The count the declaration is made at.
@@ -1476,7 +1485,13 @@ mod tests {
             position_key(&exarch),
             "reach: the key alone can't tell the branches apart"
         );
-        assert!(monitor != exarch, "reach: the boards differ");
+        assert!(
+            monitor
+                .objects
+                .iter()
+                .any(|(id, object)| exarch.objects.get(id) != Some(object)),
+            "reach: the boards differ"
+        );
 
         let pieces: Vec<String> = Vec::new();
         let mut search = Search::new(P0, &pieces, Deadline::none(), MAX_WORK);
