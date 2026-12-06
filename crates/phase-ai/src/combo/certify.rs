@@ -528,8 +528,8 @@ impl<'a> Search<'a> {
             stage_depth: 0,
             cut_short: false,
             held_resource: false,
-            takes: HashMap::new(),
-            eliminations: HashMap::new(),
+            probe_takes: HashMap::new(),
+            probed: HashMap::new(),
             stage_baseline: None,
             #[cfg(test)]
             take_stats: TakeStats::default(),
@@ -544,8 +544,7 @@ impl<'a> Search<'a> {
             search.seen.clear();
             // A pass weighs each declaration afresh: what an earlier pass probed
             // is not carried into the next one.
-            search.takes.clear();
-            search.eliminations.clear();
+            search.probed.clear();
             #[cfg(test)]
             search.take_stats.probed.clear();
             search.stage_depth = depth;
@@ -660,20 +659,44 @@ struct Search<'a> {
     cut_short: bool,
     /// Whether any line tried took an unbounded resource.
     held_resource: bool,
-    /// Takes the elimination probe played to the table's acceptance, by the
-    /// position they were declared at and their count, so the declaration
-    /// that follows reuses one instead of playing it again.
-    takes: HashMap<(u64, u32), Box<GameState>>,
-    /// What the elimination probe found for a declaration, by the position it
-    /// is offered at and the count asked for, so `options` asking for the
-    /// declaration `settle` already weighed doesn't probe it again.
-    eliminations: HashMap<(u64, u32), Option<u32>>,
+    /// The takes the probe running now played to the table's acceptance, by
+    /// count.
+    probe_takes: HashMap<u32, Box<GameState>>,
+    /// The declarations the elimination probe weighed this pass, bucketed by
+    /// [`position_key`] of the position each was offered at. A bucket is only
+    /// a shortlist: an entry answers a declaration only for the exact same
+    /// position and template ([`ProbedDeclaration::answers`]), since the key
+    /// leaves out characteristics that tell two boards apart.
+    probed: HashMap<u64, Vec<ProbedDeclaration>>,
     /// The living opponents before a reused take, for the `settle` it hands
     /// its accepted state to: that take's eliminations already happened, and
     /// they still start a new stage.
     stage_baseline: Option<usize>,
     #[cfg(test)]
     take_stats: TakeStats,
+}
+
+/// A declaration the elimination probe weighed: the position it was offered
+/// at, its template, the count asked for, the count it is declared at, and the
+/// take of that count the probe played to the table's acceptance.
+struct ProbedDeclaration {
+    before: Box<GameState>,
+    template: Option<DecisionTemplate>,
+    asked: u32,
+    found: Option<u32>,
+    take: Option<Box<GameState>>,
+}
+
+impl ProbedDeclaration {
+    /// Whether this is the declaration of `template` at exactly `state`.
+    fn answers(&self, state: &GameState, template: &Option<DecisionTemplate>) -> bool {
+        self.template == *template && *self.before == *state
+    }
+
+    /// The count the declaration is made at.
+    fn declared(&self) -> u32 {
+        self.found.unwrap_or(self.asked)
+    }
 }
 
 /// Test-only counts of the takes a search played: by the elimination probe, and
@@ -842,16 +865,26 @@ impl Search<'_> {
             // Eliminating the last opponent wins the game (CR 104.2a).
             return None;
         }
-        let declaration = (position_key(state), laps);
-        if let Some(found) = self.eliminations.get(&declaration) {
-            return *found;
+        let key = position_key(state);
+        if let Some(entry) = self.probed.get(&key).and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.asked == laps && entry.answers(state, &template))
+        }) {
+            return entry.found;
         }
-        let found = self.probe_first_elimination(state, laps, template, alive);
-        self.eliminations.insert(declaration, found);
+        self.probe_takes.clear();
+        let found = self.probe_first_elimination(state, laps, template.clone(), alive);
         // Only the take of the count declared here is kept for its declaration.
-        let declared = found.unwrap_or(laps);
-        self.takes
-            .retain(|(position, count), _| *position != declaration.0 || *count == declared);
+        let take = self.probe_takes.remove(&found.unwrap_or(laps));
+        self.probe_takes.clear();
+        self.probed.entry(key).or_default().push(ProbedDeclaration {
+            before: Box::new(state.clone()),
+            template,
+            asked: laps,
+            found,
+            take,
+        });
         found
     }
 
@@ -931,8 +964,7 @@ impl Search<'_> {
         // is kept like any other, so its declaration doesn't play it again.
         let eliminates = !matches!(probe.waiting_for, WaitingFor::GameOver { .. })
             && self.opponents_alive(&probe) < alive;
-        self.takes
-            .insert((position_key(state), laps), Box::new(probe));
+        self.probe_takes.insert(laps, Box::new(probe));
         Some(eliminates)
     }
 
@@ -941,14 +973,18 @@ impl Search<'_> {
     fn accepted_take(&mut self, state: &GameState, action: &GameAction) -> Option<GameState> {
         let GameAction::DeclareShortcut {
             count: IterationCount::Fixed(laps),
-            ..
+            template,
         } = action
         else {
             return None;
         };
-        self.takes
-            .get(&(position_key(state), *laps))
-            .map(|take| (**take).clone())
+        self.probed
+            .get(&position_key(state))?
+            .iter()
+            .find(|entry| entry.declared() == *laps && entry.answers(state, template))?
+            .take
+            .as_deref()
+            .cloned()
     }
 
     /// Play everything that is not the seat's own choice: the opponents pass
@@ -1401,6 +1437,74 @@ mod tests {
             "a probed take was played or probed again"
         );
         assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// Two branches of a Kiki-Jiki, Mirror Breaker line, one copying Corridor
+    /// Monitor and one Deceiver Exarch, leave 1/4 tokens with the same object
+    /// id that [`position_key`] can't tell apart; only the Monitor's is an
+    /// artifact. A declaration the probe weighed on one board answers that
+    /// board only: the other is probed afresh, and is never handed the first
+    /// one's take.
+    #[test]
+    fn a_probed_declaration_answers_only_its_own_board() {
+        use engine::types::card_type::CoreType;
+        use engine::types::identifiers::CardId;
+
+        let board = |artifact: bool| {
+            let (mut state, _) =
+                table(&[("Kiki-Jiki, Mirror Breaker", Zone::Battlefield)], [40; 4]);
+            let token = engine::game::create_object(
+                &mut state,
+                CardId(9000),
+                P0,
+                "Token".to_string(),
+                Zone::Battlefield,
+            );
+            let object = state.objects.get_mut(&token).expect("the token");
+            object.is_token = true;
+            object.power = Some(1);
+            object.toughness = Some(4);
+            object.card_types.core_types.push(CoreType::Creature);
+            if artifact {
+                object.card_types.core_types.push(CoreType::Artifact);
+            }
+            state
+        };
+        let (monitor, exarch) = (board(true), board(false));
+        assert_eq!(
+            position_key(&monitor),
+            position_key(&exarch),
+            "reach: the key alone can't tell the branches apart"
+        );
+        assert!(monitor != exarch, "reach: the boards differ");
+
+        let pieces: Vec<String> = Vec::new();
+        let mut search = Search::new(P0, &pieces, Deadline::none(), MAX_WORK);
+        search
+            .probed
+            .entry(position_key(&monitor))
+            .or_default()
+            .push(ProbedDeclaration {
+                before: Box::new(monitor.clone()),
+                template: None,
+                asked: 10,
+                found: Some(3),
+                take: Some(Box::new(monitor.clone())),
+            });
+        let declare = |laps| GameAction::DeclareShortcut {
+            count: IterationCount::Fixed(laps),
+            template: None,
+        };
+        // The board the declaration was weighed on is answered from the record.
+        assert_eq!(
+            search.laps_to_first_elimination(&monitor, 10, None),
+            Some(3)
+        );
+        assert!(search.accepted_take(&monitor, &declare(3)).is_some());
+        // The other branch is not: no take is handed over, and its own probe
+        // (no offer stands on this board) finds nothing to trim.
+        assert!(search.accepted_take(&exarch, &declare(3)).is_none());
+        assert_eq!(search.laps_to_first_elimination(&exarch, 10, None), None);
     }
 
     /// CR 104.2a + CR 732.2a: Phyrexian Altar, Gravecrawler and Walking Corpse
