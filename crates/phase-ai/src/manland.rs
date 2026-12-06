@@ -21,8 +21,8 @@ use engine::game::casting::can_pay_ability_mana_cost_after_auto_tap_excluding;
 use engine::game::engine::apply_as_current_for_simulation;
 use engine::game::layers::flush_layers;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, ContinuousModification, CostCategory, Effect, PtValue,
-    StaticDefinition, TargetFilter,
+    AbilityCost, AbilityDefinition, ContinuousModification, CostCategory, Duration, Effect,
+    PtValue, StaticDefinition, TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -44,6 +44,42 @@ pub(crate) fn animates_source(ability: &AbilityDefinition) -> bool {
     crate::cast_facts::collect_definition_effects(ability)
         .into_iter()
         .any(effect_animates_self)
+}
+
+/// Whether the ability's payoff outlasts the turn, so it is worth activating
+/// with no combat ahead:
+///
+/// - CR 122.1 + CR 122.6: it places counters (Crawling Barrens' "Put two +1/+1
+///   counters on this land" before its optional animation);
+/// - CR 611.2a: its self-animation states no duration, or a permanent one, and
+///   so lasts until the end of the game (Stalking Stones).
+pub(crate) fn has_lasting_payoff(ability: &AbilityDefinition) -> bool {
+    let places_counters = matches!(
+        &*ability.effect,
+        Effect::PutCounter { .. } | Effect::PutCounterAll { .. } | Effect::MultiplyCounter { .. }
+    );
+    // The duration is stated on the definition ("until end of turn" on an
+    // `Animate`) or on a `GenericEffect`'s own continuous effect.
+    let lasting =
+        |duration: Option<&Duration>| matches!(duration, None | Some(Duration::Permanent));
+    let own_duration = match &*ability.effect {
+        Effect::GenericEffect { duration, .. } => duration.as_ref(),
+        _ => None,
+    };
+    let lasting_animation = effect_animates_self(&ability.effect)
+        && lasting(ability.duration.as_ref())
+        && lasting(own_duration);
+    places_counters
+        || lasting_animation
+        || ability
+            .sub_ability
+            .as_deref()
+            .is_some_and(has_lasting_payoff)
+        || ability
+            .else_ability
+            .as_deref()
+            .is_some_and(has_lasting_payoff)
+        || ability.mode_abilities.iter().any(has_lasting_payoff)
 }
 
 /// CR 201.5b: `SelfRef` (or unset) refers to the ability's own source. Anything
