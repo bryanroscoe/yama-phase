@@ -231,7 +231,8 @@ fn harmonize_pays_the_generic_a_target_discount_leaves() {
     assert!(castable(&runner, fumarole));
 }
 
-/// Water Whip under Killian (tapped) and an opposing Sphere of Resistance,
+/// Water Whip under Killian (tapped, with shroud, so never one of its own
+/// targets) and an opposing Sphere of Resistance,
 /// with `islands` Islands and `life` life, against 100 opposing creatures
 /// (each a Terror of the Peaks when `taxed`): more assignments of its "up to
 /// two target creatures" than the pricing judges one by one.
@@ -248,6 +249,7 @@ fn water_whip_board(islands: usize, life: i32, taxed: bool) -> (GameRunner, Obje
         .id();
     let killian = scenario
         .add_creature_from_oracle(P0, "Killian, Ink Duelist", 2, 2, KILLIAN)
+        .with_keyword(Keyword::Shroud)
         .id();
     scenario.add_artifact_from_oracle(P1, "Sphere of Resistance", SPHERE_OF_RESISTANCE);
     for _ in 0..islands {
@@ -279,10 +281,10 @@ fn past_the_cap_the_required_addition_and_tax_are_priced() {
     assert!(!castable(&runner, whip));
 }
 
-/// Control, reaching the fallback: every creature is a Terror of the Peaks
-/// and the caster has 2 life, so no assignment is payable one by one (a
-/// target costs 3 life, and with no target the {6}{U}{U} is beyond six
-/// Islands). Only the fallback's lower bound, which leaves out the life a
+/// Control, reaching the fallback: every creature Water Whip can target is a
+/// Terror of the Peaks (Killian has shroud) and the caster has 2 life, so no
+/// assignment is payable one by one (a target costs 3 life, and with no
+/// target the {6}{U}{U} is beyond six Islands). Only the fallback's lower bound, which leaves out the life a
 /// target imposes, finds {4}{U}{U} payable on six Islands, so the cast is
 /// offered: past the budget the gate leans toward offering, and the payment
 /// decides.
