@@ -17375,17 +17375,7 @@ pub(super) fn pay_and_push_with_lock(
                 state
                     .objects
                     .values()
-                    .filter(|o| {
-                        o.controller == player
-                            && o.zone == Zone::Battlefield
-                            && !o.tapped
-                            && o.card_types
-                                .core_types
-                                .contains(&crate::types::card_type::CoreType::Creature)
-                            && o.power.is_some_and(|p| p > 0)
-                            && !crate::game::restrictions::object_cant_tap(state, o.id)
-                            && !crate::game::restrictions::payment_tap_reserved(state, o.id)
-                    })
+                    .filter(|o| super::casting::harmonize_tap_eligible(state, o, player))
                     .map(|o| o.id)
                     .collect()
             });

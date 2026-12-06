@@ -25244,21 +25244,8 @@ pub(super) fn can_feasibly_pay_harmonize_mana_cost_with_probe(
     state
         .objects
         .values()
-        .filter_map(|o| {
-            if o.controller == player
-                && o.zone == Zone::Battlefield
-                && !o.tapped
-                && o.card_types
-                    .core_types
-                    .contains(&crate::types::card_type::CoreType::Creature)
-                && o.power.is_some_and(|power| power > 0)
-                && !crate::game::restrictions::object_cant_tap(state, o.id)
-            {
-                Some((o.id, o.power.unwrap_or(0) as u32))
-            } else {
-                None
-            }
-        })
+        .filter(|o| harmonize_tap_eligible(state, o, player))
+        .map(|o| (o.id, o.power.unwrap_or(0).max(0) as u32))
         .any(|(creature_id, power)| {
             let reduced_cost = reduce_harmonize_cost_for_creature_power(cost, power);
             let mut simulated = state.clone();
@@ -27075,7 +27062,11 @@ fn can_pay_with_tap_payment_mode(
             // like Improvise, so a spell castable only with delve is offered.
             let mut pool = payment_pool;
             for &object_id in state.objects.keys() {
-                if state.is_delve_fuel_for(player, spell_id, object_id) {
+                // CR 601.2h + CR 118.3: a card held for another of the cast's
+                // costs can't also be exiled to delve.
+                if state.is_delve_fuel_for(player, spell_id, object_id)
+                    && !is_held_by_payment_probe(state, object_id)
+                {
                     pool.add(crate::types::mana::ManaUnit::convoke_payment(
                         crate::types::mana::ManaType::Colorless,
                         object_id,
@@ -32063,6 +32054,29 @@ pub(crate) fn find_eligible_remove_counter_for_cost_targets(
             })
         })
         .collect()
+}
+
+/// CR 702.180a + CR 302.6 + CR 601.2h: whether `obj` can be tapped to reduce a
+/// harmonize cast's generic mana: an untapped creature `player` controls with
+/// power above 0 that can be tapped, and not one the in-flight spell holds for
+/// another cost (`restrictions::payment_tap_reserved`, the Dalek Exterminate!'s
+/// replicate taps). The one eligibility the harmonize prompt offers and the
+/// affordability check counts, so neither counts a creature the other refuses.
+pub(crate) fn harmonize_tap_eligible(
+    state: &GameState,
+    obj: &crate::game::game_object::GameObject,
+    player: PlayerId,
+) -> bool {
+    obj.controller == player
+        && obj.zone == Zone::Battlefield
+        && !obj.tapped
+        && obj
+            .card_types
+            .core_types
+            .contains(&crate::types::card_type::CoreType::Creature)
+        && obj.power.is_some_and(|power| power > 0)
+        && !super::restrictions::object_cant_tap(state, obj.id)
+        && !super::restrictions::payment_tap_reserved(state, obj.id)
 }
 
 /// CR 702.51a + CR 702.126a + CR 701.67a + CR 601.2h: whether `obj` can be

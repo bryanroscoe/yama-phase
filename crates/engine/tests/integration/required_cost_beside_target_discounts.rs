@@ -232,11 +232,13 @@ fn harmonize_pays_the_generic_a_target_discount_leaves() {
 }
 
 /// Water Whip under Killian (tapped) and an opposing Sphere of Resistance,
-/// with `islands` Islands, against 100 opposing creatures: more assignments of
-/// its "up to two target creatures" than the pricing judges one by one.
-fn water_whip_board(islands: usize) -> (GameRunner, ObjectId) {
+/// with `islands` Islands and `life` life, against 100 opposing creatures
+/// (each a Terror of the Peaks when `taxed`): more assignments of its "up to
+/// two target creatures" than the pricing judges one by one.
+fn water_whip_board(islands: usize, life: i32, taxed: bool) -> (GameRunner, ObjectId) {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
+    scenario.with_life(P0, life);
     let whip = scenario
         .add_spell_to_hand_from_oracle(P0, "Water Whip", false, WATER_WHIP)
         .with_mana_cost(ManaCost::Cost {
@@ -252,7 +254,11 @@ fn water_whip_board(islands: usize) -> (GameRunner, ObjectId) {
         scenario.add_basic_land(P0, ManaColor::Blue);
     }
     for _ in 0..100 {
-        scenario.add_creature(P1, "Grizzly Bears", 2, 2);
+        if taxed {
+            scenario.add_creature_from_oracle(P1, "Terror of the Peaks", 5, 4, TERROR_OF_THE_PEAKS);
+        } else {
+            scenario.add_creature(P1, "Grizzly Bears", 2, 2);
+        }
     }
     let mut runner = scenario.build();
     runner
@@ -269,14 +275,20 @@ fn water_whip_board(islands: usize) -> (GameRunner, ObjectId) {
 /// Islands.
 #[test]
 fn past_the_cap_the_required_addition_and_tax_are_priced() {
-    let (runner, whip) = water_whip_board(2);
+    let (runner, whip) = water_whip_board(2, 20, false);
     assert!(!castable(&runner, whip));
 }
 
-/// Control: six Islands pay that best total.
+/// Control, reaching the fallback: every creature is a Terror of the Peaks
+/// and the caster has 2 life, so no assignment is payable one by one (a
+/// target costs 3 life, and with no target the {6}{U}{U} is beyond six
+/// Islands). Only the fallback's lower bound, which leaves out the life a
+/// target imposes, finds {4}{U}{U} payable on six Islands, so the cast is
+/// offered: past the budget the gate leans toward offering, and the payment
+/// decides.
 #[test]
 fn past_the_cap_six_islands_pay_the_best_total() {
-    let (runner, whip) = water_whip_board(6);
+    let (runner, whip) = water_whip_board(6, 2, true);
     assert!(castable(&runner, whip));
 }
 
