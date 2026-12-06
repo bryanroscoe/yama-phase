@@ -222,10 +222,14 @@ fn v8_card_name_candidates_come_from_the_registered_pool() {
                 _ => None,
             })
             .collect();
+        // The library's share comes before the chooser's visible cards. A shared pile's
+        // domain is the registered pool, which holds every name here. A per-seat library holds
+        // only the actor's own cards, so "Control Magic", which the actor owns none of, is the
+        // absent-name share (CR 400.3).
         let expected: &[&str] = if shared {
-            &["Memory Lapse", "Control Magic", "Island", "Brainstorm"]
+            &["Control Magic", "Island", "Brainstorm", "Memory Lapse"]
         } else {
-            &["Memory Lapse", "Island", "Brainstorm"]
+            &["Control Magic", "Island", "Brainstorm", "Memory Lapse"]
         };
         assert_eq!(
             names,
