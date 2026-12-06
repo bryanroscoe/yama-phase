@@ -26232,13 +26232,20 @@ fn target_dependent_reduction_makes_payable(
             checked.push((priced, with_defiler));
         }
         // CR 601.2f-h: past the assignment budget the spell is judged at the best
-        // total any assignment reaches, which the declaration authority prices
-        // for a declaration made before targets, with the required cost's
-        // reservations still applied.
+        // total any assignment reaches, with the required cost's life and kept
+        // sacrifice still reserved by the declaration authority.
         overflowed
-            && required
-                .as_ref()
-                .is_none_or(|cost| required_payable(cost, &resolved))
+            && required.as_ref().is_none_or(|cost| {
+                let mut pending = plain_cast.0.clone();
+                stamp_prepared_graveyard_authority(prepared, &mut pending.ability);
+                casting_costs::required_declaration_offerable_at_total(
+                    flushed,
+                    player,
+                    &pending,
+                    cost,
+                    price(&plain_cast, &resolved, &best_case),
+                )
+            })
     })
 }
 

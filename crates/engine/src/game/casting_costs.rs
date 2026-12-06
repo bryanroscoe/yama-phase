@@ -550,15 +550,48 @@ fn declaration_offerable_reserving(
     // CR 601.2h: creatures this cast already holds for a deferred tap cost can't
     // pay the declaration too. Before payment the in-hand pending carries the
     // reservation, so the checks below run with it published.
-    let reserved_root_state = (!pending.deferred_tapped_permanents.is_empty()
-        || pending.unpaid_replicate_energy != 0)
-        .then(|| {
+    let reserved_root_state = reserved_payment_root(state, pending);
+    let state = reserved_root_state.as_ref().unwrap_or(state);
+    declaration_offerable_with_payment_root(state, player, pending, cost, reserved_life)
+}
+
+/// CR 601.2h: the state a declaration is judged on when the cast already holds
+/// creatures for a deferred tap cost or energy for Replicate: the pending cast
+/// published, so the checks see the reservation. `None` when it holds neither.
+fn reserved_payment_root(state: &GameState, pending: &PendingCast) -> Option<GameState> {
+    (!pending.deferred_tapped_permanents.is_empty() || pending.unpaid_replicate_energy != 0).then(
+        || {
             let mut scratch = state.clone();
             scratch.pending_cast = Some(Box::new(pending.clone()));
             scratch
-        });
-    let state = reserved_root_state.as_ref().unwrap_or(state);
-    declaration_offerable_with_payment_root(state, player, pending, cost, reserved_life)
+        },
+    )
+}
+
+/// CR 601.2f-h + CR 118.3 + CR 119.4: whether the required cost `cost` can be
+/// declared beside `total`, a mana total the caller priced (the best one any
+/// target assignment reaches), with the cost's own life and kept sacrifice
+/// reserved as [`required_declaration_offerable`] reserves them.
+pub(super) fn required_declaration_offerable_at_total(
+    state: &GameState,
+    player: PlayerId,
+    pending: &PendingCast,
+    cost: &AbilityCost,
+    total: ManaCost,
+) -> bool {
+    if matches!(cost, AbilityCost::Unimplemented { .. }) {
+        return false;
+    }
+    let reserved_root_state = reserved_payment_root(state, pending);
+    priced_total_offerable(
+        reserved_root_state.as_ref().unwrap_or(state),
+        player,
+        pending,
+        PricedDeclaration::Declare(cost.clone()),
+        0,
+        Some(total),
+    )
+    .unwrap_or(false)
 }
 
 /// What a payability judgment of a cast's total prices beside the total the
@@ -586,6 +619,7 @@ fn declaration_offerable_with_payment_root(
         pending,
         PricedDeclaration::Declare(cost),
         reserved_life,
+        None,
     )
 }
 
@@ -600,6 +634,7 @@ fn priced_total_offerable(
     pending: &PendingCast,
     priced: PricedDeclaration,
     reserved_life: u32,
+    total_override: Option<ManaCost>,
 ) -> Result<bool, EngineError> {
     // CR 601.2a + CR 609.4b + CR 611.2f: the cast is priced under the terms of
     // the graveyard grant it is announced under (Whispersteel Dagger's
@@ -656,17 +691,19 @@ fn priced_total_offerable(
     // already earned, so an optional cost the pool pays beside the reduced
     // total is offered.
     let ctx = super::casting::CostFinalizeContext::from_pending(&pending);
-    // CR 601.2c + CR 601.2f: a required cost can be declared before the
-    // spell's targets are chosen (Fling sacrificing Killian, Ink Duelist, whose
-    // discount for targeting a creature is locked in with the total before
-    // Killian is sacrificed), so that judgment, like Replicate's, is priced at
-    // the best total a target assignment reaches, with the cost's own
-    // reservations (its life, a kept sacrifice) applied below. With no
-    // target-dependent reduction there is no preview and nothing changes.
+    // CR 601.2c + CR 601.2f: a sacrifice kept from the mana abilities
+    // ([`ContendedSacrifice`]) can be declared before the spell's targets are
+    // chosen (Fling sacrificing Killian, Ink Duelist, whose discount for
+    // targeting a creature is locked in with the total before Killian is
+    // sacrificed), so that judgment, like Replicate's, is priced at the best
+    // total a target assignment reaches.
     let targets_to_choose = pending.ability.targets.is_empty()
         && super::ability_utils::node_has_stack_target_declaration(&pending.ability);
-    let declared_before_targets = targets_to_choose && split.residual.is_some();
-    let preview = if declared_before_targets
+    let keeps_contended_sacrifice = targets_to_choose
+        && split.residual.as_ref().is_some_and(|residual| {
+            sacrifice_leg_contends(state, player, pending.object_id, residual)
+        });
+    let preview = if total_override.is_none() && keeps_contended_sacrifice
         || pending.deferred_target_selection
             && pending
                 .additional_cost_queue
@@ -677,7 +714,7 @@ fn priced_total_offerable(
     } else {
         None
     };
-    let mut total = preview.unwrap_or_else(|| {
+    let mut total = total_override.or(preview).unwrap_or_else(|| {
         super::casting::recompute_pending_mana_total_with(
             state,
             player,
@@ -824,6 +861,7 @@ fn committed_total_is_payable(
         pending,
         PricedDeclaration::EndPayments(cost.clone()),
         0,
+        None,
     );
     state.pending_cast = prior_pending;
     payable
