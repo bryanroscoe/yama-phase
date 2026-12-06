@@ -14,6 +14,17 @@ use engine::types::phase::Phase;
 use engine::types::statics::StaticMode;
 use engine::types::zones::Zone;
 
+/// A land leaves the battlefield after the cast has begun.
+fn lose_land(
+    runner: &mut engine::game::scenario::GameRunner,
+    land: engine::types::identifiers::ObjectId,
+) {
+    let state = runner.state_mut();
+    state.battlefield.retain(|id| *id != land);
+    state.objects.get_mut(&land).expect("the land").zone = Zone::Graveyard;
+    state.players[0].graveyard.push_back(land);
+}
+
 fn setup_artifact_mana_source_sacrifice_spell(
     payment_mode: CastPaymentMode,
 ) -> (
@@ -690,6 +701,10 @@ fn deferred_sacrifice_artifact_cannot_be_consumed_by_mana_ability_cost() {
 
     scenario.add_basic_land(P0, ManaColor::Blue);
     scenario.add_basic_land(P0, ManaColor::Blue);
+    // The cast must be payable to be offered (CR 601.2f-h + CR 118.3); this
+    // Island pays the third mana and is lost once the cast has begun, so the
+    // payment window opens on the board this test is about.
+    let spare = scenario.add_basic_land(P0, ManaColor::Blue);
 
     let treasure = scenario
         .add_creature(P0, "Treasure-shaped Rock", 0, 1)
@@ -724,6 +739,7 @@ fn deferred_sacrifice_artifact_cannot_be_consumed_by_mana_ability_cost() {
             payment_mode: CastPaymentMode::Manual,
         })
         .expect("begin casting spell with artifact sacrifice additional cost");
+    lose_land(&mut runner, spare);
 
     runner
         .act(GameAction::SelectCards {
@@ -772,6 +788,10 @@ fn composite_mana_ability_cost_cannot_partially_pay_with_deferred_sacrifice_arti
 
     scenario.add_basic_land(P0, ManaColor::Blue);
     scenario.add_basic_land(P0, ManaColor::Blue);
+    // The cast must be payable to be offered (CR 601.2f-h + CR 118.3); this
+    // Island pays the third mana and is lost once the cast has begun, so the
+    // payment window opens on the board this test is about.
+    let spare = scenario.add_basic_land(P0, ManaColor::Blue);
 
     let artifact = scenario
         .add_creature(P0, "Composite Treasure-shaped Rock", 0, 1)
@@ -808,6 +828,7 @@ fn composite_mana_ability_cost_cannot_partially_pay_with_deferred_sacrifice_arti
             payment_mode: CastPaymentMode::Manual,
         })
         .expect("begin casting spell with artifact sacrifice additional cost");
+    lose_land(&mut runner, spare);
 
     runner
         .act(GameAction::SelectCards {
@@ -1129,6 +1150,10 @@ fn auto_payment_does_not_consume_deferred_sacrifice_artifact_for_mana() {
 
     scenario.add_basic_land(P0, ManaColor::Blue);
     scenario.add_basic_land(P0, ManaColor::Blue);
+    // The cast must be payable to be offered (CR 601.2f-h + CR 118.3); this
+    // Island pays the third mana and is lost once the cast has begun, so the
+    // payment window opens on the board this test is about.
+    let spare = scenario.add_basic_land(P0, ManaColor::Blue);
 
     let treasure = scenario
         .add_creature(P0, "Treasure-shaped Rock", 0, 1)
@@ -1163,6 +1188,7 @@ fn auto_payment_does_not_consume_deferred_sacrifice_artifact_for_mana() {
             payment_mode: CastPaymentMode::Auto,
         })
         .expect("begin casting spell with artifact sacrifice additional cost");
+    lose_land(&mut runner, spare);
 
     let selection = runner.act(GameAction::SelectCards {
         cards: vec![treasure],

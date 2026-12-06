@@ -731,6 +731,22 @@ fn priced_total_offerable(
                 )
             })
     };
+    // CR 601.2g-h + CR 118.3: a permanent the declared cost keeps for its
+    // sacrifice is reserved before mana abilities are activated, so the mana is
+    // judged with some choice of them kept ([`ContendedSacrifice`]). A search
+    // that runs past its budget judges the mana with nothing kept; the real
+    // payment decides.
+    let sacrifice = split
+        .residual
+        .as_ref()
+        .and_then(|residual| ContendedSacrifice::of(state, player, &pending, residual));
+    let payable_unkept = payable;
+    let payable = |probe: &GameState| match &sacrifice {
+        None => payable_unkept(probe),
+        Some(sacrifice) => sacrifice
+            .payable_keeping(probe, player, &payable_unkept)
+            .unwrap_or_else(|| payable_unkept(probe)),
+    };
     // CR 601.2f-h + CR 118.3: the additional cost's hand and graveyard cards
     // and the mana abilities' costs are paid from the same finite pool; CR
     // 601.2g: mana abilities are activated before costs are paid, so the held
@@ -813,6 +829,141 @@ pub(super) fn cost_contends_with_mana_abilities(
     cost: &AbilityCost,
 ) -> bool {
     contended_declaration_legs(state, player, object_id, cost).is_some()
+        || sacrifice_leg_contends(state, player, object_id, cost)
+}
+
+/// CR 118.3 + CR 601.2g-h + CR 701.21a: whether a permanent the battlefield
+/// sacrifice leg of `cost`, an additional cost of the spell `object_id`, could
+/// take is one a mana ability of `player` could also sacrifice (a Treasure, or
+/// a creature beside Ashnod's Altar), so the two are judged together
+/// ([`ContendedSacrifice`]).
+fn sacrifice_leg_contends(
+    state: &GameState,
+    player: PlayerId,
+    object_id: ObjectId,
+    cost: &AbilityCost,
+) -> bool {
+    let fodder = mana_sources::mana_ability_permanent_fodder(state, player);
+    !fodder.is_empty()
+        && sacrifice_legs(cost).any(|sacrifice| {
+            super::casting::find_eligible_sacrifice_targets(
+                state,
+                player,
+                object_id,
+                None,
+                &sacrifice.target,
+            )
+            .iter()
+            .any(|id| fodder.contains(id))
+        })
+}
+
+/// The legs of `cost` that sacrifice permanents other than the spell itself.
+fn sacrifice_legs(cost: &AbilityCost) -> impl Iterator<Item = &SacrificeCost> {
+    let legs = match cost {
+        AbilityCost::Composite { costs } => costs.as_slice(),
+        leaf => std::slice::from_ref(leaf),
+    };
+    legs.iter().filter_map(|leg| match leg {
+        AbilityCost::Sacrifice(sacrifice) if sacrifice.target != TargetFilter::SelfRef => {
+            Some(sacrifice)
+        }
+        _ => None,
+    })
+}
+
+/// CR 118.3 + CR 601.2g-h: a battlefield sacrifice leg of a declared cost that
+/// a mana ability could also use up. Mana abilities are activated before costs
+/// are paid, so a permanent kept for the sacrifice may still tap for mana (Mind
+/// Stone) but can't be sacrificed for it (a Treasure) or fed to an Altar: the
+/// mana is judged with some choice of the kept permanents held
+/// ([`super::casting::ReservedUse::Present`]).
+struct ContendedSacrifice {
+    /// The fewest permanents the leg takes.
+    count: usize,
+    /// The permanents it may take, those no mana ability uses first.
+    candidates: Vec<ObjectId>,
+}
+
+impl ContendedSacrifice {
+    fn of(
+        state: &GameState,
+        player: PlayerId,
+        pending: &PendingCast,
+        cost: &AbilityCost,
+    ) -> Option<Self> {
+        let fodder = mana_sources::mana_ability_permanent_fodder(state, player);
+        if fodder.is_empty() {
+            return None;
+        }
+        sacrifice_legs(cost).find_map(|sacrifice| {
+            let mut candidates =
+                unreserved_spell_sacrifice_candidates(state, player, pending, &sacrifice.target);
+            if !candidates.iter().any(|id| fodder.contains(id)) {
+                return None;
+            }
+            let (count, _) = super::casting::sacrifice_cost_bounds(
+                &sacrifice.requirement,
+                candidates.len(),
+                pending.ability.chosen_x,
+            )?;
+            if count == 0 || count > candidates.len() {
+                return None;
+            }
+            // A permanent no mana ability consumes is the cheapest to keep.
+            candidates.sort_by_key(|id| fodder.contains(id));
+            Some(ContendedSacrifice { count, candidates })
+        })
+    }
+
+    /// Whether `payable` holds on `probe` with some choice of `count` kept
+    /// permanents held. `None` when the choices run past the budget.
+    fn payable_keeping(
+        &self,
+        probe: &GameState,
+        player: PlayerId,
+        payable: &dyn Fn(&GameState) -> bool,
+    ) -> Option<bool> {
+        let mut chosen = Vec::with_capacity(self.count);
+        let mut explored = 0;
+        self.choose(probe, player, 0, &mut chosen, &mut explored, payable)
+    }
+
+    fn choose(
+        &self,
+        probe: &GameState,
+        player: PlayerId,
+        from: usize,
+        chosen: &mut Vec<(ObjectId, super::casting::ReservedUse)>,
+        explored: &mut usize,
+        payable: &dyn Fn(&GameState) -> bool,
+    ) -> Option<bool> {
+        if chosen.len() == self.count {
+            *explored += 1;
+            if *explored > CARD_HOLD_PROBE_BUDGET {
+                return None;
+            }
+            let held = super::casting::reserved_payment_state(
+                probe,
+                player,
+                &super::casting::PaymentReservation {
+                    life: 0,
+                    objects: chosen,
+                },
+            );
+            return Some(payable(held.as_ref().unwrap_or(probe)));
+        }
+        for index in from..self.candidates.len() {
+            chosen.push((self.candidates[index], super::casting::ReservedUse::Present));
+            let found = self.choose(probe, player, index + 1, chosen, explored, payable);
+            chosen.pop();
+            match found {
+                Some(false) => {}
+                other => return other,
+            }
+        }
+        Some(false)
+    }
 }
 
 /// CR 118.3 + CR 601.2g-h: the hand and graveyard legs of `cost`, an additional

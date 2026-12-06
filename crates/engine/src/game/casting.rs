@@ -25867,8 +25867,23 @@ fn can_cast_prepared_now_with_probe(
     // requires — for a modal spell, a legal mode selection (see
     // `spell_has_legal_targets_in_flushed_state`).
     let targets_ok = spell_has_legal_targets_with_probe(state, obj.id, player, probe);
+    // CR 119.4 + CR 601.2h: a required additional cost's life is paid beside
+    // the mana, so the mana is judged with that life spoken for: a Phyrexian
+    // symbol or K'rrik's permission can't spend it again.
+    let required_life = match state
+        .objects
+        .get(&prepared.object_id)
+        .and_then(|o| o.additional_cost.as_ref())
+    {
+        Some(AdditionalCost::Required(cost)) => {
+            find_pay_life_cost(cost, state, player, prepared.object_id).unwrap_or(0)
+        }
+        _ => 0,
+    };
+    let life_reserved =
+        reserved_payment_state(state, player, &PaymentReservation::life(required_life));
     let mana_payable = can_feasibly_pay_harmonize_mana_cost_with_probe(
-        state,
+        life_reserved.as_ref().unwrap_or(state),
         player,
         prepared.object_id,
         prepared.casting_variant,

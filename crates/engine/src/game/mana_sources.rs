@@ -1719,6 +1719,50 @@ pub(crate) fn mana_ability_card_fodder(
     state: &GameState,
     player: PlayerId,
 ) -> std::collections::HashSet<ObjectId> {
+    mana_ability_cost_fodder(state, player, |zone| {
+        matches!(zone, Zone::Hand | Zone::Graveyard)
+    })
+}
+
+/// CR 605.1a + CR 118.3 + CR 701.21a: the permanents the costs of `player`'s
+/// battlefield mana abilities could sacrifice (a Treasure's own "Sacrifice this
+/// artifact", Ashnod's Altar's "Sacrifice a creature"), for holding a permanent
+/// for another leg of a cost. As for [`mana_ability_card_fodder`], whether an
+/// ability can be activated now isn't asked.
+pub(crate) fn mana_ability_permanent_fodder(
+    state: &GameState,
+    player: PlayerId,
+) -> std::collections::HashSet<ObjectId> {
+    let mut fodder = mana_ability_cost_fodder(state, player, |zone| zone == Zone::Battlefield);
+    // A self-sacrificing mana ability (a Treasure's) consumes its own source.
+    fodder.extend(
+        state
+            .battlefield
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|obj| obj.controller == player)
+            .filter(|obj| {
+                obj.abilities.iter().any(|ability| {
+                    ability.kind == AbilityKind::Activated
+                        && mana_abilities::is_mana_ability(ability)
+                        && cost_has_component(&ability.cost, |cost| {
+                            matches!(cost, AbilityCost::Sacrifice(sacrifice)
+                                if sacrifice.target == TargetFilter::SelfRef)
+                        })
+                })
+            })
+            .map(|obj| obj.id),
+    );
+    fodder
+}
+
+/// The objects in a zone `in_zone` accepts that the costs of `player`'s
+/// battlefield mana abilities could consume.
+fn mana_ability_cost_fodder(
+    state: &GameState,
+    player: PlayerId,
+    in_zone: impl Fn(Zone) -> bool,
+) -> std::collections::HashSet<ObjectId> {
     state
         .battlefield
         .iter()
@@ -1740,7 +1784,7 @@ pub(crate) fn mana_ability_card_fodder(
             state
                 .objects
                 .get(id)
-                .is_some_and(|card| matches!(card.zone, Zone::Hand | Zone::Graveyard))
+                .is_some_and(|object| in_zone(object.zone))
         })
         .collect()
 }
