@@ -50,6 +50,7 @@ mod age_of_ultron;
 mod agency_coroner_suspected_cost_paid;
 mod ai_decision_contract;
 mod ai_multi_target_selection;
+mod ai_open_card_name_contract;
 mod ajani_nacatl_pariah_co_departure_6427;
 mod ajani_nacatl_pariah_sacrifice_outlet_6018;
 mod ajani_nacatl_pariah_transform;
