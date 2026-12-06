@@ -204,9 +204,11 @@ its domain. Three gaps kept the Oracle line from being found:
 - The bench never seeded `GameState::all_card_names`, so the AI had no names at all. Every live
   host seeds it; the bench now does too.
 - The engine's sample of names (24) filled up first-come with battlefield names, and nothing in
-  it was a name the chooser's library cannot hold. Each source now has a share of eight (the
-  chooser's library, other players' permanents and graveyards, the chooser's visible cards),
-  and `ai_support::absent_card_name` adds one name the chooser owns no card of (CR 400.3).
+  it was a name the chooser's library cannot hold. Other players' permanents now have a share
+  of twelve and the chooser's library one of eight (by sorted name, never library order); the
+  rest fills what is left, and only objects whose identity the chooser can see are read
+  (CR 406.3). `ai_support::absent_card_name` adds, beyond the cap, one name the chooser owns
+  no card of (CR 400.3).
 - The decision contract admitted only sampled names. It now admits any name the resolution
   seam accepts (`filter::is_oracle_card_name`, one validator for both), so a line or a rule
   can answer with a name the sample left out.
@@ -215,7 +217,8 @@ In ordinary play `policies/reveal_until_name_choice.rs` scores the sample, as be
 for a hit when tutoring and a miss when an empty-library win is set up, and the absent name is
 now always there for the second case. A certified line (`name_choice::line_answers`) tries the
 absent name first, then the combo's cards still in the library, then the best library card,
-and lets the reducer decide.
+and lets the reducer decide. A name tutor in reach also makes a combo live whose missing cards
+are in the library, one card per tutor, so the line can tutor for its own piece.
 
 Bench, catalogued: Oracle + Consultation 0 of 4 before, 4 of 4 after. Tainted Pact ("may put
 that card into your hand", repeated until a card is taken) is a row of its own and still 0 of

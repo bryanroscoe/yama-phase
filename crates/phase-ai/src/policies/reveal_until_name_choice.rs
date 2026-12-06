@@ -204,6 +204,26 @@ fn names_then_reveals_own_library<'a>(effects: impl Iterator<Item = &'a Effect> 
     }) && reveals_own_library_for_chosen_name(effects)
 }
 
+/// A name tutor: an ability that names a card (CR 608.2d) and then reveals its
+/// controller's library until a card with that name (Demonic Consultation,
+/// Spoils of the Vault). A combo search counts one in reach as a way to the
+/// combo's card still in the library.
+pub(crate) fn is_name_tutor(ability: &AbilityDefinition) -> bool {
+    let (mut names, mut reveals) = (false, false);
+    let _ = visit_ability_def(ability, &mut |effect: &Effect| {
+        names |= matches!(
+            effect,
+            Effect::Choose {
+                choice_type: ChoiceType::CardName { .. },
+                ..
+            }
+        );
+        reveals |= reveals_own_library_for_chosen_name(std::iter::once(effect));
+        ControlFlow::Continue(())
+    });
+    names && reveals
+}
+
 fn reveals_own_library_for_chosen_name<'a>(mut effects: impl Iterator<Item = &'a Effect>) -> bool {
     effects.any(|effect| {
         matches!(
