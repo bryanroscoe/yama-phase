@@ -54,9 +54,11 @@ impl TacticalPolicy for ComboHoldPolicy {
         ) else {
             return PolicyVerdict::neutral(PolicyReason::new("combo_hold_not_a_cast"));
         };
-        let hold =
-            crate::combo::plan::cards_to_hold(ctx.state, &ctx.context.session, ctx.ai_player);
-        if hold.contains(&object.name.to_lowercase()) {
+        if ctx
+            .context
+            .pursuit
+            .holds(ctx.state, ctx.ai_player, &object.name)
+        {
             PolicyVerdict::reject(PolicyReason::new("combo_card_held"))
         } else {
             PolicyVerdict::neutral(PolicyReason::new("combo_hold_nothing_held"))

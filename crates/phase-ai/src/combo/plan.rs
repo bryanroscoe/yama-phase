@@ -23,12 +23,15 @@
 //!
 //! ## Playing (every decision)
 //!
-//! [`wanted_cards`] names the cards of those combos the seat does not have yet
-//! and could still find in its library. A search of the library takes one of
-//! them ahead of any other card, and a spell that searches is worth more while
-//! there is one to find (`policies/tutor.rs`).
+//! Each decision reads what the seats learned once, into a [`PursuitView`]
+//! carried by the decision's context. Everything below asks the view.
 //!
-//! While it puts a combo together, and once it holds it, [`cards_to_hold`]
+//! [`PursuitView::wanted`] names the cards of those combos the seat does not
+//! have yet and could still find in its library. A search of the library takes
+//! one of them ahead of any other card, and a spell that searches is worth more
+//! while there is one to find (`policies/tutor.rs`).
+//!
+//! While it puts a combo together, and once it holds it, [`PursuitView::holds`]
 //! names the cards it should not cast for what they do alone: the ones the
 //! rehearsal's winning line cast (the payoff, an Aura, the spell or creature
 //! whose arrival is the combo). Cast early, they would be gone when the line
@@ -45,10 +48,13 @@
 //! - A rehearsal is one position: what an opponent has in play when it runs
 //!   (a card that stops the combo) decides the answer for the game.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use engine::ai_support::{practice_position, PracticeSetup};
+use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
+use engine::types::ability::TargetFilter;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
@@ -424,102 +430,183 @@ pub fn combo_work_due(
             || certify::search_pending(state, player, session, combos))
 }
 
-/// How much `player` wants each card it does not have yet, by lowercased name:
-/// 1 for the last card a combo is missing, a half for one of two, and so on.
-/// Only combos a rehearsal won with count, and only while every missing card is
-/// still in the library to be found.
-pub(crate) fn wanted_cards(
-    state: &GameState,
-    session: &AiSession,
-    player: PlayerId,
-) -> HashMap<String, f64> {
-    let mut wanted: HashMap<String, f64> = HashMap::new();
-    for pursuit in pursuits(state, session, player) {
-        if pursuit.missing.is_empty() {
-            continue;
-        }
-        let weight = 1.0 / pursuit.missing.len() as f64;
-        for card in pursuit.missing {
-            let entry = wanted.entry(card.to_lowercase()).or_insert(0.0);
-            *entry = entry.max(weight);
-        }
-    }
-    wanted
+/// What each seat is putting together: the combos a rehearsal won with, by
+/// card name. Built once per decision from the session
+/// ([`crate::context::AiContext::pursuit`]), so a decision reads the session's
+/// lock once instead of once per candidate. Only names are kept; every query
+/// takes the state it is asked about, so the same view answers for the root
+/// and for positions inside the search.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PursuitView {
+    combos: Vec<PursuedCombo>,
 }
 
-/// The cards `player` should not cast yet, by lowercased name: for each combo
-/// it is putting together or holds together ([`pursuits`]), the cards the
-/// rehearsal's winning line cast (the combo's own, and the spell that spent
-/// what it made). Cast early for what they do alone, they are gone when the
-/// line could be played. The line itself casts them: its steps are taken
-/// before any policy is asked.
-pub(crate) fn cards_to_hold(
-    state: &GameState,
-    session: &AiSession,
+/// A combo one seat rehearsed and won with.
+#[derive(Debug, Clone)]
+struct PursuedCombo {
     player: PlayerId,
-) -> HashSet<String> {
-    let mut hold: HashSet<String> = HashSet::new();
-    for pursuit in pursuits(state, session, player) {
-        for card in pursuit.with.iter().chain(&pursuit.cast) {
-            hold.insert(card.to_lowercase());
-        }
-    }
-    hold
-}
-
-/// A combo `player` rehearsed and won with and is putting together, or holds
-/// together.
-struct Pursuit {
+    /// The combo's catalog cards.
+    pieces: Vec<String>,
+    /// Cards outside the combo that the win needed ([`Rehearsal::Wins`]).
     with: Vec<String>,
-    cast: Vec<String>,
-    /// The cards of the combo and `with` not yet in reach, all of them still in
-    /// the library to be found. Empty once every card is in reach.
-    missing: Vec<String>,
+    /// Lowercased, the cards held in hand until the line can be played: what
+    /// the winning line cast, and `with`.
+    held: Vec<String>,
 }
 
-/// Every combo `player` is putting together or holds together: one a
-/// rehearsal won with, every card of which is in reach or still in the library.
-/// A combo with a card gone to the graveyard or exile is not pursued: the seat
-/// cannot cast it from there.
-fn pursuits(state: &GameState, session: &AiSession, player: PlayerId) -> Vec<Pursuit> {
-    let Some(combos) = session.combos.get(&player) else {
-        return Vec::new();
-    };
-    let Ok(plans) = session.combo_plans.read() else {
-        return Vec::new();
-    };
-    let Some(plan) = plans.get(&player) else {
-        return Vec::new();
-    };
-    let in_library = |name: &str| {
-        state.objects.values().any(|object| {
-            object.owner == player
-                && object.zone == Zone::Library
-                && object.name.eq_ignore_ascii_case(name)
-        })
-    };
-    let mut found = Vec::new();
-    for combo in combos.iter() {
-        let Some(Rehearsal::Wins { with, cast }) = plan.known.get(&combo.id) else {
-            continue;
-        };
-        let missing: Vec<String> = combo
-            .cards
-            .iter()
-            .chain(with)
-            .filter(|card| !in_reach(state, player, card))
-            .cloned()
-            .collect();
-        if !missing.iter().all(|card| in_library(card)) {
-            continue;
+impl PursuitView {
+    /// Every seat's rehearsed wins, read from `session` once.
+    pub(crate) fn of(session: &AiSession) -> Self {
+        if session.combos.is_empty() {
+            return Self::default();
         }
-        found.push(Pursuit {
-            with: with.clone(),
-            cast: cast.clone(),
-            missing,
-        });
+        let Ok(plans) = session.combo_plans.read() else {
+            return Self::default();
+        };
+        let mut seats: Vec<(&PlayerId, &Arc<Vec<CatalogCombo>>)> = session.combos.iter().collect();
+        seats.sort_unstable_by_key(|(player, _)| **player);
+        let mut combos = Vec::new();
+        for (player, catalog) in seats {
+            let Some(plan) = plans.get(player) else {
+                continue;
+            };
+            for combo in catalog.iter() {
+                let Some(Rehearsal::Wins { with, cast }) = plan.known.get(&combo.id) else {
+                    continue;
+                };
+                let mut held: Vec<String> = with
+                    .iter()
+                    .chain(cast)
+                    .map(|card| card.to_lowercase())
+                    .collect();
+                held.sort_unstable();
+                held.dedup();
+                combos.push(PursuedCombo {
+                    player: *player,
+                    pieces: combo.cards.clone(),
+                    with: with.clone(),
+                    held,
+                });
+            }
+        }
+        Self { combos }
     }
-    found
+
+    /// For every combo `player` is putting together or holds together at
+    /// `state`, the cards it still has to find ([`missing`]).
+    fn live<'a>(
+        &'a self,
+        state: &'a GameState,
+        player: PlayerId,
+    ) -> impl Iterator<Item = Vec<&'a str>> + 'a {
+        self.combos
+            .iter()
+            .filter(move |combo| combo.player == player)
+            .filter_map(move |combo| missing(state, player, combo))
+    }
+
+    /// How much `player` wants each card it does not have yet, by lowercased
+    /// name: 1 for the last card a combo is missing, a half for one of two, and
+    /// so on. Only combos a rehearsal won with count, and only while every
+    /// missing card is still in the library to be found.
+    pub(crate) fn wanted(&self, state: &GameState, player: PlayerId) -> HashMap<String, f64> {
+        let mut wanted: HashMap<String, f64> = HashMap::new();
+        for missing in self.live(state, player) {
+            if missing.is_empty() {
+                continue;
+            }
+            let weight = 1.0 / missing.len() as f64;
+            for card in missing {
+                let entry = wanted.entry(card.to_lowercase()).or_insert(0.0);
+                *entry = entry.max(weight);
+            }
+        }
+        wanted
+    }
+
+    /// Whether `player` should not cast the card named `name` yet: for some
+    /// combo it is putting together or holds together, the rehearsal's winning
+    /// line cast it (one of the combo's own cards, or the spell that spent what
+    /// it made). Cast early for what it does alone, it is gone when the line
+    /// could be played. The line itself casts it: its steps are taken before
+    /// any policy is asked.
+    pub(crate) fn holds(&self, state: &GameState, player: PlayerId, name: &str) -> bool {
+        let name = name.to_lowercase();
+        self.combos
+            .iter()
+            .filter(|combo| combo.player == player && combo.held.contains(&name))
+            .any(|combo| missing(state, player, combo).is_some())
+    }
+
+    /// How much `player` wants the card it wants most among those a library
+    /// search by `source` with one of `filters` could find (CR 701.23a); zero
+    /// when it wants none of them.
+    pub(crate) fn most_wanted_findable(
+        &self,
+        state: &GameState,
+        player: PlayerId,
+        source: ObjectId,
+        filters: &[&TargetFilter],
+    ) -> f64 {
+        let wanted = self.wanted(state, player);
+        if wanted.is_empty() || filters.is_empty() {
+            return 0.0;
+        }
+        let filter_ctx = FilterContext::from_source(state, source);
+        state
+            .objects
+            .values()
+            .filter(|object| object.owner == player && object.zone == Zone::Library)
+            .filter_map(|object| {
+                let weight = wanted.get(&object.name.to_lowercase())?;
+                search_finds(state, &filter_ctx, filters, object.id).then_some(*weight)
+            })
+            .fold(0.0, f64::max)
+    }
+}
+
+/// The cards of `combo` and its `with` that `player` does not have in reach at
+/// `state`, if every one of them is still in the library to be found; empty
+/// once every card is in reach. `None` when the combo is not pursued: a card
+/// gone to the graveyard or exile cannot be cast from there.
+fn missing<'a>(
+    state: &GameState,
+    player: PlayerId,
+    combo: &'a PursuedCombo,
+) -> Option<Vec<&'a str>> {
+    let missing: Vec<&str> = combo
+        .pieces
+        .iter()
+        .chain(&combo.with)
+        .map(String::as_str)
+        .filter(|card| !in_reach(state, player, card))
+        .collect();
+    missing
+        .iter()
+        .all(|card| in_library(state, player, card))
+        .then_some(missing)
+}
+
+/// Whether a library search with one of `filters`, made by the source of
+/// `filter_ctx`, could find `card` (CR 701.23a).
+fn search_finds(
+    state: &GameState,
+    filter_ctx: &FilterContext<'_>,
+    filters: &[&TargetFilter],
+    card: ObjectId,
+) -> bool {
+    filters
+        .iter()
+        .any(|filter| matches_target_filter(state, card, filter, filter_ctx))
+}
+
+/// Whether `player`'s library holds a card named `name`.
+fn in_library(state: &GameState, player: PlayerId, name: &str) -> bool {
+    state.objects.values().any(|object| {
+        object.owner == player
+            && object.zone == Zone::Library
+            && object.name.eq_ignore_ascii_case(name)
+    })
 }
 
 /// Whether `player` has a card named `name` it can play with now: on the
@@ -533,4 +620,108 @@ fn in_reach(state: &GameState, player: PlayerId, name: &str) -> bool {
                 _ => false,
             }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::game::zones::create_object;
+    use engine::types::identifiers::CardId;
+
+    use super::*;
+
+    const P0: PlayerId = PlayerId(0);
+    const P1: PlayerId = PlayerId(1);
+
+    fn card(state: &mut GameState, id: u64, owner: PlayerId, name: &str, zone: Zone) -> ObjectId {
+        create_object(state, CardId(id), owner, name.to_string(), zone)
+    }
+
+    fn combo(id: &str, cards: &[&str]) -> CatalogCombo {
+        CatalogCombo {
+            id: id.to_string(),
+            cards: cards.iter().map(|card| card.to_string()).collect(),
+        }
+    }
+
+    fn wins(with: &[&str], cast: &[&str]) -> Rehearsal {
+        Rehearsal::Wins {
+            with: with.iter().map(|card| card.to_string()).collect(),
+            cast: cast.iter().map(|card| card.to_string()).collect(),
+        }
+    }
+
+    /// The view answers each seat for its own combos only, and only for a
+    /// combo a rehearsal won with: a piece of P1's combo in P0's library is not
+    /// something P0 wants, and a combo shown not to win is not pursued.
+    #[test]
+    fn the_view_answers_each_seat_for_its_rehearsed_wins() {
+        let mut state = GameState::new_two_player(42);
+        card(&mut state, 1, P0, "Engine", Zone::Battlefield);
+        card(&mut state, 2, P0, "Spark", Zone::Library);
+        card(&mut state, 3, P0, "Sink", Zone::Hand);
+        card(&mut state, 4, P0, "Other Piece", Zone::Library);
+        card(&mut state, 5, P1, "Rival", Zone::Library);
+        let session = AiSession::from_game(&state)
+            .with_combos(
+                P0,
+                vec![
+                    combo("won", &["Engine", "Spark"]),
+                    combo("lost", &["Engine", "Other Piece"]),
+                ],
+            )
+            .with_rehearsals(
+                P0,
+                [
+                    ("won".to_string(), wins(&["Sink"], &["Spark"])),
+                    ("lost".to_string(), Rehearsal::NoWin),
+                ],
+            )
+            .with_combos(P1, vec![combo("rival", &["Rival", "Spark"])])
+            .with_rehearsals(P1, [("rival".to_string(), wins(&[], &[]))]);
+        let view = PursuitView::of(&session);
+
+        let wanted = view.wanted(&state, P0);
+        assert_eq!(wanted.get("spark"), Some(&1.0));
+        assert_eq!(wanted.len(), 1, "{wanted:?}");
+        assert!(view.holds(&state, P0, "Sink"));
+        assert!(view.holds(&state, P0, "SPARK"));
+        assert!(!view.holds(&state, P0, "Engine"));
+        assert!(!view.holds(&state, P0, "Other Piece"));
+
+        // P1's combo misses a card P1's library does not hold: not pursued.
+        assert!(view.wanted(&state, P1).is_empty());
+        assert!(!view.holds(&state, P1, "Spark"));
+
+        assert!(PursuitView::of(&AiSession::from_game(&state))
+            .wanted(&state, P0)
+            .is_empty());
+    }
+
+    /// The view keeps names, not positions: a state where a piece went to the
+    /// graveyard answers that the combo is no longer pursued, through the same
+    /// view built before it went.
+    #[test]
+    fn the_view_reads_the_state_it_is_asked_about() {
+        let mut state = GameState::new_two_player(42);
+        card(&mut state, 1, P0, "Engine", Zone::Battlefield);
+        let spark = card(&mut state, 2, P0, "Spark", Zone::Library);
+        card(&mut state, 3, P0, "Sink", Zone::Library);
+        let session = AiSession::from_game(&state)
+            .with_combos(P0, vec![combo("won", &["Engine", "Spark"])])
+            .with_rehearsals(P0, [("won".to_string(), wins(&["Sink"], &[]))]);
+        let view = PursuitView::of(&session);
+
+        let wanted = view.wanted(&state, P0);
+        assert_eq!(wanted.get("spark"), Some(&0.5));
+        assert_eq!(wanted.get("sink"), Some(&0.5));
+        assert!(view.holds(&state, P0, "Sink"));
+
+        let mut gone = state.clone();
+        gone.objects.get_mut(&spark).unwrap().zone = Zone::Graveyard;
+        assert!(view.wanted(&gone, P0).is_empty());
+        assert!(!view.holds(&gone, P0, "Sink"));
+
+        // The state the view was built from still answers as before.
+        assert_eq!(view.wanted(&state, P0), wanted);
+    }
 }
