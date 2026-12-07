@@ -9533,8 +9533,11 @@ mod tests {
         );
         let issued = issued_names(&state);
         // Reach guard: the exile is read; its face-up card is offered.
-        assert!(issued.contains(&"Open Card".to_string()), "{issued:?}");
-        assert!(!issued.contains(&"Secret Card".to_string()), "{issued:?}");
+        assert!(issued.iter().any(|name| name == "Open Card"), "{issued:?}");
+        assert!(
+            !issued.iter().any(|name| name == "Secret Card"),
+            "{issued:?}"
+        );
     }
 
     #[test]
