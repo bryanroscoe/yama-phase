@@ -221,6 +221,36 @@ fn swarm_witness_fails_closed_on_declaration_cap() {
     );
 }
 
+/// CR 509.1a: each blocking creature blocks one attacker, so three blockers stop at most three
+/// attackers. Forty-six 1/1 attackers against three untapped 0/4 Walls and a defender at 40 kill
+/// through every legal block (43 damage at the worst), yet the witness enumerates each declaration
+/// (47³ of them, past its cap) and abstains. A token loop that wins by attacking (Kiki-Jiki,
+/// Mirror Breaker with Felidar Guardian, whose hasty tokens are 1/4) meets exactly this board,
+/// and the AI's combat finish certifies only what the witness does.
+#[test]
+#[ignore = "engine gap: the witness enumerates blocks, so a wide attack against a few blockers \
+            passes its declaration cap; a bound on what blocks can stop would certify it"]
+fn swarm_witness_certifies_a_wide_attack_through_a_few_blockers() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attackers: Vec<_> = (0..46)
+        .map(|_| scenario.add_creature(P0, "Bear", 1, 1).id())
+        .collect();
+    for _ in 0..3 {
+        scenario.add_creature(P1, "Wall", 0, 4);
+    }
+    let mut runner = scenario.build();
+    runner.state_mut().players[P1.0 as usize].life = 40;
+    runner.advance_to_combat();
+
+    let result = adversarial_swarm_witness(runner.state(), P0, &attacks(&attackers));
+    let SwarmWitnessResult::Certified(witness) = result else {
+        panic!("a wide attack against three blockers must produce a witness: {result:?}");
+    };
+    assert!(witness.is_lethal);
+    assert_eq!(witness.resulting_life_loss, 43);
+}
+
 /// Input-shape exclusions fail closed before this helper makes a combat claim.
 #[test]
 fn swarm_witness_fails_closed_on_topology_invalid_step_and_nonplayer_target() {
