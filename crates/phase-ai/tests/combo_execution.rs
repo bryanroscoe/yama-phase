@@ -2083,3 +2083,48 @@ fn the_oracle_line_names_the_absent_card_whatever_sorts_first() {
     assert_eq!(report.line_named, [absent]);
     assert_eq!(report.named, report.line_named);
 }
+
+/// CR 401.2 + CR 701.20a: P0 controls an opponent's Thassa's Oracle whose enter trigger has
+/// already resolved, so the combo is live, and P0's own Oracle is the bottom card of its
+/// library. Naming Thassa's Oracle with Demonic Consultation would win only because that copy
+/// lies below the six cards Consultation exiles first; P0 cannot know that. So a certified line
+/// never names it there: at a reveal of the seat's library until the name, only a name with no
+/// copy in that library is order-independent.
+#[test]
+fn a_certified_line_never_names_a_card_its_revealed_library_holds() {
+    let db = integration_card_db();
+    let mut board = Board::with_p0_library(&db, 2, &["Wastes"; 19]);
+    let borrowed = board
+        .scenario
+        .add_real_card(P1, "Thassa's Oracle", Zone::Battlefield, &db);
+    board.hand("Demonic Consultation");
+    board.library("Thassa's Oracle");
+    board.lands("Island", 2);
+    board.lands("Swamp", 1);
+    let mut state = board.build();
+    if let Some(object) = state.objects.get_mut(&borrowed) {
+        object.controller = P0;
+    }
+    // Reach guard: the combo's pieces are P0's to use, and the library's Oracle is its bottom card.
+    let library = state.library_of(P0);
+    assert_eq!(
+        object_name(&state, *library.last().unwrap()),
+        "Thassa's Oracle"
+    );
+    assert_eq!(state.objects[&borrowed].controller, P0);
+
+    let report = play_turn(
+        state,
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &["Thassa's Oracle", "Demonic Consultation"],
+    );
+    assert!(
+        !report
+            .line_named
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("Thassa's Oracle")),
+        "the certified line named a card whose copy's place decides the win: {:?}",
+        report.line
+    );
+}

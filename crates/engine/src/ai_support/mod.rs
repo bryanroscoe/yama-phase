@@ -51,7 +51,7 @@ pub(crate) use candidates::retarget_response_exists;
 pub use candidates::{
     absent_card_name, balanced_pile_partition, candidate_actions, candidate_actions_broad,
     candidate_actions_exact, candidate_actions_with_probe, name_reveals_own_library,
-    retarget_actions, ActionMetadata, CandidateAction, TacticalClass,
+    retarget_actions, revealed_library_may_hold, ActionMetadata, CandidateAction, TacticalClass,
 };
 pub use combat_withdrawal::{
     activation_may_yield_combat_withdrawal, combat_withdrawal_fact_for_current_target,

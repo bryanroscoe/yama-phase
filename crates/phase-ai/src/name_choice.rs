@@ -18,7 +18,7 @@
 //! knows the cards in its own deck (CR 400.3 puts every card into its owner's
 //! library), not where they lie in a hidden zone (CR 400.2).
 
-use engine::ai_support::{absent_card_name, name_reveals_own_library};
+use engine::ai_support::{absent_card_name, name_reveals_own_library, revealed_library_may_hold};
 use engine::types::ability::ChoiceType;
 use engine::types::format::ZoneScope;
 use engine::types::game_state::{GameState, WaitingFor};
@@ -80,11 +80,22 @@ fn library_holds(state: &GameState, player: PlayerId, name: &str) -> bool {
     })
 }
 
+/// Whether a certified line may answer `choice` at the prompt `player` owes
+/// without resting on hidden library order. Where the name feeds a reveal of
+/// `player`'s own library until it (Demonic Consultation), only a name with no
+/// copy in that library is: the reveal then exiles the whole library in any
+/// order, while a copy is found or exiled first depending on where it lies
+/// (CR 401.2). Any other prompt is unaffected.
+pub(crate) fn order_free(state: &GameState, player: PlayerId, choice: &str) -> bool {
+    !name_reveals_own_library(state, player) || !revealed_library_may_hold(state, player, choice)
+}
+
 /// The names a certified combo line tries at an open card-name prompt `player`
 /// owes, best first: where the name feeds a reveal of `player`'s library until
 /// it, a name `player` owns no card of (the reveal then exiles all of it); the
-/// combo's cards still in its library; and its best library card. Empty when the
-/// game is not at such a prompt.
+/// combo's cards still in its library; and its best library card. Only names
+/// [`order_free`] admits: at a reveal of the library, the names with a copy in
+/// it are dropped. Empty when the game is not at such a prompt.
 pub(crate) fn line_answers(state: &GameState, player: PlayerId, pieces: &[String]) -> Vec<String> {
     if !owes_open_name_prompt(state, player) {
         return Vec::new();
@@ -113,5 +124,6 @@ pub(crate) fn line_answers(state: &GameState, player: PlayerId, pieces: &[String
     if let Some(name) = best_library_name(state, player) {
         push(name);
     }
+    answers.retain(|name| order_free(state, player, name));
     answers
 }
