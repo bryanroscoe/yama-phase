@@ -95,10 +95,10 @@ The bench again, with each case's cards given to the seat as a catalog entry
 | Devoted Druid + Vizier of Remedies, Ballista | 0 of 4 | 4 of 4 | about 340 ms |
 | Food Chain + Eternal Scourge, Ballista | 0 of 4 | 4 of 4 | about 360 ms |
 | Kiki-Jiki + Felidar Guardian | 0 of 4 | 0 of 4 | about 5 s, then gives up |
-| Mikaeus + Triskelion | 0 of 4 | 0 of 4 | about 2 s, then gives up |
-| Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 0 of 4 | about 2 s, then gives up |
+| Mikaeus + Triskelion | 0 of 4 | 0 of 4 | no lethal offer: an engine gap (see "Long laps" below) |
+| Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 4 of 4 (since 2026-12-07; see "Long laps") | 4,361 work in two passes |
 | Thassa's Oracle + Demonic Consultation | 0 of 4 | 4 of 4 (since 2026-12-06; see below) | a few ms |
-| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 0 of 4 | no line: one optional prompt per library card, past the depth |
+| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 0 of 4 | no line: paying for the Pact taps an Island the Oracle needs (see "Long laps") |
 
 Times are one search on an M-series Mac, `tool` profile. A four-player game with Heliod and
 Ballista is also won: the line finishes one opponent and carries on to the next (222 ms).
@@ -191,8 +191,8 @@ What the four misses need:
   takes the tokens, so the seat attacks with them.
 - **Mikaeus + Triskelion, Altar + Gravecrawler + Blood Artist**: the lap is long and has
   many answers (which creature, which color, which target), and the search runs out of
-  budget. Ranking a mana-color choice by what the named cards cost is the first thing to
-  try.
+  budget. The Altar loop is found since 2026-12-07; Mikaeus waits on the engine (see "Long
+  laps" below).
 - **Thassa's Oracle + Demonic Consultation**: the AI had no answer to the card-name prompt.
   Fixed 2026-12-06 (see "Card-name prompts" below).
 
@@ -222,8 +222,54 @@ where the name feeds a reveal of the chooser's own library (`ai_support::name_re
 
 Bench, catalogued: Oracle + Consultation 0 of 4 before, 4 of 4 after. Tainted Pact ("may put
 that card into your hand", repeated until a card is taken) is a row of its own and still 0 of
-4: its line declines one optional prompt per library card, more than the search's depth. It
-waits for the lap memo planned as miss 2's unit 4.
+4: its line declines one optional prompt per library card, more than the search's depth. The
+repeats cost no depth since 2026-12-07 (see "Long laps").
+
+### Long laps (2026-12-07)
+
+A lap several choices long, where only one order of the answers closes it, ran the search out of
+budget. Everything here is move order in `combo/certify.rs`; legality and certification stay with
+the reducer and the engine's loop detector.
+
+- **What spent the work.** Each search pass logs its work by the kind of decision it answered
+  (`Ledger`, with prunes, offers, free repeats and replays) at debug level. The bench prints it
+  with `RUST_LOG=phase_ai::combo=debug`.
+- **A sacrifice the lap can undo first.** At a prompt that selects cards, each selection is
+  played on a copy, and one that takes a permanent off the battlefield to where the seat may
+  cast it again is tried first (`ai_support::castable_from_its_zone`, the casting authority's
+  own admission, CR 601.2a). Phyrexian Altar sacrifices Gravecrawler, which a Zombie lets it
+  recast, before Blood Artist, which nothing brings back. The search keeps the copies it played.
+- **Put back what the stage began with.** At priority, a cast (or a graveyard ability) that
+  returns a permanent the stage began with comes before everything else: a lap ends where it
+  began.
+- **The color the pieces cost.** At a mana-color prompt, colors are tried by how many symbols of
+  each the named pieces' costs hold (CR 106.4: mana a lap makes is spent in that lap). Black
+  first for Gravecrawler; Food Chain with Eternal Scourge asks for none, so the order stands.
+- **Play the next lap as the last.** The answers the line gave are kept by a key for the position
+  that leaves out what a lap changes (life, activation counts, libraries), and tried first when
+  the line stands there again. An answer given again at the same prompt in the same resolution
+  costs no depth, up to 128 in a row: Tainted Pact's one prompt per library card is one choice.
+- **No hidden order.** In a "repeat this process until" exile of the seat's own library, the
+  line declines an offer only where declining every one exiles the whole library in any order
+  (`ai_support::declining_exiles_whole_library`: no name twice among the cards exiled and left,
+  CR 401.2), and a card it takes there is one the line may not use.
+
+Bench, catalogued: Altar + Gravecrawler + Blood Artist 0 of 4 before, 4 of 4 after (depth 12,
+2,192 work after an exhausted depth-8 pass of 2,169). Without the selection order it runs out of
+budget again; without "put back" it wins at 2,945 work; without the color order at 2,328 (the
+bench's two Swamps pay for Gravecrawler, so the color only matters where the lap's mana must).
+
+Still missing:
+
+- **Mikaeus + Triskelion is an engine gap.** Driven by hand through the reducer
+  (`mikaeus_triskelion_lap_offer.rs`), undying returns Triskelion with its four +1/+1 counters
+  (CR 122.6 + CR 614.1c + CR 702.93a), but laps that end where they began are never offered as
+  a loop: over eight laps the engine offers only to shoot the opponent once more (the ignored
+  test records it). The corpus keeps the row `Deferred(ObjectReentry)`.
+- **Tainted Pact on the bench's lands.** The engine draws an empty-library Pact (CR 104.4b), so
+  the line takes a card just before the end. On the bench board (two Islands, two Swamps)
+  automatic payment taps an Island for the Pact's generic mana and strands the Oracle's {U}{U}.
+  With a third Island the line wins (`a_seat_wins_with_thassas_oracle_and_tainted_pact`).
 
 ## Design
 
@@ -400,6 +446,7 @@ settles for the design:
   unbounded resource has to be a result the search can return, not only a win.
 - Mikaeus + Triskelion and the Altar loop ran out of budget without a lethal offer. Each is
   either a search-order problem or an engine gap; both go on the bug list until known.
+  (2026-12-07: the Altar loop was search order, Mikaeus is an engine gap; see "Long laps".)
 
 The prototype is test code. It keys visited states by serializing the game, which is slow
 and leaves out the loop detector's own history (those fields are not serialized), so two
