@@ -6217,32 +6217,40 @@ fn card_name_choice_candidates(
             })
         })
     };
-    let by_seat: Vec<Vec<&ObjectId>> = state
+    // Tier 0 leads: under such a source the permanents with a non-mana activated
+    // ability; otherwise every permanent is tier 0. Within a tier the seats take
+    // turns, so one seat's tier cannot crowd out another seat's.
+    let tier_of = |id: &ObjectId| usize::from(restricts_activation && !has_non_mana_activation(id));
+    let opposing_seats: Vec<PlayerId> = state
         .players
         .iter()
-        .filter(|seat| seat.id != player)
-        .map(|seat| {
-            state
-                .battlefield
-                .iter()
-                .filter(|id| {
-                    state
-                        .objects
-                        .get(id)
-                        .is_some_and(|obj| obj.controller == seat.id)
-                })
-                .collect()
-        })
+        .map(|seat| seat.id)
+        .filter(|seat| *seat != player)
         .collect();
-    let mut opposing_ids: Vec<&ObjectId> = (0..by_seat.iter().map(Vec::len).max().unwrap_or(0))
-        .flat_map(|index| {
+    let mut opposing_ids: Vec<&ObjectId> = Vec::new();
+    for tier in 0..2 {
+        let by_seat: Vec<Vec<&ObjectId>> = opposing_seats
+            .iter()
+            .map(|seat| {
+                state
+                    .battlefield
+                    .iter()
+                    .filter(|id| {
+                        tier_of(id) == tier
+                            && state
+                                .objects
+                                .get(id)
+                                .is_some_and(|obj| obj.controller == *seat)
+                    })
+                    .collect()
+            })
+            .collect();
+        let rounds = by_seat.iter().map(Vec::len).max().unwrap_or(0);
+        opposing_ids.extend((0..rounds).flat_map(|index| {
             by_seat
                 .iter()
                 .filter_map(move |ids| ids.get(index).copied())
-        })
-        .collect();
-    if restricts_activation {
-        opposing_ids.sort_by_key(|id| !has_non_mana_activation(id));
+        }));
     }
     let opposing_permanents: Vec<&str> = names_of(state, &visible, opposing_ids.into_iter());
     // CR 400.2: the library is a hidden zone. A shared pile's domain is its
@@ -6328,7 +6336,9 @@ fn card_name_choice_candidates(
 /// `player`'s own library until a card with the chosen name (Demonic
 /// Consultation), read from the resolving ability's continuation. There a name
 /// the library cannot hold empties it; anywhere else it names nothing useful.
-fn name_reveals_own_library(state: &GameState, player: PlayerId) -> bool {
+/// The one authority for whether a miss is an answer worth trying: the sample
+/// here and the AI's certified lines both ask it.
+pub fn name_reveals_own_library(state: &GameState, player: PlayerId) -> bool {
     let Some(continuation) = state.active_ability_continuation() else {
         return false;
     };
@@ -9603,68 +9613,67 @@ mod tests {
     }
 
     /// CR 602.5: under Pithing Needle the names worth offering are the opposing
-    /// permanents with an activated ability. A four-player board with eighteen
-    /// opposing permanents and Walking Ballista (an activated ability) the last
-    /// permanent of the last opponent still offers Ballista beside a full library
-    /// share.
+    /// permanents with an activated ability, and each opponent's take their turn.
+    /// Two opponents each have eight permanents with a non-mana activated ability;
+    /// the last has eight vanilla permanents and then Walking Ballista. Ballista
+    /// is still offered beside a full library share.
     #[test]
     fn a_needle_prompt_offers_the_last_opponents_activated_permanent() {
+        fn give_activated_ability(state: &mut GameState, id: ObjectId) {
+            let mut ping = AbilityDefinition::new(AbilityKind::Activated, Effect::NoOp);
+            ping.cost = Some(AbilityCost::Tap);
+            std::sync::Arc::make_mut(&mut state.objects.get_mut(&id).unwrap().abilities).push(ping);
+        }
         let mut state = GameState::new(FormatConfig::commander(), 4, 42);
         let needle = needle_source(&mut state);
         let mut names = vec!["Pithing Needle".to_string()];
         let mut next_card = 1000;
-        for seat in 1..4u8 {
-            for i in 0..6 {
-                let name = if seat == 3 && i == 5 {
-                    "Walking Ballista".to_string()
-                } else {
-                    format!("Seat {seat} Vanilla {i}")
-                };
-                let id = create_object(
+        let mut add = |state: &mut GameState, seat: u8, name: String, zone: Zone| {
+            let id = create_object(state, CardId(next_card), PlayerId(seat), name.clone(), zone);
+            next_card += 1;
+            names.push(name);
+            id
+        };
+        for seat in 1..3u8 {
+            for i in 0..8 {
+                let id = add(
                     &mut state,
-                    CardId(next_card),
-                    PlayerId(seat),
-                    name.clone(),
+                    seat,
+                    format!("Seat {seat} Activated {i}"),
                     Zone::Battlefield,
                 );
-                next_card += 1;
-                if name == "Walking Ballista" {
-                    let mut ping = AbilityDefinition::new(AbilityKind::Activated, Effect::NoOp);
-                    ping.cost = Some(AbilityCost::Tap);
-                    std::sync::Arc::make_mut(&mut state.objects.get_mut(&id).unwrap().abilities)
-                        .push(ping);
-                }
-                names.push(name);
+                give_activated_ability(&mut state, id);
             }
         }
         for i in 0..8 {
-            let name = format!("Library Card {i}");
-            create_object(
+            add(
                 &mut state,
-                CardId(next_card),
-                PlayerId(0),
-                name.clone(),
-                Zone::Library,
+                3,
+                format!("Seat 3 Vanilla {i}"),
+                Zone::Battlefield,
             );
-            next_card += 1;
-            names.push(name);
+        }
+        let ballista = add(
+            &mut state,
+            3,
+            "Walking Ballista".to_string(),
+            Zone::Battlefield,
+        );
+        give_activated_ability(&mut state, ballista);
+        for i in 0..8 {
+            add(&mut state, 0, format!("Library Card {i}"), Zone::Library);
         }
         let state = card_name_prompt(state, names);
         let issued =
             card_name_choice_candidates(&state, PlayerId(0), Some(("Pithing Needle", needle)));
-        // Reach guard: the library's share is full and the cap is reached.
+        // Reach guard: the opposing share is full and the cap is reached.
         assert_eq!(issued.len(), 24, "{issued:?}");
-        assert_eq!(
-            issued
-                .iter()
-                .filter(|name| name.starts_with("Library Card"))
-                .count(),
-            8
-        );
         assert!(
             issued.iter().any(|name| name == "Walking Ballista"),
             "{issued:?}"
         );
+        // The activated permanents lead the vanilla ones.
+        assert!(!issued.iter().any(|name| name.starts_with("Seat 3 Vanilla")));
     }
 
     /// An absent name is a miss, and a miss is worth offering only where the

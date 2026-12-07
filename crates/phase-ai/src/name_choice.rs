@@ -9,15 +9,16 @@
 //! certified line ([`crate::combo::certify`]) the search does not score, it
 //! plays: the same prompt may be how the line empties the library on purpose
 //! (Thassa's Oracle, Laboratory Maniac) or how it finds its next card, so the
-//! line tries a name the seat owns no card of first, then the combo's cards
-//! still in its library, then its best library card, and the reducer decides
-//! which one wins.
+//! line tries a name the seat owns no card of first (only where the name feeds
+//! a reveal of the seat's own library, the engine's
+//! `ai_support::name_reveals_own_library`), then the combo's cards still in its
+//! library, then its best library card, and the reducer decides which one wins.
 //!
 //! The chooser reads only its own library, by name and never by order: a player
 //! knows the cards in its own deck (CR 400.3 puts every card into its owner's
 //! library), not where they lie in a hidden zone (CR 400.2).
 
-use engine::ai_support::absent_card_name;
+use engine::ai_support::{absent_card_name, name_reveals_own_library};
 use engine::types::ability::ChoiceType;
 use engine::types::format::ZoneScope;
 use engine::types::game_state::{GameState, WaitingFor};
@@ -80,9 +81,10 @@ fn library_holds(state: &GameState, player: PlayerId, name: &str) -> bool {
 }
 
 /// The names a certified combo line tries at an open card-name prompt `player`
-/// owes, best first: a name `player` owns no card of (a "reveal until" over its
-/// library then reveals all of it), the combo's cards still in its library, and
-/// its best library card. Empty when the game is not at such a prompt.
+/// owes, best first: where the name feeds a reveal of `player`'s library until
+/// it, a name `player` owns no card of (the reveal then exiles all of it); the
+/// combo's cards still in its library; and its best library card. Empty when the
+/// game is not at such a prompt.
 pub(crate) fn line_answers(state: &GameState, player: PlayerId, pieces: &[String]) -> Vec<String> {
     if !owes_open_name_prompt(state, player) {
         return Vec::new();
@@ -96,8 +98,12 @@ pub(crate) fn line_answers(state: &GameState, player: PlayerId, pieces: &[String
             answers.push(name);
         }
     };
-    if let Some(name) = absent_card_name(state, player) {
-        push(name);
+    // A miss is worth trying only where the name feeds a reveal of the seat's
+    // own library until it (Demonic Consultation): there it empties the library.
+    if name_reveals_own_library(state, player) {
+        if let Some(name) = absent_card_name(state, player) {
+            push(name);
+        }
     }
     for piece in pieces {
         if library_holds(state, player, piece) {
