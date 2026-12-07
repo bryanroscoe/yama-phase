@@ -32,12 +32,14 @@ use engine::analysis::{IterationCount, WinKind};
 use engine::database::CardDatabase;
 use engine::game::bracket_estimate::CommanderBracketTier;
 use engine::game::deck_loading::DeckEntry;
+use engine::game::game_object::GameObject;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
-use engine::types::ability::ChoiceType;
+use engine::types::ability::{ChoiceType, TargetRef};
 use engine::types::actions::GameAction;
 use engine::types::card::CardFace;
 use engine::types::counter::CounterType;
+use engine::types::events::GameEvent;
 use engine::types::game_state::{
     CastPaymentMode, GameState, LoopDetectionMode, PlayerDeckPool, WaitingFor,
 };
@@ -46,6 +48,7 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 use phase_ai::auto_play::run_ai_action;
+use phase_ai::choose_action_with_issued_contract;
 use phase_ai::combo::{combo_work_due, rehearse, CatalogCombo, Rehearsal};
 use phase_ai::config::{create_config_for_players, AiDifficulty, Platform};
 use phase_ai::session::AiSession;
@@ -1109,6 +1112,73 @@ fn a_seat_holds_its_payoff_until_the_combo_is_in_place() {
     );
 }
 
+/// The first decision of P0's main phase on the Basalt Monolith board with Walking Ballista in
+/// hand, made through the issued-contract chooser, with P0's rehearsal of the combo `knows`
+/// and its turn controlled by `controller` (CR 723.1), if any.
+fn first_decision_with_ballista_in_hand(
+    db: &CardDatabase,
+    knows: Rehearsal,
+    controller: Option<PlayerId>,
+) -> Option<GameAction> {
+    let mut board = Board::new(db);
+    board.hand("Walking Ballista");
+    board.library("Basalt Monolith");
+    board.library("Power Artifact");
+    board.lands("Wastes", 4);
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    if controller.is_some() {
+        // CR 723.5: the controller holds P0's priority window, as the engine sets it up.
+        state.turn_decision_controller = controller;
+        state.priority_passes.clear();
+        engine::game::public_state::sync_waiting_for(
+            &mut state,
+            &WaitingFor::Priority { player: P0 },
+        );
+    }
+    let entry = combo("mana", &["Basalt Monolith", "Power Artifact"]);
+    let session = Arc::new(
+        AiSession::from_game(&state)
+            .with_combos(P0, vec![entry.clone()])
+            .with_rehearsals(P0, [(entry.id.clone(), knows)]),
+    );
+    let config =
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    let contract = AiDecisionContract::issue(&state, P0);
+    assert_eq!(
+        contract.authorized_actor,
+        controller.unwrap_or(P0),
+        "fixture premise: the controller decides for P0"
+    );
+    choose_action_with_issued_contract(&state, &config, &mut rng, &session, &contract)
+}
+
+/// CR 723.5: a player controlling another's turn makes that player's decisions, and CR 723.4
+/// lets it see what that player could see of the game. A rehearsal is neither: it is the
+/// controlled seat's own analysis, kept by its session. So P1, controlling P0's turn, decides
+/// the same whatever P0's rehearsal showed, while P0 deciding for itself holds the payoff its
+/// winning line casts.
+#[test]
+fn a_controlled_turn_is_decided_without_the_controlled_seats_rehearsal() {
+    let db = integration_card_db();
+    let wins = Rehearsal::Wins {
+        with: vec!["Walking Ballista".to_string()],
+        cast: vec!["Power Artifact".to_string()],
+    };
+    let own_wins = first_decision_with_ballista_in_hand(&db, wins.clone(), None);
+    let own_no_win = first_decision_with_ballista_in_hand(&db, Rehearsal::NoWin, None);
+    assert_ne!(
+        own_wins, own_no_win,
+        "control: deciding for itself, the seat holds its payoff"
+    );
+    assert_eq!(
+        first_decision_with_ballista_in_hand(&db, wins, Some(P1)),
+        first_decision_with_ballista_in_hand(&db, Rehearsal::NoWin, Some(P1)),
+        "P0's rehearsal changed what P1 decided for it"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // The decision contract: what a certified line may submit beyond the candidate sample.
 // ---------------------------------------------------------------------------------------------
@@ -1706,7 +1776,8 @@ fn knowledge_combo_deck() -> Vec<String> {
     deck
 }
 
-/// The other seat: a fair red-green creature deck.
+/// A fair red-green creature deck. Lightning Bolt is its only instant, and it cannot touch the
+/// combo's artifacts.
 fn knowledge_fair_deck() -> Vec<String> {
     let mut deck: Vec<String> = Vec::new();
     let mut add = |name: &str, copies: usize| {
@@ -1727,7 +1798,59 @@ fn knowledge_fair_deck() -> Vec<String> {
     deck
 }
 
+/// A blue-red deck that can answer the combo: Counterspell ("Counter target spell."), Negate
+/// ("Counter target noncreature spell.") and Essence Scatter ("Counter target creature spell.")
+/// for the line's spells (CR 701.6a), Shatter ("Destroy target artifact.") and Abrade ("Choose
+/// one — Abrade deals 3 damage to target creature. / Destroy target artifact.") for its
+/// artifacts, Lightning Bolt, and creatures.
+fn knowledge_interactive_deck() -> Vec<String> {
+    let mut deck: Vec<String> = Vec::new();
+    let mut add = |name: &str, copies: usize| {
+        deck.extend(std::iter::repeat_n(name.to_string(), copies));
+    };
+    add("Counterspell", 4);
+    add("Negate", 3);
+    add("Essence Scatter", 3);
+    add("Abrade", 3);
+    add("Shatter", 2);
+    add("Lightning Bolt", 4);
+    add("Wind Drake", 4);
+    add("Man-o'-War", 3);
+    add("Air Elemental", 3);
+    add("Hill Giant", 4);
+    add("Fire Elemental", 3);
+    add("Island", 12);
+    add("Mountain", 12);
+    deck
+}
+
 const KNOWLEDGE_PIECES: [&str; 3] = ["Basalt Monolith", "Power Artifact", "Walking Ballista"];
+
+/// The combo the catalog names for the combo seat's list.
+fn knowledge_combo() -> CatalogCombo {
+    combo(
+        "basalt-power-artifact",
+        &["Basalt Monolith", "Power Artifact"],
+    )
+}
+
+/// The seat across from the combo seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opponent {
+    /// [`knowledge_fair_deck`]: nothing in it answers the line.
+    Fair,
+    /// [`knowledge_interactive_deck`]: counterspells and artifact removal.
+    Interactive,
+}
+
+impl Opponent {
+    fn deck(self) -> Vec<String> {
+        match self {
+            Opponent::Fair => knowledge_fair_deck(),
+            Opponent::Interactive => knowledge_interactive_deck(),
+        }
+    }
+}
 
 /// What the combo seat was told before the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1739,6 +1862,10 @@ enum Knowledge {
     ComboNotLookedFor,
     /// The catalogued combo, rehearsed in the game's first turns.
     Rehearsed,
+    /// The catalogued combo and what rehearsing it once before any game showed
+    /// ([`rehearse_before_game`]), handed to every game as a host hands it: the seat pursues
+    /// the combo from its opening hand.
+    KnownBeforeGame,
 }
 
 #[derive(Debug, Default)]
@@ -1751,18 +1878,32 @@ struct WholeGame {
     tutored_pieces: usize,
     /// The combo seat held all three pieces at once, somewhere it could use them.
     assembled: bool,
+    /// Times a piece or the payoff went from the combo seat's hand, library or battlefield to
+    /// its graveyard or exile by the seat's own choice: during a decision of its own other than
+    /// passing priority (a discard to hand size, a sacrifice, a cost, a dig or surveil), or from
+    /// combat damage (CR 510.2) in a combat it sent the piece into as an attacker or a blocker.
+    /// An opponent's spell or ability that removes it is not the seat's choice.
+    pieces_given_up: usize,
+    /// The combo seat lost while it held all three pieces somewhere it could use them.
+    lost_while_assembled: bool,
+    /// Times an opponent cast a spell or activated an ability while the combo seat held a
+    /// certified line, and the line did not win: the seat dropped it
+    /// (`AiSession::certified_lines_dropped`), or the game ended with the seat not winning.
+    went_off_into_answer: usize,
     rehearsals: Vec<(String, Rehearsal)>,
 }
 
-/// One whole two-player game at 20 life between the combo seat (P0) and the fair seat (P1),
-/// Medium AI on both, loop detection on. Odd seeds let the fair seat go first.
-fn whole_game(db: &CardDatabase, seed: u64, knowledge: Knowledge) -> WholeGame {
+/// A two-player game at 20 life between the combo seat (P0) and `opponent`'s list (P1), loop
+/// detection on (CR 732.2a), started with `first` to play and its opening hands drawn.
+fn knowledge_game(
+    db: &CardDatabase,
+    seed: u64,
+    opponent: Vec<String>,
+    first: PlayerId,
+) -> GameState {
     use engine::game::deck_loading::{
         load_and_hydrate_decks, resolve_deck_list, DeckList, PlayerDeckList,
     };
-
-    const TURN_CAP: u32 = 30;
-    const ACTION_CAP: usize = 6000;
 
     let payload = resolve_deck_list(
         db,
@@ -1773,7 +1914,7 @@ fn whole_game(db: &CardDatabase, seed: u64, knowledge: Knowledge) -> WholeGame {
                 ..Default::default()
             },
             opponent: PlayerDeckList {
-                main_deck: knowledge_fair_deck(),
+                main_deck: opponent,
                 ..Default::default()
             },
             ..Default::default()
@@ -1782,13 +1923,96 @@ fn whole_game(db: &CardDatabase, seed: u64, knowledge: Knowledge) -> WholeGame {
     let mut state = GameState::new_two_player(seed);
     load_and_hydrate_decks(&mut state, &payload, Some(db));
     state.loop_detection = LoopDetectionMode::Interactive;
-    let first = if seed.is_multiple_of(2) { P0 } else { P1 };
     engine::game::engine::start_game_with_starting_player(&mut state, first);
+    state
+}
 
-    let combo = combo(
-        "basalt-power-artifact",
-        &["Basalt Monolith", "Power Artifact"],
+/// CR 117.1a: `player`'s own main phase, the stack empty, `player` to act: where a rehearsal
+/// starts.
+fn at_open_main(state: &GameState, player: PlayerId) -> bool {
+    state.active_player == player
+        && state.stack.is_empty()
+        && matches!(state.phase, Phase::PreCombatMain | Phase::PostCombatMain)
+        && matches!(state.waiting_for, WaitingFor::Priority { player: to_act } if to_act == player)
+}
+
+/// What a host learns about the combo seat's list before its first game, as Yama's
+/// `Engine::learn_combos` does: a practice game of the list against itself, the combo seat
+/// first, played by the AI to the seat's first open main phase, where the combo is rehearsed.
+fn rehearse_before_game(db: &CardDatabase) -> Vec<(String, Rehearsal)> {
+    const PRACTICE_SEED: u64 = 1;
+    const PRACTICE_ACTIONS: usize = 200;
+
+    let mut state = knowledge_game(db, PRACTICE_SEED, knowledge_combo_deck(), P0);
+    let session = Arc::new(AiSession::from_game(&state));
+    let config = create_config_for_players(AiDifficulty::Medium, Platform::Native, 2)
+        .into_measurement(PRACTICE_SEED);
+    let ai_players: HashSet<PlayerId> = [P0, P1].into_iter().collect();
+    let ai_configs: HashMap<PlayerId, _> =
+        [(P0, config.clone()), (P1, config)].into_iter().collect();
+    let mut rng = SmallRng::seed_from_u64(PRACTICE_SEED);
+    for _ in 0..PRACTICE_ACTIONS {
+        if at_open_main(&state, P0) {
+            break;
+        }
+        if run_ai_action(&mut state, &ai_players, &ai_configs, &mut rng, &session).is_break() {
+            break;
+        }
+    }
+    assert!(
+        at_open_main(&state, P0),
+        "the practice game did not reach the combo seat's first main phase"
     );
+    let combo = knowledge_combo();
+    let rehearsal = rehearse(&state, P0, &combo);
+    // The arm measures a seat that knows its combo wins. Anything else would leave the seat
+    // to rehearse in the game, the `Rehearsed` arm under another name.
+    assert!(
+        matches!(rehearsal, Some(Rehearsal::Wins { .. })),
+        "the rehearsal before the first game showed no win: {rehearsal:?}"
+    );
+    rehearsal
+        .map(|rehearsal| (combo.id.clone(), rehearsal))
+        .into_iter()
+        .collect()
+}
+
+/// The combo seat's copy of `name`, if it has one.
+fn piece_object<'a>(state: &'a GameState, name: &str) -> Option<&'a GameObject> {
+    state
+        .objects
+        .values()
+        .find(|object| object.name == name && object.owner == P0)
+}
+
+/// Where the combo seat's copy of `name` is, if it has one.
+fn piece_zone(state: &GameState, name: &str) -> Option<Zone> {
+    piece_object(state, name).map(|object| object.zone)
+}
+
+/// The combo seat's copy of `name`, by id, if it has one.
+fn piece_id(state: &GameState, name: &str) -> Option<ObjectId> {
+    piece_object(state, name).map(|object| object.id)
+}
+
+/// One whole game between the combo seat and `opponent`, Medium AI on both. Odd seeds let the
+/// opponent go first. `known` is what [`rehearse_before_game`] showed, for
+/// [`Knowledge::KnownBeforeGame`]. `trace` prints the combo seat's decisions about its pieces.
+fn whole_game(
+    db: &CardDatabase,
+    seed: u64,
+    knowledge: Knowledge,
+    opponent: Opponent,
+    known: &[(String, Rehearsal)],
+    trace: bool,
+) -> WholeGame {
+    const TURN_CAP: u32 = 30;
+    const ACTION_CAP: usize = 6000;
+
+    let first = if seed.is_multiple_of(2) { P0 } else { P1 };
+    let mut state = knowledge_game(db, seed, opponent.deck(), first);
+
+    let combo = knowledge_combo();
     let session = AiSession::from_game(&state);
     let session = match knowledge {
         Knowledge::None => session,
@@ -1796,6 +2020,9 @@ fn whole_game(db: &CardDatabase, seed: u64, knowledge: Knowledge) -> WholeGame {
             .with_combos(P0, vec![combo.clone()])
             .with_rehearsals(P0, [(combo.id.clone(), Rehearsal::NoWin)]),
         Knowledge::Rehearsed => session.with_combos(P0, vec![combo.clone()]),
+        Knowledge::KnownBeforeGame => session
+            .with_combos(P0, vec![combo.clone()])
+            .with_rehearsals(P0, known.iter().cloned()),
     };
     let session = Arc::new(session);
     let config =
@@ -1820,13 +2047,24 @@ fn whole_game(db: &CardDatabase, seed: u64, knowledge: Knowledge) -> WholeGame {
             })
         })
     };
+    let gone = |zone: Option<Zone>| matches!(zone, Some(Zone::Graveyard | Zone::Exile));
 
-    let trace = std::env::var("KNOWLEDGE_TRACE").is_ok_and(|value| value == seed.to_string());
     let mut game = WholeGame::default();
     let mut actions = 0;
+    // The pieces the combo seat sent into this combat, as attackers or blockers.
+    let mut in_combat: HashSet<&str> = HashSet::new();
+    // Whether the combo seat holds a certified line, how many it has dropped, and whether an
+    // opponent acted while it held the one it holds.
+    let mut line = false;
+    let mut dropped = 0;
+    let mut answered = false;
     loop {
         if let WaitingFor::GameOver { winner } = &state.waiting_for {
             game.winner = *winner;
+            // An answer that ended the game: the line was never dropped.
+            if line && answered && *winner != Some(P0) {
+                game.went_off_into_answer += 1;
+            }
             break;
         }
         if state.turn_number > TURN_CAP || actions >= ACTION_CAP {
@@ -1858,18 +2096,16 @@ fn whole_game(db: &CardDatabase, seed: u64, knowledge: Knowledge) -> WholeGame {
                         let zones: Vec<String> = KNOWLEDGE_PIECES
                             .iter()
                             .map(|name| {
-                                let zone = before
-                                    .objects
-                                    .values()
-                                    .find(|o| o.name == *name && o.owner == P0)
-                                    .map_or("-".to_string(), |o| format!("{:?}", o.zone));
+                                let zone = piece_zone(&before, name)
+                                    .map_or("-".to_string(), |zone| format!("{zone:?}"));
                                 format!("{}={zone}", &name[..4])
                             })
                             .collect();
                         eprintln!(
-                            "  t{} {:?} [{}] {}",
+                            "  t{} {:?} {:?} [{}] {}",
                             before.turn_number,
                             knowledge,
+                            opponent,
                             zones.join(" "),
                             label(&before, &result.action).unwrap_or_else(|| format!(
                                 "{:?}",
@@ -1888,22 +2124,88 @@ fn whole_game(db: &CardDatabase, seed: u64, knowledge: Knowledge) -> WholeGame {
                             game.tutored_pieces +=
                                 cards.iter().filter(|id| piece(&before, id)).count();
                         }
+                        GameAction::DeclareAttackers { attacks, .. } => {
+                            in_combat.extend(KNOWLEDGE_PIECES.iter().copied().filter(|name| {
+                                attacks.iter().any(|(id, _)| {
+                                    before.objects.get(id).is_some_and(|o| o.name == *name)
+                                })
+                            }))
+                        }
+                        GameAction::DeclareBlockers { assignments } => {
+                            in_combat.extend(KNOWLEDGE_PIECES.iter().copied().filter(|name| {
+                                assignments.iter().any(|(id, _)| {
+                                    before.objects.get(id).is_some_and(|o| o.name == *name)
+                                })
+                            }))
+                        }
                         _ => {}
                     }
                 }
+                // A piece the combo seat gave up: one it chose to lose in a decision of its
+                // own, or one it sent into this combat that combat damage killed (CR 510.2).
+                let chose = owner == P0 && !matches!(result.action, GameAction::PassPriority);
+                for name in KNOWLEDGE_PIECES {
+                    let (was, now) = (piece_zone(&before, name), piece_zone(&state, name));
+                    let kept = matches!(was, Some(Zone::Hand | Zone::Library | Zone::Battlefield));
+                    let fought = in_combat.contains(name)
+                        && was == Some(Zone::Battlefield)
+                        && piece_id(&before, name).is_some_and(|id| {
+                            result.events.iter().any(|event| {
+                                matches!(event, GameEvent::DamageDealt {
+                                    target: TargetRef::Object(target),
+                                    is_combat: true,
+                                    ..
+                                } if *target == id)
+                            })
+                        });
+                    if kept && gone(now) && (chose || fought) {
+                        game.pieces_given_up += 1;
+                        if trace {
+                            eprintln!(
+                                "  t{} {knowledge:?} {opponent:?} gave up {name}: {:?} -> {:?}",
+                                before.turn_number, was, now
+                            );
+                        }
+                    }
+                }
+                if !state.phase.is_combat() {
+                    in_combat.clear();
+                }
+                if owner == P1
+                    && line
+                    && matches!(
+                        result.action,
+                        GameAction::CastSpell { .. } | GameAction::ActivateAbility { .. }
+                    )
+                {
+                    answered = true;
+                }
+                let dropped_now = session.certified_lines_dropped(P0);
+                if dropped_now > dropped {
+                    game.went_off_into_answer += usize::from(answered);
+                    answered = false;
+                    dropped = dropped_now;
+                }
+                line = session.certified_steps_issued(P0).is_some();
             }
             ControlFlow::Break(_) => break,
         }
     }
     game.turn = state.turn_number;
+    game.lost_while_assembled = game.winner == Some(P1) && held(&state);
     game.rehearsals = session.rehearsals(P0);
     game
 }
 
-/// Whole games, the same seeds for each kind of knowledge. Prints the combo seat's wins, how
-/// fast, how often it assembled the combo, how often it went off, and how many pieces its
-/// tutors fetched. Set `KNOWLEDGE_GAMES` for more games (default 20) and `KNOWLEDGE_THREADS`
-/// for more threads (default 4).
+/// Whole games, the same seeds for each kind of knowledge and each opponent. Prints, per
+/// opponent and arm, the combo seat's wins, how fast, how often it assembled the combo, went
+/// off, tutored a piece, gave a piece up, lost with the combo assembled and dropped a line to an
+/// answer, then the paired difference between arms on the same seeds.
+///
+/// Set `KNOWLEDGE_GAMES` for more games per arm and opponent (default 20; the PRs measure 40),
+/// `KNOWLEDGE_THREADS` for more threads (default 4), `KNOWLEDGE_OPPONENT` to `fair` or
+/// `interactive` for one opponent (default both), and `KNOWLEDGE_TRACE` to a seed to play only
+/// that seed and trace it.
 #[test]
 #[ignore = "measurement, not a gate: plays whole games and prints a table"]
 fn deck_knowledge_in_whole_games() {
@@ -1915,99 +2217,161 @@ fn deck_knowledge_in_whole_games() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(4);
+    let opponents: Vec<Opponent> = match std::env::var("KNOWLEDGE_OPPONENT").as_deref() {
+        Ok("fair") => vec![Opponent::Fair],
+        Ok("interactive") => vec![Opponent::Interactive],
+        Ok("both") | Err(_) => vec![Opponent::Fair, Opponent::Interactive],
+        Ok(other) => panic!("KNOWLEDGE_OPPONENT is fair, interactive or both, not {other}"),
+    };
+    let traced: Option<u64> = match std::env::var("KNOWLEDGE_TRACE") {
+        Ok(value) => Some(
+            value
+                .parse()
+                .unwrap_or_else(|_| panic!("KNOWLEDGE_TRACE is a seed, not {value:?}")),
+        ),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            panic!("KNOWLEDGE_TRACE is a seed, not {value:?}")
+        }
+    };
+    let seeds: Vec<u64> = match traced {
+        Some(seed) => vec![seed],
+        None => (1000..1000 + games).collect(),
+    };
     let db = integration_card_db();
+    let known = rehearse_before_game(&db);
+    println!("what a rehearsal before the first game showed: {known:?}");
     let arms = [
         Knowledge::None,
         Knowledge::ComboNotLookedFor,
         Knowledge::Rehearsed,
+        Knowledge::KnownBeforeGame,
     ];
-    let jobs: Vec<(Knowledge, u64)> = arms
+    let jobs: Vec<(Opponent, Knowledge, u64)> = opponents
         .iter()
-        .flat_map(|arm| (0..games).map(move |seed| (*arm, 1000 + seed)))
+        .flat_map(|opponent| arms.iter().map(move |arm| (*opponent, *arm)))
+        .flat_map(|(opponent, arm)| seeds.iter().map(move |seed| (opponent, arm, *seed)))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results = std::sync::Mutex::new(Vec::<(Knowledge, u64, WholeGame, f64)>::new());
+    let results = std::sync::Mutex::new(Vec::<(Opponent, Knowledge, u64, WholeGame, f64)>::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| loop {
                 let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((arm, seed)) = jobs.get(index).copied() else {
+                let Some((opponent, arm, seed)) = jobs.get(index).copied() else {
                     break;
                 };
                 let started = std::time::Instant::now();
-                let game = whole_game(&db, seed, arm);
+                let game = whole_game(&db, seed, arm, opponent, &known, traced == Some(seed));
                 let seconds = started.elapsed().as_secs_f64();
                 eprintln!(
-                    "{arm:?} seed {seed}: winner {:?} turn {} looped {} assembled {} tutored {} ({seconds:.1}s)",
-                    game.winner, game.turn, game.looped, game.assembled, game.tutored_pieces
+                    "{opponent:?} {arm:?} seed {seed}: winner {:?} turn {} looped {} assembled {} tutored {} given up {} lost assembled {} answered {} ({seconds:.1}s)",
+                    game.winner,
+                    game.turn,
+                    game.looped,
+                    game.assembled,
+                    game.tutored_pieces,
+                    game.pieces_given_up,
+                    game.lost_while_assembled,
+                    game.went_off_into_answer,
                 );
-                results.lock().unwrap().push((arm, seed, game, seconds));
+                results
+                    .lock()
+                    .unwrap()
+                    .push((opponent, arm, seed, game, seconds));
             });
         }
     });
     let results = results.into_inner().unwrap();
-    println!(
-        "\n{:<20} {:>6} {:>6} {:>10} {:>10} {:>8} {:>9} {:>9} {:>8}",
-        "knowledge",
-        "games",
-        "wins",
-        "win turn",
-        "assembled",
-        "looped",
-        "tutored",
-        "undecided",
-        "sec/game"
-    );
-    for arm in arms {
-        let rows: Vec<&(Knowledge, u64, WholeGame, f64)> =
-            results.iter().filter(|row| row.0 == arm).collect();
-        let wins: Vec<u32> = rows
-            .iter()
-            .filter(|row| row.2.winner == Some(P0))
-            .map(|row| row.2.turn)
-            .collect();
-        let mean_turn = if wins.is_empty() {
-            f64::NAN
-        } else {
-            f64::from(wins.iter().sum::<u32>()) / wins.len() as f64
+    for opponent in &opponents {
+        println!(
+            "\nagainst {opponent:?}\n{:<20} {:>6} {:>6} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8}",
+            "knowledge",
+            "games",
+            "wins",
+            "win turn",
+            "assembled",
+            "looped",
+            "tutored",
+            "given up",
+            "lost asm",
+            "answered",
+            "undecided",
+            "sec/game"
+        );
+        for arm in arms {
+            let rows: Vec<&WholeGame> = results
+                .iter()
+                .filter(|row| row.0 == *opponent && row.1 == arm)
+                .map(|row| &row.3)
+                .collect();
+            let seconds: f64 = results
+                .iter()
+                .filter(|row| row.0 == *opponent && row.1 == arm)
+                .map(|row| row.4)
+                .sum();
+            let wins: Vec<u32> = rows
+                .iter()
+                .filter(|game| game.winner == Some(P0))
+                .map(|game| game.turn)
+                .collect();
+            let mean_turn = if wins.is_empty() {
+                f64::NAN
+            } else {
+                f64::from(wins.iter().sum::<u32>()) / wins.len() as f64
+            };
+            println!(
+                "{:<20} {:>6} {:>6} {:>10.1} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8.1}",
+                format!("{arm:?}"),
+                rows.len(),
+                wins.len(),
+                mean_turn,
+                rows.iter().filter(|game| game.assembled).count(),
+                rows.iter().filter(|game| game.looped).count(),
+                rows.iter().map(|game| game.tutored_pieces).sum::<usize>(),
+                rows.iter().map(|game| game.pieces_given_up).sum::<usize>(),
+                rows.iter().filter(|game| game.lost_while_assembled).count(),
+                rows.iter()
+                    .map(|game| game.went_off_into_answer)
+                    .sum::<usize>(),
+                rows.iter().filter(|game| game.winner.is_none()).count(),
+                seconds / rows.len().max(1) as f64,
+            );
+        }
+        // The paired view: the same seeds with one arm and the next.
+        let by_seed = |arm: Knowledge| -> HashMap<u64, bool> {
+            results
+                .iter()
+                .filter(|row| row.0 == *opponent && row.1 == arm)
+                .map(|row| (row.2, row.3.winner == Some(P0)))
+                .collect()
         };
-        println!(
-            "{:<20} {:>6} {:>6} {:>10.1} {:>10} {:>8} {:>9} {:>9} {:>8.1}",
-            format!("{arm:?}"),
-            rows.len(),
-            wins.len(),
-            mean_turn,
-            rows.iter().filter(|row| row.2.assembled).count(),
-            rows.iter().filter(|row| row.2.looped).count(),
-            rows.iter().map(|row| row.2.tutored_pieces).sum::<usize>(),
-            rows.iter().filter(|row| row.2.winner.is_none()).count(),
-            rows.iter().map(|row| row.3).sum::<f64>() / rows.len().max(1) as f64,
-        );
-    }
-    // The paired view: the same seed with and without the rehearsal.
-    let by_seed = |arm: Knowledge| -> HashMap<u64, bool> {
-        results
+        for (before, after) in [
+            (Knowledge::ComboNotLookedFor, Knowledge::Rehearsed),
+            (Knowledge::Rehearsed, Knowledge::KnownBeforeGame),
+        ] {
+            let (before_wins, after_wins) = (by_seed(before), by_seed(after));
+            let gained = after_wins
+                .iter()
+                .filter(|(seed, won)| **won && !before_wins[*seed])
+                .count();
+            let lost = after_wins
+                .iter()
+                .filter(|(seed, won)| !**won && before_wins[*seed])
+                .count();
+            println!(
+                "same seeds, {after:?} against {before:?}: {gained} games turned into wins, {lost} wins turned into losses"
+            );
+        }
+        if let Some(row) = results
             .iter()
-            .filter(|row| row.0 == arm)
-            .map(|row| (row.1, row.2.winner == Some(P0)))
-            .collect()
-    };
-    let before = by_seed(Knowledge::ComboNotLookedFor);
-    let after = by_seed(Knowledge::Rehearsed);
-    let gained = after
-        .iter()
-        .filter(|(seed, won)| **won && !before[*seed])
-        .count();
-    let lost = after
-        .iter()
-        .filter(|(seed, won)| !**won && before[*seed])
-        .count();
-    println!("\nsame seeds, rehearsed against not looked for: {gained} games turned into wins, {lost} wins turned into losses");
-    if let Some(row) = results.iter().find(|row| row.0 == Knowledge::Rehearsed) {
-        println!(
-            "what a rehearsal showed (seed {}): {:?}",
-            row.1, row.2.rehearsals
-        );
+            .find(|row| row.0 == *opponent && row.1 == Knowledge::Rehearsed)
+        {
+            println!(
+                "what a rehearsal in the game showed (seed {}): {:?}",
+                row.2, row.3.rehearsals
+            );
+        }
     }
 }
 

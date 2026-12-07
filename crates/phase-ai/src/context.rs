@@ -6,6 +6,7 @@ use engine::game::DeckEntry;
 use engine::types::game_state::GameState;
 use engine::types::player::PlayerId;
 
+use crate::combo::plan::PursuitView;
 use crate::deck_profile::ArchetypeMultipliers;
 use crate::deck_profile::DeckProfile;
 use crate::eval::EvalWeightSet;
@@ -41,6 +42,11 @@ pub struct AiContext {
     /// deadline ticks down we fall back to cached-only lookups and a
     /// heuristic score.
     pub deadline: engine::util::Deadline,
+    /// What `player` is putting together, read from `session` once for this
+    /// decision ([`crate::combo::plan`]). It answers for `player` only: another
+    /// seat's rehearsals are that seat's private knowledge. Empty for a context
+    /// built without a session that holds rehearsed combos.
+    pub(crate) pursuit: Arc<PursuitView>,
     /// The payment-step surplus certificate's decision-level preparation
     /// (`SelfCostValuePolicy`'s payment arm), shared by every candidate of
     /// the decision this context scores.
@@ -178,6 +184,7 @@ impl AiContext {
             session,
             player,
             deadline: engine::util::Deadline::none(),
+            pursuit: Arc::default(),
             payment_surplus: PaymentSurplusMemo::default(),
         }
     }
@@ -193,6 +200,7 @@ impl AiContext {
             session: Arc::new(AiSession::empty()),
             player: PlayerId(0),
             deadline: engine::util::Deadline::none(),
+            pursuit: Arc::default(),
             payment_surplus: PaymentSurplusMemo::default(),
         }
     }
