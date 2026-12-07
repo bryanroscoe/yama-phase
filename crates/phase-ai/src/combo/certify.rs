@@ -67,7 +67,6 @@ use engine::game::game_object::GameObject;
 use engine::game::mana_sources::activatable_mana_actions_for_player;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
-use engine::types::format::ZoneScope;
 use engine::types::game_state::{GameState, LoopDetectionMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::phase::Phase;
@@ -461,58 +460,13 @@ fn live_pieces(
         _ => object.owner == ai_player,
     };
     let usable = |name: &str| usable(state, ai_player, name);
-    let in_library = |name: &str| {
-        state.objects.values().any(|object| {
-            object.owner == ai_player
-                && object.zone == Zone::Library
-                && object.name.eq_ignore_ascii_case(name)
-        })
-    };
-    // CR 701.20a: a name tutor the seat can cast now (Demonic Consultation)
-    // reveals the seat's library until the card it names, so each one brings one
-    // card the combo lacks within reach of the line. The line names it
-    // (`name_choice`). CR 601.2a: whether the seat may cast it is the engine's
-    // answer, permissions included: a card it owns that sits face down in exile
-    // under another player's grant is not the seat's to cast.
-    //
-    // CR 400.1 + CR 400.2: where the library is one pile every seat shares, the
-    // pile's holder owns every card in it, so "still in my library" would read
-    // the live pile and tell a card left in it from one an opponent drew. No
-    // seat knows that, so a shared pile offers no tutor reach.
-    let per_player_library =
-        state.format_config.format.shared_zones().library == ZoneScope::PerPlayer;
-    let tutors: Vec<&GameObject> = state
-        .objects
-        .values()
-        .filter(|object| {
-            per_player_library
-                && object.zone != Zone::Library
-                && object
-                    .abilities
-                    .iter()
-                    .any(crate::policies::reveal_until_name_choice::is_name_tutor)
-                && engine::game::casting::can_cast_object_now(state, ai_player, object.id)
-        })
-        .collect();
     let mut pieces: Vec<String> = Vec::new();
-    let add = |pieces: &mut Vec<String>, card: &str| {
-        if !pieces.iter().any(|piece| piece.eq_ignore_ascii_case(card)) {
-            pieces.push(card.to_string());
-        }
-    };
     for combo in combos {
-        let missing: Vec<&String> = combo.cards.iter().filter(|card| !usable(card)).collect();
-        let live = missing.is_empty()
-            || (missing.len() <= tutors.len() && missing.iter().all(|card| in_library(card)));
-        if !live {
-            continue;
-        }
-        for card in &combo.cards {
-            add(&mut pieces, card);
-        }
-        if !missing.is_empty() {
-            for tutor in &tutors {
-                add(&mut pieces, &tutor.name);
+        if combo.cards.iter().all(|card| usable(card)) {
+            for card in &combo.cards {
+                if !pieces.iter().any(|piece| piece.eq_ignore_ascii_case(card)) {
+                    pieces.push(card.clone());
+                }
             }
         }
     }
@@ -581,8 +535,6 @@ impl<'a> Search<'a> {
             held_resource: false,
             probe_takes: HashMap::new(),
             stage_baseline: None,
-            root: None,
-            unseen_orders: None,
             #[cfg(test)]
             take_stats: TakeStats::default(),
         }
@@ -592,8 +544,6 @@ impl<'a> Search<'a> {
     fn run(&mut self, state: &GameState) -> SearchOutcome {
         let search = self;
         let ai_player = search.player;
-        search.root = Some(state.clone());
-        search.unseen_orders = None;
         for depth in DEPTHS {
             search.seen.clear();
             #[cfg(test)]
@@ -723,12 +673,6 @@ struct Search<'a> {
     /// its accepted state to: that take's eliminations already happened, and
     /// they still start a new stage.
     stage_baseline: Option<usize>,
-    /// The search's starting position, and that position with every hidden
-    /// library in another order: positions the seat cannot tell from the real
-    /// one. A line counts only if it wins in each of them too. Built at the
-    /// first win, since most searches find none.
-    root: Option<GameState>,
-    unseen_orders: Option<Vec<GameState>>,
     #[cfg(test)]
     take_stats: TakeStats,
 }
@@ -786,64 +730,6 @@ impl Search<'_> {
             }
         }
         apply_as_current_for_simulation(state, action).is_ok()
-    }
-
-    /// CR 401.2 + CR 400.2: whether the line on `path` also wins from every
-    /// starting position in [`Self::unseen_orders`]. The search plays the real
-    /// order of every library, which the seat does not know; a line that wins
-    /// only because of where a hidden card lies (a tutor that would exile the
-    /// card it names were that card nearer the top) is not one the seat can
-    /// commit to.
-    fn wins_in_unseen_orders(&mut self, path: &Path) -> bool {
-        let orders = match self.unseen_orders.take() {
-            Some(orders) => orders,
-            None => match &self.root {
-                Some(root) => unseen_orders(root, self.player, self.pieces),
-                None => Vec::new(),
-            },
-        };
-        let holds = orders
-            .iter()
-            .all(|start| self.replay_wins(start, &path.steps));
-        self.unseen_orders = Some(orders);
-        holds
-    }
-
-    /// Plays `steps` from `start` as the line would be played in the game: each
-    /// of the seat's decisions takes the line's next step, every other player
-    /// passes priority and accepts the seat's shortcut, as the search assumed
-    /// (CR 117.3d, CR 732.2c). Whether that wins the game for the seat.
-    fn replay_wins(&mut self, start: &GameState, steps: &[LineStep]) -> bool {
-        let mut line = PlannedLine::new(steps.to_vec());
-        let mut state = start.clone();
-        loop {
-            if let WaitingFor::GameOver { winner } = &state.waiting_for {
-                return *winner == Some(self.player);
-            }
-            if self.spent() {
-                return false;
-            }
-            let action = match &state.waiting_for {
-                waiting if waiting.acting_players() == [self.player] => {
-                    match line.step_for(&state, self.player) {
-                        Some(action) => action,
-                        // The line is spent, or this order left the game
-                        // somewhere the line did not go.
-                        None => return false,
-                    }
-                }
-                WaitingFor::Priority { .. } => GameAction::PassPriority,
-                WaitingFor::RespondToShortcut { player, .. } if *player != self.player => {
-                    GameAction::RespondToShortcut {
-                        response: ShortcutResponse::Accept,
-                    }
-                }
-                _ => return false,
-            };
-            if !self.apply(&mut state, action) {
-                return false;
-            }
-        }
     }
 
     fn is_piece(&self, state: &GameState, id: ObjectId) -> bool {
@@ -1320,8 +1206,8 @@ impl Search<'_> {
     ) -> bool {
         let mark = path.mark();
         let (state, new_stage, offer) = match self.settle(state, path) {
-            Settled::Won if self.wins_in_unseen_orders(path) => return true,
-            Settled::Won | Settled::Dead => {
+            Settled::Won => return true,
+            Settled::Dead => {
                 path.rewind(mark);
                 return false;
             }
@@ -1407,101 +1293,6 @@ impl Search<'_> {
         path.rewind(mark);
         false
     }
-}
-
-/// Shuffles of every hidden library tried besides the fixed reorderings.
-const UNSEEN_SHUFFLES: u64 = 2;
-
-/// Starting positions the seat cannot tell from `state`: the same game with
-/// every library in another order (CR 401.2: no player may look at or change a
-/// library's order; CR 400.2: a library is hidden). Not every order, which
-/// would be a factorial: each library reversed, each of the line's `pieces` in
-/// the seat's own library moved to its top, and a few seeded shuffles of all of
-/// them. A line that needs a hidden card where it happens to lie fails in one
-/// of these. A reordering that leaves every position holding a card of the same
-/// name is the same position to the seat and is left out, so a library of
-/// identical cards costs nothing. Empty when no library has two cards to order.
-///
-/// A position in a library is known to the seat only as that position, so the
-/// cards move and the object at each position keeps its ids: a line step that
-/// casts "the card the reveal stopped at" then casts whatever card lies there in
-/// the other order, and two copies of one card are as good as each other.
-fn unseen_orders(state: &GameState, player: PlayerId, pieces: &[String]) -> Vec<GameState> {
-    use rand::seq::SliceRandom;
-    use rand::SeedableRng;
-
-    if state.players.iter().all(|seat| seat.library.len() < 2) {
-        return Vec::new();
-    }
-    // Puts at each library position of `variant` the card `order` gives it.
-    let place = |variant: &mut GameState, slots: &[ObjectId], order: &[ObjectId]| {
-        for (slot, from) in slots.iter().zip(order) {
-            let Some(card) = state.objects.get(from).cloned() else {
-                continue;
-            };
-            if let Some(object) = variant.objects.get_mut(slot) {
-                let (id, card_id, incarnation) = (object.id, object.card_id, object.incarnation);
-                *object = card;
-                object.id = id;
-                object.card_id = card_id;
-                object.incarnation = incarnation;
-            }
-        }
-    };
-    let every_library = |order: &mut dyn FnMut(&mut Vec<ObjectId>)| {
-        let mut variant = state.clone();
-        for seat in &state.players {
-            let slots: Vec<ObjectId> = seat.library.iter().copied().collect();
-            let mut cards = slots.clone();
-            order(&mut cards);
-            place(&mut variant, &slots, &cards);
-        }
-        variant
-    };
-    // The name at every library position, the seat's whole view of a library.
-    let view = |game: &GameState| -> Vec<String> {
-        game.players
-            .iter()
-            .flat_map(|seat| seat.library.iter())
-            .filter_map(|id| game.objects.get(id))
-            .map(|object| object.name.to_lowercase())
-            .collect()
-    };
-    let mut candidates = vec![every_library(&mut |cards| cards.reverse())];
-    let own: Vec<ObjectId> = state.library_of(player).iter().copied().collect();
-    for piece in pieces {
-        let Some(index) = own.iter().position(|id| {
-            state
-                .objects
-                .get(id)
-                .is_some_and(|object| object.name.eq_ignore_ascii_case(piece))
-        }) else {
-            continue;
-        };
-        let mut cards = own.clone();
-        let card = cards.remove(index);
-        cards.insert(0, card);
-        let mut variant = state.clone();
-        place(&mut variant, &own, &cards);
-        candidates.push(variant);
-    }
-    let seed = (u64::from(state.turn_number) << 8) | u64::from(player.0);
-    for shuffle in 0..UNSEEN_SHUFFLES {
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed ^ (shuffle + 1));
-        candidates.push(every_library(&mut |cards| cards.shuffle(&mut rng)));
-    }
-    let mut seen = vec![view(state)];
-    candidates
-        .into_iter()
-        .filter(|variant| {
-            let names = view(variant);
-            if seen.contains(&names) {
-                return false;
-            }
-            seen.push(names);
-            true
-        })
-        .collect()
 }
 
 /// A key for a priority position, for pruning lines that reach a position

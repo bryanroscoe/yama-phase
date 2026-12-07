@@ -217,8 +217,8 @@ In ordinary play `policies/reveal_until_name_choice.rs` scores the sample, as be
 for a hit when tutoring and a miss when an empty-library win is set up, and the absent name is
 now always there for the second case. A certified line (`name_choice::line_answers`) tries the
 absent name first, then the combo's cards still in the library, then the best library card,
-and lets the reducer decide. A name tutor in reach also makes a combo live whose missing cards
-are in the library, one card per tutor, so the line can tutor for its own piece.
+and lets the reducer decide. The absent name is tried, and offered by the engine's sample, only
+where the name feeds a reveal of the chooser's own library (`ai_support::name_reveals_own_library`).
 
 Bench, catalogued: Oracle + Consultation 0 of 4 before, 4 of 4 after. Tainted Pact ("may put
 that card into your hand", repeated until a card is taken) is a row of its own and still 0 of
