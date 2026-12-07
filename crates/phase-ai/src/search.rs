@@ -36,6 +36,7 @@ use crate::combat_ai::{
     choose_attackers_with_targets_with_profile_and_deadline_and_threat,
     choose_blockers_with_profile, AttackTargetingContext, CombatLookahead,
 };
+use crate::combo::plan::PursuitView;
 use crate::config::{AiConfig, PlannerMode, ThreatAwareness};
 use crate::context::AiContext;
 use crate::eval;
@@ -4604,6 +4605,7 @@ pub(crate) fn build_ai_context_with_session(
         adjusted_weights,
         strategy,
         opponent_threat: None,
+        pursuit: Arc::new(PursuitView::of(&session)),
         session,
         player,
         deadline: engine::util::Deadline::none(),
@@ -5045,7 +5047,7 @@ pub(crate) fn deterministic_choice(
         // What the seat is looking for: the cards of a combo it has rehearsed
         // and won with that it does not hold yet.
         let wanted = context
-            .map(|context| crate::combo::plan::wanted_cards(state, &context.session, ai_player))
+            .map(|context| context.pursuit.wanted(state, ai_player))
             .unwrap_or_default();
         let mut scored: Vec<_> = issued_selections(actions)
             .map(|cards| {

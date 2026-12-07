@@ -52,13 +52,9 @@ impl TutorPolicy {
 }
 
 /// How much the seat wants the card it wants most among those this spell's
-/// library search could find ([`crate::combo::plan::wanted_cards`]); zero when
-/// it wants none of them. A search for a land finds no creature.
+/// library search could find ([`crate::combo::plan::PursuitView::wanted`]);
+/// zero when it wants none of them. A search for a land finds no creature.
 fn most_wanted_findable(ctx: &PolicyContext<'_>, facts: &crate::cast_facts::CastFacts<'_>) -> f64 {
-    let wanted = crate::combo::plan::wanted_cards(ctx.state, &ctx.context.session, ctx.ai_player);
-    if wanted.is_empty() {
-        return 0.0;
-    }
     let filters: Vec<&engine::types::ability::TargetFilter> = facts
         .primary_effects
         .iter()
@@ -67,31 +63,9 @@ fn most_wanted_findable(ctx: &PolicyContext<'_>, facts: &crate::cast_facts::Cast
             _ => None,
         })
         .collect();
-    if filters.is_empty() {
-        return 0.0;
-    }
-    let filter_ctx = engine::game::filter::FilterContext::from_source(ctx.state, facts.object.id);
-    ctx.state
-        .objects
-        .values()
-        .filter(|object| {
-            object.owner == ctx.ai_player && object.zone == engine::types::zones::Zone::Library
-        })
-        .filter_map(|object| {
-            let weight = wanted.get(&object.name.to_lowercase())?;
-            filters
-                .iter()
-                .any(|filter| {
-                    engine::game::filter::matches_target_filter(
-                        ctx.state,
-                        object.id,
-                        filter,
-                        &filter_ctx,
-                    )
-                })
-                .then_some(*weight)
-        })
-        .fold(0.0, f64::max)
+    ctx.context
+        .pursuit
+        .most_wanted_findable(ctx.state, ctx.ai_player, facts.object.id, &filters)
 }
 
 impl TacticalPolicy for TutorPolicy {
@@ -144,7 +118,7 @@ thread_local! {
 /// what "the opponent takes the worst card" actually models.
 ///
 /// `wanted` is what the seat is looking for
-/// ([`crate::combo::plan::wanted_cards`]): a card in it takes the combo-piece
+/// ([`crate::combo::plan::PursuitView::wanted`]): a card in it takes the combo-piece
 /// bonus scaled by how much the seat wants it.
 pub(crate) fn score_search_choice_selection(
     state: &GameState,
@@ -763,7 +737,7 @@ mod tests {
     /// rehearsed, or rehearsed and not won, changes nothing.
     #[test]
     fn a_search_takes_the_card_a_rehearsed_combo_is_missing() {
-        use crate::combo::plan::wanted_cards;
+        use crate::combo::plan::PursuitView;
         use crate::combo::{CatalogCombo, Rehearsal};
         use crate::session::AiSession;
 
@@ -815,29 +789,23 @@ mod tests {
 
         let unrehearsed =
             AiSession::from_game(&state).with_combos(PlayerId(0), vec![combo.clone()]);
-        assert!(wanted_cards(&state, &unrehearsed, PlayerId(0)).is_empty());
-        assert!(wanted_cards(&state, &known(Rehearsal::NoWin), PlayerId(0)).is_empty());
+        let wanted_cards =
+            |session: &AiSession| PursuitView::of(session).wanted(&state, PlayerId(0));
+        assert!(wanted_cards(&unrehearsed).is_empty());
+        assert!(wanted_cards(&known(Rehearsal::NoWin)).is_empty());
 
-        let wanted = wanted_cards(
-            &state,
-            &known(Rehearsal::Wins {
-                with: Vec::new(),
-                cast: Vec::new(),
-            }),
-            PlayerId(0),
-        );
+        let wanted = wanted_cards(&known(Rehearsal::Wins {
+            with: Vec::new(),
+            cast: Vec::new(),
+        }));
         assert_eq!(wanted.get("last piece"), Some(&1.0));
         assert_eq!(wanted.len(), 1);
         // A payoff the rehearsal needed is looked for too, and two cards short
         // each counts half.
-        let with_payoff = wanted_cards(
-            &state,
-            &known(Rehearsal::Wins {
-                cast: Vec::new(),
-                with: vec!["Sink".to_string()],
-            }),
-            PlayerId(0),
-        );
+        let with_payoff = wanted_cards(&known(Rehearsal::Wins {
+            cast: Vec::new(),
+            with: vec!["Sink".to_string()],
+        }));
         assert_eq!(with_payoff.get("last piece"), Some(&0.5));
         assert_eq!(with_payoff.get("sink"), Some(&0.5));
 
