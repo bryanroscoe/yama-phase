@@ -291,7 +291,9 @@ const DISTINCT_LIBRARY: [&str; 30] = [
 /// Thassa's Oracle with Tainted Pact ("Exile the top card of your library. You may put that
 /// card into your hand unless it has the same name as another card exiled this way. Repeat this
 /// process until you put a card into your hand or you exile two cards with the same name,
-/// whichever comes first."), over a library of distinct names: the line declines every offer.
+/// whichever comes first."), over a library of distinct names. No certified line passes through
+/// the Pact: which card each repetition shows, and how many it exiles, rest on hidden library
+/// order (CR 401.2), so the row measures ordinary play only.
 fn oracle_tainted_pact(db: &CardDatabase) -> GameState {
     let mut board = Board::with_p0_library(db, 2, &DISTINCT_LIBRARY);
     board.hand("Thassa's Oracle");
@@ -635,6 +637,12 @@ fn assembled_combos_played_by_the_ai_with_a_catalog() {
 }
 
 fn print_bench(with_catalog: bool) {
+    // `RUST_LOG=phase_ai::combo=debug` prints each line search pass with the work it spent by
+    // kind of decision.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
     let db = integration_card_db();
     let mut won = 0usize;
     let mut total = 0usize;
@@ -2126,5 +2134,32 @@ fn a_certified_line_never_names_a_card_its_revealed_library_holds() {
             .any(|name| name.eq_ignore_ascii_case("Thassa's Oracle")),
         "the certified line named a card whose copy's place decides the win: {:?}",
         report.line
+    );
+}
+
+/// A loop whose lap is several choices long, and only one ordering of them closes it: Phyrexian
+/// Altar sacrifices Gravecrawler (not Blood Artist, which no permission casts back) for Black
+/// (what Gravecrawler's recast costs; CR 106.4 empties unspent mana with the step), Blood Artist
+/// drains the opponent, and Gravecrawler is cast back from the graveyard before the Altar is
+/// activated again. The line takes the engine's lethal shortcut.
+#[test]
+fn a_seat_wins_with_a_catalogued_sacrifice_loop() {
+    let db = integration_card_db();
+    let altar = case("altar + gravecrawler + blood artist");
+    let report = play_turn(
+        (altar.board)(&db),
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        altar.pieces,
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+    assert_eq!(report.declared, 1, "the line declared the lethal shortcut");
+    assert!(
+        report
+            .offered
+            .iter()
+            .any(|offer| offer.contains("LethalDamage")),
+        "the engine offered the loop as lethal: {:?}",
+        report.offered
     );
 }

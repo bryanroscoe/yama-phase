@@ -6961,10 +6961,12 @@ pub struct PendingEachPlayerCopyChosen {
 /// predicates read is unchanged.
 ///
 /// NOTE (safe asymmetry, do NOT "fix"): `duplicate_name_among_exiled_by_source`
-/// compares names with `eq_ignore_ascii_case`, while this type's derived `Eq`
-/// is case-sensitive — so the witness is strictly FINER than the predicate. A
-/// finer witness can only ever fail to stop (one extra iteration), never stop
-/// early; that is the safe direction.
+/// compares names case-insensitively (`filter::objects_share_a_name`), while
+/// this type's derived `Eq` is case-sensitive — so the witness is strictly FINER
+/// than the predicate. A finer witness can only ever fail to stop (one extra
+/// iteration), never stop early; that is the safe direction. The predicate also
+/// reads a split card's second name (CR 709.4a), which is printed: it changes
+/// only with the card's zone, which `zone` records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExiledStopInput {
     pub object_id: ObjectId,

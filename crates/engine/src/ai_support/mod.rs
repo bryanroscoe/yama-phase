@@ -51,7 +51,8 @@ pub(crate) use candidates::retarget_response_exists;
 pub use candidates::{
     absent_card_name, balanced_pile_partition, candidate_actions, candidate_actions_broad,
     candidate_actions_exact, candidate_actions_with_probe, name_reveals_own_library,
-    retarget_actions, revealed_library_may_hold, ActionMetadata, CandidateAction, TacticalClass,
+    repeat_walks_own_library, retarget_actions, revealed_library_may_hold, visible_identity_test,
+    ActionMetadata, CandidateAction, TacticalClass,
 };
 pub use combat_withdrawal::{
     activation_may_yield_combat_withdrawal, combat_withdrawal_fact_for_current_target,
@@ -119,6 +120,19 @@ pub fn activates_mana_ability(state: &GameState, action: &GameAction) -> bool {
         action,
         GameAction::TapLandForMana { .. } | GameAction::ActivateManaSource { .. }
     ) || casting::activates_mana_ability(state, action)
+}
+
+/// CR 601.2a: whether `player` may cast `object` from the zone it is in now, by
+/// the casting authority's admission (its card type, and a permission to cast
+/// it from that zone: a hand, Gravecrawler's "You may cast this card from your
+/// graveyard as long as you control a Zombie"), leaving timing (CR 117.1a) and
+/// payment (CR 601.2h) aside. An analysis question: whether a card a cost put
+/// into a graveyard or exile can come back by a cast.
+pub fn castable_from_its_zone(state: &GameState, object: ObjectId, player: PlayerId) -> bool {
+    state
+        .objects
+        .get(&object)
+        .is_some_and(|obj| casting::castable_from_current_zone(state, obj, player, None))
 }
 
 /// Filter `candidate_actions` down to the actions that are actually legal now.

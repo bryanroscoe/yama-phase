@@ -31,7 +31,7 @@ use crate::types::ability::{
     ReplacementDefinition, ResolvedAbility, SharedQuality, SharedQualityRelation, TargetFilter,
     TargetRef, TypeFilter, TypedFilter,
 };
-use crate::types::card::CardFace;
+use crate::types::card::{CardFace, LayoutKind};
 use crate::types::card_type::{CoreType, Supertype};
 use crate::types::counter::CounterMatch;
 use crate::types::events::EventObjectSnapshot;
@@ -9018,7 +9018,7 @@ fn filter_inner_for_object(
                 granting_object,
             );
             source_ctx.chosen_attributes.iter().any(|a| match a {
-                ChosenAttribute::CardName(n) => source_has_chosen_name(Some(obj), None, n),
+                ChosenAttribute::CardName(n) => object_has_chosen_name(obj, n),
                 _ => false,
             })
         }
@@ -13474,6 +13474,67 @@ pub fn is_oracle_card_name(state: &GameState, name: &str) -> bool {
         .any(|known| card_names_match(known, name))
 }
 
+/// The names `obj` has where it is now; a nameless object has none.
+///
+/// - CR 709.4 + CR 709.4a: in every zone but the stack a split card has both
+///   halves' names, and CR 709.4d: so does a fused split spell on the stack.
+/// - CR 709.5c: a Room on the battlefield has the names of its unlocked doors
+///   only, read through the Room authority (`room::effective_battlefield_door_names`,
+///   `room::door_gated_battlefield_name`).
+/// - CR 712.8a: any other card with a second face has only its front face's
+///   name outside the battlefield and stack (a modal double-faced card's back
+///   face is not a name it has in a library or exile); a permanent or spell
+///   showing another face carries that face's name as its own.
+///
+/// The one reading of "an object's names" for matching a name or comparing two
+/// objects.
+pub fn object_names(obj: &GameObject) -> Vec<String> {
+    if obj.zone == Zone::Battlefield && super::room::is_room(obj) {
+        return match super::room::effective_battlefield_door_names(obj) {
+            Some(doors) => doors.into(),
+            None => name_value(&obj.name)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+        };
+    }
+    let split_half = obj
+        .back_face
+        .as_ref()
+        .filter(|back| {
+            back.layout_kind == Some(LayoutKind::Split)
+                && (obj.zone != Zone::Stack || obj.fused_split_spell)
+        })
+        .and_then(|back| name_value(&back.name));
+    name_value(&obj.name)
+        .into_iter()
+        .chain(split_half)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// CR 201.2a + CR 709.4a: whether two objects have the same name: one of
+/// `a`'s names ([`object_names`]) is one of `b`'s, compared as
+/// [`card_names_match`] compares names.
+pub fn objects_share_a_name(a: &GameObject, b: &GameObject) -> bool {
+    let theirs = object_names(b);
+    object_names(a)
+        .iter()
+        .any(|name| theirs.iter().any(|other| card_names_match(name, other)))
+}
+
+/// CR 201.2a + CR 709.4a: whether two of `objects` have the same name, compared
+/// as [`objects_share_a_name`] compares two.
+pub fn some_two_share_a_name(objects: &[&GameObject]) -> bool {
+    let names: Vec<Vec<String>> = objects.iter().map(|object| object_names(object)).collect();
+    names.iter().enumerate().any(|(at, mine)| {
+        names[at + 1..].iter().any(|theirs| {
+            mine.iter()
+                .any(|name| theirs.iter().any(|other| card_names_match(name, other)))
+        })
+    })
+}
+
 /// CR 709.4a: the right half's name is a split card's second name.
 fn right_half_has_name(obj: &GameObject, chosen: &str) -> bool {
     obj.back_face
@@ -13493,6 +13554,20 @@ pub(crate) fn source_has_chosen_name(
     let front_name = source_name.or_else(|| source.map(|o| o.name.as_str()));
     front_name.is_some_and(|name| card_names_match(name, chosen))
         || source.is_some_and(|o| o.fused_split_spell && right_half_has_name(o, chosen))
+}
+
+/// CR 201.2a + CR 709.4a + CR 709.4d: whether an object in a zone has the
+/// chosen name: one of its names where it is ([`object_names`]) is the chosen
+/// name. A split card in a library has its second half's name too; a fused split
+/// spell has both halves'. The reading for "a card with the chosen name" among
+/// objects (a reveal or search until the name); a source's name, read with its
+/// last-known name, is [`source_has_chosen_name`]'s, and a spell being cast is
+/// [`spell_has_chosen_name`]'s.
+pub(crate) fn object_has_chosen_name(obj: &GameObject, chosen: &str) -> bool {
+    object_names(obj)
+        .iter()
+        .any(|name| card_names_match(name, chosen))
+        || (obj.fused_split_spell && right_half_has_name(obj, chosen))
 }
 
 /// CR 709.4a + CR 709.4d + CR 702.102a: a spell as it is being cast has the chosen name if its own name is it, or if it

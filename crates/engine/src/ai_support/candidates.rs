@@ -6384,21 +6384,50 @@ pub fn revealed_library_may_hold(state: &GameState, player: PlayerId, name: &str
         .library_of(player)
         .iter()
         .filter_map(|id| state.objects.get(id))
+        // CR 709.4a + CR 712.8a: a split card has both halves' names in a
+        // library, a double-faced card only its front face's.
         .any(|object| {
-            // CR 709.4: a split card has both halves' names outside the stack.
-            named(&object.name)
-                || object
-                    .back_face
-                    .as_ref()
-                    .is_some_and(|back| named(&back.name))
+            crate::game::filter::object_names(object)
+                .iter()
+                .any(|object_name| named(object_name))
         })
+}
+
+/// CR 401.2 + CR 608.2c: whether a "repeat this process until …" exile of
+/// `player`'s own library is under way for `player` (Tainted Pact: "Exile the top
+/// card of your library. You may put that card into your hand … Repeat this
+/// process until …"). Which card each repetition shows, and how many it exiles
+/// before a stop, rest on the library's hidden order (CR 401.2), so an AI line
+/// that certifies a win must not pass through one.
+pub fn repeat_walks_own_library(state: &GameState, player: PlayerId) -> bool {
+    use crate::types::ability::RepeatContinuation;
+    use crate::types::resolution::ResolutionFrame;
+    state.resolution_stack.iter().any(|frame| match frame {
+        ResolutionFrame::RepeatUntil(repeat) => {
+            let ability = &repeat.ability;
+            ability.controller == player
+                && matches!(
+                    ability.repeat_until,
+                    Some(RepeatContinuation::UntilStopConditions { .. })
+                )
+                && matches!(
+                    &ability.effect,
+                    Effect::ExileTop {
+                        player: TargetFilter::Controller,
+                        ..
+                    }
+                )
+        }
+        _ => false,
+    })
 }
 
 /// CR 406.3 + CR 708.5: whether `viewer` can see the identity of an object, by
 /// the projection the viewer's own state view is built from. A hidden-zone card,
 /// a face-down exiled card it may not look at and a face-down permanent it may
-/// not look under give no name.
-fn visible_identity_test(state: &GameState, viewer: PlayerId) -> impl Fn(ObjectId) -> bool {
+/// not look under give no name. The one authority for what an AI decision may
+/// read of an object's identity.
+pub fn visible_identity_test(state: &GameState, viewer: PlayerId) -> impl Fn(ObjectId) -> bool {
     use crate::game::visibility::IdentityProjection;
     let projections = crate::game::visibility::identity_projection_for_viewer(state, viewer);
     move |id| {
