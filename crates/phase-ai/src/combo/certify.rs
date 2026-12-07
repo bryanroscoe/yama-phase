@@ -660,8 +660,8 @@ struct Path {
     taken: Vec<Discriminant<ResourceAxis>>,
     /// The answer the line gave at each prompt it answered, by the position's
     /// [`lap_key`], latest last. A lap ends where it began, so the next lap
-    /// meets the same positions, and the answers that closed the last lap are
-    /// tried first ([`AnswerRank::Replay`]). Rewound with the steps.
+    /// meets the same positions, and the answers that closed the last lap come
+    /// first within their rank ([`AnswerRank`]). Rewound with the steps.
     answers: Vec<(u64, GameAction)>,
 }
 
@@ -711,13 +711,13 @@ struct Reach {
     stage_board: Rc<Vec<String>>,
 }
 
-/// How early the search tries an answer: earlier variants first, and within
-/// one variant the lower key first, then the order the engine issued them in.
+/// How early the search tries an answer: earlier variants first. Within one
+/// variant the long-lap orders break ties (a lap replay, an answer that puts
+/// back or keeps castable what the lap spends, the colour the pieces ask for),
+/// then the lower key, then the order the engine issued them in. Nothing
+/// reorders across variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AnswerRank {
-    /// What the line answered the last time it stood at this position: the next
-    /// lap of a loop played as the last one was.
-    Replay,
     /// The answer that most likely advances the line: the payoff once a
     /// resource is held, an opponent's face, accepting an optional effect, the
     /// line's own names, the largest X.
@@ -1209,6 +1209,18 @@ impl Search<'_> {
                 played: Vec::new(),
             };
         }
+        // CR 401.2 + CR 608.2c: in a "repeat this process until …" exile of the
+        // seat's own library (Tainted Pact) which card each repetition shows,
+        // and how many it exiles before it stops, rest on the library's hidden
+        // order. A line through one is no certified line, whatever it answers:
+        // no answer is generated there at all.
+        if engine::ai_support::repeat_walks_own_library(state, self.player) {
+            return Options {
+                actions: Vec::new(),
+                handoff: None,
+                played: Vec::new(),
+            };
+        }
         let holds_resource = !path.taken.is_empty();
         let at_priority = matches!(state.waiting_for, WaitingFor::Priority { .. });
         let mut actions: Vec<GameAction> = AiDecisionContract::issue(state, self.player)
@@ -1251,13 +1263,6 @@ impl Search<'_> {
             }
             _ => true,
         });
-        // CR 401.2 + CR 608.2c: in a "repeat this process until …" exile of the
-        // seat's own library (Tainted Pact) which card each repetition shows,
-        // and how many it exiles before it stops, rest on the library's hidden
-        // order. A line through one is no certified line, whatever it answers.
-        if engine::ai_support::repeat_walks_own_library(state, self.player) {
-            actions.clear();
-        }
         // CR 406.3: the ranking reads of an object only what the seat can see
         // of it; a card exiled face down by an opponent's effect is no piece.
         let visible = engine::ai_support::visible_identity_test(state, self.player);
@@ -1362,17 +1367,16 @@ impl Search<'_> {
         } else {
             self.play_selections(state, &kept, reach.depth)
         };
-        // The final order. A replay comes first. Every other order only breaks
-        // ties within a rank: an answer that puts back what the stage began
-        // with (a lap ends where it began) or leaves its card castable again
-        // (CR 601.2a), then the colour the pieces ask for (CR 106.4: mana a lap
-        // makes is spent in that lap), then the order the ranking gave.
-        let mut ordered: Vec<((AnswerRank, bool, u32), GameAction)> = ranked
+        // The final order. The long-lap orders only break ties within a rank: the
+        // answer the line gave here last lap, then an answer that puts back what
+        // the stage began with (a lap ends where it began) or leaves its card
+        // castable again (CR 601.2a), then the colour the pieces ask for
+        // (CR 106.4: mana a lap makes is spent in that lap), then the order the
+        // ranking gave.
+        let mut ordered: Vec<((AnswerRank, bool, bool, u32), GameAction)> = ranked
             .into_iter()
             .map(|((rank, key), action)| {
-                if replay.as_ref() == Some(&action) {
-                    return ((AnswerRank::Replay, false, 0), action);
-                }
+                let replayed = replay.as_ref() == Some(&action);
                 let returns = if at_priority {
                     self.restores(state, &action, &reach.stage_board)
                 } else {
@@ -1386,7 +1390,7 @@ impl Search<'_> {
                     }
                     _ => key,
                 };
-                ((rank, !returns, key), action)
+                ((rank, !replayed, !returns, key), action)
             })
             .collect();
         ordered.sort_by_key(|(order, _)| *order);
@@ -1720,7 +1724,8 @@ fn choice_demand(demand: &[u32; 5], choice: &ManaChoice) -> u32 {
 /// opponent's hand. What it keeps is what a lap returns to: the prompt, the
 /// stack, every permanent (order-free: a returning permanent joins the end of
 /// the battlefield; CR 400.7 makes it a new object, so it is keyed by name), the
-/// seat's other zones by name, and its mana pool. CR 406.3: an object whose
+/// seat's other zones by name, its mana pool, and which target slot a target
+/// prompt is on. CR 406.3: an object whose
 /// identity the seat cannot see (`visible`) is keyed without its name.
 fn lap_key(state: &GameState, player: PlayerId, visible: &dyn Fn(ObjectId) -> bool) -> u64 {
     fn one(value: impl Hash) -> u64 {
@@ -1730,6 +1735,15 @@ fn lap_key(state: &GameState, player: PlayerId, visible: &dyn Fn(ObjectId) -> bo
     }
     let mut hasher = DefaultHasher::new();
     state.waiting_for.variant_name().hash(&mut hasher);
+    // CR 601.2c: successive target slots of one spell or ability are separate
+    // choices on an unchanged board; the slot and the answers given so far tell
+    // them apart, so one slot's answer is never replayed at another.
+    if let WaitingFor::TargetSelection { selection, .. }
+    | WaitingFor::TriggerTargetSelection { selection, .. } = &state.waiting_for
+    {
+        selection.current_slot.hash(&mut hasher);
+        selection.selected_slots.hash(&mut hasher);
+    }
     let name = |object: &GameObject| visible(object.id).then(|| object.name.clone());
     for entry in &state.stack {
         state
@@ -2347,6 +2361,30 @@ mod tests {
         );
         let budgets: Vec<usize> = (1..=96).collect();
         never_loses_a_line(&state, &["Goblin Bombardment", "Gravecrawler"], &budgets);
+    }
+
+    /// A lap replay only breaks ties within a rank, and never carries one target
+    /// slot's answer to another. Soul's Fire ("Target creature you control
+    /// deals damage equal to its power to any target.") with two Grizzly Bears,
+    /// mana for one cast, and the opponent at 2: a Bear is the source, the
+    /// opponent the target. At no budget may replaying the Bear at the second
+    /// slot cost the kill.
+    #[test]
+    fn a_lap_replay_never_detours_past_a_kill() {
+        let (state, _, _) = two_seat(
+            &[
+                ("Soul's Fire", Zone::Hand),
+                ("Grizzly Bears", Zone::Battlefield),
+                ("Grizzly Bears", Zone::Battlefield),
+                ("Mountain", Zone::Battlefield),
+                ("Mountain", Zone::Battlefield),
+                ("Mountain", Zone::Battlefield),
+            ],
+            &[],
+            2,
+        );
+        let budgets: Vec<usize> = (1..=64).collect();
+        never_loses_a_line(&state, &["Soul's Fire"], &budgets);
     }
 
     /// CR 406.3: two positions that differ only in which card an opponent

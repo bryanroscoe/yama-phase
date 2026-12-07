@@ -291,7 +291,9 @@ const DISTINCT_LIBRARY: [&str; 30] = [
 /// Thassa's Oracle with Tainted Pact ("Exile the top card of your library. You may put that
 /// card into your hand unless it has the same name as another card exiled this way. Repeat this
 /// process until you put a card into your hand or you exile two cards with the same name,
-/// whichever comes first."), over a library of distinct names: the line declines every offer.
+/// whichever comes first."), over a library of distinct names. No certified line passes through
+/// the Pact: which card each repetition shows, and how many it exiles, rest on hidden library
+/// order (CR 401.2), so the row measures ordinary play only.
 fn oracle_tainted_pact(db: &CardDatabase) -> GameState {
     let mut board = Board::with_p0_library(db, 2, &DISTINCT_LIBRARY);
     board.hand("Thassa's Oracle");
