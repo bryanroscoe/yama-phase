@@ -902,7 +902,7 @@ pub(crate) fn ability_contains_linked_exile_consumer(ability: &ResolvedAbility) 
 
 /// CR 607.2a: True when at least two distinct cards exiled with `source_id`
 /// share a name. CR 201.2a + CR 709.4a: two cards share a name when one of
-/// either's names is one of the other's (`filter::objects_share_a_name`): a
+/// either's names is one of the other's (`filter::some_two_share_a_name`): a
 /// split card in exile has both halves' names, a double-faced card only its
 /// front face's (CR 712.8a).
 pub(crate) fn duplicate_name_among_exiled_by_source(
@@ -915,11 +915,7 @@ pub(crate) fn duplicate_name_among_exiled_by_source(
         .filter(|link| link.source_id == source_id)
         .filter_map(|link| state.objects.get(&link.exiled_id))
         .collect();
-    exiled.iter().enumerate().any(|(at, card)| {
-        exiled[at + 1..]
-            .iter()
-            .any(|other| crate::game::filter::objects_share_a_name(card, other))
-    })
+    crate::game::filter::some_two_share_a_name(&exiled)
 }
 
 /// CR 104.4b + CR 607.2a: snapshot every input the `UntilStopConditions` stop
