@@ -6386,7 +6386,11 @@ pub fn revealed_library_may_hold(state: &GameState, player: PlayerId, name: &str
         .filter_map(|id| state.objects.get(id))
         // CR 709.4a + CR 712.8a: a split card has both halves' names in a
         // library, a double-faced card only its front face's.
-        .any(|object| crate::game::filter::object_names(object).any(named))
+        .any(|object| {
+            crate::game::filter::object_names(object)
+                .iter()
+                .any(|object_name| named(object_name))
+        })
 }
 
 /// CR 401.2 + CR 608.2c: whether `player`, by declining every offer left in the
@@ -6395,7 +6399,7 @@ pub fn revealed_library_may_hold(state: &GameState, player: PlayerId, name: &str
 /// with the same name"), exiles that whole library whatever its order. It does
 /// when the process has no same-name stop, or when no two of the cards it has
 /// exiled and the cards the library still holds share a name, compared as the
-/// stop compares them (`filter::objects_share_a_name`). A player knows its
+/// stop compares them (`filter::some_two_share_a_name`). A player knows its
 /// library's cards (CR 400.3 puts each into its owner's library) only as its
 /// cards minus those it can see elsewhere, never their order (CR 401.2), and a
 /// shared name stops the process at a point that order decides. So the answer
@@ -6458,12 +6462,7 @@ pub fn declining_exiles_whole_library(state: &GameState, player: PlayerId) -> Op
         .chain(state.library_of(player).iter().copied())
         .filter_map(|id| state.objects.get(&id))
         .collect();
-    let shared = cards.iter().enumerate().any(|(at, card)| {
-        cards[at + 1..]
-            .iter()
-            .any(|other| crate::game::filter::objects_share_a_name(card, other))
-    });
-    Some(!shared)
+    Some(!crate::game::filter::some_two_share_a_name(&cards))
 }
 
 /// CR 406.3 + CR 708.5: whether `viewer` can see the identity of an object, by
