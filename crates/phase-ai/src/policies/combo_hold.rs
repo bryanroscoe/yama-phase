@@ -135,20 +135,20 @@ mod tests {
             id: "c".to_string(),
             cards: vec!["Engine".to_string(), "Payoff".to_string()],
         };
-        let unknown = AiSession::from_game(&state);
-        let rehearsed = AiSession::from_game(&state)
-            .with_combos(P1, vec![combo])
-            .with_rehearsals(
-                P1,
-                [(
-                    "c".to_string(),
-                    Rehearsal::Wins {
-                        with: Vec::new(),
-                        cast: vec!["Payoff".to_string()],
-                    },
-                )],
-            );
-        let rehearsed = Arc::new(rehearsed);
+        // Both sessions give P1 the same catalog; only what P1's rehearsal
+        // showed differs.
+        let session = |outcome: Rehearsal| {
+            Arc::new(
+                AiSession::from_game(&state)
+                    .with_combos(P1, vec![combo.clone()])
+                    .with_rehearsals(P1, [("c".to_string(), outcome)]),
+            )
+        };
+        let unknown = session(Rehearsal::NoWin);
+        let rehearsed = session(Rehearsal::Wins {
+            with: Vec::new(),
+            cast: vec!["Payoff".to_string()],
+        });
         // P1's reply as `decider`'s search scores it.
         let score = |decider: PlayerId, session: Arc<AiSession>| {
             let context = build_ai_context_with_session(&state, decider, &config, session);
@@ -163,7 +163,7 @@ mod tests {
 
         assert_eq!(
             score(P0, Arc::clone(&rehearsed)),
-            score(P0, Arc::new(unknown)),
+            score(P0, unknown),
             "P1's rehearsal changed how P0's search scores P1's cast"
         );
         // Control: deciding for itself, P1 holds the card its line casts.

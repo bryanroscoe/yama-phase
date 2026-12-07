@@ -81,10 +81,18 @@ pub fn apply_ai_action_proposal(
 }
 
 impl AiDecisionContract {
+    /// CR 723.5: the player who makes `semantic_owner`'s decisions at `state`
+    /// and submits them: `semantic_owner` itself, or the player controlling
+    /// its turn. The actor every contract issued for `semantic_owner` at
+    /// `state` carries.
+    pub fn authorized_actor_for(state: &GameState, semantic_owner: PlayerId) -> PlayerId {
+        turn_control::contract_actor_for_owner(state, semantic_owner)
+    }
+
     pub fn issue(state: &GameState, semantic_owner: PlayerId) -> Self {
         Self {
             semantic_owner,
-            authorized_actor: turn_control::contract_actor_for_owner(state, semantic_owner),
+            authorized_actor: Self::authorized_actor_for(state, semantic_owner),
             state_revision: state.state_revision,
             // The engine's candidate enumerator is the authoritative finite
             // domain for this prompt. Combat and search continuations remain
