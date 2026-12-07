@@ -28,6 +28,7 @@ pub mod features;
 pub mod harness_combo_table;
 pub mod mana_colors;
 pub(crate) mod manland;
+mod name_choice;
 pub mod plan;
 pub mod planner;
 pub mod pod;

@@ -152,12 +152,10 @@ pub fn record_secret_agenda_choices(
             obj.agenda_name_count
         ));
     }
-    if let Some(name) = names.iter().find(|name| {
-        !state
-            .all_card_names
-            .iter()
-            .any(|known| card_names_match(known, name))
-    }) {
+    if let Some(name) = names
+        .iter()
+        .find(|name| !crate::game::filter::is_oracle_card_name(state, name))
+    {
         return Err(format!("Invalid card name '{name}'"));
     }
     if let [first, second] = names.as_slice() {

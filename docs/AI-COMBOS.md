@@ -97,7 +97,8 @@ The bench again, with each case's cards given to the seat as a catalog entry
 | Kiki-Jiki + Felidar Guardian | 0 of 4 | 0 of 4 | about 5 s, then gives up |
 | Mikaeus + Triskelion | 0 of 4 | 0 of 4 | about 2 s, then gives up |
 | Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 0 of 4 | about 2 s, then gives up |
-| Thassa's Oracle + Demonic Consultation | 0 of 4 | 0 of 4 | a few ms |
+| Thassa's Oracle + Demonic Consultation | 0 of 4 | 4 of 4 (since 2026-12-06; see below) | a few ms |
+| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 0 of 4 | no line: one optional prompt per library card, past the depth |
 
 Times are one search on an M-series Mac, `tool` profile. A four-player game with Heliod and
 Ballista is also won: the line finishes one opponent and carries on to the next (222 ms).
@@ -135,11 +136,11 @@ play at all.
 
 A combo not rehearsed, or rehearsed and not won, is still played if the seat happens to
 hold all of it. It is only not looked for. So the seat no longer spends a tutor on a combo
-it cannot play (Thassa's Oracle with Demonic Consultation, today).
+it cannot play.
 
 Gates: `a_rehearsal_shows_which_combos_a_seat_can_win_with` (the damage loop wins as it
 stands, the Basalt Monolith loop wins once Walking Ballista is tried and names it, the
-Oracle combo does not win, and the game is untouched),
+Oracle combo wins by naming a card the seat owns none of, and the game is untouched),
 `a_seat_rehearses_a_combo_at_its_first_main_phase_decision`, and in `policies/tutor.rs`
 `a_search_takes_the_card_a_rehearsed_combo_is_missing`.
 
@@ -192,7 +193,37 @@ What the four misses need:
   many answers (which creature, which color, which target), and the search runs out of
   budget. Ranking a mana-color choice by what the named cards cost is the first thing to
   try.
-- **Thassa's Oracle + Demonic Consultation**: the AI has no answer to the card-name prompt.
+- **Thassa's Oracle + Demonic Consultation**: the AI had no answer to the card-name prompt.
+  Fixed 2026-12-06 (see "Card-name prompts" below).
+
+### Card-name prompts (2026-12-06)
+
+An open "choose a card name" prompt (CR 201.4) has every name in the Oracle card reference as
+its domain. Three gaps kept the Oracle line from being found:
+
+- The bench never seeded `GameState::all_card_names`, so the AI had no names at all. Every live
+  host seeds it; the bench now does too.
+- The engine's sample of names (24) filled up first-come with battlefield names, and nothing in
+  it was a name the chooser's library cannot hold. Other players' permanents now have a share
+  of twelve and the chooser's library one of eight (by sorted name, never library order); the
+  rest fills what is left, and only objects whose identity the chooser can see are read
+  (CR 406.3). `ai_support::absent_card_name` adds, beyond the cap, one name the chooser owns
+  no card of (CR 400.3).
+- The decision contract admitted only sampled names. It now admits any name the resolution
+  seam accepts (`filter::is_oracle_card_name`, one validator for both), so a line or a rule
+  can answer with a name the sample left out.
+
+In ordinary play `policies/reveal_until_name_choice.rs` scores the sample, as before: it looks
+for a hit when tutoring and a miss when an empty-library win is set up, and the absent name is
+now always there for the second case. A certified line (`name_choice::line_answers`) tries the
+absent name first, then the combo's cards still in the library, then the best library card,
+and lets the reducer decide. The absent name is tried, and offered by the engine's sample, only
+where the name feeds a reveal of the chooser's own library (`ai_support::name_reveals_own_library`).
+
+Bench, catalogued: Oracle + Consultation 0 of 4 before, 4 of 4 after. Tainted Pact ("may put
+that card into your hand", repeated until a card is taken) is a row of its own and still 0 of
+4: its line declines one optional prompt per library card, more than the search's depth. It
+waits for the lap memo planned as miss 2's unit 4.
 
 ## Design
 

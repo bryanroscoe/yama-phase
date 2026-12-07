@@ -32,8 +32,9 @@ use engine::analysis::{IterationCount, WinKind};
 use engine::database::CardDatabase;
 use engine::game::bracket_estimate::CommanderBracketTier;
 use engine::game::deck_loading::DeckEntry;
-use engine::game::scenario::{GameScenario, P0, P1};
+use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
+use engine::types::ability::ChoiceType;
 use engine::types::actions::GameAction;
 use engine::types::card::CardFace;
 use engine::types::counter::CounterType;
@@ -78,6 +79,12 @@ impl<'a> Board<'a> {
 
     /// A board for `players` seats, each at Commander's starting life.
     fn for_players(db: &'a CardDatabase, players: u8) -> Self {
+        Self::with_p0_library(db, players, &["Wastes"; 30])
+    }
+
+    /// A board whose P0 library holds `p0_library`, top first, and every other seat's 30
+    /// Wastes.
+    fn with_p0_library(db: &'a CardDatabase, players: u8, p0_library: &[&str]) -> Self {
         let mut scenario = if players == 2 {
             GameScenario::new()
         } else {
@@ -86,7 +93,11 @@ impl<'a> Board<'a> {
         scenario.at_phase(Phase::PreCombatMain);
         for seat in (0..players).map(PlayerId) {
             scenario.with_life(seat, OPPONENT_LIFE);
-            scenario.with_library_top(seat, &["Wastes"; 30]);
+            if seat == P0 {
+                scenario.with_library_top(seat, p0_library);
+            } else {
+                scenario.with_library_top(seat, &["Wastes"; 30]);
+            }
         }
         Board {
             scenario,
@@ -120,14 +131,22 @@ impl<'a> Board<'a> {
     }
 
     fn build(self) -> GameState {
+        self.runner().state().clone()
+    }
+
+    /// The built game, as a runner a test can drive by hand.
+    fn runner(self) -> GameRunner {
         let mut runner = self.scenario.build();
         let state = runner.state_mut();
         state.active_player = P0;
         state.priority_player = P0;
+        // CR 201.4: the open card-name domain, seeded from the card database as every live
+        // host seeds it (Yama's `play`, `server-core`, `engine-wasm`).
+        state.all_card_names = self.db.shared_card_names();
         for (attachment, host) in self.attachments {
             engine::game::effects::attach::attach_to(state, attachment, host);
         }
-        runner.state().clone()
+        runner
     }
 }
 
@@ -234,6 +253,54 @@ fn oracle_consultation(db: &CardDatabase) -> GameState {
     board.build()
 }
 
+/// Thirty different names, so a Tainted Pact exiles the whole library before it exiles two cards
+/// with the same name.
+const DISTINCT_LIBRARY: [&str; 30] = [
+    "Library Card 01",
+    "Library Card 02",
+    "Library Card 03",
+    "Library Card 04",
+    "Library Card 05",
+    "Library Card 06",
+    "Library Card 07",
+    "Library Card 08",
+    "Library Card 09",
+    "Library Card 10",
+    "Library Card 11",
+    "Library Card 12",
+    "Library Card 13",
+    "Library Card 14",
+    "Library Card 15",
+    "Library Card 16",
+    "Library Card 17",
+    "Library Card 18",
+    "Library Card 19",
+    "Library Card 20",
+    "Library Card 21",
+    "Library Card 22",
+    "Library Card 23",
+    "Library Card 24",
+    "Library Card 25",
+    "Library Card 26",
+    "Library Card 27",
+    "Library Card 28",
+    "Library Card 29",
+    "Library Card 30",
+];
+
+/// Thassa's Oracle with Tainted Pact ("Exile the top card of your library. You may put that
+/// card into your hand unless it has the same name as another card exiled this way. Repeat this
+/// process until you put a card into your hand or you exile two cards with the same name,
+/// whichever comes first."), over a library of distinct names: the line declines every offer.
+fn oracle_tainted_pact(db: &CardDatabase) -> GameState {
+    let mut board = Board::with_p0_library(db, 2, &DISTINCT_LIBRARY);
+    board.hand("Thassa's Oracle");
+    board.hand("Tainted Pact");
+    board.lands("Island", 2);
+    board.lands("Swamp", 2);
+    board.build()
+}
+
 /// Exquisite Blood ("Whenever an opponent loses life, you gain that much life.") with Sanguine
 /// Bond ("Whenever you gain life, target opponent loses that much life."). The loop is
 /// mandatory once any life changes; Grizzly Bears attacking an empty board starts it.
@@ -298,6 +365,11 @@ const CASES: &[Case] = &[
         pieces: &["Thassa's Oracle", "Demonic Consultation"],
     },
     Case {
+        name: "thassa's oracle + tainted pact",
+        board: oracle_tainted_pact,
+        pieces: &["Thassa's Oracle", "Tainted Pact"],
+    },
+    Case {
         name: "exquisite blood + sanguine bond",
         board: exquisite_blood_sanguine_bond,
         pieces: &["Exquisite Blood", "Sanguine Bond", "Grizzly Bears"],
@@ -323,6 +395,12 @@ struct Report {
     opponent_life: i32,
     /// Both seats' actions other than passes, in order, with runs of the same action counted.
     line: Vec<(String, usize)>,
+    /// The names P0 chose at card-name prompts, in order.
+    named: Vec<String>,
+    /// Of those, the names a certified combo line handed out.
+    line_named: Vec<String>,
+    /// The cards left in P0's library when play stopped.
+    p0_library: usize,
 }
 
 fn object_name(state: &GameState, id: ObjectId) -> String {
@@ -419,6 +497,9 @@ fn play_turn(
         declined: 0,
         opponent_life: OPPONENT_LIFE,
         line: Vec::new(),
+        named: Vec::new(),
+        line_named: Vec::new(),
+        p0_library: 0,
     };
     loop {
         if let WaitingFor::GameOver { winner } = &state.waiting_for {
@@ -456,12 +537,31 @@ fn play_turn(
             ));
         }
         let before = state.clone();
+        let line_steps = session.certified_steps_issued(P0);
         match run_ai_action(&mut state, &ai_players, &ai_configs, &mut rng, &session) {
             ControlFlow::Continue(result) => {
                 report.actions += 1;
                 match &result.action {
                     GameAction::DeclareShortcut { .. } => report.declared += 1,
                     GameAction::DeclineShortcut => report.declined += 1,
+                    GameAction::ChooseOption { choice }
+                        if matches!(
+                            &before.waiting_for,
+                            WaitingFor::NamedChoice {
+                                player: P0,
+                                choice_type: ChoiceType::CardName { .. },
+                                ..
+                            }
+                        ) =>
+                    {
+                        report.named.push(choice.clone());
+                        let from_line = session
+                            .certified_steps_issued(P0)
+                            .is_some_and(|issued| line_steps.is_none_or(|before| issued > before));
+                        if from_line {
+                            report.line_named.push(choice.clone());
+                        }
+                    }
                     _ => {}
                 }
                 if let Some(text) = label(&before, &result.action) {
@@ -477,6 +577,7 @@ fn play_turn(
             }
         }
     }
+    report.p0_library = state.library_of(P0).len();
     report.opponent_life = state
         .players
         .iter()
@@ -767,9 +868,9 @@ fn combo(id: &str, cards: &[&str]) -> CatalogCombo {
 
 /// With every card still in the library, a rehearsal puts a combo out on a copy of the game
 /// and plays it. A loop that deals the damage itself is won as it stands. A mana loop is
-/// won once the deck's X spell is tried with it, and that spell is named. A combo this AI
-/// cannot play is not won: Thassa's Oracle with Demonic Consultation, set out with the
-/// Oracle in play and then with both in hand.
+/// won once the deck's X spell is tried with it, and that spell is named. A two-card win with
+/// no loop is won too: Thassa's Oracle with Demonic Consultation, whose line names a card the
+/// seat owns no copy of (CR 201.4, CR 400.3) and casts the Oracle on an empty library.
 #[test]
 fn a_rehearsal_shows_which_combos_a_seat_can_win_with() {
     let db = integration_card_db();
@@ -814,7 +915,13 @@ fn a_rehearsal_shows_which_combos_a_seat_can_win_with() {
             P0,
             &combo("oracle", &["Thassa's Oracle", "Demonic Consultation"])
         ),
-        Some(Rehearsal::NoWin)
+        Some(Rehearsal::Wins {
+            with: Vec::new(),
+            cast: vec![
+                "Demonic Consultation".to_string(),
+                "Thassa's Oracle".to_string()
+            ]
+        })
     );
     // A card the seat does not own, and a position that is not the seat's to act in.
     assert_eq!(
@@ -1894,4 +2001,130 @@ fn deck_knowledge_in_whole_games() {
             row.1, row.2.rehearsals
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Card-name prompts (CR 201.4): a name with a reason.
+// ---------------------------------------------------------------------------------------------
+
+/// Thassa's Oracle with Demonic Consultation, the combo catalogued: the line names a card the
+/// seat owns no copy of, so Consultation exiles the whole library (CR 400.3: no such card can
+/// be in it), and the Oracle's enter trigger wins with X at least the library's size.
+#[test]
+fn a_seat_wins_with_thassas_oracle_and_demonic_consultation() {
+    let db = integration_card_db();
+    let oracle = case("thassa's oracle + consultation");
+    let state = (oracle.board)(&db);
+    let report = play_turn(
+        state.clone(),
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        oracle.pieces,
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+    // The certified line gives the name, not ordinary play.
+    let [named] = report.line_named.as_slice() else {
+        panic!(
+            "one card-name prompt, answered by the line: {:?}",
+            report.named
+        );
+    };
+    assert!(
+        !state
+            .objects
+            .values()
+            .any(|object| object.owner == P0 && object.name.eq_ignore_ascii_case(named)),
+        "the line names a card P0 owns no copy of, got {named}"
+    );
+    assert_eq!(report.p0_library, 0, "Consultation exiled the library");
+}
+
+/// Thassa's Oracle with Demonic Consultation where the seat's own library holds the first
+/// names of the card reference: the absent name sorts after at least five names the seat owns,
+/// at the bottom of its library, so the engine's sample in its sorted order would put those
+/// first, and naming one of them would leave cards in the library. The line still wins: it
+/// tries the absent name first by rule, not by where it sorts.
+#[test]
+fn the_oracle_line_names_the_absent_card_whatever_sorts_first() {
+    let db = integration_card_db();
+    let reference = db.shared_card_names();
+    let owned_first: Vec<&str> = reference.iter().take(6).map(String::as_str).collect();
+    // Below the six cards Consultation exiles first, with three Wastes under them: naming
+    // any owned card finds it and leaves more cards than the Oracle's devotion of two.
+    let library: Vec<&str> = std::iter::repeat_n("Wastes", 21)
+        .chain(owned_first.iter().copied())
+        .chain(std::iter::repeat_n("Wastes", 3))
+        .collect();
+    let mut board = Board::with_p0_library(&db, 2, &library);
+    board.hand("Thassa's Oracle");
+    board.hand("Demonic Consultation");
+    board.lands("Island", 2);
+    board.lands("Swamp", 1);
+    let state = board.build();
+    let absent = engine::ai_support::absent_card_name(&state, P0).expect("an absent name");
+    let sorting_before = owned_first
+        .iter()
+        .filter(|name| **name < absent.as_str())
+        .count();
+    // Reach guard: the absent name is not the first a sorted sample would try.
+    assert!(
+        sorting_before >= 5,
+        "{absent} sorts after only {sorting_before} owned names"
+    );
+
+    let report = play_turn(
+        state,
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &["Thassa's Oracle", "Demonic Consultation"],
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+    // The certified line gives the name, not ordinary play.
+    assert_eq!(report.line_named, [absent]);
+    assert_eq!(report.named, report.line_named);
+}
+
+/// CR 401.2 + CR 701.20a: P0 controls an opponent's Thassa's Oracle whose enter trigger has
+/// already resolved, so the combo is live, and P0's own Oracle is the bottom card of its
+/// library. Naming Thassa's Oracle with Demonic Consultation would win only because that copy
+/// lies below the six cards Consultation exiles first; P0 cannot know that. So a certified line
+/// never names it there: at a reveal of the seat's library until the name, only a name with no
+/// copy in that library is order-independent.
+#[test]
+fn a_certified_line_never_names_a_card_its_revealed_library_holds() {
+    let db = integration_card_db();
+    let mut board = Board::with_p0_library(&db, 2, &["Wastes"; 19]);
+    let borrowed = board
+        .scenario
+        .add_real_card(P1, "Thassa's Oracle", Zone::Battlefield, &db);
+    board.hand("Demonic Consultation");
+    board.library("Thassa's Oracle");
+    board.lands("Island", 2);
+    board.lands("Swamp", 1);
+    let mut state = board.build();
+    if let Some(object) = state.objects.get_mut(&borrowed) {
+        object.controller = P0;
+    }
+    // Reach guard: the combo's pieces are P0's to use, and the library's Oracle is its bottom card.
+    let library = state.library_of(P0);
+    assert_eq!(
+        object_name(&state, *library.last().unwrap()),
+        "Thassa's Oracle"
+    );
+    assert_eq!(state.objects[&borrowed].controller, P0);
+
+    let report = play_turn(
+        state,
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &["Thassa's Oracle", "Demonic Consultation"],
+    );
+    assert!(
+        !report
+            .line_named
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("Thassa's Oracle")),
+        "the certified line named a card whose copy's place decides the win: {:?}",
+        report.line
+    );
 }

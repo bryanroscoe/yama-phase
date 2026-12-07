@@ -3,6 +3,7 @@ use crate::types::game_state::{ActionResult, GameState, WaitingFor};
 
 use crate::analysis::decision_template::{declaration_conforms, AimContext, IterationCount};
 use crate::game::turn_control;
+use crate::types::ability::ChoiceType;
 use crate::types::actions::GameAction;
 use crate::types::player::PlayerId;
 
@@ -230,6 +231,21 @@ impl AiDecisionContract {
                             None => schema.points.is_empty() || !period.is_empty(),
                         }
                 }
+            }
+            // CR 201.4: the open card-name prompt's domain is every name in the
+            // Oracle card reference. The candidate sample offers a few names the
+            // search can afford to score; this arm admits the rest under the one
+            // membership test the resolution seam itself applies. A closed,
+            // Oracle-listed domain (Garth One-Eye) keeps to its issued list.
+            (
+                WaitingFor::NamedChoice {
+                    player,
+                    choice_type: ChoiceType::CardName { options, .. },
+                    ..
+                },
+                GameAction::ChooseOption { choice },
+            ) if *player == self.semantic_owner && options.is_empty() => {
+                self.issued(action) || crate::game::filter::is_oracle_card_name(state, choice)
             }
             _ => self.issued(action),
         }

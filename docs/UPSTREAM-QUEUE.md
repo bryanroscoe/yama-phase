@@ -64,6 +64,8 @@ finished resolution had opened.
 | feat(ai): find and play the certified line of a catalogued combo | work | Needs maintainer agreement on a host-supplied catalog first; unit tests for `PlannedLine` and `SearchMemo`; `cargo ai-gate` report. Plan and measurements in `AI-COMBOS.md` |
 | feat(engine): `ai_support::practice_position`, a copy of a game with a player's cards set out | work | Engine test of its own; run through `/engine-implementer`. Goes with the rehearsal below |
 | feat(ai): a seat rehearses its combos, tutors for the missing cards and holds the payoff | work | After the two above. Whole-game measurement in `AI-COMBOS.md`; `cargo ai-gate` report |
+| feat(engine): the AI's decision contract admits any Oracle card name at an open name prompt | work | One validator (`filter::is_oracle_card_name`) for the reducer, secret agendas and the contract; goes with the contract-arm commit above. Run through `/engine-implementer` |
+| feat(engine): the card-name sample gives each source a share and offers a name the chooser owns none of | work | Stands alone; helps every open name prompt. Run through `/engine-implementer` |
 
 ## Rules and parser
 

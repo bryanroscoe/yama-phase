@@ -201,6 +201,11 @@ impl PlannedLine {
         }
     }
 
+    /// How many steps have been handed out.
+    pub(crate) fn issued(&self) -> usize {
+        self.next
+    }
+
     /// The step for `state`, or `None` when the line is spent or the game no
     /// longer stands where the line expected.
     fn step_for(&mut self, state: &GameState, player: PlayerId) -> Option<GameAction> {
@@ -1108,6 +1113,21 @@ impl Search<'_> {
                     .iter()
                     .any(|seat| seat.id == *player && !seat.is_eliminated)
         };
+        // CR 201.4: at an open card-name prompt the line's own names come first,
+        // in their order (a name the seat owns no card of, the combo's cards
+        // still in the library, the best library card); the decision contract
+        // admits any name in the Oracle card reference. The reducer decides
+        // which one wins.
+        // CR 401.2: at a reveal of the seat's library until the name, the issued
+        // sample's names with a copy in that library rest on hidden order too.
+        let named = crate::name_choice::line_answers(state, self.player, self.pieces);
+        actions.retain(|action| match action {
+            GameAction::ChooseOption { choice } => {
+                !named.contains(choice)
+                    && crate::name_choice::order_free(state, self.player, choice)
+            }
+            _ => true,
+        });
         let mut ranked: Vec<((u8, u32), GameAction)> = actions
             .into_iter()
             .filter_map(|action| {
@@ -1169,6 +1189,12 @@ impl Search<'_> {
                 Some(((rank, 0), action))
             })
             .collect();
+        ranked.extend(
+            named
+                .into_iter()
+                .zip(0..)
+                .map(|(choice, order)| ((0, order), GameAction::ChooseOption { choice })),
+        );
         ranked.sort_by_key(|(rank, _)| *rank);
         if !at_priority {
             ranked.truncate(PROMPT_BRANCHES);
