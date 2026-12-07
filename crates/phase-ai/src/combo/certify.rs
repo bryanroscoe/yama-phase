@@ -135,6 +135,12 @@ const FREE_DECLARATIONS: usize = 3;
 /// choice made many times. Each answer still costs work.
 const FREE_REPEATS: usize = 128;
 
+/// Work the search must have left, for each card selection at a prompt, before
+/// it plays the selections ahead to rank them: they are all played before the
+/// first is explored, and a probe that spends the work the line below needs
+/// finds nothing.
+const PROBE_RESERVE: usize = 32;
+
 /// Times a line hands out the same step for the same state before it gives up:
 /// a step the reducer refused would otherwise be offered for ever.
 const MAX_REASKS: u8 = 2;
@@ -546,6 +552,8 @@ impl<'a> Search<'a> {
             ledger: Ledger::default(),
             #[cfg(test)]
             take_stats: TakeStats::default(),
+            #[cfg(test)]
+            probes_off: false,
         }
     }
 
@@ -812,6 +820,10 @@ struct Search<'a> {
     ledger: Ledger,
     #[cfg(test)]
     take_stats: TakeStats,
+    /// Test-only: never play selections ahead, as the search did before it
+    /// ranked them by what they leave castable.
+    #[cfg(test)]
+    probes_off: bool,
 }
 
 /// Test-only counts of the takes a search played: by the elimination probe, and
@@ -1288,45 +1300,13 @@ impl Search<'_> {
             actions.retain(|action| *action != GameAction::DecideOptionalEffect { accept: false });
         }
         actions.retain(|action| !uses_any(action, &path.unseen));
-        // The answer to give again: the one given at this very prompt in this
-        // resolution, else the one the line gave at this position last lap.
-        let replay = if at_priority {
-            None
-        } else {
-            reach
-                .repeat
-                .as_ref()
-                .filter(|repeat| repeat.site == PromptSite::of(state))
-                .map(|repeat| repeat.answer.clone())
-                .or_else(|| path.answered_at(lap_key(state, self.player)).cloned())
-                .filter(|answer| actions.contains(answer))
-        };
-        if replay.is_some() {
-            self.ledger.replays += 1;
-        }
-        let demand = matches!(state.waiting_for, WaitingFor::ChooseManaColor { .. })
-            .then(|| self.colour_demand(state));
-        let played = if at_priority {
-            Vec::new()
-        } else {
-            self.play_selections(state, &actions)
-        };
+        // CR 406.3: the ranking reads of an object only what the seat can see
+        // of it; a card exiled face down by an opponent's effect is no piece.
+        let visible = engine::ai_support::visible_identity_test(state, self.player);
+        let piece = |id: ObjectId| visible(id) && self.is_piece(state, id);
         let mut ranked: Vec<((AnswerRank, u32), GameAction)> = actions
             .into_iter()
             .filter_map(|action| {
-                if replay.as_ref() == Some(&action) {
-                    return Some(((AnswerRank::Replay, 0), action));
-                }
-                let restores = if at_priority {
-                    self.restores(state, &action, &reach.stage_board)
-                } else {
-                    played
-                        .iter()
-                        .any(|(selection, _, returns)| *returns && *selection == action)
-                };
-                if restores {
-                    return Some(((AnswerRank::Restore, 0), action));
-                }
                 let rank = match &action {
                     GameAction::PassPriority => return None,
                     // Before the line holds a resource only the named cards are
@@ -1334,7 +1314,7 @@ impl Search<'_> {
                     // card may be what spends it, so every cast and activation
                     // the seat has is tried, the named cards first.
                     GameAction::ActivateAbility { source_id, .. } if at_priority => {
-                        match (self.is_piece(state, *source_id), holds_resource) {
+                        match (piece(*source_id), holds_resource) {
                             (true, _) => AnswerRank::Piece,
                             (false, true) => AnswerRank::Last,
                             (false, false) => return None,
@@ -1343,7 +1323,7 @@ impl Search<'_> {
                     GameAction::CastSpell { object_id, .. } if at_priority => {
                         // With a resource in hand the payoff comes first; before
                         // that, the loop does.
-                        match (self.is_piece(state, *object_id), holds_resource) {
+                        match (piece(*object_id), holds_resource) {
                             (true, true) => AnswerRank::Lead,
                             (true, false) => AnswerRank::Plain,
                             (false, true) => AnswerRank::Spare,
@@ -1364,29 +1344,19 @@ impl Search<'_> {
                     GameAction::ChooseTarget {
                         target: Some(TargetRef::Object(id)),
                     } => {
-                        if self.is_piece(state, *id) {
+                        if piece(*id) {
                             AnswerRank::Piece
                         } else {
                             AnswerRank::Spare
                         }
                     }
-                    GameAction::SelectCards { cards }
-                        if cards.iter().any(|id| self.is_piece(state, *id)) =>
-                    {
+                    GameAction::SelectCards { cards } if cards.iter().any(|id| piece(*id)) => {
                         AnswerRank::Piece
                     }
                     GameAction::DecideOptionalEffect { accept: true } => AnswerRank::Lead,
                     // CR 107.3a: the largest X the seat can pay.
                     GameAction::ChooseX { value } => {
                         return Some(((AnswerRank::Lead, u32::MAX - *value), action));
-                    }
-                    // CR 106.4: the colour the named pieces ask for most first;
-                    // mana a lap makes is spent in that lap.
-                    GameAction::ChooseManaColor { choice, .. } => {
-                        let wanted = demand
-                            .as_ref()
-                            .map_or(0, |demand| choice_demand(demand, choice));
-                        return Some(((AnswerRank::Plain, u32::MAX - wanted), action));
                     }
                     _ => AnswerRank::Plain,
                 };
@@ -1400,9 +1370,62 @@ impl Search<'_> {
             )
         }));
         ranked.sort_by_key(|(rank, _)| *rank);
+        // At a prompt only the first [`PROMPT_BRANCHES`] answers are tried, and
+        // which answers those are is the ranking above's to decide. What
+        // follows only reorders the answers kept.
         if !at_priority {
             ranked.truncate(PROMPT_BRANCHES);
         }
+        // The answer to give again: the one given at this very prompt in this
+        // resolution, else the one the line gave at this position last lap.
+        let replay = if at_priority {
+            None
+        } else {
+            reach
+                .repeat
+                .as_ref()
+                .filter(|repeat| repeat.site == PromptSite::of(state))
+                .map(|repeat| repeat.answer.clone())
+                .or_else(|| {
+                    path.answered_at(lap_key(state, self.player, &visible))
+                        .cloned()
+                })
+                .filter(|answer| ranked.iter().any(|(_, action)| action == answer))
+        };
+        if replay.is_some() {
+            self.ledger.replays += 1;
+        }
+        let demand = matches!(state.waiting_for, WaitingFor::ChooseManaColor { .. })
+            .then(|| self.colour_demand(state, &visible));
+        let kept: Vec<GameAction> = ranked.iter().map(|(_, action)| action.clone()).collect();
+        let played = if at_priority {
+            Vec::new()
+        } else {
+            self.play_selections(state, &kept, reach.depth)
+        };
+        for ((rank, key), action) in &mut ranked {
+            if replay.as_ref() == Some(&*action) {
+                (*rank, *key) = (AnswerRank::Replay, 0);
+                continue;
+            }
+            let restores = if at_priority {
+                self.restores(state, action, &reach.stage_board)
+            } else {
+                played
+                    .iter()
+                    .any(|(selection, _, returns)| *returns && selection == action)
+            };
+            if restores {
+                (*rank, *key) = (AnswerRank::Restore, 0);
+            } else if let (GameAction::ChooseManaColor { choice, .. }, Some(demand)) =
+                (&*action, demand.as_ref())
+            {
+                // CR 106.4: the colour the named pieces ask for most first; mana
+                // a lap makes is spent in that lap.
+                *key = u32::MAX - choice_demand(demand, choice);
+            }
+        }
+        ranked.sort_by_key(|(rank, _)| *rank);
         Options {
             actions: ranked.into_iter().map(|(_, action)| action).collect(),
             handoff: None,
@@ -1413,28 +1436,34 @@ impl Search<'_> {
         }
     }
 
-    /// The seat's card selections at a prompt (a sacrifice or exile cost, say),
-    /// each played on a copy of `state`, and whether it takes a selected
-    /// permanent off the battlefield to where the seat may cast it again
-    /// (CR 601.2a, by the engine's casting authority): Gravecrawler sacrificed
-    /// beside a Zombie can be recast, Blood Artist cannot. A lap whose cost is a
-    /// permanent it brings back closes. Only
-    /// when the prompt offers a choice of selections, and at most
-    /// [`PROMPT_BRANCHES`] twice over; the search plays each copy rather than
-    /// the same answer again.
+    /// The seat's card selections among `kept`, the answers the search will try
+    /// at a prompt (a sacrifice or exile cost, say), each played on a copy of
+    /// `state`, and whether it takes a selected permanent off the battlefield to
+    /// where the seat may cast it again (CR 601.2a, by the engine's casting
+    /// authority): Gravecrawler sacrificed beside a Zombie can be recast, Blood
+    /// Artist cannot. A lap whose cost is a permanent it brings back closes. The
+    /// search plays each copy rather than the same answer again, but plays them
+    /// all before it explores the first, so only where a choice is open
+    /// (`depth`), and only while the work left covers every copy with
+    /// [`PROBE_RESERVE`] to explore below it.
     fn play_selections(
         &mut self,
         state: &GameState,
-        actions: &[GameAction],
+        kept: &[GameAction],
+        depth: usize,
     ) -> Vec<(GameAction, GameState, bool)> {
-        let selections: Vec<&GameAction> = actions
+        let selections: Vec<&GameAction> = kept
             .iter()
             .filter(
                 |action| matches!(action, GameAction::SelectCards { cards } if !cards.is_empty()),
             )
-            .take(PROMPT_BRANCHES * 2)
             .collect();
-        if selections.len() < 2 {
+        let left = self.max_work.saturating_sub(self.work);
+        if depth == 0 || selections.len() < 2 || left < selections.len() * PROBE_RESERVE {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        if self.probes_off {
             return Vec::new();
         }
         let mut played = Vec::new();
@@ -1505,13 +1534,16 @@ impl Search<'_> {
     /// the coloured symbols of each piece's mana cost where the seat could
     /// cast it from (any zone it owns it in but the battlefield, the library
     /// and the stack), and of its activated abilities' costs where it controls
-    /// it on the battlefield.
-    fn colour_demand(&self, state: &GameState) -> [u32; 5] {
+    /// it on the battlefield. CR 406.3: only cards whose identity the seat can
+    /// see (`visible`) are read.
+    fn colour_demand(&self, state: &GameState, visible: &dyn Fn(ObjectId) -> bool) -> [u32; 5] {
         let mut demand = [0u32; 5];
         let pieces = state.objects.values().filter(|object| {
-            self.pieces
-                .iter()
-                .any(|piece| piece.eq_ignore_ascii_case(&object.name))
+            visible(object.id)
+                && self
+                    .pieces
+                    .iter()
+                    .any(|piece| piece.eq_ignore_ascii_case(&object.name))
         });
         for object in pieces {
             let costs: Vec<&ManaCost> = match object.zone {
@@ -1603,7 +1635,10 @@ impl Search<'_> {
             }
             self.seen.insert(key, depth);
         }
-        let lap = at_prompt.then(|| lap_key(&state, self.player));
+        let lap = at_prompt.then(|| {
+            let visible = engine::ai_support::visible_identity_test(&state, self.player);
+            lap_key(&state, self.player, &visible)
+        });
         // An answer here may take a card out of the hidden library.
         let walks_library = at_prompt
             && engine::ai_support::declining_exiles_whole_library(&state, self.player).is_some();
@@ -1613,8 +1648,15 @@ impl Search<'_> {
             mut played,
         } = self.options(&state, path, &reach, offer);
         for action in actions {
-            if self.spent() {
-                break;
+            // A child already played (the probe's take, a selection played to
+            // rank it) is visited even once the work is spent: it costs none,
+            // and it may have won.
+            let ready = handoff
+                .as_ref()
+                .is_some_and(|(declared, _)| *declared == action)
+                || played.iter().any(|(selection, _)| *selection == action);
+            if self.spent() && !ready {
+                continue;
             }
             let step = path.mark();
             self.record(path, &state, &action);
@@ -1706,20 +1748,15 @@ struct Options {
     played: Vec<(GameAction, GameState)>,
 }
 
-/// Whether `action` casts, activates, targets or selects any of `objects`.
+/// Whether `action` names any of `objects` in any way (cast, activate, target,
+/// select, splice, pay with), by the engine's own exhaustive reading of an
+/// action's objects (`GameAction::related_object_ids`).
 fn uses_any(action: &GameAction, objects: &[ObjectId]) -> bool {
-    if objects.is_empty() {
-        return false;
-    }
-    match action {
-        GameAction::CastSpell { object_id, .. } => objects.contains(object_id),
-        GameAction::ActivateAbility { source_id, .. } => objects.contains(source_id),
-        GameAction::ChooseTarget {
-            target: Some(TargetRef::Object(id)),
-        } => objects.contains(id),
-        GameAction::SelectCards { cards } => cards.iter().any(|card| objects.contains(card)),
-        _ => false,
-    }
+    !objects.is_empty()
+        && action
+            .related_object_ids()
+            .iter()
+            .any(|id| objects.contains(id))
 }
 
 /// The mana costs inside an ability's cost.
@@ -1752,8 +1789,9 @@ fn choice_demand(demand: &[u32; 5], choice: &ManaChoice) -> u32 {
 /// opponent's hand. What it keeps is what a lap returns to: the prompt, the
 /// stack, every permanent (order-free: a returning permanent joins the end of
 /// the battlefield; CR 400.7 makes it a new object, so it is keyed by name), the
-/// seat's other zones by name, and its mana pool.
-fn lap_key(state: &GameState, player: PlayerId) -> u64 {
+/// seat's other zones by name, and its mana pool. CR 406.3: an object whose
+/// identity the seat cannot see (`visible`) is keyed without its name.
+fn lap_key(state: &GameState, player: PlayerId, visible: &dyn Fn(ObjectId) -> bool) -> u64 {
     fn one(value: impl Hash) -> u64 {
         let mut hasher = DefaultHasher::new();
         value.hash(&mut hasher);
@@ -1761,11 +1799,12 @@ fn lap_key(state: &GameState, player: PlayerId) -> u64 {
     }
     let mut hasher = DefaultHasher::new();
     state.waiting_for.variant_name().hash(&mut hasher);
+    let name = |object: &GameObject| visible(object.id).then(|| object.name.clone());
     for entry in &state.stack {
         state
             .objects
             .get(&entry.source_id)
-            .map(|object| object.name.as_str())
+            .map(name)
             .hash(&mut hasher);
     }
     let board = state
@@ -1779,7 +1818,7 @@ fn lap_key(state: &GameState, player: PlayerId) -> u64 {
                 .map(one)
                 .fold(0u64, u64::wrapping_add);
             one((
-                &object.name,
+                name(object),
                 object.controller,
                 object.tapped,
                 object.damage_marked,
@@ -1798,7 +1837,7 @@ fn lap_key(state: &GameState, player: PlayerId) -> u64 {
                     Zone::Hand | Zone::Graveyard | Zone::Exile | Zone::Command
                 )
         })
-        .map(|object| one((&object.name, object.zone)))
+        .map(|object| one((name(object), object.zone)))
         .fold(0u64, u64::wrapping_add);
     zones.hash(&mut hasher);
     if let Some(seat) = state.players.iter().find(|seat| seat.id == player) {
@@ -2123,5 +2162,252 @@ mod tests {
             !matches!(repeated, SearchOutcome::Found(_)),
             "a line that needs the repeated name to lie last was certified"
         );
+    }
+
+    /// A two-seat game, P0 in its first main phase: `own` placed for P0 (each
+    /// `(name, zone)`), `library` real cards on top of P0's library in that
+    /// order over twenty distinct filler names, P1 at `life`.
+    fn two_seat(
+        own: &[(&str, Zone)],
+        library: &[&str],
+        life: i32,
+    ) -> (GameState, Vec<ObjectId>, Vec<ObjectId>) {
+        let db = crate::test_support::shared_integration_card_db();
+        let filler: Vec<String> = (1..=20).map(|n| format!("Library Card {n:02}")).collect();
+        let filler: Vec<&str> = filler.iter().map(String::as_str).collect();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_life(engine::game::scenario::P1, life);
+        scenario.with_library_top(P0, &filler);
+        scenario.with_library_top(engine::game::scenario::P1, &["Wastes"; 30]);
+        let ids: Vec<ObjectId> = own
+            .iter()
+            .map(|(name, zone)| scenario.add_real_card(P0, name, *zone, db))
+            .collect();
+        let top: Vec<ObjectId> = library
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Library, db))
+            .collect();
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.loop_detection = LoopDetectionMode::Interactive;
+        let rest: Vec<ObjectId> = state
+            .library_of(P0)
+            .iter()
+            .copied()
+            .filter(|id| !top.contains(id))
+            .collect();
+        *state.library_of_mut(P0) = top.iter().chain(&rest).copied().collect();
+        (runner.state().clone(), ids, top)
+    }
+
+    /// CR 401.2: a card Tainted Pact puts into the hand is the one that lay on
+    /// top, so a line may not use it, however it uses it. Lava Spike (3) with
+    /// Glacial Ray spliced onto it (2) kills an opponent at 5. With the Ray in
+    /// hand the line is found; with the Ray on top of the library under the
+    /// Pact, or under a Swamp, it is not: the splice names the taken card too.
+    #[test]
+    fn a_card_tainted_pact_takes_is_not_used_even_by_a_splice() {
+        let own = [
+            ("Tainted Pact", Zone::Hand),
+            ("Lava Spike", Zone::Hand),
+            ("Swamp", Zone::Battlefield),
+            ("Swamp", Zone::Battlefield),
+            ("Mountain", Zone::Battlefield),
+            ("Mountain", Zone::Battlefield),
+            ("Mountain", Zone::Battlefield),
+        ];
+        let pieces = ["Lava Spike", "Glacial Ray", "Tainted Pact"];
+        let mut in_hand = own.to_vec();
+        in_hand.push(("Glacial Ray", Zone::Hand));
+        let (state, _, _) = two_seat(&in_hand, &[], 5);
+        let (outcome, _) = search(&state, &pieces);
+        assert!(
+            matches!(outcome, SearchOutcome::Found(_)),
+            "reach: Lava Spike with Glacial Ray spliced on wins from hand"
+        );
+        for library in [["Glacial Ray", "Swamp"], ["Swamp", "Glacial Ray"]] {
+            let (state, _, _) = two_seat(&own, &library, 5);
+            let (outcome, _) = search(&state, &pieces);
+            assert!(
+                !matches!(outcome, SearchOutcome::Found(_)),
+                "a line used the card the Pact took ({library:?} on top)"
+            );
+        }
+    }
+
+    /// CR 406.3: a card an opponent's effect exiled face down (Gonti, Lord of
+    /// Luxury) is one its owner cannot see. Two positions that differ only in
+    /// which card that is look the same to the seat, so the search ranks the
+    /// Altar's colours the same in both; and the seat no longer knows its
+    /// library exactly, so Tainted Pact may not be declined through.
+    #[test]
+    fn a_card_exiled_face_down_changes_no_ranking_and_no_pact_proof() {
+        let exiled_face_down = |state: &mut GameState, id: ObjectId| {
+            let object = state.objects.get_mut(&id).expect("the exiled card");
+            object.face_down = true;
+        };
+        let mut colours = Vec::new();
+        for hidden in ["Gravecrawler", "Grizzly Bears"] {
+            let (mut state, ids) = table(
+                &[
+                    ("Phyrexian Altar", Zone::Battlefield),
+                    ("Walking Corpse", Zone::Battlefield),
+                    (hidden, Zone::Exile),
+                ],
+                [40; 4],
+            );
+            exiled_face_down(&mut state, ids[2]);
+            assert!(
+                !engine::ai_support::visible_identity_test(&state, P0)(ids[2]),
+                "reach: P0 cannot see the face-down card"
+            );
+            at_colour_prompt(&mut state, ids[0], ids[1]);
+            let ranked = colour_answers(&ranked(&state, &["Phyrexian Altar", "Gravecrawler"]));
+            assert_eq!(ranked.len(), 5, "reach: five colours were issued");
+            colours.push(ranked);
+        }
+        assert_eq!(colours[0], colours[1], "the ranking read a hidden card");
+
+        for hidden in [None, Some("Gravecrawler"), Some("Grizzly Bears")] {
+            let mut own = vec![
+                ("Tainted Pact", Zone::Hand),
+                ("Swamp", Zone::Battlefield),
+                ("Swamp", Zone::Battlefield),
+            ];
+            own.extend(hidden.map(|name| (name, Zone::Exile)));
+            let (mut state, ids, _) = two_seat(&own, &[], 20);
+            if hidden.is_some() {
+                exiled_face_down(&mut state, ids[3]);
+            }
+            let card_id = state.objects[&ids[0]].card_id;
+            act(
+                &mut state,
+                GameAction::CastSpell {
+                    object_id: ids[0],
+                    card_id,
+                    targets: Vec::new(),
+                    payment_mode: Default::default(),
+                },
+            );
+            while matches!(state.waiting_for, WaitingFor::Priority { .. }) {
+                act(&mut state, GameAction::PassPriority);
+            }
+            assert!(
+                matches!(state.waiting_for, WaitingFor::OptionalEffectChoice { .. }),
+                "reach: the Pact offers its first card, got {:?}",
+                state.waiting_for
+            );
+            assert_eq!(
+                engine::ai_support::declining_exiles_whole_library(&state, P0),
+                Some(hidden.is_none()),
+                "with {hidden:?} exiled face down"
+            );
+        }
+    }
+
+    /// CR 601.2c + CR 701.21a: Fling's sacrifice with the opponent at 6. Craw
+    /// Wurm (power 6, a named piece) is the only lethal answer among it,
+    /// Lurrus of the Dream-Den and five Memnites Lurrus can cast again from the
+    /// graveyard. The cards it leaves castable are tried first, but only among
+    /// the answers the ranking keeps: the Wurm is never cut for them.
+    #[test]
+    fn reordering_a_prompt_never_changes_which_answers_it_keeps() {
+        let mut own = vec![
+            ("Fling", Zone::Hand),
+            ("Craw Wurm", Zone::Battlefield),
+            ("Lurrus of the Dream-Den", Zone::Battlefield),
+            ("Mountain", Zone::Battlefield),
+            ("Mountain", Zone::Battlefield),
+        ];
+        own.extend([("Memnite", Zone::Battlefield); 5]);
+        let (mut state, ids, _) = two_seat(&own, &[], 6);
+        let wurm = ids[1];
+        let card_id = state.objects[&ids[0]].card_id;
+        act(
+            &mut state,
+            GameAction::CastSpell {
+                object_id: ids[0],
+                card_id,
+                targets: Vec::new(),
+                payment_mode: Default::default(),
+            },
+        );
+        let selects = |state: &GameState| {
+            AiDecisionContract::issue(state, P0)
+                .candidates
+                .iter()
+                .filter(|candidate| matches!(candidate.action, GameAction::SelectCards { .. }))
+                .count()
+        };
+        for _ in 0..4 {
+            if selects(&state) > PROMPT_BRANCHES {
+                break;
+            }
+            act(
+                &mut state,
+                GameAction::ChooseTarget {
+                    target: Some(TargetRef::Player(engine::game::scenario::P1)),
+                },
+            );
+        }
+        assert!(
+            selects(&state) > PROMPT_BRANCHES,
+            "reach: the sacrifice offers more answers than the search keeps, at {:?}",
+            state.waiting_for
+        );
+        let pieces = ["Fling", "Craw Wurm"];
+        let answers = ranked(&state, &pieces);
+        let castable_again = |action: &GameAction| {
+            matches!(action, GameAction::SelectCards { cards }
+                if cards.iter().all(|card| state.objects[card].name == "Memnite"))
+        };
+        assert!(
+            answers.first().is_some_and(castable_again),
+            "reach: a card Lurrus can cast again is tried first: {answers:?}"
+        );
+        assert!(
+            answers.contains(&GameAction::SelectCards { cards: vec![wurm] }),
+            "the lethal sacrifice was cut: {answers:?}"
+        );
+    }
+
+    /// Playing a prompt's selections ahead must not cost a line it would
+    /// otherwise find: Goblin Bombardment ("Sacrifice a creature: This
+    /// enchantment deals 1 damage to any target.") with two creatures to
+    /// sacrifice and the opponent at 1. At every budget where the search finds
+    /// the kill without playing ahead, it finds it playing ahead.
+    #[test]
+    fn playing_selections_ahead_never_costs_a_line() {
+        let (state, _, _) = two_seat(
+            &[
+                ("Goblin Bombardment", Zone::Battlefield),
+                ("Grizzly Bears", Zone::Battlefield),
+                ("Walking Corpse", Zone::Battlefield),
+            ],
+            &[],
+            1,
+        );
+        let pieces = vec!["Goblin Bombardment".to_string()];
+        let found = |budget: usize, probes_off: bool| {
+            let mut search = Search::new(P0, &pieces, Deadline::none(), budget);
+            search.probes_off = probes_off;
+            matches!(search.run(&state), SearchOutcome::Found(_))
+        };
+        let budgets = 1..=3 * PROBE_RESERVE;
+        assert!(
+            budgets.clone().any(|budget| found(budget, true)),
+            "reach: the kill is found within the budgets tried"
+        );
+        for budget in budgets {
+            if found(budget, true) {
+                assert!(
+                    found(budget, false),
+                    "playing ahead lost the kill at {budget}"
+                );
+            }
+        }
     }
 }
