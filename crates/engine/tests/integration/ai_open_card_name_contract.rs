@@ -177,3 +177,25 @@ fn a_closed_name_domain_still_admits_only_its_listed_names() {
         }
     ));
 }
+
+/// CR 701.20a + CR 400.3: Demonic Consultation reveals its caster's library until the chosen
+/// name, so a name the caster owns no card of empties that library. That miss is among the
+/// names its prompt offers.
+#[test]
+fn the_consultation_prompt_offers_a_name_its_library_cannot_hold() {
+    let Some(runner) = consultation_at_its_name_prompt() else {
+        return;
+    };
+    let state = runner.state();
+    let absent =
+        engine::ai_support::absent_card_name(state, P0).expect("a name P0 owns no card of");
+    assert!(
+        !state
+            .objects
+            .values()
+            .any(|object| object.owner == P0 && object.name.eq_ignore_ascii_case(&absent)),
+        "P0 owns no {absent}"
+    );
+    let issued = issued_names(&AiDecisionContract::issue(state, P0));
+    assert!(issued.contains(&absent), "{absent} is offered: {issued:?}");
+}
