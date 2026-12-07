@@ -3883,21 +3883,39 @@ pub fn is_lethal_attack_available(state: &GameState, ai_player: PlayerId) -> boo
     if any_untapped_blocker {
         return false;
     }
-    // Sum all AI creatures that could attack right now.
-    let attack_power: i32 = state
+    attack_power(state, ai_player) >= min_opp_life
+}
+
+/// The power of every creature `player` controls that could attack right now
+/// (CR 508.1a + CR 702.10b: untapped, and controlled since the turn began or
+/// hasty), summed.
+pub(crate) fn attack_power(state: &GameState, player: PlayerId) -> i32 {
+    attackers_now(state, player)
+        .filter_map(|object| object.power)
+        .sum()
+}
+
+/// The creatures `player` controls that could attack right now.
+fn attackers_now(
+    state: &GameState,
+    player: PlayerId,
+) -> impl Iterator<Item = &engine::game::game_object::GameObject> {
+    state
         .battlefield
         .iter()
-        .filter_map(|&id| {
-            if can_attack(state, id) {
-                let obj = state.objects.get(&id)?;
-                if obj.controller == ai_player {
-                    return obj.power;
-                }
-            }
-            None
-        })
-        .sum();
-    attack_power >= min_opp_life
+        .filter(move |&&id| can_attack(state, id))
+        .filter_map(move |id| state.objects.get(id))
+        .filter(move |object| object.controller == player)
+}
+
+/// The greatest power among the creatures `player` controls that could attack
+/// right now; zero when none could.
+pub(crate) fn strongest_attacker_power(state: &GameState, player: PlayerId) -> i32 {
+    attackers_now(state, player)
+        .filter_map(|object| object.power)
+        .max()
+        .unwrap_or(0)
+        .max(0)
 }
 
 /// Check if a creature has the absolute "can't be blocked" static ability.
