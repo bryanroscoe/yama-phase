@@ -269,6 +269,17 @@ impl AiSession {
         known
     }
 
+    /// How many steps of the certified combo line `player` holds have been
+    /// handed out, or `None` while it holds none. A host or test reads it to
+    /// tell an answer the line gave from one ordinary play gave.
+    pub fn certified_steps_issued(&self, player: PlayerId) -> Option<usize> {
+        self.combo_lines
+            .read()
+            .ok()?
+            .get(&player)
+            .map(crate::combo::certify::PlannedLine::issued)
+    }
+
     /// Build a session for a single player from an explicit deck list.
     /// Used by `AiContext::analyze_with` when only one player's deck is known.
     /// Callers without pool access pass `EffectiveBracketTier::default()` and

@@ -397,6 +397,8 @@ struct Report {
     line: Vec<(String, usize)>,
     /// The names P0 chose at card-name prompts, in order.
     named: Vec<String>,
+    /// Of those, the names a certified combo line handed out.
+    line_named: Vec<String>,
     /// The cards left in P0's library when play stopped.
     p0_library: usize,
 }
@@ -496,6 +498,7 @@ fn play_turn(
         opponent_life: OPPONENT_LIFE,
         line: Vec::new(),
         named: Vec::new(),
+        line_named: Vec::new(),
         p0_library: 0,
     };
     loop {
@@ -534,6 +537,7 @@ fn play_turn(
             ));
         }
         let before = state.clone();
+        let line_steps = session.certified_steps_issued(P0);
         match run_ai_action(&mut state, &ai_players, &ai_configs, &mut rng, &session) {
             ControlFlow::Continue(result) => {
                 report.actions += 1;
@@ -551,6 +555,12 @@ fn play_turn(
                         ) =>
                     {
                         report.named.push(choice.clone());
+                        let from_line = session
+                            .certified_steps_issued(P0)
+                            .is_some_and(|issued| line_steps.is_none_or(|before| issued > before));
+                        if from_line {
+                            report.line_named.push(choice.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -2012,8 +2022,12 @@ fn a_seat_wins_with_thassas_oracle_and_demonic_consultation() {
         oracle.pieces,
     );
     assert_eq!(report.outcome, "WON", "{:?}", report.line);
-    let [named] = report.named.as_slice() else {
-        panic!("one card-name prompt, answered once: {:?}", report.named);
+    // The certified line gives the name, not ordinary play.
+    let [named] = report.line_named.as_slice() else {
+        panic!(
+            "one card-name prompt, answered by the line: {:?}",
+            report.named
+        );
     };
     assert!(
         !state
@@ -2050,7 +2064,7 @@ fn the_oracle_line_names_the_absent_card_whatever_sorts_first() {
     let absent = engine::ai_support::absent_card_name(&state, P0).expect("an absent name");
     let sorting_before = owned_first
         .iter()
-        .filter(|name| name.to_string() < absent)
+        .filter(|name| **name < absent.as_str())
         .count();
     // Reach guard: the absent name is not the first a sorted sample would try.
     assert!(
@@ -2065,35 +2079,124 @@ fn the_oracle_line_names_the_absent_card_whatever_sorts_first() {
         &["Thassa's Oracle", "Demonic Consultation"],
     );
     assert_eq!(report.outcome, "WON", "{:?}", report.line);
-    assert_eq!(report.named, [absent]);
+    // The certified line gives the name, not ordinary play.
+    assert_eq!(report.line_named, [absent]);
+    assert_eq!(report.named, report.line_named);
 }
 
-/// Thassa's Oracle and Demonic Consultation catalogued, with the Oracle's only copy at the
-/// bottom of the library and Consultation in hand: the tutor brings the missing piece within
-/// reach, so the line casts Consultation and names the Oracle. The reveal stops at it (CR
-/// 701.20a), every card above it is exiled, and the Oracle then wins on an empty library.
-#[test]
-fn a_name_tutor_brings_a_library_piece_into_the_line() {
-    let db = integration_card_db();
-    let mut board = Board::new(&db);
+/// A board with Demonic Consultation in hand, Thassa's Oracle and Consultation catalogued, and a
+/// library built top first from `library` (real cards), with the mana for both spells.
+fn consultation_tutor_board(db: &CardDatabase, library: &[&str]) -> GameState {
+    let mut board = Board::with_p0_library(db, 2, &[]);
     board.hand("Demonic Consultation");
-    board.library("Thassa's Oracle");
+    for card in library {
+        board.library(card);
+    }
     board.lands("Island", 2);
     board.lands("Swamp", 1);
-    let state = board.build();
-    // Reach guard: the Oracle is the library's bottom card, below the six Consultation exiles.
-    let library = state.library_of(P0);
-    assert!(library.len() > 6);
-    assert_eq!(
-        object_name(&state, *library.last().unwrap()),
-        "Thassa's Oracle"
-    );
-    let report = play_turn(
+    board.build()
+}
+
+fn play_oracle_line(state: GameState) -> Report {
+    play_turn(
         state,
         AiDifficulty::Medium,
         LoopDetectionMode::Interactive,
         &["Thassa's Oracle", "Demonic Consultation"],
-    );
+    )
+}
+
+/// A library of seven Thassa's Oracles and nothing else: Consultation exiles six, whatever
+/// their order, and its reveal stops at the seventh (CR 701.20a), leaving the library empty.
+/// The tutor brings the missing piece within reach, the line names it, and the Oracle wins. The
+/// win holds in every order of the library, so the line is certified.
+#[test]
+fn a_name_tutor_brings_a_library_piece_into_the_line() {
+    let db = integration_card_db();
+    let report = play_oracle_line(consultation_tutor_board(&db, &["Thassa's Oracle"; 7]));
     assert_eq!(report.outcome, "WON", "{:?}", report.line);
-    assert_eq!(report.named, ["Thassa's Oracle"]);
+    assert_eq!(report.line_named, ["Thassa's Oracle"]);
+}
+
+/// CR 401.2 + CR 400.2: the seat does not know its library's order. With the only Thassa's
+/// Oracle at the bottom of the library, Consultation naming it would empty the library and win;
+/// with the same Oracle among the top six, Consultation exiles it first and the line fails. The
+/// seat cannot tell the two apart, so it must decide the same in both: no certified line, and
+/// the same actions.
+#[test]
+fn a_tutor_line_does_not_rest_on_unseen_library_order() {
+    let db = integration_card_db();
+    let library = |oracle_at: usize| -> Vec<&str> {
+        (0..20)
+            .map(|index| {
+                if index == oracle_at {
+                    "Thassa's Oracle"
+                } else {
+                    "Wastes"
+                }
+            })
+            .collect()
+    };
+    let bottom = consultation_tutor_board(&db, &library(19));
+    let near_top = consultation_tutor_board(&db, &library(2));
+    // Reach guard: the boards differ only in where the Oracle lies.
+    assert_eq!(
+        object_name(&bottom, *bottom.library_of(P0).last().unwrap()),
+        "Thassa's Oracle"
+    );
+    assert_eq!(
+        object_name(&near_top, near_top.library_of(P0)[2]),
+        "Thassa's Oracle"
+    );
+    let (bottom, near_top) = (play_oracle_line(bottom), play_oracle_line(near_top));
+    assert!(bottom.line_named.is_empty(), "{:?}", bottom.line);
+    assert!(near_top.line_named.is_empty(), "{:?}", near_top.line);
+    assert_eq!(bottom.line, near_top.line);
+    assert_eq!(bottom.outcome, near_top.outcome);
+}
+
+/// CR 601.2a: a name tutor brings a library piece within reach only if the seat may cast it.
+/// The same Demonic Consultation in P0's hand makes the Oracle combo one to search for; exiled
+/// face down (as an opponent's Praetor's Grasp leaves it, castable by that opponent only), it is
+/// still P0's card but not P0's to cast, and makes nothing to search for.
+#[test]
+fn a_name_tutor_counts_only_where_the_seat_may_cast_it() {
+    let db = integration_card_db();
+    let config =
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
+    let oracle = combo("oracle", &["Thassa's Oracle", "Demonic Consultation"]);
+    let due = |state: &GameState| {
+        // Rehearsed already, so only a pending search can make work due.
+        let session = AiSession::from_game(state)
+            .with_combos(P0, vec![oracle.clone()])
+            .with_rehearsals(P0, [(oracle.id.clone(), Rehearsal::NoWin)]);
+        combo_work_due(state, &session, P0, &config)
+    };
+
+    let in_hand = consultation_tutor_board(&db, &["Thassa's Oracle"; 7]);
+    assert!(
+        due(&in_hand),
+        "a tutor in hand brings the Oracle within reach"
+    );
+
+    let mut exiled = in_hand.clone();
+    let consultation = exiled
+        .objects
+        .values()
+        .find(|object| object.name == "Demonic Consultation")
+        .map(|object| object.id)
+        .expect("Consultation on the board");
+    exiled.players[0].hand.retain(|id| *id != consultation);
+    exiled.exile.push_back(consultation);
+    let object = exiled.objects.get_mut(&consultation).unwrap();
+    object.zone = Zone::Exile;
+    object.face_down = true;
+    assert!(
+        !engine::game::casting::can_cast_object_now(&exiled, P0, consultation),
+        "reach guard: P0 may not cast its face-down exiled card"
+    );
+    assert!(
+        !due(&exiled),
+        "an exiled tutor P0 may not cast brings nothing within reach"
+    );
 }
