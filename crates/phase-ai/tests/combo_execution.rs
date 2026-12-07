@@ -635,6 +635,12 @@ fn assembled_combos_played_by_the_ai_with_a_catalog() {
 }
 
 fn print_bench(with_catalog: bool) {
+    // `RUST_LOG=phase_ai::combo=debug` prints each line search pass with the work it spent by
+    // kind of decision.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
     let db = integration_card_db();
     let mut won = 0usize;
     let mut total = 0usize;
@@ -2125,6 +2131,64 @@ fn a_certified_line_never_names_a_card_its_revealed_library_holds() {
             .iter()
             .any(|name| name.eq_ignore_ascii_case("Thassa's Oracle")),
         "the certified line named a card whose copy's place decides the win: {:?}",
+        report.line
+    );
+}
+
+/// A loop whose lap is several choices long, and only one ordering of them closes it: Phyrexian
+/// Altar sacrifices Gravecrawler (not Blood Artist, which no permission casts back) for Black
+/// (what Gravecrawler's recast costs; CR 106.4 empties unspent mana with the step), Blood Artist
+/// drains the opponent, and Gravecrawler is cast back from the graveyard before the Altar is
+/// activated again. The line takes the engine's lethal shortcut.
+#[test]
+fn a_seat_wins_with_a_catalogued_sacrifice_loop() {
+    let db = integration_card_db();
+    let altar = case("altar + gravecrawler + blood artist");
+    let report = play_turn(
+        (altar.board)(&db),
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        altar.pieces,
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+    assert_eq!(report.declared, 1, "the line declared the lethal shortcut");
+    assert!(
+        report
+            .offered
+            .iter()
+            .any(|offer| offer.contains("LethalDamage")),
+        "the engine offered the loop as lethal: {:?}",
+        report.offered
+    );
+}
+
+/// Thassa's Oracle with Tainted Pact over a library of distinct names, with a third Island so
+/// that paying for the Pact cannot strand the Oracle's {U}{U}: the line declines the Pact's offers
+/// one after another (repeats at one prompt cost the search no depth), takes a card before the
+/// library runs out (the engine draws an empty-library Pact under CR 104.4b), never uses that
+/// card, and wins with the Oracle's trigger.
+#[test]
+fn a_seat_wins_with_thassas_oracle_and_tainted_pact() {
+    let db = integration_card_db();
+    let mut board = Board::with_p0_library(&db, 2, &DISTINCT_LIBRARY);
+    board.hand("Thassa's Oracle");
+    board.hand("Tainted Pact");
+    board.lands("Island", 3);
+    board.lands("Swamp", 2);
+    let report = play_turn(
+        board.build(),
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &["Thassa's Oracle", "Tainted Pact"],
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+    // Reach guard: the Pact walked the library, so the win came through its repeats.
+    assert!(
+        report.line.iter().any(|(step, count)| {
+            step.starts_with("DecideOptionalEffect { accept: false }")
+                && *count >= DISTINCT_LIBRARY.len() - 3
+        }),
+        "the line declined the Pact's offers until the library was nearly gone: {:?}",
         report.line
     );
 }
