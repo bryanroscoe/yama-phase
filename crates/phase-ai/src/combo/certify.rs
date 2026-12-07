@@ -477,7 +477,7 @@ fn live_pieces(
         })
         .collect();
     let mut pieces: Vec<String> = Vec::new();
-    let mut add = |pieces: &mut Vec<String>, card: &str| {
+    let add = |pieces: &mut Vec<String>, card: &str| {
         if !pieces.iter().any(|piece| piece.eq_ignore_ascii_case(card)) {
             pieces.push(card.to_string());
         }
