@@ -2103,7 +2103,8 @@ fn whole_game(
 ///
 /// Set `KNOWLEDGE_GAMES` for more games per arm and opponent (default 20; the PRs measure 40),
 /// `KNOWLEDGE_THREADS` for more threads (default 4), `KNOWLEDGE_OPPONENT` to `fair` or
-/// `interactive` for one opponent (default both), and `KNOWLEDGE_TRACE` to a seed to trace it.
+/// `interactive` for one opponent (default both), and `KNOWLEDGE_TRACE` to a seed to play only
+/// that seed and trace it.
 #[test]
 #[ignore = "measurement, not a gate: plays whole games and prints a table"]
 fn deck_knowledge_in_whole_games() {
@@ -2121,6 +2122,13 @@ fn deck_knowledge_in_whole_games() {
         Ok("both") | Err(_) => vec![Opponent::Fair, Opponent::Interactive],
         Ok(other) => panic!("KNOWLEDGE_OPPONENT is fair, interactive or both, not {other}"),
     };
+    let seeds = match std::env::var("KNOWLEDGE_TRACE")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+    {
+        Some(traced) => traced..traced + 1,
+        None => 1000..1000 + games,
+    };
     let db = integration_card_db();
     let known = rehearse_before_game(&db);
     println!("what a rehearsal before the first game showed: {known:?}");
@@ -2133,7 +2141,7 @@ fn deck_knowledge_in_whole_games() {
     let jobs: Vec<(Opponent, Knowledge, u64)> = opponents
         .iter()
         .flat_map(|opponent| arms.iter().map(move |arm| (*opponent, *arm)))
-        .flat_map(|(opponent, arm)| (0..games).map(move |seed| (opponent, arm, 1000 + seed)))
+        .flat_map(|(opponent, arm)| seeds.clone().map(move |seed| (opponent, arm, seed)))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Vec::<(Opponent, Knowledge, u64, WholeGame, f64)>::new());
