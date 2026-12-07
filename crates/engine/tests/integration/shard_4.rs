@@ -397,6 +397,7 @@ mod metalworker_reveal_mana;
 mod metamorphic_alteration;
 mod mid_ability_conditions;
 mod midnight_reaper_sacrifice;
+mod mikaeus_triskelion_lap_offer;
 mod militant_angel_attacked_opponents;
 mod mill_cast_from_among_them;
 mod mill_double_redirect_choice_continuation;
