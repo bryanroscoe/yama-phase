@@ -42,9 +42,10 @@ pub struct AiContext {
     /// deadline ticks down we fall back to cached-only lookups and a
     /// heuristic score.
     pub deadline: engine::util::Deadline,
-    /// What each seat is putting together, read from `session` once for this
-    /// decision ([`crate::combo::plan`]). Empty for a context built without a
-    /// session that holds rehearsed combos.
+    /// What `player` is putting together, read from `session` once for this
+    /// decision ([`crate::combo::plan`]). It answers for `player` only: another
+    /// seat's rehearsals are that seat's private knowledge. Empty for a context
+    /// built without a session that holds rehearsed combos.
     pub(crate) pursuit: Arc<PursuitView>,
     /// The payment-step surplus certificate's decision-level preparation
     /// (`SelfCostValuePolicy`'s payment arm), shared by every candidate of

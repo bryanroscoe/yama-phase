@@ -65,3 +65,122 @@ impl TacticalPolicy for ComboHoldPolicy {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use engine::ai_support::{ActionMetadata, AiDecisionContext, CandidateAction, TacticalClass};
+    use engine::game::zones::create_object;
+    use engine::types::actions::GameAction;
+    use engine::types::card_type::CoreType;
+    use engine::types::game_state::{CastPaymentMode, WaitingFor};
+    use engine::types::identifiers::CardId;
+    use engine::types::zones::Zone;
+
+    use super::*;
+    use crate::combo::{CatalogCombo, Rehearsal};
+    use crate::config::AiConfig;
+    use crate::planner::PlannerServices;
+    use crate::policies::context::SearchDepth;
+    use crate::policies::registry::PolicyRegistry;
+    use crate::search::build_ai_context_with_session;
+    use crate::session::AiSession;
+
+    const P0: PlayerId = PlayerId(0);
+    const P1: PlayerId = PlayerId(1);
+
+    /// What P1 rehearsed is P1's own analysis of its hidden cards: P0 does not
+    /// know it (CR 401.2, CR 402.3: P1's library and hand are hidden from P0).
+    /// So when P0's search scores P1's reply at an opponent node, P1's
+    /// rehearsal must not reach that score: the same P1 cast scores the same
+    /// with or without it. P1 deciding for itself still holds the card.
+    #[test]
+    fn an_opponents_rehearsal_does_not_reach_the_deciding_seats_search() {
+        let mut state = GameState::new_two_player(42);
+        create_object(
+            &mut state,
+            CardId(1),
+            P1,
+            "Engine".to_string(),
+            Zone::Battlefield,
+        );
+        let payoff = create_object(&mut state, CardId(2), P1, "Payoff".to_string(), Zone::Hand);
+        state
+            .objects
+            .get_mut(&payoff)
+            .unwrap()
+            .card_types
+            .core_types
+            .push(CoreType::Creature);
+        state.active_player = P1;
+        state.priority_player = P1;
+        state.waiting_for = WaitingFor::Priority { player: P1 };
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: payoff,
+                card_id: CardId(2),
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: ActionMetadata::for_actor(Some(P1), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: state.waiting_for.clone(),
+            candidates: vec![candidate.clone()],
+        };
+        let config = AiConfig::default();
+        let policies = PolicyRegistry::default();
+        let combo = CatalogCombo {
+            id: "c".to_string(),
+            cards: vec!["Engine".to_string(), "Payoff".to_string()],
+        };
+        let unknown = AiSession::from_game(&state);
+        let rehearsed = AiSession::from_game(&state)
+            .with_combos(P1, vec![combo])
+            .with_rehearsals(
+                P1,
+                [(
+                    "c".to_string(),
+                    Rehearsal::Wins {
+                        with: Vec::new(),
+                        cast: vec!["Payoff".to_string()],
+                    },
+                )],
+            );
+        let rehearsed = Arc::new(rehearsed);
+        // P1's reply as `decider`'s search scores it.
+        let score = |decider: PlayerId, session: Arc<AiSession>| {
+            let context = build_ai_context_with_session(&state, decider, &config, session);
+            PlannerServices::new(decider, &config, &policies, context).tactical_score(
+                &state,
+                &decision,
+                &candidate,
+                P1,
+                SearchDepth::Lookahead,
+            )
+        };
+
+        assert_eq!(
+            score(P0, Arc::clone(&rehearsed)),
+            score(P0, Arc::new(unknown)),
+            "P1's rehearsal changed how P0's search scores P1's cast"
+        );
+        // Control: deciding for itself, P1 holds the card its line casts.
+        let context = build_ai_context_with_session(&state, P1, &config, rehearsed);
+        let ctx = PolicyContext {
+            state: &state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: P1,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: SearchDepth::Root,
+        };
+        assert!(matches!(
+            ComboHoldPolicy.verdict(&ctx),
+            PolicyVerdict::Reject { .. }
+        ));
+    }
+}
