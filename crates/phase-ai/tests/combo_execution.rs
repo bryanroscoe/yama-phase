@@ -32,12 +32,14 @@ use engine::analysis::{IterationCount, WinKind};
 use engine::database::CardDatabase;
 use engine::game::bracket_estimate::CommanderBracketTier;
 use engine::game::deck_loading::DeckEntry;
+use engine::game::game_object::GameObject;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
-use engine::types::ability::ChoiceType;
+use engine::types::ability::{ChoiceType, TargetRef};
 use engine::types::actions::GameAction;
 use engine::types::card::CardFace;
 use engine::types::counter::CounterType;
+use engine::types::events::GameEvent;
 use engine::types::game_state::{
     CastPaymentMode, GameState, LoopDetectionMode, PlayerDeckPool, WaitingFor,
 };
@@ -1810,14 +1812,15 @@ struct WholeGame {
     assembled: bool,
     /// Times a piece or the payoff went from the combo seat's hand, library or battlefield to
     /// its graveyard or exile by the seat's own choice: during a decision of its own other than
-    /// passing priority (a discard to hand size, a sacrifice, a cost, a dig or surveil), or in a
-    /// combat it sent the piece into as an attacker or a blocker.
+    /// passing priority (a discard to hand size, a sacrifice, a cost, a dig or surveil), or from
+    /// combat damage (CR 510.2) in a combat it sent the piece into as an attacker or a blocker.
+    /// An opponent's spell or ability that removes it is not the seat's choice.
     pieces_given_up: usize,
     /// The combo seat lost while it held all three pieces somewhere it could use them.
     lost_while_assembled: bool,
-    /// Times the combo seat dropped a certified line it had begun after an opponent cast a
-    /// spell or activated an ability. A line dropped and found again within the same decision
-    /// at the same step count is not seen.
+    /// Times an opponent cast a spell or activated an ability while the combo seat held a
+    /// certified line, and the line did not win: the seat dropped it
+    /// (`AiSession::certified_lines_dropped`), or the game ended with the seat not winning.
     went_off_into_answer: usize,
     rehearsals: Vec<(String, Rehearsal)>,
 }
@@ -1893,30 +1896,47 @@ fn rehearse_before_game(db: &CardDatabase) -> Vec<(String, Rehearsal)> {
         "the practice game did not reach the combo seat's first main phase"
     );
     let combo = knowledge_combo();
-    rehearse(&state, P0, &combo)
+    let rehearsal = rehearse(&state, P0, &combo);
+    // The arm measures a seat that knows its combo wins. Anything else would leave the seat
+    // to rehearse in the game, the `Rehearsed` arm under another name.
+    assert!(
+        matches!(rehearsal, Some(Rehearsal::Wins { .. })),
+        "the rehearsal before the first game showed no win: {rehearsal:?}"
+    );
+    rehearsal
         .map(|rehearsal| (combo.id.clone(), rehearsal))
         .into_iter()
         .collect()
 }
 
-/// Where the combo seat's copy of `name` is, if it has one.
-fn piece_zone(state: &GameState, name: &str) -> Option<Zone> {
+/// The combo seat's copy of `name`, if it has one.
+fn piece_object<'a>(state: &'a GameState, name: &str) -> Option<&'a GameObject> {
     state
         .objects
         .values()
         .find(|object| object.name == name && object.owner == P0)
-        .map(|object| object.zone)
+}
+
+/// Where the combo seat's copy of `name` is, if it has one.
+fn piece_zone(state: &GameState, name: &str) -> Option<Zone> {
+    piece_object(state, name).map(|object| object.zone)
+}
+
+/// The combo seat's copy of `name`, by id, if it has one.
+fn piece_id(state: &GameState, name: &str) -> Option<ObjectId> {
+    piece_object(state, name).map(|object| object.id)
 }
 
 /// One whole game between the combo seat and `opponent`, Medium AI on both. Odd seeds let the
 /// opponent go first. `known` is what [`rehearse_before_game`] showed, for
-/// [`Knowledge::KnownBeforeGame`].
+/// [`Knowledge::KnownBeforeGame`]. `trace` prints the combo seat's decisions about its pieces.
 fn whole_game(
     db: &CardDatabase,
     seed: u64,
     knowledge: Knowledge,
     opponent: Opponent,
     known: &[(String, Rehearsal)],
+    trace: bool,
 ) -> WholeGame {
     const TURN_CAP: u32 = 30;
     const ACTION_CAP: usize = 6000;
@@ -1961,18 +1981,22 @@ fn whole_game(
     };
     let gone = |zone: Option<Zone>| matches!(zone, Some(Zone::Graveyard | Zone::Exile));
 
-    let trace = std::env::var("KNOWLEDGE_TRACE").is_ok_and(|value| value == seed.to_string());
     let mut game = WholeGame::default();
     let mut actions = 0;
     // The pieces the combo seat sent into this combat, as attackers or blockers.
     let mut in_combat: HashSet<&str> = HashSet::new();
-    // Steps handed out of the certified line the combo seat holds, and whether an opponent
-    // acted while it held it.
-    let mut line: Option<usize> = None;
+    // Whether the combo seat holds a certified line, how many it has dropped, and whether an
+    // opponent acted while it held the one it holds.
+    let mut line = false;
+    let mut dropped = 0;
     let mut answered = false;
     loop {
         if let WaitingFor::GameOver { winner } = &state.waiting_for {
             game.winner = *winner;
+            // An answer that ended the game: the line was never dropped.
+            if line && answered && *winner != Some(P0) {
+                game.went_off_into_answer += 1;
+            }
             break;
         }
         if state.turn_number > TURN_CAP || actions >= ACTION_CAP {
@@ -2050,12 +2074,22 @@ fn whole_game(
                     }
                 }
                 // A piece the combo seat gave up: one it chose to lose in a decision of its
-                // own, or one it sent into this combat that died in it.
+                // own, or one it sent into this combat that combat damage killed (CR 510.2).
                 let chose = owner == P0 && !matches!(result.action, GameAction::PassPriority);
                 for name in KNOWLEDGE_PIECES {
                     let (was, now) = (piece_zone(&before, name), piece_zone(&state, name));
                     let kept = matches!(was, Some(Zone::Hand | Zone::Library | Zone::Battlefield));
-                    let fought = in_combat.contains(name) && was == Some(Zone::Battlefield);
+                    let fought = in_combat.contains(name)
+                        && was == Some(Zone::Battlefield)
+                        && piece_id(&before, name).is_some_and(|id| {
+                            result.events.iter().any(|event| {
+                                matches!(event, GameEvent::DamageDealt {
+                                    target: TargetRef::Object(target),
+                                    is_combat: true,
+                                    ..
+                                } if *target == id)
+                            })
+                        });
                     if kept && gone(now) && (chose || fought) {
                         game.pieces_given_up += 1;
                         if trace {
@@ -2070,7 +2104,7 @@ fn whole_game(
                     in_combat.clear();
                 }
                 if owner == P1
-                    && line.is_some()
+                    && line
                     && matches!(
                         result.action,
                         GameAction::CastSpell { .. } | GameAction::ActivateAbility { .. }
@@ -2078,14 +2112,13 @@ fn whole_game(
                 {
                     answered = true;
                 }
-                let now = session.certified_steps_issued(P0);
-                if let Some(issued) = line {
-                    if now.is_none_or(|steps| steps < issued) {
-                        game.went_off_into_answer += usize::from(answered);
-                        answered = false;
-                    }
+                let dropped_now = session.certified_lines_dropped(P0);
+                if dropped_now > dropped {
+                    game.went_off_into_answer += usize::from(answered);
+                    answered = false;
+                    dropped = dropped_now;
                 }
-                line = now;
+                line = session.certified_steps_issued(P0).is_some();
             }
             ControlFlow::Break(_) => break,
         }
@@ -2122,12 +2155,20 @@ fn deck_knowledge_in_whole_games() {
         Ok("both") | Err(_) => vec![Opponent::Fair, Opponent::Interactive],
         Ok(other) => panic!("KNOWLEDGE_OPPONENT is fair, interactive or both, not {other}"),
     };
-    let seeds = match std::env::var("KNOWLEDGE_TRACE")
-        .ok()
-        .and_then(|seed| seed.parse().ok())
-    {
-        Some(traced) => traced..traced + 1,
-        None => 1000..1000 + games,
+    let traced: Option<u64> = match std::env::var("KNOWLEDGE_TRACE") {
+        Ok(value) => Some(
+            value
+                .parse()
+                .unwrap_or_else(|_| panic!("KNOWLEDGE_TRACE is a seed, not {value:?}")),
+        ),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            panic!("KNOWLEDGE_TRACE is a seed, not {value:?}")
+        }
+    };
+    let seeds: Vec<u64> = match traced {
+        Some(seed) => vec![seed],
+        None => (1000..1000 + games).collect(),
     };
     let db = integration_card_db();
     let known = rehearse_before_game(&db);
@@ -2141,7 +2182,7 @@ fn deck_knowledge_in_whole_games() {
     let jobs: Vec<(Opponent, Knowledge, u64)> = opponents
         .iter()
         .flat_map(|opponent| arms.iter().map(move |arm| (*opponent, *arm)))
-        .flat_map(|(opponent, arm)| seeds.clone().map(move |seed| (opponent, arm, seed)))
+        .flat_map(|(opponent, arm)| seeds.iter().map(move |seed| (opponent, arm, *seed)))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Vec::<(Opponent, Knowledge, u64, WholeGame, f64)>::new());
@@ -2153,7 +2194,7 @@ fn deck_knowledge_in_whole_games() {
                     break;
                 };
                 let started = std::time::Instant::now();
-                let game = whole_game(&db, seed, arm, opponent, &known);
+                let game = whole_game(&db, seed, arm, opponent, &known, traced == Some(seed));
                 let seconds = started.elapsed().as_secs_f64();
                 eprintln!(
                     "{opponent:?} {arm:?} seed {seed}: winner {:?} turn {} looped {} assembled {} tutored {} given up {} lost assembled {} answered {} ({seconds:.1}s)",

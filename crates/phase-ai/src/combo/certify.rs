@@ -346,6 +346,9 @@ pub(crate) fn next_line_action(
                     // The game left the line (an opponent acted, or the line is
                     // spent). Forget it, and let this position be searched again.
                     lines.remove(&ai_player);
+                    if let Ok(mut dropped) = session.combo_lines_dropped.write() {
+                        *dropped.entry(ai_player).or_default() += 1;
+                    }
                     if let Ok(mut searched) = session.combo_searched.write() {
                         if let Some(memo) = searched.get_mut(&ai_player) {
                             memo.dropped = true;

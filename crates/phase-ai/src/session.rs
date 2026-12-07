@@ -76,6 +76,9 @@ pub struct AiSession {
     pub combos: HashMap<PlayerId, Arc<Vec<CatalogCombo>>>,
     /// A certified combo line each seat is playing out, one step per decision.
     pub(crate) combo_lines: Arc<RwLock<HashMap<PlayerId, PlannedLine>>>,
+    /// How many certified lines each seat has dropped because the game left
+    /// them ([`AiSession::certified_lines_dropped`]).
+    pub(crate) combo_lines_dropped: Arc<RwLock<HashMap<PlayerId, usize>>>,
     /// The position each seat last searched for a combo line, so a position
     /// that held none is not searched again.
     pub(crate) combo_searched: Arc<RwLock<HashMap<PlayerId, SearchMemo>>>,
@@ -201,6 +204,7 @@ impl AiSession {
             synergy,
             combos: HashMap::new(),
             combo_lines: Arc::default(),
+            combo_lines_dropped: Arc::default(),
             combo_searched: Arc::default(),
             combo_plans: Arc::default(),
             memory: Arc::default(),
@@ -267,6 +271,18 @@ impl AiSession {
             .collect();
         known.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         known
+    }
+
+    /// How many certified combo lines `player` has dropped because the game
+    /// left them: an opponent acted, or the line was spent without a win. A
+    /// host or test reads it to tell a line that was answered from one that
+    /// is still being played, including one found again at once.
+    pub fn certified_lines_dropped(&self, player: PlayerId) -> usize {
+        self.combo_lines_dropped
+            .read()
+            .ok()
+            .and_then(|dropped| dropped.get(&player).copied())
+            .unwrap_or(0)
     }
 
     /// How many steps of the certified combo line `player` holds have been
