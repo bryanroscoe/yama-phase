@@ -31,7 +31,7 @@ use crate::types::ability::{
     ReplacementDefinition, ResolvedAbility, SharedQuality, SharedQualityRelation, TargetFilter,
     TargetRef, TypeFilter, TypedFilter,
 };
-use crate::types::card::CardFace;
+use crate::types::card::{CardFace, LayoutKind};
 use crate::types::card_type::{CoreType, Supertype};
 use crate::types::counter::CounterMatch;
 use crate::types::events::EventObjectSnapshot;
@@ -13472,6 +13472,32 @@ pub fn is_oracle_card_name(state: &GameState, name: &str) -> bool {
         .all_card_names
         .iter()
         .any(|known| card_names_match(known, name))
+}
+
+/// The names `obj` has where it is now. CR 709.4 + CR 709.4a: in every zone but
+/// the stack a split card has both halves' names, and CR 709.4d: so does a fused
+/// split spell on the stack. CR 712.8a: any other card with a second face has
+/// only its front face's name outside the battlefield and stack (a modal
+/// double-faced card's back face is not a name it has in a library or exile);
+/// a permanent or spell showing another face carries that face's name as its
+/// own. The one reading of "an object's names" for comparing two objects.
+pub fn object_names(obj: &GameObject) -> impl Iterator<Item = &str> {
+    let split_half = obj
+        .back_face
+        .as_ref()
+        .filter(|back| {
+            back.layout_kind == Some(LayoutKind::Split)
+                && (obj.zone != Zone::Stack || obj.fused_split_spell)
+        })
+        .map(|back| back.name.as_str());
+    std::iter::once(obj.name.as_str()).chain(split_half)
+}
+
+/// CR 201.2a + CR 709.4a: whether two objects have the same name: one of
+/// `a`'s names ([`object_names`]) is one of `b`'s, compared as
+/// [`card_names_match`] compares names.
+pub fn objects_share_a_name(a: &GameObject, b: &GameObject) -> bool {
+    object_names(a).any(|name| object_names(b).any(|other| card_names_match(name, other)))
 }
 
 /// CR 709.4a: the right half's name is a split card's second name.
