@@ -790,7 +790,7 @@ mod tests {
         let unrehearsed =
             AiSession::from_game(&state).with_combos(PlayerId(0), vec![combo.clone()]);
         let wanted_cards =
-            |session: &AiSession| PursuitView::of(session).wanted(&state, PlayerId(0));
+            |session: &AiSession| PursuitView::of(session, PlayerId(0)).wanted(&state, PlayerId(0));
         assert!(wanted_cards(&unrehearsed).is_empty());
         assert!(wanted_cards(&known(Rehearsal::NoWin)).is_empty());
 

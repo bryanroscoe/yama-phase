@@ -4605,7 +4605,7 @@ pub(crate) fn build_ai_context_with_session(
         adjusted_weights,
         strategy,
         opponent_threat: None,
-        pursuit: Arc::new(PursuitView::of(&session)),
+        pursuit: Arc::new(PursuitView::of(&session, player)),
         session,
         player,
         deadline: engine::util::Deadline::none(),
