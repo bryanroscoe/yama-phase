@@ -2199,4 +2199,10 @@ fn a_name_tutor_counts_only_where_the_seat_may_cast_it() {
         !due(&exiled),
         "an exiled tutor P0 may not cast brings nothing within reach"
     );
+
+    // CR 400.1 + CR 400.2: where every seat draws from one pile, whether the Oracle is still in
+    // it rather than in an opponent's hand is not P0's to know, so the tutor brings nothing.
+    let mut shared = in_hand.clone();
+    shared.format_config = engine::types::format::FormatConfig::dandan();
+    assert!(!due(&shared), "a shared pile gives no tutor reach");
 }

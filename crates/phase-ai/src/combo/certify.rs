@@ -67,6 +67,7 @@ use engine::game::game_object::GameObject;
 use engine::game::mana_sources::activatable_mana_actions_for_player;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
+use engine::types::format::ZoneScope;
 use engine::types::game_state::{GameState, LoopDetectionMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::phase::Phase;
@@ -473,11 +474,19 @@ fn live_pieces(
     // (`name_choice`). CR 601.2a: whether the seat may cast it is the engine's
     // answer, permissions included: a card it owns that sits face down in exile
     // under another player's grant is not the seat's to cast.
+    //
+    // CR 400.1 + CR 400.2: where the library is one pile every seat shares, the
+    // pile's holder owns every card in it, so "still in my library" would read
+    // the live pile and tell a card left in it from one an opponent drew. No
+    // seat knows that, so a shared pile offers no tutor reach.
+    let per_player_library =
+        state.format_config.format.shared_zones().library == ZoneScope::PerPlayer;
     let tutors: Vec<&GameObject> = state
         .objects
         .values()
         .filter(|object| {
-            object.zone != Zone::Library
+            per_player_library
+                && object.zone != Zone::Library
                 && object
                     .abilities
                     .iter()
