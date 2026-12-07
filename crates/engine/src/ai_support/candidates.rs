@@ -6384,26 +6384,25 @@ pub fn revealed_library_may_hold(state: &GameState, player: PlayerId, name: &str
         .library_of(player)
         .iter()
         .filter_map(|id| state.objects.get(id))
-        .any(|object| {
-            // CR 709.4: a split card has both halves' names outside the stack.
-            named(&object.name)
-                || object
-                    .back_face
-                    .as_ref()
-                    .is_some_and(|back| named(&back.name))
-        })
+        // CR 709.4a + CR 712.8a: a split card has both halves' names in a
+        // library, a double-faced card only its front face's.
+        .any(|object| crate::game::filter::object_names(object).any(named))
 }
 
 /// CR 401.2 + CR 608.2c: whether `player`, by declining every offer left in the
 /// "repeat this process until …" exile of its own library that waits on it
 /// (Tainted Pact: "until you put a card into your hand or you exile two cards
 /// with the same name"), exiles that whole library whatever its order. It does
-/// when the process has no same-name stop, or when no name occurs twice among
-/// the cards it has exiled and the cards the library still holds. A player
-/// knows its library's cards (CR 400.3 puts each into its owner's library), not
-/// their order (CR 401.2), and a repeated name stops the process at a point that
-/// order decides. A library every seat shares is never known so. `None` when no
-/// such process is under way for `player`.
+/// when the process has no same-name stop, or when no two of the cards it has
+/// exiled and the cards the library still holds share a name, compared as the
+/// stop compares them (`filter::objects_share_a_name`). A player knows its
+/// library's cards (CR 400.3 puts each into its owner's library) only as its
+/// cards minus those it can see elsewhere, never their order (CR 401.2), and a
+/// shared name stops the process at a point that order decides. So the answer
+/// is `Some(false)` wherever `player` cannot know its library exactly: a library
+/// every seat shares, or one of its own cards outside the library whose
+/// identity it cannot see (CR 406.3: exiled face down by another player's
+/// effect). `None` when no such process is under way for `player`.
 pub fn declining_exiles_whole_library(state: &GameState, player: PlayerId) -> Option<bool> {
     use crate::types::ability::RepeatContinuation;
     use crate::types::resolution::ResolutionFrame;
@@ -6440,27 +6439,39 @@ pub fn declining_exiles_whole_library(state: &GameState, player: PlayerId) -> Op
     if state.shared_zone_holder(Zone::Library).is_some() {
         return Some(false);
     }
-    // The names the stop compares (`duplicate_name_among_exiled_by_source`).
-    let mut names: Vec<String> = state
+    let visible = visible_identity_test(state, player);
+    // A card that left the library is in one of the zones a library card goes
+    // to; the command zone holds what never was in it.
+    let unseen_elsewhere = state.objects.values().any(|object| {
+        object.owner == player
+            && !matches!(object.zone, Zone::Library | Zone::Command)
+            && !visible(object.id)
+    });
+    if unseen_elsewhere {
+        return Some(false);
+    }
+    let cards: Vec<&crate::game::GameObject> = state
         .exile_links
         .iter()
         .filter(|link| link.source_id == ability.source_id)
         .map(|link| link.exiled_id)
         .chain(state.library_of(player).iter().copied())
         .filter_map(|id| state.objects.get(&id))
-        .map(|object| object.name.to_ascii_lowercase())
         .collect();
-    let cards = names.len();
-    names.sort_unstable();
-    names.dedup();
-    Some(names.len() == cards)
+    let shared = cards.iter().enumerate().any(|(at, card)| {
+        cards[at + 1..]
+            .iter()
+            .any(|other| crate::game::filter::objects_share_a_name(card, other))
+    });
+    Some(!shared)
 }
 
 /// CR 406.3 + CR 708.5: whether `viewer` can see the identity of an object, by
 /// the projection the viewer's own state view is built from. A hidden-zone card,
 /// a face-down exiled card it may not look at and a face-down permanent it may
-/// not look under give no name.
-fn visible_identity_test(state: &GameState, viewer: PlayerId) -> impl Fn(ObjectId) -> bool {
+/// not look under give no name. The one authority for what an AI decision may
+/// read of an object's identity.
+pub fn visible_identity_test(state: &GameState, viewer: PlayerId) -> impl Fn(ObjectId) -> bool {
     use crate::game::visibility::IdentityProjection;
     let projections = crate::game::visibility::identity_projection_for_viewer(state, viewer);
     move |id| {
