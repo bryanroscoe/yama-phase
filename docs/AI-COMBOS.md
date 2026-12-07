@@ -238,7 +238,9 @@ the reducer and the engine's loop detector.
   played on a copy, and one that takes a permanent off the battlefield to where the seat may
   cast it again is tried first (`ai_support::castable_from_its_zone`, the casting authority's
   own admission, CR 601.2a). Phyrexian Altar sacrifices Gravecrawler, which a Zombie lets it
-  recast, before Blood Artist, which nothing brings back. The search keeps the copies it played.
+  recast, before Blood Artist, which nothing brings back. The search keeps the copies it played,
+  visits them even once its work is spent, and plays ahead only where a choice is open and the
+  work left covers every copy with room to explore below it.
 - **Put back what the stage began with.** At priority, a cast (or a graveyard ability) that
   returns a permanent the stage began with comes before everything else: a lap ends where it
   began.
@@ -249,10 +251,23 @@ the reducer and the engine's loop detector.
   that leaves out what a lap changes (life, activation counts, libraries), and tried first when
   the line stands there again. An answer given again at the same prompt in the same resolution
   costs no depth, up to 128 in a row: Tainted Pact's one prompt per library card is one choice.
+- **Reorder, never cut.** At a prompt the search tries five answers. Which five is still the
+  first ranking's to decide (named pieces, an opponent's face, and so on); the orders above only
+  reorder the answers kept, so a lethal answer is never cut for one they prefer.
+- **Only what the seat can see.** The ranking and the lap key read an object's name only where
+  the seat can see it (`ai_support::visible_identity_test`, CR 406.3): a card an opponent exiled
+  face down is no piece and no color demand.
 - **No hidden order.** In a "repeat this process until" exile of the seat's own library, the
   line declines an offer only where declining every one exiles the whole library in any order
-  (`ai_support::declining_exiles_whole_library`: no name twice among the cards exiled and left,
-  CR 401.2), and a card it takes there is one the line may not use.
+  (`ai_support::declining_exiles_whole_library`: no two of the cards exiled and left share a
+  name, CR 401.2). That fails closed where the seat cannot know its library exactly (one of its
+  cards is exiled face down by another player's effect). A card the line takes there is one it
+  may not use in any action (`GameAction::related_object_ids`: cast, target, splice, pay).
+- **One name comparison.** Tainted Pact's duplicate stop, its "unless it has the same name"
+  rider and the proof above compare names one way (`filter::objects_share_a_name`): a split card
+  outside the stack has both halves' names (CR 709.4a), a double-faced card only its front
+  face's (CR 712.8a). Before, the stop compared one stored name per card and missed two split
+  cards sharing a second half.
 
 Bench, catalogued: Altar + Gravecrawler + Blood Artist 0 of 4 before, 4 of 4 after (depth 12,
 2,192 work after an exhausted depth-8 pass of 2,169). Without the selection order it runs out of
