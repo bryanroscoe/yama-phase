@@ -2161,34 +2161,3 @@ fn a_seat_wins_with_a_catalogued_sacrifice_loop() {
         report.offered
     );
 }
-
-/// Thassa's Oracle with Tainted Pact over a library of distinct names, with a third Island so
-/// that paying for the Pact cannot strand the Oracle's {U}{U}: the line declines the Pact's offers
-/// one after another (repeats at one prompt cost the search no depth), takes a card before the
-/// library runs out (the engine draws an empty-library Pact under CR 104.4b), never uses that
-/// card, and wins with the Oracle's trigger.
-#[test]
-fn a_seat_wins_with_thassas_oracle_and_tainted_pact() {
-    let db = integration_card_db();
-    let mut board = Board::with_p0_library(&db, 2, &DISTINCT_LIBRARY);
-    board.hand("Thassa's Oracle");
-    board.hand("Tainted Pact");
-    board.lands("Island", 3);
-    board.lands("Swamp", 2);
-    let report = play_turn(
-        board.build(),
-        AiDifficulty::Medium,
-        LoopDetectionMode::Interactive,
-        &["Thassa's Oracle", "Tainted Pact"],
-    );
-    assert_eq!(report.outcome, "WON", "{:?}", report.line);
-    // Reach guard: the Pact walked the library, so the win came through its repeats.
-    assert!(
-        report.line.iter().any(|(step, count)| {
-            step.starts_with("DecideOptionalEffect { accept: false }")
-                && *count >= DISTINCT_LIBRARY.len() - 3
-        }),
-        "the line declined the Pact's offers until the library was nearly gone: {:?}",
-        report.line
-    );
-}

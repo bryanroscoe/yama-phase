@@ -98,7 +98,7 @@ The bench again, with each case's cards given to the seat as a catalog entry
 | Mikaeus + Triskelion | 0 of 4 | 0 of 4 | no lethal offer: an engine gap (see "Long laps" below) |
 | Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 4 of 4 (since 2026-12-07; see "Long laps") | 4,361 work in two passes |
 | Thassa's Oracle + Demonic Consultation | 0 of 4 | 4 of 4 (since 2026-12-06; see below) | a few ms |
-| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 0 of 4 | no line: paying for the Pact taps an Island the Oracle needs (see "Long laps") |
+| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 0 of 4 | no line by rule: a Pact line rests on hidden library order (see "Long laps") |
 
 Times are one search on an M-series Mac, `tool` profile. A four-player game with Heliod and
 Ballista is also won: the line finishes one opponent and carries on to the next (222 ms).
@@ -222,8 +222,7 @@ where the name feeds a reveal of the chooser's own library (`ai_support::name_re
 
 Bench, catalogued: Oracle + Consultation 0 of 4 before, 4 of 4 after. Tainted Pact ("may put
 that card into your hand", repeated until a card is taken) is a row of its own and still 0 of
-4: its line declines one optional prompt per library card, more than the search's depth. The
-repeats cost no depth since 2026-12-07 (see "Long laps").
+4: since 2026-12-07 no line through it is certified at all (see "Long laps").
 
 ### Long laps (2026-12-07)
 
@@ -232,54 +231,50 @@ budget. Everything here is move order in `combo/certify.rs`; legality and certif
 the reducer and the engine's loop detector.
 
 - **What spent the work.** Each search pass logs its work by the kind of decision it answered
-  (`Ledger`, with prunes, offers, free repeats and replays) at debug level. The bench prints it
-  with `RUST_LOG=phase_ai::combo=debug`.
+  (`Ledger`, with prunes, offers and replays) at debug level. The bench prints it with
+  `RUST_LOG=phase_ai::combo=debug`.
+- **Reorder, never cut.** At a prompt the search tries five answers. Which five, and in which
+  rank, is still the first ranking's to decide (named pieces, an opponent's face, and so on).
+  The orders below only break ties within a rank, so a lethal answer is never cut or put behind
+  one they prefer. The one exception is a replay (below).
 - **A sacrifice the lap can undo first.** At a prompt that selects cards, each selection is
   played on a copy, and one that takes a permanent off the battlefield to where the seat may
-  cast it again is tried first (`ai_support::castable_from_its_zone`, the casting authority's
-  own admission, CR 601.2a). Phyrexian Altar sacrifices Gravecrawler, which a Zombie lets it
-  recast, before Blood Artist, which nothing brings back. That order only breaks ties within a
-  rank: Craw Wurm, a named piece, stays ahead of cards Lurrus could recast. The plays ahead are
-  billed to their own allowance (an eighth of the search's work), never to the work the search
-  explores with; once it is spent the rest keep the ranking's order. The search keeps the copies
-  it played and visits them even once its work is spent.
+  cast it again comes first in its rank (`ai_support::castable_from_its_zone`, the casting
+  authority's own admission, CR 601.2a). Phyrexian Altar sacrifices Gravecrawler, which a Zombie
+  lets it recast, before Blood Artist, which nothing brings back; Craw Wurm, a named piece, stays
+  ahead of cards Lurrus could recast. The plays ahead are billed to their own allowance (an eighth
+  of the search's work), never to the work the search explores with, and a play starts only if
+  its whole cost fits what the allowance has left; once it is spent the rest keep the ranking's
+  order. The search keeps the copies it played and visits them even once its work is spent.
 - **Put back what the stage began with.** At priority, a cast (or a graveyard ability) that
-  returns a permanent the stage began with comes before everything else: a lap ends where it
-  began.
+  returns a permanent the stage began with comes first in its rank: a lap ends where it began.
+  Across ranks it would detour (Goblin Bombardment recasting Gravecrawler before sacrificing the
+  Zombie that kills).
 - **The color the pieces cost.** At a mana-color prompt, colors are tried by how many symbols of
   each the named pieces' costs hold (CR 106.4: mana a lap makes is spent in that lap). Black
   first for Gravecrawler; Food Chain with Eternal Scourge asks for none, so the order stands.
 - **Play the next lap as the last.** The answers the line gave are kept by a key for the position
   that leaves out what a lap changes (life, activation counts, libraries), and tried first when
-  the line stands there again. An answer given again at the same prompt in the same resolution
-  costs no depth, up to 128 in a row: Tainted Pact's one prompt per library card is one choice.
-- **Reorder, never cut.** At a prompt the search tries five answers. Which five is still the
-  first ranking's to decide (named pieces, an opponent's face, and so on); the orders above only
-  break ties within it, so a lethal answer is never cut or put behind one they prefer.
+  the line stands there again.
 - **Only what the seat can see.** The ranking and the lap key read an object's name only where
   the seat can see it (`ai_support::visible_identity_test`, CR 406.3): a card an opponent exiled
   face down is no piece and no color demand.
-- **No hidden order.** In a "repeat this process until" exile of the seat's own library, the
-  line declines an offer only where declining every one exiles the whole library in any order
-  (`ai_support::declining_exiles_whole_library`: no two of the cards exiled and left share a
-  name, CR 401.2). That fails closed where the seat cannot know its library exactly (one of its
-  cards is exiled face down by another player's effect). A card the line takes there is one it
-  may not use: no action may name it (`GameAction::related_object_ids`: cast, target, splice),
-  and a line after which the card has moved, tapped, turned face down, changed hands or been
-  revealed is dropped, whatever did it (Mox Diamond's discard is an index answer that names no
-  card).
+- **No Tainted Pact lines.** In a "repeat this process until" exile of the seat's own library
+  (`ai_support::repeat_walks_own_library`), which card each repetition shows and how many it
+  exiles before it stops rest on the library's hidden order (CR 401.2), and a card taken there
+  can count toward a win without being named or moved (a hand-size count). No line through one
+  is certified. Certifying them waits for a knowledge-projected library.
 - **One reading of a card's names.** `filter::object_names` gives the names an object has where
   it is: a split card outside the stack has both halves' names (CR 709.4a), a Room on the
   battlefield its unlocked doors' names (the Room authority, CR 709.5c), a double-faced card only
   its front face's outside the battlefield and stack (CR 712.8a). Tainted Pact's duplicate stop,
-  its "unless it has the same name" rider, the proof above and "a card with the chosen name"
-  (Demonic Consultation naming Trouble finds Toil // Trouble in a library) all read it. Before,
-  each compared one stored name per card.
+  its "unless it has the same name" rider and "a card with the chosen name" among objects read
+  it: Demonic Consultation and Unmoored Ego naming Trouble find Toil // Trouble in a library. A
+  source's chosen name (protection, last-known names) and a spell being cast keep their own
+  readings (CR 709.3a: only the half being cast).
 
-Bench, catalogued: Altar + Gravecrawler + Blood Artist 0 of 4 before, 4 of 4 after (depth 12,
-2,192 work after an exhausted depth-8 pass of 2,169). Without the selection order it runs out of
-budget again; without "put back" it wins at 2,945 work; without the color order at 2,328 (the
-bench's two Swamps pay for Gravecrawler, so the color only matters where the lap's mana must).
+Bench, catalogued: Altar + Gravecrawler + Blood Artist 0 of 4 before, 4 of 4 after. Without the
+selection order it runs out of budget again.
 
 Still missing:
 
@@ -288,10 +283,7 @@ Still missing:
   (CR 122.6 + CR 614.1c + CR 702.93a), but laps that end where they began are never offered as
   a loop: over eight laps the engine offers only to shoot the opponent once more (the ignored
   test records it). The corpus keeps the row `Deferred(ObjectReentry)`.
-- **Tainted Pact on the bench's lands.** The engine draws an empty-library Pact (CR 104.4b), so
-  the line takes a card just before the end. On the bench board (two Islands, two Swamps)
-  automatic payment taps an Island for the Pact's generic mana and strands the Oracle's {U}{U}.
-  With a third Island the line wins (`a_seat_wins_with_thassas_oracle_and_tainted_pact`).
+- **Tainted Pact** waits for a knowledge-projected library (see above).
 
 ## Design
 
