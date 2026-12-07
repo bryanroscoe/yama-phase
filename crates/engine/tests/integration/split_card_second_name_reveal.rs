@@ -5,10 +5,13 @@
 //! Demonic Consultation ("Choose a card name. Exile the top six cards of your library, then
 //! reveal cards from the top of your library until you reveal a card with the chosen name. Put
 //! that card into your hand and exile all other cards revealed this way.") names Trouble over a
-//! library whose eighth card is Toil // Trouble.
+//! library whose eighth card is Toil // Trouble. Unmoored Ego ("Choose a card name. Search
+//! target opponent's graveyard, hand, and library for up to four cards with that name and exile
+//! them.") names Trouble and finds the opponent's Toil // Trouble.
 
+use engine::ai_support::AiDecisionContract;
 use engine::game::game_object::BackFaceData;
-use engine::game::scenario::{GameScenario, P0};
+use engine::game::scenario::{GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::ChoiceType;
 use engine::types::actions::GameAction;
@@ -87,4 +90,69 @@ fn a_reveal_until_the_name_finds_a_split_card_by_its_second_name() {
         4,
         "the reveal stopped at Toil // Trouble"
     );
+}
+
+/// CR 709.4a + CR 701.23a: a search for "cards with that name" finds a split card in a library
+/// by its second half's name.
+#[test]
+fn a_search_for_the_name_finds_a_split_card_by_its_second_name() {
+    let db = shared_card_db().expect("the integration card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let ego = scenario.add_real_card(P0, "Unmoored Ego", Zone::Hand, db);
+    let toil = scenario.add_real_card(P1, "Toil", Zone::Library, db);
+    for _ in 0..6 {
+        scenario.add_real_card(P1, "Swamp", Zone::Library, db);
+    }
+    scenario.with_mana_pool(
+        P0,
+        vec![
+            ManaUnit::new(ManaType::Blue, ObjectId(0), false, vec![]),
+            ManaUnit::new(ManaType::Black, ObjectId(0), false, vec![]),
+            ManaUnit::new(ManaType::Colorless, ObjectId(0), false, vec![]),
+        ],
+    );
+    let mut runner = scenario.build();
+    let trouble = db
+        .get_face_by_name("Trouble")
+        .expect("Trouble, Toil // Trouble's right half");
+    let state = runner.state_mut();
+    state.all_card_names = db.shared_card_names();
+    state.objects.get_mut(&toil).expect("Toil").back_face = Some(BackFaceData {
+        name: trouble.name.clone(),
+        layout_kind: Some(LayoutKind::Split),
+        ..Default::default()
+    });
+
+    let outcome = runner.cast(ego).target_player(P1).resolve();
+    assert!(
+        matches!(
+            outcome.final_waiting_for(),
+            WaitingFor::NamedChoice {
+                player: P0,
+                choice_type: ChoiceType::CardName { .. },
+                ..
+            }
+        ),
+        "reach: Unmoored Ego asks for a name, got {:?}",
+        outcome.final_waiting_for()
+    );
+    runner
+        .act(GameAction::ChooseOption {
+            choice: "Trouble".to_string(),
+        })
+        .expect("name Trouble");
+    let takes_toil = AiDecisionContract::issue(runner.state(), P0)
+        .candidates
+        .into_iter()
+        .map(|candidate| candidate.action)
+        .find(|action| matches!(action, GameAction::SelectCards { cards } if cards.contains(&toil)))
+        .unwrap_or_else(|| {
+            panic!(
+                "the search offers Toil // Trouble as a card named Trouble, at {:?}",
+                runner.state().waiting_for
+            )
+        });
+    runner.act(takes_toil).expect("exile Toil // Trouble");
+    assert_eq!(runner.state().objects[&toil].zone, Zone::Exile);
 }

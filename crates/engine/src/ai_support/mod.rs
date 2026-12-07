@@ -50,8 +50,8 @@ pub(crate) use candidates::power_threshold_witness;
 pub(crate) use candidates::retarget_response_exists;
 pub use candidates::{
     absent_card_name, balanced_pile_partition, candidate_actions, candidate_actions_broad,
-    candidate_actions_exact, candidate_actions_with_probe, declining_exiles_whole_library,
-    name_reveals_own_library, retarget_actions, revealed_library_may_hold, visible_identity_test,
+    candidate_actions_exact, candidate_actions_with_probe, name_reveals_own_library,
+    repeat_walks_own_library, retarget_actions, revealed_library_may_hold, visible_identity_test,
     ActionMetadata, CandidateAction, TacticalClass,
 };
 pub use combat_withdrawal::{
