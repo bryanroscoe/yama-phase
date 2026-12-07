@@ -6361,6 +6361,39 @@ pub fn name_reveals_own_library(state: &GameState, player: PlayerId) -> bool {
     false
 }
 
+/// CR 401.2 + CR 701.20a: whether the library a reveal-until-the-name prompt
+/// walks may hold a card named `name`, by what `player` knows of it: the names
+/// of its own library's cards (it knows its deck list; CR 401.2 hides their
+/// order, not what they are), or, where every seat shares one pile, the pile's
+/// registered pool. A name with no copy there reveals and exiles the whole
+/// library whatever its order; a name with one is found or exiled first
+/// depending on where that copy lies, which no player knows. With
+/// [`name_reveals_own_library`], the one authority for which names at such a
+/// prompt leave the outcome independent of hidden order.
+pub fn revealed_library_may_hold(state: &GameState, player: PlayerId, name: &str) -> bool {
+    use crate::game::filter::card_names_match;
+    let named = |object_name: &str| card_names_match(object_name, name);
+    if state.shared_zone_holder(Zone::Library).is_some() {
+        return state
+            .deck_pool_of(player)
+            .into_iter()
+            .flat_map(|pool| pool.current_main.iter())
+            .any(|entry| named(&entry.card.name));
+    }
+    state
+        .library_of(player)
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .any(|object| {
+            // CR 709.4: a split card has both halves' names outside the stack.
+            named(&object.name)
+                || object
+                    .back_face
+                    .as_ref()
+                    .is_some_and(|back| named(&back.name))
+        })
+}
+
 /// CR 406.3 + CR 708.5: whether `viewer` can see the identity of an object, by
 /// the projection the viewer's own state view is built from. A hidden-zone card,
 /// a face-down exiled card it may not look at and a face-down permanent it may

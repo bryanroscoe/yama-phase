@@ -1118,9 +1118,15 @@ impl Search<'_> {
         // still in the library, the best library card); the decision contract
         // admits any name in the Oracle card reference. The reducer decides
         // which one wins.
+        // CR 401.2: at a reveal of the seat's library until the name, the issued
+        // sample's names with a copy in that library rest on hidden order too.
         let named = crate::name_choice::line_answers(state, self.player, self.pieces);
-        actions.retain(|action| {
-            !matches!(action, GameAction::ChooseOption { choice } if named.contains(choice))
+        actions.retain(|action| match action {
+            GameAction::ChooseOption { choice } => {
+                !named.contains(choice)
+                    && crate::name_choice::order_free(state, self.player, choice)
+            }
+            _ => true,
         });
         let mut ranked: Vec<((u8, u32), GameAction)> = actions
             .into_iter()
