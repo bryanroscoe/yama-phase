@@ -6393,76 +6393,33 @@ pub fn revealed_library_may_hold(state: &GameState, player: PlayerId, name: &str
         })
 }
 
-/// CR 401.2 + CR 608.2c: whether `player`, by declining every offer left in the
-/// "repeat this process until …" exile of its own library that waits on it
-/// (Tainted Pact: "until you put a card into your hand or you exile two cards
-/// with the same name"), exiles that whole library whatever its order. It does
-/// when the process has no same-name stop, or when no two of the cards it has
-/// exiled and the cards the library still holds share a name, compared as the
-/// stop compares them (`filter::some_two_share_a_name`). A player knows its
-/// library's cards (CR 400.3 puts each into its owner's library) only as its
-/// cards minus those it can see elsewhere, never their order (CR 401.2), and a
-/// shared name stops the process at a point that order decides. So the answer
-/// is `Some(false)` wherever `player` cannot know its library exactly: a library
-/// every seat shares, or one of its own cards outside the library whose
-/// identity it cannot see (CR 406.3: exiled face down by another player's
-/// effect). `None` when no such process is under way for `player`.
-pub fn declining_exiles_whole_library(state: &GameState, player: PlayerId) -> Option<bool> {
+/// CR 401.2 + CR 608.2c: whether a "repeat this process until …" exile of
+/// `player`'s own library is under way for `player` (Tainted Pact: "Exile the top
+/// card of your library. You may put that card into your hand … Repeat this
+/// process until …"). Which card each repetition shows, and how many it exiles
+/// before a stop, rest on the library's hidden order (CR 401.2), so an AI line
+/// that certifies a win must not pass through one.
+pub fn repeat_walks_own_library(state: &GameState, player: PlayerId) -> bool {
     use crate::types::ability::RepeatContinuation;
     use crate::types::resolution::ResolutionFrame;
-    // The innermost process, nearest the top of the resolution stack.
-    let ability = state
-        .resolution_stack
-        .iter()
-        .filter_map(|frame| match frame {
-            ResolutionFrame::RepeatUntil(repeat) => Some(&repeat.ability),
-            _ => None,
-        })
-        .last()?;
-    let Some(RepeatContinuation::UntilStopConditions {
-        stop_on_duplicate_exiled_names,
-        ..
-    }) = &ability.repeat_until
-    else {
-        return None;
-    };
-    if ability.controller != player
-        || !matches!(
-            &ability.effect,
-            Effect::ExileTop {
-                player: TargetFilter::Controller,
-                ..
-            }
-        )
-    {
-        return None;
-    }
-    if !stop_on_duplicate_exiled_names {
-        return Some(true);
-    }
-    if state.shared_zone_holder(Zone::Library).is_some() {
-        return Some(false);
-    }
-    let visible = visible_identity_test(state, player);
-    // A card that left the library is in one of the zones a library card goes
-    // to; the command zone holds what never was in it.
-    let unseen_elsewhere = state.objects.values().any(|object| {
-        object.owner == player
-            && !matches!(object.zone, Zone::Library | Zone::Command)
-            && !visible(object.id)
-    });
-    if unseen_elsewhere {
-        return Some(false);
-    }
-    let cards: Vec<&crate::game::GameObject> = state
-        .exile_links
-        .iter()
-        .filter(|link| link.source_id == ability.source_id)
-        .map(|link| link.exiled_id)
-        .chain(state.library_of(player).iter().copied())
-        .filter_map(|id| state.objects.get(&id))
-        .collect();
-    Some(!crate::game::filter::some_two_share_a_name(&cards))
+    state.resolution_stack.iter().any(|frame| match frame {
+        ResolutionFrame::RepeatUntil(repeat) => {
+            let ability = &repeat.ability;
+            ability.controller == player
+                && matches!(
+                    ability.repeat_until,
+                    Some(RepeatContinuation::UntilStopConditions { .. })
+                )
+                && matches!(
+                    &ability.effect,
+                    Effect::ExileTop {
+                        player: TargetFilter::Controller,
+                        ..
+                    }
+                )
+        }
+        _ => false,
+    })
 }
 
 /// CR 406.3 + CR 708.5: whether `viewer` can see the identity of an object, by
