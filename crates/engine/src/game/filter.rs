@@ -9018,7 +9018,7 @@ fn filter_inner_for_object(
                 granting_object,
             );
             source_ctx.chosen_attributes.iter().any(|a| match a {
-                ChosenAttribute::CardName(n) => source_has_chosen_name(Some(obj), None, n),
+                ChosenAttribute::CardName(n) => object_has_chosen_name(obj, n),
                 _ => false,
             })
         }
@@ -13551,19 +13551,23 @@ pub(crate) fn source_has_chosen_name(
     source_name: Option<&str>,
     chosen: &str,
 ) -> bool {
-    let fused_half = |o: &GameObject| o.fused_split_spell && right_half_has_name(o, chosen);
-    match source_name {
-        // A last-known name stands for the departed source's own name.
-        Some(name) => card_names_match(name, chosen) || source.is_some_and(fused_half),
-        // CR 709.4a: a live object's names where it is (`object_names`): a
-        // split card in a library has its second half's name too.
-        None => source.is_some_and(|o| {
-            object_names(o)
-                .iter()
-                .any(|name| card_names_match(name, chosen))
-                || fused_half(o)
-        }),
-    }
+    let front_name = source_name.or_else(|| source.map(|o| o.name.as_str()));
+    front_name.is_some_and(|name| card_names_match(name, chosen))
+        || source.is_some_and(|o| o.fused_split_spell && right_half_has_name(o, chosen))
+}
+
+/// CR 201.2a + CR 709.4a + CR 709.4d: whether an object in a zone has the
+/// chosen name: one of its names where it is ([`object_names`]) is the chosen
+/// name. A split card in a library has its second half's name too; a fused split
+/// spell has both halves'. The reading for "a card with the chosen name" among
+/// objects (a reveal or search until the name); a source's name, read with its
+/// last-known name, is [`source_has_chosen_name`]'s, and a spell being cast is
+/// [`spell_has_chosen_name`]'s.
+pub(crate) fn object_has_chosen_name(obj: &GameObject, chosen: &str) -> bool {
+    object_names(obj)
+        .iter()
+        .any(|name| card_names_match(name, chosen))
+        || (obj.fused_split_spell && right_half_has_name(obj, chosen))
 }
 
 /// CR 709.4a + CR 709.4d + CR 702.102a: a spell as it is being cast has the chosen name if its own name is it, or if it
