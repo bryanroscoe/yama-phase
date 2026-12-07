@@ -6394,6 +6394,68 @@ pub fn revealed_library_may_hold(state: &GameState, player: PlayerId, name: &str
         })
 }
 
+/// CR 401.2 + CR 608.2c: whether `player`, by declining every offer left in the
+/// "repeat this process until …" exile of its own library that waits on it
+/// (Tainted Pact: "until you put a card into your hand or you exile two cards
+/// with the same name"), exiles that whole library whatever its order. It does
+/// when the process has no same-name stop, or when no name occurs twice among
+/// the cards it has exiled and the cards the library still holds. A player
+/// knows its library's cards (CR 400.3 puts each into its owner's library), not
+/// their order (CR 401.2), and a repeated name stops the process at a point that
+/// order decides. A library every seat shares is never known so. `None` when no
+/// such process is under way for `player`.
+pub fn declining_exiles_whole_library(state: &GameState, player: PlayerId) -> Option<bool> {
+    use crate::types::ability::RepeatContinuation;
+    use crate::types::resolution::ResolutionFrame;
+    // The innermost process, nearest the top of the resolution stack.
+    let ability = state
+        .resolution_stack
+        .iter()
+        .filter_map(|frame| match frame {
+            ResolutionFrame::RepeatUntil(repeat) => Some(&repeat.ability),
+            _ => None,
+        })
+        .last()?;
+    let Some(RepeatContinuation::UntilStopConditions {
+        stop_on_duplicate_exiled_names,
+        ..
+    }) = &ability.repeat_until
+    else {
+        return None;
+    };
+    if ability.controller != player
+        || !matches!(
+            &ability.effect,
+            Effect::ExileTop {
+                player: TargetFilter::Controller,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    if !stop_on_duplicate_exiled_names {
+        return Some(true);
+    }
+    if state.shared_zone_holder(Zone::Library).is_some() {
+        return Some(false);
+    }
+    // The names the stop compares (`duplicate_name_among_exiled_by_source`).
+    let mut names: Vec<String> = state
+        .exile_links
+        .iter()
+        .filter(|link| link.source_id == ability.source_id)
+        .map(|link| link.exiled_id)
+        .chain(state.library_of(player).iter().copied())
+        .filter_map(|id| state.objects.get(&id))
+        .map(|object| object.name.to_ascii_lowercase())
+        .collect();
+    let cards = names.len();
+    names.sort_unstable();
+    names.dedup();
+    Some(names.len() == cards)
+}
+
 /// CR 406.3 + CR 708.5: whether `viewer` can see the identity of an object, by
 /// the projection the viewer's own state view is built from. A hidden-zone card,
 /// a face-down exiled card it may not look at and a face-down permanent it may
