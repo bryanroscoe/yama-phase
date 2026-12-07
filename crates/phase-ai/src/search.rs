@@ -4605,7 +4605,7 @@ pub(crate) fn build_ai_context_with_session(
         adjusted_weights,
         strategy,
         opponent_threat: None,
-        pursuit: Arc::new(PursuitView::of(&session, player)),
+        pursuit: Arc::new(pursuit_for(state, player, &session)),
         session,
         player,
         deadline: engine::util::Deadline::none(),
@@ -4638,6 +4638,20 @@ pub(crate) fn build_ai_context_with_session(
 
 fn build_ai_context(state: &GameState, player: PlayerId, config: &AiConfig) -> AiContext {
     build_ai_context_with_session(state, player, config, AiSession::arc_from_game(state))
+}
+
+/// What `player` is putting together, for a decision made for `player` at
+/// `state`. Empty when another player makes the decision: CR 723.5 gives a
+/// player controlling `player`'s turn every choice `player` makes, and CR 723.4
+/// what `player` could see of the game's objects. A rehearsal is neither: it is
+/// `player`'s own analysis, kept by the session, so the controller decides
+/// without it, as the combo line's search does (`combo::certify`).
+fn pursuit_for(state: &GameState, player: PlayerId, session: &AiSession) -> PursuitView {
+    if AiDecisionContract::authorized_actor_for(state, player) == player {
+        PursuitView::of(session, player)
+    } else {
+        PursuitView::default()
+    }
 }
 
 /// Handle deterministic decisions that don't benefit from search or parallelism.

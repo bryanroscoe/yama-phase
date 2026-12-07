@@ -48,6 +48,7 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 use phase_ai::auto_play::run_ai_action;
+use phase_ai::choose_action_with_issued_contract;
 use phase_ai::combo::{combo_work_due, rehearse, CatalogCombo, Rehearsal};
 use phase_ai::config::{create_config_for_players, AiDifficulty, Platform};
 use phase_ai::session::AiSession;
@@ -1108,6 +1109,73 @@ fn a_seat_holds_its_payoff_until_the_combo_is_in_place() {
             .iter()
             .any(|card| card == "Walking Ballista" || card == "Power Artifact"),
         "{held:?}"
+    );
+}
+
+/// The first decision of P0's main phase on the Basalt Monolith board with Walking Ballista in
+/// hand, made through the issued-contract chooser, with P0's rehearsal of the combo `knows`
+/// and its turn controlled by `controller` (CR 723.1), if any.
+fn first_decision_with_ballista_in_hand(
+    db: &CardDatabase,
+    knows: Rehearsal,
+    controller: Option<PlayerId>,
+) -> Option<GameAction> {
+    let mut board = Board::new(db);
+    board.hand("Walking Ballista");
+    board.library("Basalt Monolith");
+    board.library("Power Artifact");
+    board.lands("Wastes", 4);
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    if controller.is_some() {
+        // CR 723.5: the controller holds P0's priority window, as the engine sets it up.
+        state.turn_decision_controller = controller;
+        state.priority_passes.clear();
+        engine::game::public_state::sync_waiting_for(
+            &mut state,
+            &WaitingFor::Priority { player: P0 },
+        );
+    }
+    let entry = combo("mana", &["Basalt Monolith", "Power Artifact"]);
+    let session = Arc::new(
+        AiSession::from_game(&state)
+            .with_combos(P0, vec![entry.clone()])
+            .with_rehearsals(P0, [(entry.id.clone(), knows)]),
+    );
+    let config =
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    let contract = AiDecisionContract::issue(&state, P0);
+    assert_eq!(
+        contract.authorized_actor,
+        controller.unwrap_or(P0),
+        "fixture premise: the controller decides for P0"
+    );
+    choose_action_with_issued_contract(&state, &config, &mut rng, &session, &contract)
+}
+
+/// CR 723.5: a player controlling another's turn makes that player's decisions, and CR 723.4
+/// lets it see what that player could see of the game. A rehearsal is neither: it is the
+/// controlled seat's own analysis, kept by its session. So P1, controlling P0's turn, decides
+/// the same whatever P0's rehearsal showed, while P0 deciding for itself holds the payoff its
+/// winning line casts.
+#[test]
+fn a_controlled_turn_is_decided_without_the_controlled_seats_rehearsal() {
+    let db = integration_card_db();
+    let wins = Rehearsal::Wins {
+        with: vec!["Walking Ballista".to_string()],
+        cast: vec!["Power Artifact".to_string()],
+    };
+    let own_wins = first_decision_with_ballista_in_hand(&db, wins.clone(), None);
+    let own_no_win = first_decision_with_ballista_in_hand(&db, Rehearsal::NoWin, None);
+    assert_ne!(
+        own_wins, own_no_win,
+        "control: deciding for itself, the seat holds its payoff"
+    );
+    assert_eq!(
+        first_decision_with_ballista_in_hand(&db, wins, Some(P1)),
+        first_decision_with_ballista_in_hand(&db, Rehearsal::NoWin, Some(P1)),
+        "P0's rehearsal changed what P1 decided for it"
     );
 }
 
