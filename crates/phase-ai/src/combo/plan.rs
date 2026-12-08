@@ -21,7 +21,13 @@
 //!
 //! A combo that makes an unbounded resource and stops (a mana loop with nothing
 //! to spend it on) is rehearsed once more with the deck's X spells in hand. If
-//! that wins, the X spell that did it is remembered as part of the goal.
+//! that wins, the X spell that did it is remembered as part of the goal. If it
+//! does not, the deck's permanents that may spend what the loop made from the
+//! battlefield ([`super::payoff`]: a repeatable mana sink, a drain on deaths,
+//! damage on entries) are set out ahead of the loop one at a time, the ones the
+//! seat sees first; the first that wins is remembered as the combo's `setup`.
+//! What the loop made is kept either way, as the engine's loop certificates
+//! named it ([`Rehearsal`]).
 //!
 //! One combo is rehearsed a turn, at the seat's first decision in its own main
 //! phase, up to [`MAX_REHEARSALS`] a game. A host that has rehearsed a deck
@@ -34,7 +40,7 @@
 //! carried by the decision's context. Everything below asks the view.
 //!
 //! [`PursuitView::wanted`] names the cards of those combos the seat does not
-//! have yet and could still find in its library. A search of the library takes
+//! have yet and could still find in its library, their payoffs included. A search of the library takes
 //! one of them ahead of any other card, and a spell that searches is worth more
 //! while there is one to find (`policies/tutor.rs`).
 //!
@@ -42,7 +48,9 @@
 //! names the cards it should not cast for what they do alone: the ones the
 //! rehearsal's winning line cast (the payoff, an Aura, the spell or creature
 //! whose arrival is the combo). Cast early, they would be gone when the line
-//! could be played (`policies/combo_hold.rs`).
+//! could be played (`policies/combo_hold.rs`). A payoff the rehearsal set out
+//! on the battlefield ahead of the loop is not held: it has to be in play
+//! before the line, and ordinary play casts it.
 //!
 //! A combo is pursued while every card it is missing may still be in the
 //! library. The seat infers that from its registered deck list (CR 401.1) and
@@ -62,13 +70,19 @@
 //! - It does not shape the mulligan keep decision, keep a piece out of a
 //!   block, an attack or an effect's discard, or count progress toward a combo
 //!   in the position score.
-//! - The only payoff it looks for is an X spell.
+//! - The payoffs it looks for are X spells in hand and permanents that spend a
+//!   resource by themselves. A payoff that needs a third card (a sacrifice
+//!   outlet for tokens) or a land is not tried.
+//! - The live search ([`super::certify`]) does not rank a rehearsed payoff
+//!   ahead of the seat's other cards, and starts once the combo's own cards
+//!   are out, whether or not the payoff is.
 //! - A rehearsal is one position: what an opponent has in play when it runs
 //!   (a card that stops the combo) decides the answer for the game.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use engine::ai_support::{practice_position, PracticeSetup};
+use engine::analysis::ability_graph::AxisKey;
 use engine::game::deck_loading::DeckEntry;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
@@ -76,9 +90,10 @@ use engine::types::ability::{
     AbilityDefinition, AbilityKind, Effect, LibraryPosition, TargetFilter, ThisWayCause,
 };
 use engine::types::card::CardFace;
-use engine::types::card_type::CoreType;
+use engine::types::card_type::{CardType, CoreType};
 use engine::types::game_state::{GameState, PlayerDeckPool};
 use engine::types::identifiers::ObjectId;
+use engine::types::mana::ManaCost;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 use engine::util::Deadline;
@@ -89,6 +104,7 @@ use crate::session::AiSession;
 
 use super::catalog::CatalogCombo;
 use super::certify::{self, SearchOutcome};
+use super::payoff;
 
 /// Rehearsals one seat runs in one game.
 const MAX_REHEARSALS: usize = 4;
@@ -112,8 +128,14 @@ const X_SPELL_LANDS: usize = 4;
 /// The most lands a practice position has.
 const MAX_LANDS: usize = 14;
 
-/// X spells tried as the payoff of a combo that only makes a resource.
+/// X spells tried as the payoff of a combo that only makes a resource; and the
+/// permanents a host's rehearsal ([`rehearse`]) sets out on the battlefield
+/// for one, one at a time.
 const MAX_PAYOFFS: usize = 6;
+
+/// The permanents a rehearsal in a game ([`rehearse_due`], on the clock) sets
+/// out on the battlefield as a payoff, one at a time.
+const GAME_SET_OUT_PAYOFFS: usize = 2;
 
 /// What rehearsing a combo showed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,8 +149,22 @@ pub enum Rehearsal {
         with: Vec<String>,
         #[serde(default)]
         cast: Vec<String>,
+        /// The card outside the combo that the win needed on the battlefield
+        /// before the loop ran: a permanent whose ability spent what the loop
+        /// made (a drain on deaths, a repeatable mana sink). It is looked for
+        /// like the combo's cards and played like any other permanent: it has
+        /// to be in play before the loop, so it is not held.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup: Vec<String>,
+        /// What the winning line made without bound on the way, as the engine's
+        /// loop certificates named it (CR 732.2a).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        makes: Vec<AxisKey>,
     },
-    /// The seat did not find a win.
+    /// The combo's loop ran and made `makes` without bound, and no payoff the
+    /// rehearsal tried turned that into a win.
+    Makes { makes: Vec<AxisKey> },
+    /// The seat did not find a win, and the combo made nothing without bound.
     NoWin,
 }
 
@@ -151,8 +187,12 @@ pub(crate) struct DeckPlan {
 ///
 /// The rehearsal reads only what `player` knows ([`PracticeBase`]), so two games
 /// that differ only in which hidden card is which rehearse alike.
+///
+/// This is a host's rehearsal, off the clock: it sets out up to
+/// [`MAX_PAYOFFS`] permanents as a payoff, where a game's own sets out
+/// [`GAME_SET_OUT_PAYOFFS`].
 pub fn rehearse(state: &GameState, player: PlayerId, combo: &CatalogCombo) -> Option<Rehearsal> {
-    rehearse_within(state, player, combo, Deadline::none())
+    rehearse_within(state, player, combo, Deadline::none(), MAX_PAYOFFS)
 }
 
 fn rehearse_within(
@@ -160,6 +200,7 @@ fn rehearse_within(
     player: PlayerId,
     combo: &CatalogCombo,
     deadline: Deadline,
+    set_out_payoffs: usize,
 ) -> Option<Rehearsal> {
     if !certify::search_may_start(state, player) || combo.cards.is_empty() {
         return None;
@@ -175,6 +216,9 @@ fn rehearse_within(
         .filter(|id| enters_ahead(&base.game.objects[id]))
         .collect();
     let all_in_hand = (!ahead.is_empty()).then(Vec::new);
+    // The permanents set out as a payoff, across both ways of setting the
+    // combo out.
+    let mut payoffs_left = set_out_payoffs;
     for battlefield in std::iter::once(ahead).chain(all_in_hand) {
         let hand: Vec<ObjectId> = base
             .staged
@@ -182,94 +226,339 @@ fn rehearse_within(
             .copied()
             .filter(|id| !battlefield.contains(id))
             .collect();
-        match rehearse_set_out(&base, player, combo, &battlefield, &hand, deadline) {
-            SetOut::Won { with, cast } => return Some(Rehearsal::Wins { with, cast }),
+        let set_out = SetOut {
+            base: &base,
+            player,
+            combo,
+            battlefield: &battlefield,
+            in_hand: &hand,
+            deadline,
+        };
+        match set_out.rehearse(&mut payoffs_left) {
+            SetOutResult::Won(won) => return Some(won),
             // A combo that makes its resource and has nothing to spend it on
             // would make it again from hand.
-            SetOut::HeldResource => break,
-            SetOut::Nothing => {}
+            SetOutResult::Made(made) => {
+                return Some(Rehearsal::Makes {
+                    makes: made.into_iter().collect(),
+                })
+            }
+            SetOutResult::Nothing => {}
         }
     }
     Some(Rehearsal::NoWin)
 }
 
+/// One way of setting a combo out: which of its cards start on the
+/// battlefield and which in hand.
+struct SetOut<'a> {
+    base: &'a PracticeBase,
+    player: PlayerId,
+    combo: &'a CatalogCombo,
+    battlefield: &'a [ObjectId],
+    in_hand: &'a [ObjectId],
+    deadline: Deadline,
+}
+
 /// How one way of setting a combo out went.
-enum SetOut {
+enum SetOutResult {
     /// The seat won: [`line_cards`].
-    Won {
-        with: Vec<String>,
-        cast: Vec<String>,
-    },
-    /// The seat held an unbounded resource and found no win, with or without
-    /// the deck's X spells.
-    HeldResource,
+    Won(Rehearsal),
+    /// The seat made these without bound and found no win: not as the combo
+    /// stands, not with the deck's X spells in hand, and not with any of the
+    /// permanents tried on the battlefield.
+    Made(BTreeSet<AxisKey>),
     /// The seat made nothing, or the cards could not be set out this way.
     Nothing,
 }
 
-fn rehearse_set_out(
-    base: &PracticeBase,
-    player: PlayerId,
-    combo: &CatalogCombo,
-    battlefield: &[ObjectId],
-    in_hand: &[ObjectId],
-    deadline: Deadline,
-) -> SetOut {
-    let hand_cost: usize = in_hand
-        .iter()
-        .map(|id| {
-            let cost = &base.game.objects[id].mana_cost;
-            cost.mana_value() as usize + if cost.has_x() { X_SPELL_LANDS } else { 0 }
-        })
-        .sum();
-    let mut hand: Vec<ObjectId> = in_hand.to_vec();
-    let lands = (hand_cost + SPARE_LANDS).min(MAX_LANDS);
-    let setup = PracticeSetup {
-        battlefield,
-        hand: &hand,
-        lands,
-    };
-    // A combo that cannot be set out is one this rehearsal cannot vouch for.
-    let Some(practice) = practice_position(&base.game, player, &setup) else {
-        return SetOut::Nothing;
-    };
-    let (outcome, held_resource) =
-        certify::search_line(&practice, player, &combo.cards, deadline, REHEARSAL_WORK);
-    if let SearchOutcome::Found(steps) = &outcome {
-        return line_cards(&base.game, steps, &combo.cards);
-    }
-    if !held_resource {
-        return SetOut::Nothing;
+impl SetOut<'_> {
+    /// Search the combo set out this way; if it makes something and does not
+    /// win, search it again with the deck's X spells in hand, and then with
+    /// each of up to `payoffs_left` permanents on the battlefield
+    /// ([`Self::set_out_payoffs`]). A loop the engine offers only as a plain
+    /// repeat, its certificate naming nothing it makes without bound, makes
+    /// nothing a payoff in hand can spend; the permanents that may spend what
+    /// its cards make each time around are tried for it all the same.
+    fn rehearse(&self, payoffs_left: &mut usize) -> SetOutResult {
+        let Some(lands) = self.lands() else {
+            return SetOutResult::Nothing;
+        };
+        let first = match self.search(self.battlefield, self.in_hand, lands) {
+            Some(search) => search,
+            // A combo that cannot be set out is one this rehearsal cannot vouch for.
+            None => return SetOutResult::Nothing,
+        };
+        if let SearchOutcome::Found(steps) = &first.outcome {
+            return self.won(steps, &first.line_made, None);
+        }
+        if first.made.is_empty() {
+            if !first.looped {
+                return SetOutResult::Nothing;
+            }
+            let events = self.base.game.deck_pool_of(self.player).map(|pool| {
+                payoff::events_of(deck_entries(pool).map(|entry| &entry.card).filter(|face| {
+                    self.combo
+                        .cards
+                        .iter()
+                        .any(|card| card.eq_ignore_ascii_case(&face.name))
+                }))
+            });
+            return match events {
+                Some(events) => self
+                    .set_out_payoffs(&events, lands, payoffs_left)
+                    .unwrap_or(SetOutResult::Nothing),
+                None => SetOutResult::Nothing,
+            };
+        }
+        let made = first.made;
+
+        // The combo makes something and has nothing to spend it on. Try again
+        // with the deck's X spells in hand.
+        if !self.base.payoffs.is_empty() {
+            let mut hand = self.in_hand.to_vec();
+            hand.extend(&self.base.payoffs);
+            // The resource may not be mana.
+            let lands = (lands + X_SPELL_LANDS).min(MAX_LANDS);
+            if let Some(search) = self.search(self.battlefield, &hand, lands) {
+                if let SearchOutcome::Found(steps) = &search.outcome {
+                    return self.won(steps, &search.line_made, None);
+                }
+            }
+        }
+
+        // Then with each permanent that may spend it from the battlefield,
+        // set out ahead of the loop.
+        self.set_out_payoffs(&made, lands, payoffs_left)
+            .unwrap_or(SetOutResult::Made(made))
     }
 
-    // The combo makes something and has nothing to spend it on. Try again with
-    // the deck's X spells in hand.
-    if base.payoffs.is_empty() {
-        return SetOut::HeldResource;
+    /// The combo set out again with each of up to `payoffs_left` permanents
+    /// that may spend `made` ([`battlefield_payoffs`]) on the battlefield
+    /// beside it, one at a time, until one wins; `None` when none does.
+    fn set_out_payoffs(
+        &self,
+        made: &BTreeSet<AxisKey>,
+        lands: usize,
+        payoffs_left: &mut usize,
+    ) -> Option<SetOutResult> {
+        let payoffs = battlefield_payoffs(
+            self.base,
+            self.player,
+            &self.combo.cards,
+            made,
+            *payoffs_left,
+        );
+        for (name, payoff) in payoffs {
+            if self.deadline.expired() {
+                break;
+            }
+            *payoffs_left -= 1;
+            let reprinted;
+            let (game, id) = match payoff {
+                StagedPayoff::At(id) => (&self.base.game, id),
+                StagedPayoff::Reprinted { slot, face } => {
+                    let mut game = self.base.game.clone();
+                    let Some(id) = print_into(&mut game, self.player, slot, &face) else {
+                        continue;
+                    };
+                    reprinted = game;
+                    (&reprinted, id)
+                }
+            };
+            let mut battlefield = self.battlefield.to_vec();
+            battlefield.push(id);
+            let Some(search) = self.search_in(game, &battlefield, self.in_hand, lands) else {
+                continue;
+            };
+            if let SearchOutcome::Found(steps) = &search.outcome {
+                return Some(self.won_in(game, steps, &search.line_made, Some(name)));
+            }
+        }
+        None
     }
-    hand.extend(&base.payoffs);
-    let setup = PracticeSetup {
-        battlefield,
-        hand: &hand,
-        // The resource may not be mana.
-        lands: (lands + X_SPELL_LANDS).min(MAX_LANDS),
+
+    /// The lands a practice position has: enough for the mana value of the
+    /// cards in hand ([`SPARE_LANDS`], [`X_SPELL_LANDS`], [`MAX_LANDS`]).
+    fn lands(&self) -> Option<usize> {
+        let hand_cost: usize = self
+            .in_hand
+            .iter()
+            .map(|id| {
+                let cost = &self.base.game.objects.get(id)?.mana_cost;
+                Some(cost.mana_value() as usize + if cost.has_x() { X_SPELL_LANDS } else { 0 })
+            })
+            .sum::<Option<usize>>()?;
+        Some((hand_cost + SPARE_LANDS).min(MAX_LANDS))
+    }
+
+    /// The certify search on a practice position with `battlefield` out,
+    /// `hand` in hand and `lands` lands; `None` when the position cannot be
+    /// set out.
+    fn search(
+        &self,
+        battlefield: &[ObjectId],
+        hand: &[ObjectId],
+        lands: usize,
+    ) -> Option<certify::LineSearch> {
+        self.search_in(&self.base.game, battlefield, hand, lands)
+    }
+
+    /// [`Self::search`] from `game`, the practice base or a copy of it.
+    fn search_in(
+        &self,
+        game: &GameState,
+        battlefield: &[ObjectId],
+        hand: &[ObjectId],
+        lands: usize,
+    ) -> Option<certify::LineSearch> {
+        let setup = PracticeSetup {
+            battlefield,
+            hand,
+            lands,
+        };
+        let practice = practice_position(game, self.player, &setup)?;
+        Some(certify::search_line(
+            &practice,
+            self.player,
+            &self.combo.cards,
+            self.deadline,
+            REHEARSAL_WORK,
+        ))
+    }
+
+    fn won(
+        &self,
+        steps: &[certify::LineStep],
+        line_made: &BTreeSet<AxisKey>,
+        setup: Option<String>,
+    ) -> SetOutResult {
+        self.won_in(&self.base.game, steps, line_made, setup)
+    }
+
+    /// The win of a line found from `game`, which names what it cast.
+    fn won_in(
+        &self,
+        game: &GameState,
+        steps: &[certify::LineStep],
+        line_made: &BTreeSet<AxisKey>,
+        setup: Option<String>,
+    ) -> SetOutResult {
+        let (with, cast) = line_cards(game, steps, &self.combo.cards);
+        SetOutResult::Won(Rehearsal::Wins {
+            with,
+            cast,
+            setup: setup.into_iter().collect(),
+            makes: line_made.iter().copied().collect(),
+        })
+    }
+}
+
+/// A permanent a rehearsal sets out on the battlefield as a payoff.
+enum StagedPayoff {
+    /// A card of the practice base: one the seat sees in its hand or library,
+    /// or one printed into a library card it does not see.
+    At(ObjectId),
+    /// A card the deck list may still hold that no library card was printed
+    /// as, printed for this attempt in place of the base's last arbitrary
+    /// guess ([`PracticeBase::last_guess`]).
+    Reprinted { slot: ObjectId, face: CardFace },
+}
+
+/// The deck's permanents a rehearsal sets out on the battlefield, one at a
+/// time, as the payoff of a combo whose loop made `made` and found no win: at
+/// most `most`, one of each name, that `named` does not list and that may spend
+/// what the loop made ([`payoff::battlefield_payoff`]).
+///
+/// They are read from the practice base alone, which holds only what the seat
+/// knows: its hand, the library cards it sees, and the deck-list cards printed
+/// into the library cards it does not see ([`PracticeBase`]). A deck-list card
+/// printed nowhere takes the place of the last arbitrary guess, so a guess
+/// never takes a place the library has no unknown card for. The ones the seat
+/// sees come first, then the guesses; within each, the surer payoffs first,
+/// then by name.
+fn battlefield_payoffs(
+    base: &PracticeBase,
+    player: PlayerId,
+    named: &[String],
+    made: &BTreeSet<AxisKey>,
+    most: usize,
+) -> Vec<(String, StagedPayoff)> {
+    let Some(pool) = base.game.deck_pool_of(player) else {
+        return Vec::new();
     };
-    let Some(practice) = practice_position(&base.game, player, &setup) else {
-        return SetOut::HeldResource;
-    };
-    let (outcome, _) =
-        certify::search_line(&practice, player, &combo.cards, deadline, REHEARSAL_WORK);
-    let SearchOutcome::Found(steps) = outcome else {
-        return SetOut::HeldResource;
-    };
-    line_cards(&base.game, &steps, &combo.cards)
+    let axes = payoff::spendable(made);
+    let unnamed = |name: &str| !named.iter().any(|card| card.eq_ignore_ascii_case(name));
+    let mut faces: Vec<(&CardFace, payoff::PayoffRank)> = Vec::new();
+    for entry in deck_entries(pool) {
+        let face = &entry.card;
+        if !unnamed(&face.name) || faces.iter().any(|(seen, _)| seen.name == face.name) {
+            continue;
+        }
+        let ahead = |face: &CardFace| set_out_ahead(&face.card_type, &face.mana_cost);
+        if let Some(rank) = payoff::battlefield_payoff(face, &axes, ahead) {
+            faces.push((face, rank));
+        }
+    }
+    if faces.is_empty() {
+        return Vec::new();
+    }
+    // (a guess, its rank, its name, a tie-break, where it is)
+    let mut found: Vec<(bool, payoff::PayoffRank, String, u64, StagedPayoff)> = base
+        .game
+        .objects
+        .values()
+        .filter(|object| {
+            object.owner == player && matches!(object.zone, Zone::Hand | Zone::Library)
+        })
+        .filter_map(|object| {
+            let (face, rank) = faces.iter().find(|(face, _)| is_printed(object, face))?;
+            Some((
+                base.printed.contains(&object.id),
+                *rank,
+                face.name.clone(),
+                object.id.0,
+                StagedPayoff::At(object.id),
+            ))
+        })
+        .collect();
+    if let Some(slot) = base.last_guess {
+        for face in base.unprinted.faces() {
+            if let Some((_, rank)) = faces.iter().find(|(payoff, _)| payoff.name == face.name) {
+                found.push((
+                    true,
+                    *rank,
+                    face.name.clone(),
+                    u64::MAX,
+                    StagedPayoff::Reprinted {
+                        slot,
+                        face: face.clone(),
+                    },
+                ));
+            }
+        }
+    }
+    // One of each name: a copy the seat sees before a guess, the lowest id of
+    // equals, so the answer does not depend on map order.
+    found.sort_unstable_by(|a, b| (&a.2, a.0, a.3).cmp(&(&b.2, b.0, b.3)));
+    found.dedup_by(|later, earlier| later.2 == earlier.2);
+    found.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    found.truncate(most);
+    found
+        .into_iter()
+        .map(|(_, _, name, _, staged)| (name, staged))
+        .collect()
 }
 
 /// What a winning line cast: the combo's own cards (`cast`), and the cards
 /// outside it that are cast for X (`with`: the spells that spent what the combo
 /// made). Named as `game`, the position the practice was set out from, names
 /// them; a practice copy keeps the ids of the game it was made from.
-fn line_cards(game: &GameState, steps: &[certify::LineStep], named: &[String]) -> SetOut {
+fn line_cards(
+    game: &GameState,
+    steps: &[certify::LineStep],
+    named: &[String],
+) -> (Vec<String>, Vec<String>) {
     let mut with: Vec<String> = Vec::new();
     let mut cast: Vec<String> = Vec::new();
     for id in steps.iter().filter_map(certify::LineStep::cast) {
@@ -290,7 +579,7 @@ fn line_cards(game: &GameState, steps: &[certify::LineStep], named: &[String]) -
             list.push(object.name.clone());
         }
     }
-    SetOut::Won { with, cast }
+    (with, cast)
 }
 
 /// The position a rehearsal sets a combo out from: the game as `player` knows
@@ -318,6 +607,17 @@ struct PracticeBase {
     /// The X spells tried as the payoff of a combo that only makes a resource,
     /// one of each name, in name order.
     payoffs: Vec<ObjectId>,
+    /// The library cards printed from the deck list into cards the seat does
+    /// not see: guesses, where every other card of the seat's is one it sees.
+    printed: std::collections::HashSet<ObjectId>,
+    /// The last library card printed after the combo's cards and the X spells
+    /// (the last of the rest of the deck list, else the last land): an
+    /// arbitrary guess, which a payoff the deck list may still hold can take
+    /// the place of.
+    last_guess: Option<ObjectId>,
+    /// What the deck list may still hold that no library card was printed as:
+    /// more cards may be unseen than the library has unknown cards for.
+    unprinted: DeckStock,
 }
 
 impl PracticeBase {
@@ -331,6 +631,7 @@ impl PracticeBase {
             game: engine::ai_support::known_position(state, player),
             player,
             blanks: std::collections::VecDeque::new(),
+            printed: std::collections::HashSet::new(),
         };
         // A library card the seat sees (one it looked at) stays as it is and
         // is not printed again; the others are blank in the known position.
@@ -367,20 +668,29 @@ impl PracticeBase {
         // The lands a practice may put onto the battlefield beside them, then
         // the rest of what may be in the library.
         let is_land = |face: &CardFace| face.card_type.core_types.contains(&CoreType::Land);
+        let mut last_guess = None;
         while let Some(face) = stock.take(is_land) {
-            if library.print(&face).is_none() {
-                break;
+            match library.print(&face) {
+                Some(id) => last_guess = Some(id),
+                None => break,
             }
         }
         while let Some(face) = stock.take(|_| true) {
-            if library.print(&face).is_none() {
-                break;
+            match library.print(&face) {
+                Some(id) => last_guess = Some(id),
+                None => {
+                    stock.put_back(&face);
+                    break;
+                }
             }
         }
         Some(Self {
             game: library.game,
             staged,
             payoffs,
+            printed: library.printed,
+            last_guess,
+            unprinted: stock,
         })
     }
 }
@@ -392,6 +702,8 @@ struct LibrarySlots {
     player: PlayerId,
     /// The blank cards of the library, top first.
     blanks: std::collections::VecDeque<ObjectId>,
+    /// The cards printed so far.
+    printed: std::collections::HashSet<ObjectId>,
 }
 
 impl LibrarySlots {
@@ -402,20 +714,33 @@ impl LibrarySlots {
     /// transforming double-faced card, CR 712 + CR 715).
     fn print(&mut self, face: &CardFace) -> Option<ObjectId> {
         let slot = self.blanks.pop_front()?;
-        let game = &mut self.game;
-        let id = engine::game::deck_loading::create_object_from_card_face(game, face, self.player);
-        if let Some(db) = game.card_db.clone() {
-            if let Some(object) = game.objects.get_mut(&id) {
-                engine::game::printed_cards::populate_back_face_if_dfc(object, db.arc(), face);
-            }
-        }
-        // The printed card takes the blank's place: same id, same position.
-        game.library_of_mut(self.player).retain(|card| *card != id);
-        let mut object = game.objects.remove(&id)?;
-        object.id = slot;
-        game.objects.insert(slot, object);
+        print_into(&mut self.game, self.player, slot, face)?;
+        self.printed.insert(slot);
         Some(slot)
     }
+}
+
+/// Put the printed card `face` of `player`'s deck list into `game` as the
+/// library card `slot`, in its place: same id, same position. The card gets
+/// its other face from the game's card database where there is one (CR 712 +
+/// CR 715).
+fn print_into(
+    game: &mut GameState,
+    player: PlayerId,
+    slot: ObjectId,
+    face: &CardFace,
+) -> Option<ObjectId> {
+    let id = engine::game::deck_loading::create_object_from_card_face(game, face, player);
+    if let Some(db) = game.card_db.clone() {
+        if let Some(object) = game.objects.get_mut(&id) {
+            engine::game::printed_cards::populate_back_face_if_dfc(object, db.arc(), face);
+        }
+    }
+    game.library_of_mut(player).retain(|card| *card != id);
+    let mut object = game.objects.remove(&id)?;
+    object.id = slot;
+    game.objects.insert(slot, object);
+    Some(slot)
 }
 
 /// `player`'s copy of the card named `name` that `game` shows, with its zone:
@@ -505,11 +830,15 @@ fn payoffs(library: &mut LibrarySlots, stock: &mut DeckStock, named: &[String]) 
 /// in hand. A card that is cast for X has to be cast; an Aura has to be cast at
 /// something; an instant or sorcery is only ever cast.
 fn enters_ahead(object: &GameObject) -> bool {
-    let types = &object.card_types;
+    set_out_ahead(&object.card_types, &object.mana_cost)
+}
+
+/// [`enters_ahead`] for a card of these types and this mana cost.
+fn set_out_ahead(types: &CardType, cost: &ManaCost) -> bool {
     !types.core_types.contains(&CoreType::Instant)
         && !types.core_types.contains(&CoreType::Sorcery)
         && !types.subtypes.iter().any(|subtype| subtype == "Aura")
-        && !object.mana_cost.has_x()
+        && !cost.has_x()
 }
 
 /// The combo this seat would rehearse now, if one is due: none this turn yet,
@@ -559,11 +888,12 @@ pub(crate) fn rehearse_due(
             None => Deadline::after(REHEARSAL_BUDGET_MS),
         }
     };
-    let outcome = rehearse_within(state, player, combo, deadline).unwrap_or(Rehearsal::NoWin);
+    let outcome = rehearse_within(state, player, combo, deadline, GAME_SET_OUT_PAYOFFS)
+        .unwrap_or(Rehearsal::NoWin);
     // A rehearsal the clock cut short showed nothing either way. It is not kept
     // as an answer, so a later turn may try the combo again and a host is not
     // handed a result that depends on how fast this machine is.
-    let cut_short = outcome == Rehearsal::NoWin && deadline.expired();
+    let cut_short = !matches!(outcome, Rehearsal::Wins { .. }) && deadline.expired();
     tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, "combo rehearsed");
     if let Ok(mut plans) = session.combo_plans.write() {
         let plan = plans.entry(player).or_default();
@@ -627,8 +957,12 @@ pub(crate) struct PursuitView {
 struct PursuedCombo {
     /// The combo's catalog cards.
     pieces: Vec<String>,
-    /// Cards outside the combo that the win needed ([`Rehearsal::Wins`]).
+    /// Cards outside the combo that the win needed ([`Rehearsal::Wins`]): the
+    /// spell that spent what the combo made, cast after it.
     with: Vec<String>,
+    /// The permanent outside the combo that the win needed on the battlefield
+    /// before the loop ([`Rehearsal::Wins`]). Looked for, never held.
+    setup: Vec<String>,
     /// Lowercased, the cards held in hand until the line can be played: what
     /// the winning line cast, and `with`.
     held: Vec<String>,
@@ -652,7 +986,10 @@ impl PursuitView {
         };
         let mut combos = Vec::new();
         for combo in catalog.iter() {
-            let Some(Rehearsal::Wins { with, cast }) = plan.known.get(&combo.id) else {
+            let Some(Rehearsal::Wins {
+                with, cast, setup, ..
+            }) = plan.known.get(&combo.id)
+            else {
                 continue;
             };
             let mut held: Vec<String> = with
@@ -665,6 +1002,7 @@ impl PursuitView {
             combos.push(PursuedCombo {
                 pieces: combo.cards.clone(),
                 with: with.clone(),
+                setup: setup.clone(),
                 held,
             });
         }
@@ -741,7 +1079,7 @@ impl PursuitView {
                 continue;
             };
             pieces.extend(combo.pieces.iter().map(String::as_str));
-            payoffs.extend(combo.with.iter().map(String::as_str));
+            payoffs.extend(combo.with.iter().chain(&combo.setup).map(String::as_str));
             to_find.extend(still_missing);
         }
         if pieces.is_empty() {
@@ -793,7 +1131,8 @@ pub(crate) enum PieceRole {
     /// combo is missing.
     Tutor,
     /// A card outside the combo that its rehearsed win needed: the spell that
-    /// spent what the combo made ([`Rehearsal::Wins`]).
+    /// spent what the combo made, or the permanent that did from the
+    /// battlefield ([`Rehearsal::Wins`]).
     Payoff,
     /// One of the combo's own cards.
     Piece,
@@ -1145,8 +1484,8 @@ fn deck_entries(pool: &PlayerDeckPool) -> impl Iterator<Item = &DeckEntry> {
         .chain(pool.current_commander.iter())
 }
 
-/// The cards of `combo` and its `with` that `player` does not have in reach at
-/// `state`, if every one of them may still be in the library to be found
+/// The cards of `combo`, its `with` and its `setup` that `player` does not
+/// have in reach at `state`, if every one of them may still be in the library to be found
 /// ([`LibraryAccount`]); empty once every card is in reach. `None` when the
 /// combo is not pursued: the seat has no registered deck list (CR 401.1), so it
 /// cannot infer what is left to find, or a card it is missing cannot be in its
@@ -1162,6 +1501,7 @@ fn missing<'a>(
         .pieces
         .iter()
         .chain(&combo.with)
+        .chain(&combo.setup)
         .map(String::as_str)
         .filter(|card| !in_reach(state, player, card))
         .collect();
@@ -1383,6 +1723,17 @@ impl DeckStock {
         Some(face.clone())
     }
 
+    /// Return a card [`Self::take`] took that was not printed after all.
+    fn put_back(&mut self, face: &CardFace) {
+        if let Some((_, count)) = self
+            .cards
+            .iter_mut()
+            .find(|(card, _)| card.name == face.name)
+        {
+            *count += 1;
+        }
+    }
+
     /// Take out the card `object` is printed as: it is accounted for.
     fn remove_printed(&mut self, object: &GameObject) {
         if let Some((_, count)) = self
@@ -1454,6 +1805,25 @@ mod tests {
         Rehearsal::Wins {
             with: with.iter().map(|card| card.to_string()).collect(),
             cast: cast.iter().map(|card| card.to_string()).collect(),
+            setup: Vec::new(),
+            makes: Vec::new(),
+        }
+    }
+
+    /// Basalt Monolith + Power Artifact's rehearsed win: the loop makes colorless mana without
+    /// bound, and Walking Ballista, cast for X from it, +1/+1 counters it shoots.
+    fn mana_wins() -> Rehearsal {
+        Rehearsal::Wins {
+            with: vec!["Walking Ballista".to_string()],
+            cast: vec!["Power Artifact".to_string()],
+            setup: Vec::new(),
+            makes: vec![
+                AxisKey::Mana,
+                AxisKey::Counter(
+                    engine::analysis::CounterClass::Plus1Plus1,
+                    engine::analysis::ObjectClass::Creature,
+                ),
+            ],
         }
     }
 
@@ -1510,6 +1880,44 @@ mod tests {
         assert!(PursuitView::of(&AiSession::from_game(&state), P0)
             .wanted(&state, P0)
             .is_empty());
+    }
+
+    /// A payoff the rehearsal set out on the battlefield ahead of the loop is a card the seat
+    /// looks for, beside the combo's own, and keeps where it gives cards up; it is never held
+    /// back from being cast, since it has to be in play before the line runs.
+    #[test]
+    fn a_setup_payoff_is_looked_for_and_kept_but_not_held() {
+        let at = |drain_zone: Zone| {
+            let mut state = GameState::new_two_player(42);
+            card(&mut state, 1, P0, "Engine", Zone::Battlefield);
+            card(&mut state, 2, P0, "Spark", Zone::Hand);
+            let drain = card(&mut state, 3, P0, "Drain", drain_zone);
+            card(&mut state, 4, P0, "Filler", Zone::Library);
+            crate::test_support::register_deck_lists(&mut state, None);
+            (state, drain)
+        };
+        let won = Rehearsal::Wins {
+            with: Vec::new(),
+            cast: vec!["Spark".to_string()],
+            setup: vec!["Drain".to_string()],
+            makes: Vec::new(),
+        };
+        let (state, _) = at(Zone::Library);
+        let session = AiSession::from_game(&state)
+            .with_combos(P0, vec![combo("won", &["Engine", "Spark"])])
+            .with_rehearsals(P0, [("won".to_string(), won)]);
+        let view = PursuitView::of(&session, P0);
+
+        let wanted = view.wanted(&state, P0);
+        assert_eq!(wanted.get("drain"), Some(&1.0), "{wanted:?}");
+        assert!(view.holds(&state, P0, "Spark"));
+        assert!(!view.holds(&state, P0, "Drain"));
+
+        let (drawn, drain) = at(Zone::Hand);
+        assert!(view.wanted(&drawn, P0).is_empty());
+        assert!(!view.holds(&drawn, P0, "Drain"));
+        let roles = view.roles(&drawn).expect("the combo is live");
+        assert_eq!(roles.of(drain), Some(PieceRole::Payoff));
     }
 
     /// The roles a give-up decision reads: one of the seat's own cards it can see is a piece
@@ -1984,10 +2392,7 @@ mod tests {
             id: "mana".to_string(),
             cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
         };
-        assert_eq!(
-            rehearse(&state, P0, &combo),
-            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
-        );
+        assert_eq!(rehearse(&state, P0, &combo), Some(mana_wins()));
     }
 
     /// CR 903.3 + CR 903.9b + CR 401.2: P1's commander, Krark, the Thumbless, went into P1's
@@ -2091,10 +2496,7 @@ mod tests {
             outcomes.iter().all(|outcome| *outcome == outcomes[0]),
             "{outcomes:?}"
         );
-        assert_eq!(
-            outcomes[0],
-            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
-        );
+        assert_eq!(outcomes[0], Some(mana_wins()));
     }
 
     /// A search whose continuation is `continuation` (JSON, as the parser writes it), for
@@ -2253,9 +2655,83 @@ mod tests {
             id: "mana".to_string(),
             cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
         };
+        assert_eq!(rehearse(&state, P0, &combo), Some(mana_wins()));
+    }
+
+    /// The board for [`battlefield_payoffs`]: the Altar loop in P0's hand, Courser of Kruphix
+    /// ("Play with the top card of your library revealed.") in play, `library` in P0's
+    /// library (top first), `hand` beside the loop and `exiled` exiled face down by another
+    /// player's effect (CR 406.3: P0 cannot see it). With `revealed`, the top card is shown.
+    fn payoff_board(
+        library: &[&str],
+        hand: &[&str],
+        exiled: &[&str],
+        revealed: bool,
+    ) -> (PracticeBase, CatalogCombo) {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        scenario.add_real_card(P0, "Courser of Kruphix", Zone::Battlefield, db);
+        let cards = ["Phyrexian Altar", "Gravecrawler", "Walking Corpse"];
+        for card in cards.iter().chain(hand) {
+            scenario.add_real_card(P0, card, Zone::Hand, db);
+        }
+        for card in library {
+            scenario.add_real_card(P0, card, Zone::Library, db);
+        }
+        let face_down: Vec<ObjectId> = exiled
+            .iter()
+            .map(|card| scenario.add_real_card(P0, card, Zone::Exile, db))
+            .collect();
+        let mut state = scenario.build().state().clone();
+        for id in face_down {
+            state.objects.get_mut(&id).unwrap().face_down = true;
+        }
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        if revealed {
+            engine::game::derived::sync_continuous_reveals(&mut state);
+        }
+        let combo = combo("altar", &cards);
+        let base = PracticeBase::new(&state, P0, &combo).expect("the loop is in hand");
+        (base, combo)
+    }
+
+    /// The names [`battlefield_payoffs`] tries for a loop that makes deaths, in order.
+    fn death_payoffs(base: &PracticeBase, combo: &CatalogCombo) -> Vec<String> {
+        let made = BTreeSet::from([AxisKey::Death]);
+        battlefield_payoffs(base, P0, &combo.cards, &made, MAX_PAYOFFS)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// CR 401.3 + CR 406.3: Zulaport Cutthroat is exiled face down, so P0 does not know where
+    /// it is; it may be its one library card only while P0 does not see that card. Once the
+    /// Island on top is revealed, every library card is one P0 sees, and the Zulaport is no
+    /// payoff a rehearsal may set out.
+    #[test]
+    fn a_payoff_guess_takes_only_a_library_card_the_seat_does_not_see() {
+        let (unseen, combo) = payoff_board(&["Island"], &[], &["Zulaport Cutthroat"], false);
+        assert_eq!(death_payoffs(&unseen, &combo), vec!["Zulaport Cutthroat"]);
+        let (seen, combo) = payoff_board(&["Island"], &[], &["Zulaport Cutthroat"], true);
+        assert!(death_payoffs(&seen, &combo).is_empty());
+    }
+
+    /// A payoff the seat holds is tried before one it only guesses its library holds, whatever
+    /// their names: Zulaport Cutthroat in hand goes ahead of Blood Artist in the library.
+    #[test]
+    fn a_payoff_the_seat_holds_is_tried_before_a_guess() {
+        let (base, combo) = payoff_board(
+            &["Island", "Blood Artist", "Island"],
+            &["Zulaport Cutthroat"],
+            &[],
+            false,
+        );
         assert_eq!(
-            rehearse(&state, P0, &combo),
-            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
+            death_payoffs(&base, &combo),
+            vec!["Zulaport Cutthroat", "Blood Artist"]
         );
     }
 

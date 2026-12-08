@@ -82,7 +82,9 @@ const COLORLESS_INDEX: usize = 5;
 /// [`AxisKey::Mana`] so any mana production intersects any mana cost; and
 /// **R3-LANDFALL-COLLAPSE** — both `LandfallTriggers` and
 /// `Trigger(Landfall)` fold to [`AxisKey::Landfall`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum AxisKey {
     /// CR 106.1: any mana, any color (R3-MANA-COLLAPSE — a single fungible key).
     Mana,
@@ -1691,6 +1693,22 @@ pub struct AbilityNode {
     pub completeness: ModelCompleteness,
 }
 
+impl AbilityNode {
+    /// Whether this ability moves an opponent toward losing the game: it deals damage, which
+    /// is life loss when dealt to a player (CR 120.3a; the projection books damage to the
+    /// sentinel opponent, whatever the target), makes an opponent lose life (CR 119.3 +
+    /// CR 704.5a), or gives an opponent poison counters (CR 704.5c). Milling an opponent is
+    /// not counted: it costs them the game only at a later draw (CR 704.5b).
+    pub fn presses_an_opponent(&self) -> bool {
+        let on_opponent = |by_player: &BTreeMap<PlayerId, i64>| {
+            by_player.get(&OPPONENT).copied().unwrap_or_default()
+        };
+        on_opponent(&self.net.damage_dealt) > 0
+            || on_opponent(&self.net.life) < 0
+            || on_opponent(&self.net.poison) > 0
+    }
+}
+
 /// Mutable accumulator while folding one node's effects and cost.
 #[derive(Default)]
 struct NodeAcc {
@@ -2260,6 +2278,14 @@ fn build_nodes(sources: &[AbilitySource]) -> Vec<AbilityNode> {
     nodes
 }
 
+/// The graph's nodes for `sources`, one per ability ([`AbilityNode`]): what each spell,
+/// activated, triggered or replacement ability, and each ability a static grants, produces
+/// and requires. For a caller that reads cards' abilities one card at a time (which of a deck's
+/// cards can spend a resource) without building the graph.
+pub fn ability_nodes(sources: &[AbilitySource<'_>]) -> Vec<AbilityNode> {
+    build_nodes(sources)
+}
+
 // ---------------------------------------------------------------------------
 // Edge model + graph
 // ---------------------------------------------------------------------------
@@ -2278,7 +2304,7 @@ pub type AbilityGraph = DiGraph<AbilityNode, ResourceEdge>;
 /// requires-only [`AxisKey::AnyCounter`] wildcard matches any `Counter(_, _)`
 /// producer (R3-COUNTER-FUNGIBILITY). The mana/landfall collapses already
 /// happened in [`AxisKey::from`], so they need no special casing here.
-fn axis_matches(produced: &AxisKey, required: &AxisKey) -> bool {
+pub fn axis_matches(produced: &AxisKey, required: &AxisKey) -> bool {
     // CR 500.7 + CR 500.1 + CR 502.3: an extra turn's untap step untaps its player's permanents.
     if *produced == AxisKey::ExtraTurn && *required == AxisKey::Tap {
         return true;
@@ -3850,6 +3876,66 @@ mod tests {
         crate::test_support::shared_card_db()
             .get_face_by_name(name)
             .unwrap_or_else(|| panic!("{name} is in the card fixture"))
+    }
+
+    /// `name`'s nodes, read one card at a time as [`ability_nodes`] gives them to a caller.
+    fn card_nodes(name: &str) -> Vec<AbilityNode> {
+        ability_nodes(&[AbilitySource::from(face(name))])
+    }
+
+    /// CR 120.3a + CR 119.3: a death or entry trigger that drains or burns an opponent presses
+    /// them; one that only gains its controller life does not, and a vanilla creature has no
+    /// node at all.
+    #[test]
+    fn a_trigger_that_drains_or_burns_presses_an_opponent() {
+        let presses_on = |name: &str, axis: AxisKey| {
+            card_nodes(name)
+                .iter()
+                .any(|node| node.requires.contains(&axis) && node.presses_an_opponent())
+        };
+        assert!(presses_on("Blood Artist", AxisKey::Death));
+        assert!(presses_on("Zulaport Cutthroat", AxisKey::Death));
+        assert!(presses_on("Impact Tremors", AxisKey::Etb));
+        let warden = card_nodes("Soul Warden");
+        assert!(warden
+            .iter()
+            .any(|node| node.requires.contains(&AxisKey::Etb)));
+        assert!(!warden.iter().any(AbilityNode::presses_an_opponent));
+        assert!(card_nodes("Grizzly Bears").is_empty());
+    }
+
+    /// CR 602.1: Walking Ballista spends mana on a +1/+1 counter, and a counter on damage; only
+    /// the second presses an opponent.
+    #[test]
+    fn a_mana_sink_reaches_an_opponent_through_its_own_counters() {
+        let ballista = card_nodes("Walking Ballista");
+        let counter = AxisKey::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature);
+        let sink = ballista
+            .iter()
+            .find(|node| node.requires.contains(&AxisKey::Mana))
+            .expect("Ballista's {4} ability");
+        assert!(sink.produces.contains(&counter));
+        assert!(!sink.presses_an_opponent());
+        assert!(ballista.iter().any(|node| {
+            node.presses_an_opponent()
+                && node
+                    .requires
+                    .iter()
+                    .any(|required| axis_matches(&counter, required))
+        }));
+    }
+
+    #[test]
+    fn an_axis_key_round_trips_through_serde() {
+        for key in [
+            AxisKey::Mana,
+            AxisKey::Death,
+            AxisKey::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature),
+            AxisKey::Trigger(TriggerKind::Proliferate),
+        ] {
+            let text = serde_json::to_string(&key).expect("serializes");
+            assert_eq!(serde_json::from_str::<AxisKey>(&text).expect("parses"), key);
+        }
     }
 
     /// The node built from `name`'s first printed trigger.

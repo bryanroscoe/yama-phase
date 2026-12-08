@@ -15,11 +15,14 @@
 //!   on copies of the game, and the playing-out of a line the engine confirmed
 //! - `plan.rs` — rehearsing each combo once a game to learn which the seat can
 //!   win with, and the cards it then looks for
+//! - `payoff.rs` — which of a deck's permanents may spend what a combo makes
+//!   from the battlefield, for the rehearsal to try
 
 pub mod catalog;
 pub(crate) mod certify;
 pub mod detection;
 pub mod line;
+pub(crate) mod payoff;
 pub mod plan;
 pub mod registry;
 
