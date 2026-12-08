@@ -1714,48 +1714,8 @@ fn a_seats_rehearsal_and_discard_do_not_depend_on_which_card_was_cloaked() {
         for _ in 0..7 {
             board.hand("Walking Corpse");
         }
-        let etrata =
-            board
-                .scenario
-                .add_real_card(P1, "Etrata, Deadly Fugitive", Zone::Battlefield, &db);
         board.knows_its_deck();
-        let mut runner = board.runner();
-        {
-            let state = runner.state_mut();
-            state.active_player = P1;
-            state.priority_player = P1;
-            state.waiting_for = WaitingFor::Priority { player: P1 };
-        }
-        runner.advance_to_combat();
-        runner
-            .declare_attackers(&[(etrata, engine::game::combat::AttackTarget::Player(P0))])
-            .expect("Etrata attacks P0");
-        let cloaked = |state: &GameState| {
-            state.battlefield.iter().copied().find(|id| {
-                state
-                    .objects
-                    .get(id)
-                    .is_some_and(|object| object.owner == P0 && object.face_down)
-            })
-        };
-        for _ in 0..12 {
-            if cloaked(runner.state()).is_some() {
-                break;
-            }
-            let action = match runner.state().waiting_for {
-                WaitingFor::DeclareBlockers { .. } => GameAction::DeclareBlockers {
-                    assignments: Vec::new(),
-                },
-                _ => GameAction::PassPriority,
-            };
-            runner.act(action).expect("combat proceeds");
-        }
-        let card = cloaked(runner.state()).expect("Etrata's trigger cloaked P0's top card");
-        assert!(
-            runner.state().objects[&card].controller == P1
-                && !engine::ai_support::visible_identity_test(runner.state(), P0)(card),
-            "fixture premise: P1 controls the cloaked card and P0 cannot see it"
-        );
+        let mut runner = cloak_p0s_top_card(board);
         let session = rehearsed_session(runner.state());
         // P0's own end step, its hand over the limit.
         {
@@ -1779,6 +1739,120 @@ fn a_seats_rehearsal_and_discard_do_not_depend_on_which_card_was_cloaked() {
     assert_eq!((rehearsed.clone(), discarded.clone()), discard(false));
     assert_eq!(rehearsed, vec![("mana".to_string(), mana_combo_wins())]);
     assert_eq!(discarded, vec!["Walking Corpse".to_string()]);
+}
+
+/// CR 701.58a: P1's Etrata, Deadly Fugitive ("Whenever an Assassin you control deals combat
+/// damage to an opponent, cloak the top card of that player's library.") attacks P0 unblocked
+/// and its trigger cloaks P0's top card under P1: a nameless face-down 2/2 that P0 may not look
+/// at (CR 708.5). Returns the game just after the cloak.
+fn cloak_p0s_top_card(mut board: Board<'_>) -> GameRunner {
+    let etrata =
+        board
+            .scenario
+            .add_real_card(P1, "Etrata, Deadly Fugitive", Zone::Battlefield, board.db);
+    let mut runner = board.runner();
+    {
+        let state = runner.state_mut();
+        state.active_player = P1;
+        state.priority_player = P1;
+        state.waiting_for = WaitingFor::Priority { player: P1 };
+    }
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[(etrata, engine::game::combat::AttackTarget::Player(P0))])
+        .expect("Etrata attacks P0");
+    let cloaked = |state: &GameState| {
+        state.battlefield.iter().copied().find(|id| {
+            state
+                .objects
+                .get(id)
+                .is_some_and(|object| object.owner == P0 && object.face_down)
+        })
+    };
+    for _ in 0..12 {
+        if cloaked(runner.state()).is_some() {
+            break;
+        }
+        let action = match runner.state().waiting_for {
+            WaitingFor::DeclareBlockers { .. } => GameAction::DeclareBlockers {
+                assignments: Vec::new(),
+            },
+            _ => GameAction::PassPriority,
+        };
+        runner.act(action).expect("combat proceeds");
+    }
+    let card = cloaked(runner.state()).expect("Etrata's trigger cloaked P0's top card");
+    assert!(
+        runner.state().objects[&card].controller == P1
+            && !engine::ai_support::visible_identity_test(runner.state(), P0)(card),
+        "fixture premise: P1 controls the cloaked card and P0 cannot see it"
+    );
+    runner
+}
+
+/// CR 401.3 + CR 708.5: Etrata cloaked P0's only Basalt Monolith from the top of its library,
+/// and Courser of Kruphix ("Play with the top card of your library revealed.") shows P0 the one
+/// card left there, an Island. P0 cannot see the cloaked card, but every card of its library is
+/// one it sees, so the Basalt is not in its library: the rehearsal of Basalt Monolith with Power
+/// Artifact, with no result handed in, sets out no Basalt it cannot have and shows no win.
+#[test]
+fn a_rehearsal_stages_no_card_the_library_has_no_room_for() {
+    let db = integration_card_db();
+    let mut board = Board::with_real_p0_library(&db, &["Basalt Monolith", "Island"]);
+    board.battlefield("Courser of Kruphix");
+    board.hand("Power Artifact");
+    board.hand("Walking Ballista");
+    board.lands("Island", 2);
+    board.knows_its_deck();
+    let mut runner = cloak_p0s_top_card(board);
+    engine::game::derived::sync_continuous_reveals(runner.state_mut());
+    let state = runner.state();
+    let library = state.library_of(P0);
+    assert!(
+        library.len() == 1
+            && state.objects[&library[0]].name == "Island"
+            && engine::ai_support::visible_identity_test(state, P0)(library[0]),
+        "fixture premise: P0 sees its one library card, an Island"
+    );
+    let session = rehearsed_session(state);
+    assert_eq!(
+        session.rehearsals(P0),
+        vec![("mana".to_string(), Rehearsal::NoWin)]
+    );
+}
+
+/// CR 705.1: no player knows how a coin flip will land before it is flipped. Krark, the
+/// Thumbless ("Whenever you cast an instant or sorcery spell, flip a coin. If you lose the flip,
+/// return that spell to its owner's hand. If you win the flip, copy that spell, ...") is in
+/// play, Lightning Bolt in hand, one Mountain in the library, the opponent at 5 life: the Bolt
+/// and its copy kill only if the flip is won. Whatever the game's generator would flip next, the
+/// rehearsal shows the same thing, and a win that rested on a flip is no win.
+#[test]
+fn a_rehearsal_does_not_depend_on_the_games_next_random_result() {
+    let db = integration_card_db();
+    let outcomes: Vec<Option<Rehearsal>> = (0..8u64)
+        .map(|seed| {
+            let mut board = Board::with_real_p0_library(&db, &["Mountain"]);
+            board.battlefield("Krark, the Thumbless");
+            board.hand("Lightning Bolt");
+            board.knows_its_deck();
+            let mut state = board.build();
+            state.loop_detection = LoopDetectionMode::Interactive;
+            state.players[1].life = 5;
+            state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+            state.rng_seed = seed;
+            rehearse(
+                &state,
+                P0,
+                &combo("krark", &["Krark, the Thumbless", "Lightning Bolt"]),
+            )
+        })
+        .collect();
+    assert!(
+        outcomes.iter().all(|outcome| *outcome == outcomes[0]),
+        "{outcomes:?}"
+    );
+    assert_eq!(outcomes[0], Some(Rehearsal::NoWin));
 }
 
 /// CR 103.5: after one mulligan in a two-player game, P0 keeps seven cards and puts one on the

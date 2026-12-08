@@ -73,7 +73,7 @@ use engine::game::deck_loading::DeckEntry;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, Effect, LibraryPosition, TargetFilter,
+    AbilityDefinition, AbilityKind, Effect, LibraryPosition, TargetFilter, ThisWayCause,
 };
 use engine::types::card::CardFace;
 use engine::types::card_type::CoreType;
@@ -304,9 +304,9 @@ fn line_cards(game: &GameState, steps: &[certify::LineStep], named: &[String]) -
 /// CR 401.1), less the library cards it sees: first the combo's cards it does
 /// not hold where it can see them, then the X spells that may spend what the
 /// combo makes, then lands, then the rest in deck-list order. The library keeps
-/// its size, which every player may count (CR 401.3); a combo card with no
-/// blank left for it (every other copy is out of sight elsewhere) is added at
-/// the bottom. A practice set out from this, and every line played on that
+/// its size, which every player may count (CR 401.3): a combo card with no
+/// blank left for it is not staged, and a combo that needs it is not
+/// rehearsed. A practice set out from this, and every line played on that
 /// practice, can read nothing the seat does not know: which card sits where is
 /// a function of the deck list and of what the seat sees alone.
 struct PracticeBase {
@@ -350,8 +350,13 @@ impl PracticeBase {
                 // A permanent it controls is in play already.
                 Some((_, Zone::Battlefield)) => {}
                 Some((id, Zone::Hand | Zone::Library)) => staged.push(id),
-                seen => match stock.take(|face| face.name.eq_ignore_ascii_case(card)) {
-                    Some(face) => staged.push(library.print(&face, true)?),
+                // One it does not see may be in a library card it does not
+                // see, if one is left for it.
+                seen => match stock
+                    .take(|face| face.name.eq_ignore_ascii_case(card))
+                    .and_then(|face| library.print(&face))
+                {
+                    Some(id) => staged.push(id),
                     // A copy it sees in a zone a line may use it from stays.
                     None if seen.is_some() => {}
                     None => return None,
@@ -363,12 +368,12 @@ impl PracticeBase {
         // the rest of what may be in the library.
         let is_land = |face: &CardFace| face.card_type.core_types.contains(&CoreType::Land);
         while let Some(face) = stock.take(is_land) {
-            if library.print(&face, false).is_none() {
+            if library.print(&face).is_none() {
                 break;
             }
         }
         while let Some(face) = stock.take(|_| true) {
-            if library.print(&face, false).is_none() {
+            if library.print(&face).is_none() {
                 break;
             }
         }
@@ -391,15 +396,12 @@ struct LibrarySlots {
 
 impl LibrarySlots {
     /// Put the printed card `face` of the deck list into the library in place
-    /// of the next blank card. With no blank left, `extra` adds it at the
-    /// bottom; otherwise nothing is put and `None` is returned. The card gets
-    /// its other face from the game's card database where there is one (an
-    /// adventure, a modal or transforming double-faced card, CR 712 + CR 715).
-    fn print(&mut self, face: &CardFace, extra: bool) -> Option<ObjectId> {
-        let slot = self.blanks.pop_front();
-        if slot.is_none() && !extra {
-            return None;
-        }
+    /// of the next blank card; `None`, and nothing put, when no blank is left:
+    /// the library never grows (CR 401.3). The card gets its other face from
+    /// the game's card database where there is one (an adventure, a modal or
+    /// transforming double-faced card, CR 712 + CR 715).
+    fn print(&mut self, face: &CardFace) -> Option<ObjectId> {
+        let slot = self.blanks.pop_front()?;
         let game = &mut self.game;
         let id = engine::game::deck_loading::create_object_from_card_face(game, face, self.player);
         if let Some(db) = game.card_db.clone() {
@@ -407,9 +409,6 @@ impl LibrarySlots {
                 engine::game::printed_cards::populate_back_face_if_dfc(object, db.arc(), face);
             }
         }
-        let Some(slot) = slot else {
-            return Some(id);
-        };
         // The printed card takes the blank's place: same id, same position.
         game.library_of_mut(self.player).retain(|card| *card != id);
         let mut object = game.objects.remove(&id)?;
@@ -446,20 +445,24 @@ fn seen_copy(game: &GameState, player: PlayerId, name: &str) -> Option<(ObjectId
         .map(|object| (object.id, object.zone))
 }
 
-/// The X spells a rehearsal may try as a payoff: the ones in the seat's hand
-/// and the ones its deck list may still have in its library (printed from
-/// `stock`), that `named` does not already list, one of each name, in name
-/// order, at most [`MAX_PAYOFFS`]. A copy in hand is used before a printed one.
+/// The X spells a rehearsal may try as a payoff: the ones the seat sees in its
+/// hand or its library (a revealed top card), and the ones its deck list may
+/// still have in a library card it does not see (printed from `stock`), that
+/// `named` does not already list, one of each name, in name order, at most
+/// [`MAX_PAYOFFS`]. A copy it sees is used before a printed one.
 fn payoffs(library: &mut LibrarySlots, stock: &mut DeckStock, named: &[String]) -> Vec<ObjectId> {
     let player = library.player;
     let unnamed = |name: &str| !named.iter().any(|card| card.eq_ignore_ascii_case(name));
+    // In the known position a library card the seat does not see is blank,
+    // and the combo's own printed cards are named, so this reads only cards it
+    // sees.
     let mut in_hand: Vec<(String, ObjectId)> = library
         .game
         .objects
         .values()
         .filter(|object| {
             object.owner == player
-                && object.zone == Zone::Hand
+                && matches!(object.zone, Zone::Hand | Zone::Library)
                 && object.mana_cost.has_x()
                 && unnamed(&object.name)
         })
@@ -483,7 +486,7 @@ fn payoffs(library: &mut LibrarySlots, stock: &mut DeckStock, named: &[String]) 
                 return Some(*id);
             }
             let face = stock.take(|face| face.name == *name)?;
-            library.print(&face, false)
+            library.print(&face)
         })
         .collect()
 }
@@ -928,7 +931,7 @@ fn delivers_found_card(search: &AbilityDefinition) -> bool {
     let found = FoundCard {
         zone: Zone::Library,
         bound: true,
-        last_moved: false,
+        tracked: None,
     };
     search
         .sub_ability
@@ -951,87 +954,96 @@ struct FoundCard {
     /// Whether "it" in the next instruction is still the found card: no
     /// instruction since chose objects of its own.
     bound: bool,
-    /// Whether the last move of the chain moved the found card (a shuffle
-    /// between moves no card), so "the card exiled this way" is it.
-    last_moved: bool,
+    /// Whether a move of the chain put the found card into the resolution's
+    /// tracked set, and the producer action it was stamped with
+    /// ([`engine::ai_support::this_way_cause`]): `Some(Some(Exiled))` once it
+    /// was exiled this way. `None` while it is not a member.
+    tracked: Option<Option<ThisWayCause>>,
 }
 
-/// Whether `ability`, or an instruction after it on any branch (its
-/// continuation, or the branch an "if you don't" takes), delivers the found
-/// card ([`delivers_found_card`]), the card standing as `found` says when
-/// `ability` starts.
-fn follows_to_use(ability: &AbilityDefinition, mut found: FoundCard) -> bool {
-    // Each reads the card as it stands when `ability` starts.
-    // "it", "that card": the object the search bound for what follows.
-    let names_it = move |target: &TargetFilter| {
-        found.bound
+impl FoundCard {
+    /// "it", "that card": the object the search bound for what follows.
+    fn named_by(self, target: &TargetFilter) -> bool {
+        self.bound
             && matches!(
                 target,
                 TargetFilter::Any
                     | TargetFilter::ParentTarget
                     | TargetFilter::ParentTargetSlot { .. }
             )
-    };
-    // "the exiled card", "those cards": what the chain's last move moved.
-    let names_moved = move |target: &TargetFilter| {
-        found.last_moved
-            && matches!(
-                target,
-                TargetFilter::TrackedSet { .. } | TargetFilter::TrackedSetFiltered { .. }
-            )
-    };
-    let at = found.zone;
-    let from_where_it_is = move |origin: &Option<Zone>| origin.is_none_or(|zone| zone == at);
+    }
+
+    /// CR 608.2c: "the exiled card", "those cards": a reference to the
+    /// resolution's own tracked set (the parser's sentinel id 0, which the
+    /// resolver binds to the chain's set) that the found card is a member of,
+    /// with the producer action it was stamped with where the reference names
+    /// one (`caused_by`). A named set of some other resolution is not this one.
+    fn in_set(self, target: &TargetFilter) -> bool {
+        let Some(cause) = self.tracked else {
+            return false;
+        };
+        match target {
+            TargetFilter::TrackedSet { id } => id.0 == 0,
+            TargetFilter::TrackedSetFiltered { id, caused_by, .. } => {
+                id.0 == 0 && caused_by.is_none_or(|wanted| cause == Some(wanted))
+            }
+            _ => false,
+        }
+    }
+
+    /// The card after `effect` moved it to `destination`: it is there, and a
+    /// member of the tracked set with the producer action `effect` stamps.
+    fn moved(self, effect: &Effect, destination: Zone) -> Self {
+        Self {
+            zone: destination,
+            tracked: Some(engine::ai_support::this_way_cause(effect)),
+            ..self
+        }
+    }
+}
+
+/// Whether `ability`, or an instruction after it on any branch, delivers the
+/// found card ([`delivers_found_card`]), the card standing as `found` says when
+/// `ability` starts. `ability`'s continuation follows it with the card as
+/// `ability` left it; the branch an "if you don't" or "otherwise" takes runs
+/// instead of `ability`, so it starts with the card as `ability` found it.
+fn follows_to_use(ability: &AbilityDefinition, found: FoundCard) -> bool {
+    let from_where_it_is = |origin: &Option<Zone>| origin.is_none_or(|zone| zone == found.zone);
+    let mut after = found;
     match &*ability.effect {
         Effect::ChangeZone {
             origin,
             destination,
             target,
             ..
-        } => {
-            if names_it(target) && from_where_it_is(origin) {
-                if usable_zone(*destination) {
-                    return true;
-                }
-                found.zone = *destination;
-                found.last_moved = true;
-            } else {
-                found.last_moved = false;
+        } if found.named_by(target) && from_where_it_is(origin) => {
+            if usable_zone(*destination) {
+                return true;
             }
+            after = found.moved(&ability.effect, *destination);
         }
         Effect::ChangeZoneAll {
             origin,
             destination,
             target,
             ..
-        } => {
-            if names_moved(target) && from_where_it_is(origin) {
-                if usable_zone(*destination) {
-                    return true;
-                }
-                found.zone = *destination;
-            } else {
-                found.last_moved = false;
-            }
-        }
-        Effect::CastFromZone { target, .. } => {
-            if names_it(target) || names_moved(target) {
+        } if found.in_set(target) && from_where_it_is(origin) => {
+            if usable_zone(*destination) {
                 return true;
             }
+            after = found.moved(&ability.effect, *destination);
+        }
+        Effect::CastFromZone { target, .. } if found.named_by(target) || found.in_set(target) => {
+            return true;
         }
         Effect::PutAtLibraryPosition {
             target,
             position: LibraryPosition::Top,
             ..
-        } => {
-            if names_it(target) && found.zone == Zone::Library {
-                return true;
-            }
-            found.last_moved = false;
-        }
+        } if found.named_by(target) && found.zone == Zone::Library => return true,
         // A later search binds what follows it to the cards it finds
-        // ([`library_search_filters`] asks about those). Only where it is done
-        // "instead" on a condition does the branch that skips it go on with
+        // ([`library_search_filters`] asks about those). Only the branch that
+        // skips it, where it is done "instead" on a condition, goes on with
         // this card (Increasing Ambition).
         Effect::SearchLibrary { .. } => {
             return ability.condition.is_some()
@@ -1040,25 +1052,24 @@ fn follows_to_use(ability: &AbilityDefinition, mut found: FoundCard) -> bool {
                     .as_deref()
                     .is_some_and(|skipped| follows_to_use(skipped, found));
         }
-        // A shuffle moves no card: the card it found is where it was.
-        Effect::Shuffle { .. } => {}
-        _ => found.last_moved = false,
+        _ => {}
     }
     // An instruction that chooses objects of its own rebinds "it".
     let chooses_own = engine::types::ability::extract_target_filter_from_effect(&ability.effect)
         .is_some_and(|target| {
-            !target.is_context_ref() && !names_it(target) && !names_moved(target)
+            !target.is_context_ref() && !found.named_by(target) && !found.in_set(target)
         });
     if chooses_own {
-        found.bound = false;
+        after.bound = false;
     }
-    [
-        ability.sub_ability.as_deref(),
-        ability.else_ability.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|next| follows_to_use(next, found))
+    ability
+        .sub_ability
+        .as_deref()
+        .is_some_and(|next| follows_to_use(next, after))
+        || ability
+            .else_ability
+            .as_deref()
+            .is_some_and(|otherwise| follows_to_use(otherwise, found))
 }
 
 /// The printed definitions of some of `player`'s deck-list cards, each staged
@@ -1149,10 +1160,7 @@ fn missing<'a>(
     }
     let sight = Sight::new(state, player);
     let account = LibraryAccount::new(state, player, &sight)?;
-    missing
-        .iter()
-        .all(|card| account.remaining_named(card) > 0)
-        .then_some(missing)
+    account.may_hold_all(&missing).then_some(missing)
 }
 
 /// What `player` sees of cards' identities, by
@@ -1220,10 +1228,19 @@ impl<'a> Sight<'a> {
 /// - The library is the pool's: where a format shares one pile (Dandân), the
 ///   pile's deck list is the pool's holder's, and a card of the pool any seat
 ///   shows counts against it, whoever owns it.
+/// - A card the account cannot place anywhere the seat sees can be in the
+///   library only in a library card the seat does not see: one it knows is
+///   there needs none, and every other needs one of its own. Where the seat
+///   sees every card of its library (the top revealed, nothing under it), a
+///   card it cannot see elsewhere is not there.
 pub(crate) struct LibraryAccount<'a> {
     pool: &'a PlayerDeckPool,
     /// The face-up cards of the pool the seat sees outside the library.
     seen: Vec<&'a GameObject>,
+    /// The library cards the seat sees (a revealed top card, one it looked at).
+    in_library: Vec<&'a GameObject>,
+    /// How many library cards it does not see.
+    unknown_slots: usize,
 }
 
 impl<'a> LibraryAccount<'a> {
@@ -1243,7 +1260,48 @@ impl<'a> LibraryAccount<'a> {
             })
             .filter(|object| sight.sees(object))
             .collect();
-        Some(Self { pool, seen })
+        let (in_library, unknown): (Vec<&GameObject>, Vec<&GameObject>) = state
+            .library_of(player)
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|object| object.zone == Zone::Library)
+            .partition(|object| sight.sees(object));
+        Some(Self {
+            pool,
+            seen,
+            in_library,
+            unknown_slots: unknown.len(),
+        })
+    }
+
+    /// Whether every card of `names` (distinct cards the seat is missing) may
+    /// be in the library at once: each one the seat sees there is, and the
+    /// others need an unknown library card each.
+    pub(crate) fn may_hold_all(&self, names: &[&str]) -> bool {
+        let mut unknown_needed = 0;
+        for name in names {
+            let known = self.known_in_library(name);
+            if known > 0 {
+                continue;
+            }
+            if self.remaining_named(name) == 0 {
+                return false;
+            }
+            unknown_needed += 1;
+        }
+        unknown_needed <= self.unknown_slots
+    }
+
+    /// How many library cards the seat sees are printed as a card named `name`.
+    fn known_in_library(&self, name: &str) -> usize {
+        self.in_library
+            .iter()
+            .filter(|object| {
+                deck_entries(self.pool).any(|entry| {
+                    entry.card.name.eq_ignore_ascii_case(name) && is_printed(object, &entry.card)
+                })
+            })
+            .count()
     }
 
     /// How many cards named `name` may still be in the library.
@@ -1797,11 +1855,17 @@ mod tests {
         };
         state.deck_pools.push(PlayerDeckPool {
             player: P0,
-            current_main: std::sync::Arc::new(vec![entry("Engine", 2), entry("Spark", 1)]),
+            current_main: std::sync::Arc::new(vec![
+                entry("Engine", 2),
+                entry("Spark", 1),
+                entry("Island", 1),
+            ]),
             ..Default::default()
         });
         card(&mut state, 1, P0, "Engine", Zone::Battlefield);
         card(&mut state, 2, P1, "Engine", Zone::Battlefield);
+        // A pile card neither seat sees, so the pile has room for a Spark.
+        card(&mut state, 4, P0, "Island", Zone::Library);
         let spark = card(&mut state, 3, P0, "Spark", Zone::Library);
         let session = AiSession::from_game(&state)
             .with_combos(P0, vec![combo("won", &["Engine", "Spark"])])
@@ -1827,6 +1891,192 @@ mod tests {
                 "{owner:?}'s Spark in its graveyard is the pile's last"
             );
         }
+    }
+
+    /// CR 705.1 + CR 701.24a: no player knows the game's next random result. The position a
+    /// rehearsal starts from holds none of the game's generator: two games whose generators
+    /// differ give positions whose generators draw alike.
+    #[test]
+    fn a_known_position_holds_no_random_state() {
+        let next_draws = |seed: u64| {
+            let mut state = GameState::new_two_player(seed);
+            state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+            let _ = state
+                .rng
+                .draw(engine::types::game_state::RandomDraw::Outcome);
+            let mut known = engine::ai_support::known_position(&state, P0);
+            let generator = known
+                .rng
+                .draw(engine::types::game_state::RandomDraw::Outcome);
+            (
+                rand::RngCore::next_u64(generator),
+                known.rng.outcome_draws(),
+                known.rng_seed,
+            )
+        };
+        assert_eq!(next_draws(1), next_draws(2));
+    }
+
+    /// A search whose continuation is `continuation` (JSON, as the parser writes it), for
+    /// the tutor-follower tests.
+    fn search_then(continuation: serde_json::Value) -> AbilityDefinition {
+        serde_json::from_value(serde_json::json!({
+            "kind": "Spell",
+            "effect": {
+                "type": "SearchLibrary",
+                "filter": {"type": "Typed", "type_filters": ["Card"]},
+                "count": {"type": "Fixed", "value": 1}
+            },
+            "sub_ability": continuation
+        }))
+        .expect("a well-formed ability")
+    }
+
+    /// A spell instruction moving "it" from `origin` to `destination`.
+    fn move_it(origin: &str, destination: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "Spell",
+            "effect": {
+                "type": "ChangeZone",
+                "origin": origin,
+                "destination": destination,
+                "target": {"type": "Any"}
+            }
+        })
+    }
+
+    /// CR 608.2c: "if [a condition], exile it; otherwise, put it into your hand". The branch
+    /// that runs instead of the exile finds the card where the search left it, in the library,
+    /// and puts it into the hand: that delivers it.
+    #[test]
+    fn the_branch_taken_instead_starts_where_the_card_was() {
+        let mut exile = move_it("Library", "Exile");
+        exile["condition"] = serde_json::json!({"type": "AdditionalCostPaid"});
+        exile["else_ability"] = move_it("Library", "Hand");
+        assert!(delivers_found_card(&search_then(exile)));
+        // Control: without the branch, exiling it delivers nothing.
+        assert!(!delivers_found_card(&search_then(move_it(
+            "Library", "Exile"
+        ))));
+    }
+
+    /// CR 608.2c: a cast "of the card exiled this way" reads the resolution's tracked set as
+    /// the resolver binds it: the chain's own set (the sentinel id 0), and of its members only
+    /// those stamped with the producer action the reference names. The found card put into the
+    /// graveyard is no card exiled this way, and a set some other resolution named is not this
+    /// resolution's; the found card exiled this way is.
+    #[test]
+    fn a_cast_from_a_tracked_set_delivers_only_a_set_holding_the_found_card() {
+        let cast_from = |id: u64| {
+            serde_json::json!({
+                "kind": "Spell",
+                "effect": {
+                    "type": "CastFromZone",
+                    "target": {
+                        "type": "TrackedSetFiltered",
+                        "id": id,
+                        "filter": {"type": "Any"},
+                        "caused_by": "Exiled"
+                    },
+                    "without_paying_mana_cost": true,
+                    "mode": "Cast",
+                    "driver": "DuringResolution"
+                }
+            })
+        };
+        let then = |moved: serde_json::Value, cast: serde_json::Value| {
+            let mut moved = moved;
+            moved["sub_ability"] = cast;
+            search_then(moved)
+        };
+        assert!(!delivers_found_card(&then(
+            move_it("Library", "Graveyard"),
+            cast_from(0)
+        )));
+        assert!(!delivers_found_card(&then(
+            move_it("Library", "Exile"),
+            cast_from(7)
+        )));
+        assert!(delivers_found_card(&then(
+            move_it("Library", "Exile"),
+            cast_from(0)
+        )));
+    }
+
+    /// CR 401.2 + CR 401.3: a card the seat cannot place anywhere it sees can be in its library
+    /// only in a library card it does not see. P0's only Basalt Monolith was exiled face down by
+    /// another player's effect, which P0 cannot look at (CR 406.3). While its one library card
+    /// is face down to it, the Basalt may be there and the combo is pursued; once that card is
+    /// revealed (an Island), the Basalt cannot be in the library and nothing is pursued.
+    #[test]
+    fn a_card_may_be_in_the_library_only_in_a_card_the_seat_does_not_see() {
+        let mut state = GameState::new_two_player(42);
+        card(&mut state, 1, P0, "Engine", Zone::Battlefield);
+        let island = card(&mut state, 2, P0, "Island", Zone::Library);
+        let exiled = card(&mut state, 3, P0, "Spark", Zone::Exile);
+        state.objects.get_mut(&exiled).unwrap().face_down = true;
+        crate::test_support::register_deck_lists(&mut state, None);
+        let session = AiSession::from_game(&state)
+            .with_combos(P0, vec![combo("won", &["Engine", "Spark"])])
+            .with_rehearsals(P0, [("won".to_string(), wins(&[], &["Spark"]))]);
+        let view = PursuitView::of(&session, P0);
+        assert!(
+            view.wanted(&state, P0).contains_key("spark"),
+            "control: the library card is face down to P0"
+        );
+
+        let mut revealed = state.clone();
+        revealed.revealed_cards.insert(island);
+        assert!(
+            engine::ai_support::visible_identity_test(&revealed, P0)(island),
+            "fixture premise: P0 sees its one library card"
+        );
+        assert!(view.wanted(&revealed, P0).is_empty());
+        assert!(view.roles(&revealed).is_none());
+    }
+
+    /// The X spell that spends what a combo makes may be a library card the seat sees. P0 holds
+    /// Basalt Monolith and Power Artifact; Courser of Kruphix ("Play with the top card of your
+    /// library revealed.") shows its only Walking Ballista on top of its library, Islands under
+    /// it. The rehearsal sets the Ballista out as the payoff and wins with it.
+    #[test]
+    fn a_rehearsal_uses_a_payoff_the_seat_sees_in_its_library() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{LoopDetectionMode, WaitingFor};
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        scenario.add_real_card(P0, "Courser of Kruphix", Zone::Battlefield, db);
+        scenario.add_real_card(P0, "Basalt Monolith", Zone::Hand, db);
+        scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+        let ballista = scenario.add_real_card(P0, "Walking Ballista", Zone::Library, db);
+        for _ in 0..4 {
+            scenario.add_real_card(P0, "Island", Zone::Library, db);
+        }
+        for _ in 0..3 {
+            scenario.add_real_card(P1, "Island", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        engine::game::derived::sync_continuous_reveals(&mut state);
+        assert!(
+            state.library_of(P0).front() == Some(&ballista)
+                && engine::ai_support::visible_identity_test(&state, P0)(ballista),
+            "fixture premise: the Ballista is the revealed top card"
+        );
+        let combo = CatalogCombo {
+            id: "mana".to_string(),
+            cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+        };
+        assert_eq!(
+            rehearse(&state, P0, &combo),
+            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
+        );
     }
 
     /// CR 608.2c: a search's continuation delivers the card it found only through an

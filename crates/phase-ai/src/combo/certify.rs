@@ -598,6 +598,7 @@ impl<'a> Search<'a> {
             stage_depth: 0,
             cut_short: false,
             held_resource: false,
+            outcomes_at_root: 0,
             probe_takes: HashMap::new(),
             stage_baseline: None,
             ledger: Ledger::default(),
@@ -614,10 +615,20 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Whether the line that reached `state` drew a random outcome on the way
+    /// (a coin flip, CR 705.1; a die roll, CR 706.1). No player can know such
+    /// a result before it is drawn, so a win that rested on one is no
+    /// certified line, whatever the game's generator would have said: the
+    /// search would have read the generator's hidden state.
+    fn rests_on_chance(&self, state: &GameState) -> bool {
+        state.rng.outcome_draws() != self.outcomes_at_root
+    }
+
     /// A search from `state`: its own iterative-deepening passes, then, only if
     /// they found no line, attacks tried from the resource offers they took
     /// ([`Self::attack_trials_after`]).
     fn run(&mut self, state: &GameState) -> SearchOutcome {
+        self.outcomes_at_root = state.rng.outcome_draws();
         match self.passes(state) {
             SearchOutcome::Found(steps) => SearchOutcome::Found(steps),
             outcome => {
@@ -901,6 +912,9 @@ struct Search<'a> {
     cut_short: bool,
     /// Whether any line tried took an unbounded resource.
     held_resource: bool,
+    /// The random outcomes the game had drawn where the search started
+    /// ([`engine::types::game_state::GameRng::outcome_draws`]).
+    outcomes_at_root: u64,
     /// The takes the probe running now played to the table's acceptance, by
     /// count.
     probe_takes: HashMap<u32, Box<GameState>>,
@@ -1291,7 +1305,7 @@ impl Search<'_> {
             // CR 104.2: only a game the seat won certifies a line. Read before the
             // budget, so the apply that won the game is not thrown away.
             if let WaitingFor::GameOver { winner } = &state.waiting_for {
-                return if *winner == Some(self.player) {
+                return if *winner == Some(self.player) && !self.rests_on_chance(&state) {
                     Settled::Won
                 } else {
                     Settled::Dead
@@ -1609,7 +1623,8 @@ impl Search<'_> {
         let mut block: Option<Vec<(ObjectId, ObjectId)>> = None;
         loop {
             if let WaitingFor::GameOver { winner } = &state.waiting_for {
-                return (*winner == Some(self.player)).then_some(finish.steps);
+                return (*winner == Some(self.player) && !self.rests_on_chance(&state))
+                    .then_some(finish.steps);
             }
             let in_combat = matches!(
                 state.phase,
@@ -2623,6 +2638,43 @@ mod tests {
     /// Thassa's Oracle and `spell` in a two-seat game, P0's library `library`
     /// top first, with lands enough to cast both and the card reference seeded
     /// as live hosts seed it.
+    /// CR 705.1: no player knows how a coin will land before it is flipped. Krark, the
+    /// Thumbless ("Whenever you cast an instant or sorcery spell, flip a coin. ... If you win
+    /// the flip, copy that spell, ...") is in play with a Mountain, Lightning Bolt in hand, the
+    /// opponent at 5: Bolt and its copy kill only on a won flip. Whatever the game's generator
+    /// holds, the search certifies no line: one that won would have read the generator.
+    #[test]
+    fn a_line_that_rests_on_a_coin_flip_is_not_certified() {
+        let db = crate::test_support::shared_integration_card_db();
+        let pieces = vec![
+            "Krark, the Thumbless".to_string(),
+            "Lightning Bolt".to_string(),
+        ];
+        let found: Vec<bool> = (0..8u64)
+            .map(|seed| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                scenario.with_life(engine::game::scenario::P1, 5);
+                scenario.with_library_top(P0, &["Wastes"; 10]);
+                scenario.with_library_top(engine::game::scenario::P1, &["Wastes"; 10]);
+                scenario.add_real_card(P0, "Krark, the Thumbless", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Mountain", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Lightning Bolt", Zone::Hand, db);
+                let mut runner = scenario.build();
+                let state = runner.state_mut();
+                state.active_player = P0;
+                state.priority_player = P0;
+                state.loop_detection = LoopDetectionMode::Interactive;
+                state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+                matches!(
+                    find_winning_line(runner.state(), P0, &pieces, Deadline::none()),
+                    SearchOutcome::Found(_)
+                )
+            })
+            .collect();
+        assert_eq!(found, vec![false; 8]);
+    }
+
     fn oracle_and(spell: &str, library: &[&str]) -> GameState {
         let db = crate::test_support::shared_integration_card_db();
         let mut scenario = GameScenario::new();
