@@ -114,7 +114,8 @@ impl<'a> Board<'a> {
     }
 
     /// A two-player board whose P0 library holds the real cards `p0_library`, top first
-    /// (CR 401.1: the library is a pile; `library[0]` is its top). `with_p0_library` stages
+    /// (CR 401.2: the library is a single face-down pile; `library[0]` is its top).
+    /// `with_p0_library` stages
     /// named placeholders, which a decision that reads a card's characteristics cannot use.
     fn with_real_p0_library(db: &'a CardDatabase, p0_library: &[&str]) -> Self {
         let mut board = Self::with_p0_library(db, 2, &[]);
@@ -993,6 +994,8 @@ fn undrawn(db: &CardDatabase, cards: &[&str], lands: &[&str]) -> GameState {
             board.library(land);
         }
     }
+    // A rehearsal stages what may still be in the library from the deck list (CR 401.1).
+    board.knows_its_deck();
     let mut state = board.build();
     state.loop_detection = LoopDetectionMode::Interactive;
     state
@@ -1329,19 +1332,58 @@ fn mana_combo_wins() -> Rehearsal {
 fn p0_answer(state: &GameState, pursues: bool) -> GameAction {
     let mut session = AiSession::from_game(state);
     if pursues {
-        let entry = combo("mana", &["Basalt Monolith", "Power Artifact"]);
+        let entry = mana_combo();
         session = session
             .with_combos(P0, vec![entry.clone()])
             .with_rehearsals(P0, [(entry.id.clone(), mana_combo_wins())]);
     }
-    let session = Arc::new(session);
+    p0_answer_with(state, &Arc::new(session))
+}
+
+/// The catalog entry of the give-up tests: Basalt Monolith with Power Artifact.
+fn mana_combo() -> CatalogCombo {
+    combo("mana", &["Basalt Monolith", "Power Artifact"])
+}
+
+/// How P0 answers the decision at `state` with `session`, through the issued-contract chooser.
+fn p0_answer_with(state: &GameState, session: &Arc<AiSession>) -> GameAction {
     let config =
         create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
     let mut rng = SmallRng::seed_from_u64(SEED);
     let contract = AiDecisionContract::issue(state, P0);
     assert_eq!(contract.authorized_actor, P0, "fixture premise: P0 decides");
-    choose_action_with_issued_contract(state, &config, &mut rng, &session, &contract)
+    choose_action_with_issued_contract(state, &config, &mut rng, session, &contract)
         .expect("P0 owes an answer")
+}
+
+/// P0's session after the production rehearsal of the Basalt Monolith + Power Artifact combo:
+/// a session that holds the combo and no rehearsal result, asked for P0's first decision of its
+/// main phase in the game `state` stands in (CR 117.1a: its own main phase, the stack empty,
+/// P0 to act; CR 732.2a: loop detection interactive). The decision is made on a copy, so
+/// `state` is untouched; the session keeps what the rehearsal showed.
+fn rehearsed_session(state: &GameState) -> Arc<AiSession> {
+    let mut main = state.clone();
+    main.combat = None;
+    main.active_player = P0;
+    main.priority_player = P0;
+    main.phase = Phase::PreCombatMain;
+    main.waiting_for = WaitingFor::Priority { player: P0 };
+    main.loop_detection = LoopDetectionMode::Interactive;
+    let session = Arc::new(AiSession::from_game(&main).with_combos(P0, vec![mana_combo()]));
+    assert!(session.rehearsals(P0).is_empty());
+    let config =
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
+    let ai_players: HashSet<PlayerId> = [P0].into_iter().collect();
+    let ai_configs: HashMap<PlayerId, _> = [(P0, config)].into_iter().collect();
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    drop(run_ai_action(
+        &mut main,
+        &ai_players,
+        &ai_configs,
+        &mut rng,
+        &session,
+    ));
+    session
 }
 
 /// The names of the cards a `SelectCards` answer chose.
@@ -1582,13 +1624,15 @@ fn a_seat_keeps_its_combo_pieces_from_a_surveil_among_the_issued_answers() {
     );
 }
 
-/// CR 401.2 + CR 406.3: P0 knows what its library holds, not which of its hidden cards is which.
-/// It ends its turn with Power Artifact and seven Walking Corpses; of its Basalt Monolith and a
-/// Swamp, one is in its library and the other was exiled face down by another player's effect,
-/// which P0 cannot look at. Whichever it is, the seat sees the same game and discards the same
-/// card: a Walking Corpse, keeping the piece of a combo it may still find.
+/// CR 401.1 + CR 401.2 + CR 406.3: P0 knows what its deck held when the game began, not which
+/// of its hidden cards is which. It ends its turn with Power Artifact and seven Walking
+/// Corpses; of its Basalt Monolith and a Swamp, one is in its library and the other was exiled
+/// face down by another player's effect, which P0 cannot look at. Whichever it is, the seat sees
+/// the same game: in its main phase it rehearses the combo, with no result handed in, and
+/// learns the same thing (that it wins), and at cleanup it discards the same card, a Walking
+/// Corpse, keeping the piece of a combo it may still find.
 #[test]
-fn a_seats_cleanup_discard_does_not_depend_on_which_hidden_card_is_which() {
+fn a_seats_rehearsal_and_discard_do_not_depend_on_which_hidden_card_is_which() {
     let db = integration_card_db();
     let discard = |basalt_exiled: bool| {
         let mut board = Board::new(&db);
@@ -1597,6 +1641,9 @@ fn a_seats_cleanup_discard_does_not_depend_on_which_hidden_card_is_which() {
             board.hand("Walking Corpse");
         }
         board.library("Walking Ballista");
+        // Power Artifact costs {U}{U}.
+        board.library("Island");
+        board.library("Island");
         let (exiled, kept) = if basalt_exiled {
             ("Basalt Monolith", "Swamp")
         } else {
@@ -1617,24 +1664,33 @@ fn a_seats_cleanup_discard_does_not_depend_on_which_hidden_card_is_which() {
             !engine::ai_support::visible_identity_test(runner.state(), P0)(face_down),
             "fixture premise: P0 cannot see the face-down card"
         );
+        let session = rehearsed_session(runner.state());
         pass_until(
             &mut runner,
             |waiting| matches!(waiting, WaitingFor::DiscardToHandSize { player, .. } if *player == P0),
         );
-        selected_names(runner.state(), &p0_answer(runner.state(), true))
+        (
+            session.rehearsals(P0),
+            selected_names(runner.state(), &p0_answer_with(runner.state(), &session)),
+        )
     };
-    assert_eq!(discard(true), discard(false));
-    assert_eq!(discard(true), vec!["Walking Corpse".to_string()]);
+    let (rehearsed, discarded) = discard(true);
+    assert_eq!((rehearsed.clone(), discarded.clone()), discard(false));
+    assert_eq!(rehearsed, vec![("mana".to_string(), mana_combo_wins())]);
+    assert_eq!(discarded, vec!["Walking Corpse".to_string()]);
 }
 
-/// CR 401.1 + CR 701.58a: Etrata, Deadly Fugitive ("Whenever an Assassin you control deals
-/// combat damage to an opponent, cloak the top card of that player's library.") hits P0, and
-/// its trigger cloaks P0's top card under P1: a nameless face-down 2/2 P0 cannot look at
-/// (CR 406.3). Whether that card was P0's only Basalt Monolith or a Swamp, P0 sees the same
-/// game; at its next cleanup it holds Power Artifact and seven Walking Corpses and discards
-/// the same card, a Walking Corpse, keeping the piece of a combo it may still find.
+/// Etrata, Deadly Fugitive ("Whenever an Assassin you control deals combat damage to an
+/// opponent, cloak the top card of that player's library.") hits P0, and its trigger cloaks
+/// P0's top card under P1 (CR 701.58a): a nameless face-down 2/2. P0 knows which cards its
+/// deck held when the game began (CR 401.1), but not their order in its library (CR 401.2), and
+/// it may not look at a face-down permanent another player controls (CR 708.5). So whether the
+/// cloaked card was P0's only Basalt Monolith or a Swamp, P0 sees the same game. In its main
+/// phase it rehearses the combo, with no result handed in, and learns the same thing (that it
+/// wins); at its cleanup it holds Power Artifact and seven Walking Corpses and discards the
+/// same card, a Walking Corpse, keeping the piece of a combo it may still find.
 #[test]
-fn a_seats_cleanup_discard_does_not_depend_on_which_card_was_cloaked() {
+fn a_seats_rehearsal_and_discard_do_not_depend_on_which_card_was_cloaked() {
     let db = integration_card_db();
     let discard = |cloak_basalt: bool| {
         let (top, next) = if cloak_basalt {
@@ -1642,8 +1698,18 @@ fn a_seats_cleanup_discard_does_not_depend_on_which_card_was_cloaked() {
         } else {
             ("Swamp", "Basalt Monolith")
         };
-        let mut board =
-            Board::with_real_p0_library(&db, &[top, next, "Walking Ballista", "Wastes", "Wastes"]);
+        let mut board = Board::with_real_p0_library(
+            &db,
+            &[
+                top,
+                next,
+                "Walking Ballista",
+                "Island",
+                "Island",
+                "Wastes",
+                "Wastes",
+            ],
+        );
         board.hand("Power Artifact");
         for _ in 0..7 {
             board.hand("Walking Corpse");
@@ -1690,6 +1756,7 @@ fn a_seats_cleanup_discard_does_not_depend_on_which_card_was_cloaked() {
                 && !engine::ai_support::visible_identity_test(runner.state(), P0)(card),
             "fixture premise: P1 controls the cloaked card and P0 cannot see it"
         );
+        let session = rehearsed_session(runner.state());
         // P0's own end step, its hand over the limit.
         {
             let state = runner.state_mut();
@@ -1703,10 +1770,15 @@ fn a_seats_cleanup_discard_does_not_depend_on_which_card_was_cloaked() {
             &mut runner,
             |waiting| matches!(waiting, WaitingFor::DiscardToHandSize { player, .. } if *player == P0),
         );
-        selected_names(runner.state(), &p0_answer(runner.state(), true))
+        (
+            session.rehearsals(P0),
+            selected_names(runner.state(), &p0_answer_with(runner.state(), &session)),
+        )
     };
-    assert_eq!(discard(true), discard(false));
-    assert_eq!(discard(true), vec!["Walking Corpse".to_string()]);
+    let (rehearsed, discarded) = discard(true);
+    assert_eq!((rehearsed.clone(), discarded.clone()), discard(false));
+    assert_eq!(rehearsed, vec![("mana".to_string(), mana_combo_wins())]);
+    assert_eq!(discarded, vec!["Walking Corpse".to_string()]);
 }
 
 /// CR 103.5: after one mulligan in a two-player game, P0 keeps seven cards and puts one on the

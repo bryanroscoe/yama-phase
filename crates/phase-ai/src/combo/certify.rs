@@ -110,6 +110,7 @@ use crate::config::AiConfig;
 use crate::session::AiSession;
 
 use super::catalog::CatalogCombo;
+use super::plan::Sight;
 
 /// The work one search may spend across every depth it tries: one unit for each
 /// reducer apply, and more for a shortcut, which the engine plays out cycle by
@@ -474,16 +475,23 @@ pub(crate) fn at_open_main(state: &GameState, ai_player: PlayerId) -> bool {
 
 /// Whether `ai_player` has a card named `name` somewhere it can use it: on the
 /// battlefield while the seat controls it; anywhere else but the library and
-/// the stack, while the seat owns it.
-pub(crate) fn usable(state: &GameState, ai_player: PlayerId, name: &str) -> bool {
-    state.objects.values().any(|object| {
-        object.name.eq_ignore_ascii_case(name)
-            && match object.zone {
-                Zone::Library | Zone::Stack => false,
-                Zone::Battlefield => object.controller == ai_player,
-                _ => object.owner == ai_player,
-            }
+/// the stack, while the seat owns it. CR 406.3 + CR 708.5: only a card whose
+/// identity the seat sees (`sight`) counts; a card of its exiled face down by
+/// another player's effect is no card it knows it has.
+pub(crate) fn usable(sight: &Sight<'_>, ai_player: PlayerId, name: &str) -> bool {
+    sight.state().objects.values().any(|object| {
+        object.name.eq_ignore_ascii_case(name) && mine(object, ai_player) && sight.sees(object)
     })
+}
+
+/// On the battlefield a card is the seat's to use while the seat controls it;
+/// anywhere else but the library and the stack, while the seat owns it.
+fn mine(object: &GameObject, ai_player: PlayerId) -> bool {
+    match object.zone {
+        Zone::Library | Zone::Stack => false,
+        Zone::Battlefield => object.controller == ai_player,
+        _ => object.owner == ai_player,
+    }
 }
 
 /// Whether a search for a combo line would start at `state`: a combo is live,
@@ -513,14 +521,8 @@ fn live_pieces(
     ai_player: PlayerId,
     combos: &[CatalogCombo],
 ) -> Option<(Vec<String>, u64)> {
-    // On the battlefield a card is the seat's to use while the seat controls it;
-    // anywhere else, while the seat owns it.
-    let mine = |object: &GameObject| match object.zone {
-        Zone::Library | Zone::Stack => false,
-        Zone::Battlefield => object.controller == ai_player,
-        _ => object.owner == ai_player,
-    };
-    let usable = |name: &str| usable(state, ai_player, name);
+    let sight = Sight::new(state, ai_player);
+    let usable = |name: &str| usable(&sight, ai_player, name);
     let mut pieces: Vec<String> = Vec::new();
     for combo in combos {
         if combo.cards.iter().all(|card| usable(card)) {
@@ -540,10 +542,11 @@ fn live_pieces(
         .objects
         .values()
         .filter(|object| {
-            mine(object)
+            mine(object, ai_player)
                 && pieces
                     .iter()
                     .any(|piece| piece.eq_ignore_ascii_case(&object.name))
+                && sight.sees(object)
         })
         .map(|object| (object.name.to_lowercase(), object.zone))
         .collect();
