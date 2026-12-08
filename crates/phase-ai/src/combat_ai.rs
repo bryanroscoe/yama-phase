@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use engine::ai_support::{adversarial_swarm_witness, SwarmWitnessResult};
+use engine::ai_support::adversarial_swarm_witness;
 use engine::game::combat::{
     can_block_pair, can_block_pair_with_precomputed, collect_block_restriction_statics,
     collect_blocker_allowed_statics, collect_blocker_restriction_statics, AttackTarget,
@@ -441,11 +441,14 @@ pub(crate) fn choose_attackers_with_targets_with_profile_and_deadline_and_threat
             .iter()
             .map(|&id| (id, AttackTarget::Player(opponents[0])))
             .collect();
-        if matches!(
-            adversarial_swarm_witness(state, player, &certified_attacks),
-            SwarmWitnessResult::Certified(witness)
-                if witness.is_lethal && witness.binds_declaration(state, &certified_attacks)
-        ) {
+        // Promotes on the life-loss replay of either complete verdict, as before
+        // the witness distinguished them.
+        if adversarial_swarm_witness(state, player, &certified_attacks)
+            .witness()
+            .is_some_and(|witness| {
+                witness.is_lethal && witness.binds_declaration(state, &certified_attacks)
+            })
+        {
             emit_attack_trace(player, &candidates, &certified_attacks);
             return certified_attacks;
         }
@@ -3883,21 +3886,40 @@ pub fn is_lethal_attack_available(state: &GameState, ai_player: PlayerId) -> boo
     if any_untapped_blocker {
         return false;
     }
-    // Sum all AI creatures that could attack right now.
-    let attack_power: i32 = state
+    attack_power(state, ai_player) >= i64::from(min_opp_life)
+}
+
+/// The power of every creature `player` controls that could attack right now
+/// (CR 508.1a + CR 702.10b: untapped, and controlled since the turn began or
+/// hasty), summed. Summed wide: two creatures of a billion power each are past
+/// `i32`.
+pub(crate) fn attack_power(state: &GameState, player: PlayerId) -> i64 {
+    attackers_now(state, player)
+        .filter_map(|object| object.power)
+        .map(i64::from)
+        .sum()
+}
+
+/// The creatures `player` controls that could attack right now.
+fn attackers_now(
+    state: &GameState,
+    player: PlayerId,
+) -> impl Iterator<Item = &engine::game::game_object::GameObject> {
+    state
         .battlefield
         .iter()
-        .filter_map(|&id| {
-            if can_attack(state, id) {
-                let obj = state.objects.get(&id)?;
-                if obj.controller == ai_player {
-                    return obj.power;
-                }
-            }
-            None
-        })
-        .sum();
-    attack_power >= min_opp_life
+        .filter(move |&&id| can_attack(state, id))
+        .filter_map(move |id| state.objects.get(id))
+        .filter(move |object| object.controller == player)
+}
+
+/// The greatest power among the creatures `player` controls that could attack
+/// right now; zero when none could.
+pub(crate) fn strongest_attacker_power(state: &GameState, player: PlayerId) -> i64 {
+    attackers_now(state, player)
+        .filter_map(|object| object.power)
+        .max()
+        .map_or(0, |power| i64::from(power.max(0)))
 }
 
 /// Check if a creature has the absolute "can't be blocked" static ability.
@@ -4476,6 +4498,7 @@ mod tests {
     use crate::config::{create_config, AiDifficulty, Platform};
     use crate::planner::quick_state_hash;
     use crate::projection::ProjectionKey;
+    use engine::ai_support::SwarmWitnessResult;
     use engine::game::combat::{AttackerInfo, CombatState};
     use engine::game::game_object::ObjectIncarnationRefExt;
     use engine::game::scenario::{GameScenario, P0};
@@ -5504,6 +5527,18 @@ mod tests {
             blockers.contains(&(blocker, ogre)),
             "facing lethal, the 4/2 must chump the 4/5 rather than hold its trade, got {blockers:?}"
         );
+    }
+
+    /// Two attackers of 1.1 billion power each sum past `i32::MAX` without
+    /// wrapping or panicking.
+    #[test]
+    fn attack_power_sums_past_i32() {
+        let mut state = setup();
+        for _ in 0..2 {
+            add_creature(&mut state, PlayerId(0), "Giant", 1_100_000_000, 1, vec![]);
+        }
+        assert_eq!(attack_power(&state, PlayerId(0)), 2_200_000_000);
+        assert_eq!(strongest_attacker_power(&state, PlayerId(0)), 1_100_000_000);
     }
 
     #[test]
@@ -8661,7 +8696,7 @@ mod tests {
             .map(|id| (id, AttackTarget::Player(PlayerId(1))))
             .collect();
         let result = adversarial_swarm_witness(runner.state(), PlayerId(0), &alpha_attacks);
-        let SwarmWitnessResult::Certified(witness) = result else {
+        let Some(witness) = result.witness() else {
             panic!("equal-count flying alpha must certify: {result:?}");
         };
         assert!(witness.is_lethal);
@@ -8679,7 +8714,7 @@ mod tests {
         );
         assert_eq!(
             attacks, alpha_attacks,
-            "only the engine Certified(lethal) witness may promote this hostile alpha strike"
+            "only a lethal engine witness may promote this hostile alpha strike"
         );
         runner
             .declare_attackers(&attacks)
@@ -8727,7 +8762,7 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &alpha_attacks),
-            SwarmWitnessResult::Certified(witness) if witness.is_lethal
+            ref result if result.witness().is_some_and(|witness| witness.is_lethal)
         ));
         assert!(
             6.0 <= evaluate_creature(runner.state(), bears[0]),
@@ -8745,7 +8780,7 @@ mod tests {
         );
         assert_eq!(
             attacks, alpha_attacks,
-            "only the engine Certified(lethal) witness may promote this hostile alpha strike"
+            "only a lethal engine witness may promote this hostile alpha strike"
         );
         runner
             .declare_attackers(&attacks)
@@ -8854,7 +8889,7 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &certified_attacks),
-            SwarmWitnessResult::Certified(witness) if witness.is_lethal
+            ref result if result.witness().is_some_and(|witness| witness.is_lethal)
         ));
         assert!(
             crackback_damage(runner.state(), PlayerId(0), &[PlayerId(1)], &bears, None) >= 5,
@@ -8914,8 +8949,9 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &certified_attacks),
-            SwarmWitnessResult::Certified(witness)
-                if witness.is_lethal && witness.resulting_life_loss == 12
+            ref result if result.witness().is_some_and(
+                |witness| witness.is_lethal && witness.resulting_life_loss == 12
+            )
         ));
         assert!(
             bears
@@ -9013,7 +9049,7 @@ mod tests {
                 None,
             )
             .is_empty(),
-            "without a Certified(lethal) engine witness, the hostile alpha strike must abstain"
+            "without a lethal engine witness, the hostile alpha strike must abstain"
         );
     }
 

@@ -33,10 +33,35 @@
 //! board that leaves, for the payoff that spends it. Eliminating one of several
 //! opponents starts a new stage the same way.
 //!
+//! A resource may also win in combat this turn: hasty tokens, or counters on a
+//! creature that can attack. The search keeps each such offer it takes in its
+//! precombat main phase of a two-seat game, and only if its own passes find no
+//! line does it try an attack from them ([`Search::attack_trials_after`]), with
+//! its own allowance of work ([`ATTACK_SHARE`]) and only in the time left before
+//! the caller's deadline: nothing goes ahead of the search's own order. Two
+//! measuring takes show what a repetition adds to the seat's attack, the take
+//! that makes it lethal through the worst block is played, and the line passes
+//! to combat and attacks with everything. The engine's combat witness
+//! (`engine::ai_support::adversarial_swarm_witness_within`) replays that attack
+//! through every legal block (CR 509.1); only a guaranteed win, the game ending
+//! with the seat the winner in every one of them, is played (CR 104.2a). What it
+//! certifies is a win through every legal block if the opponent passes
+//! priority: a Fog, a blocker cast with flash or any other response is outside
+//! it, as a response to any certified line is (CR 117.3d). The window from the
+//! take to the witness is closed: players only pass on an empty stack there, so
+//! nothing resolves, and what is hidden (libraries, hands, private looks, the
+//! random stream) stays as it was (CR 401.2), or the trial declines.
+//!
 //! ## What it does not do
 //!
-//! - The search never passes priority on an empty stack, so a combo whose win is
-//!   an attack (a token loop) is not found here.
+//! - The search passes priority on an empty stack only to finish a line in
+//!   combat, and only after a take, never from the position it starts from:
+//!   ordinary play already attacks from there.
+//! - The combat finish certifies an attack at one opponent only, as the witness
+//!   does: two seats, no trample, no creature that blocks more than one, no
+//!   trigger or damage replacement on the way. The witness replays each block,
+//!   so a defender with many potential blocks (two untapped creatures against
+//!   dozens of tokens) is beyond its allowance.
 //! - Until a line holds an unbounded resource it tries only the cards the
 //!   catalog names. After that it tries every cast and activation the seat
 //!   has, so a payoff the entry does not list is found if the budget reaches
@@ -54,20 +79,24 @@
 //!   to a line: the reducer has already played it to the end.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::{discriminant, Discriminant};
 use std::rc::Rc;
 
-use engine::ai_support::AiDecisionContract;
+use engine::ai_support::{
+    adversarial_swarm_witness_within, AiDecisionContract, SwarmWitnessBudget, SwarmWitnessResult,
+};
 use engine::analysis::decision_template::ShortcutDecisionSchema;
 use engine::analysis::loop_check::{LoopCertificate, ShortcutResponse};
 use engine::analysis::{DecisionTemplate, IterationCount, ResourceAxis, WinKind};
+use engine::game::combat::AttackTarget;
 use engine::game::engine::apply_as_current_for_simulation;
 use engine::game::game_object::GameObject;
 use engine::game::mana_sources::activatable_mana_actions_for_player;
 use engine::types::ability::{AbilityCost, TargetRef};
 use engine::types::actions::GameAction;
+use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, LoopDetectionMode, ManaChoice, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaType};
@@ -76,6 +105,7 @@ use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 use engine::util::Deadline;
 
+use crate::combat_ai;
 use crate::config::AiConfig;
 use crate::session::AiSession;
 
@@ -135,6 +165,24 @@ const FREE_DECLARATIONS: usize = 3;
 /// and never take work from the lines it explores: the search explores as much
 /// as it would without them, and spends at most this share more in all.
 const PROBE_SHARE: usize = 8;
+
+/// The share of a search's work it may spend, beside that work, trying to
+/// finish a line in combat after a take (one part in this many). The trials run
+/// only once the search itself has found no line, and only in the time left
+/// before the caller's deadline (see [`Search::attack_trials_after`]).
+const ATTACK_SHARE: usize = 4;
+
+/// Resource offers a search keeps to try an attack from: the first this many
+/// distinct ones it took.
+const MAX_TRIAL_SITES: usize = 16;
+
+/// Repetitions of the first of two measuring takes, played to learn what one
+/// repetition adds to the seat's attack. The second takes twice as many.
+const ATTACK_PROBE: u32 = 4;
+
+/// The most repetitions a take sized for an attack declares. A board of a few
+/// hundred tokens makes every later apply cost eight units of work and more.
+const MAX_ATTACK_REPETITIONS: u32 = 120;
 
 /// Times a line hands out the same step for the same state before it gives up:
 /// a step the reducer refused would otherwise be offered for ever.
@@ -541,7 +589,8 @@ impl<'a> Search<'a> {
             pieces,
             work: 0,
             max_work,
-            deadline,
+            clock: Clock::Wall(deadline),
+            trial_sites: Vec::new(),
             seen: HashMap::new(),
             stage_depth: 0,
             cut_short: false,
@@ -550,16 +599,46 @@ impl<'a> Search<'a> {
             stage_baseline: None,
             ledger: Ledger::default(),
             probe_work: 0,
-            probing: false,
+            attack_work: 0,
+            attack_tried: HashSet::new(),
+            billing: Billing::Line,
             #[cfg(test)]
             take_stats: TakeStats::default(),
             #[cfg(test)]
             main_order: false,
+            #[cfg(test)]
+            attack_trials: true,
+        }
+    }
+
+    /// A search from `state`: its own iterative-deepening passes, then, only if
+    /// they found no line, attacks tried from the resource offers they took
+    /// ([`Self::attack_trials_after`]).
+    fn run(&mut self, state: &GameState) -> SearchOutcome {
+        match self.passes(state) {
+            SearchOutcome::Found(steps) => SearchOutcome::Found(steps),
+            outcome => {
+                let sites = self.trial_sites.len();
+                let found = self.attack_trials_after();
+                tracing::debug!(
+                    player = ?self.player,
+                    sites,
+                    trials = self.ledger.attacks,
+                    found = found.is_some(),
+                    attack_work = self.attack_work,
+                    window = self.ledger.window,
+                    "combo line attack trials"
+                );
+                match found {
+                    Some(steps) => SearchOutcome::Found(steps),
+                    None => outcome,
+                }
+            }
         }
     }
 
     /// The iterative-deepening passes of a search from `state`.
-    fn run(&mut self, state: &GameState) -> SearchOutcome {
+    fn passes(&mut self, state: &GameState) -> SearchOutcome {
         let search = self;
         let ai_player = search.player;
         for depth in DEPTHS {
@@ -748,6 +827,55 @@ struct Ledger {
     offers: usize,
     /// Positions where an answer the line gave on its last lap was tried first.
     replays: usize,
+    /// Offers an attack after a take was tried from.
+    attacks: usize,
+    /// Attack trials declined between the take and the witness: something would
+    /// resolve there, or what is hidden changed.
+    window: usize,
+}
+
+/// The caller's deadline, and the clock a search reads it on.
+#[derive(Debug, Clone, Copy)]
+enum Clock {
+    /// The wall clock.
+    Wall(Deadline),
+    /// Test-only: a deadline at `limit` units of work billed to any allowance,
+    /// so a test can put the deadline at an exact point of a search.
+    #[cfg(test)]
+    Work { limit: usize },
+}
+
+impl Clock {
+    /// The caller's deadline as an engine deadline: none on the test clock,
+    /// whose deadline is counted in work.
+    fn deadline(self) -> Deadline {
+        match self {
+            Clock::Wall(deadline) => deadline,
+            #[cfg(test)]
+            Clock::Work { .. } => Deadline::none(),
+        }
+    }
+}
+
+/// A resource offer the search took, kept to try an attack from once the
+/// search has found no line: the position at the offer, and the line's steps
+/// to it.
+struct TrialSite {
+    state: GameState,
+    steps: Vec<LineStep>,
+}
+
+/// The allowance a search's applies are billed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Billing {
+    /// The lines the search explores: `work`, bounded by `max_work`.
+    Line,
+    /// A prompt's selections played ahead to order them: `probe_work`
+    /// ([`PROBE_SHARE`]).
+    Selections,
+    /// A line finished in combat after a take: `attack_work`
+    /// ([`ATTACK_SHARE`]).
+    Attack,
 }
 
 struct Search<'a> {
@@ -756,7 +884,11 @@ struct Search<'a> {
     work: usize,
     /// The work this search may spend.
     max_work: usize,
-    deadline: Deadline,
+    /// The caller's deadline, and the clock it is read on.
+    clock: Clock,
+    /// The resource offers the search took that an attack may be tried from
+    /// once it has found no line ([`Self::attack_trials_after`]).
+    trial_sites: Vec<TrialSite>,
     /// Priority positions already searched, with the most depth each was
     /// searched to.
     seen: HashMap<u64, usize>,
@@ -776,14 +908,23 @@ struct Search<'a> {
     ledger: Ledger,
     /// Work spent playing selections ahead, billed apart from `work`.
     probe_work: usize,
-    /// Whether applies are billed to `probe_work` now.
-    probing: bool,
+    /// Work spent trying to finish a line in combat, billed apart from `work`
+    /// and `probe_work` ([`ATTACK_SHARE`]).
+    attack_work: usize,
+    /// The offer positions an attack after a take was already tried from: the
+    /// trial is the same wherever the search reaches them from.
+    attack_tried: HashSet<u64>,
+    /// Which allowance applies are billed to now.
+    billing: Billing,
     #[cfg(test)]
     take_stats: TakeStats,
     /// Test-only: order answers as the search did before the long-lap orders
     /// (no replay, no tie-breaks, no colour demand, no selections played ahead).
     #[cfg(test)]
     main_order: bool,
+    /// Test-only: whether attacks after a take are tried.
+    #[cfg(test)]
+    attack_trials: bool,
 }
 
 /// Test-only counts of the takes a search played: by the elimination probe, and
@@ -814,12 +955,79 @@ enum Settled {
 }
 
 impl Search<'_> {
+    /// Whether the allowance applies are billed to now, or the caller's
+    /// deadline, is spent.
     fn spent(&self) -> bool {
-        self.work >= self.max_work || self.deadline.expired()
+        self.expired()
+            || match self.billing {
+                Billing::Line | Billing::Selections => self.work >= self.max_work,
+                Billing::Attack => self.attack_work >= self.attack_allowance(),
+            }
+    }
+
+    /// Whether the caller's deadline has passed.
+    fn expired(&self) -> bool {
+        match self.clock {
+            Clock::Wall(deadline) => deadline.expired(),
+            #[cfg(test)]
+            Clock::Work { limit } => self.work + self.probe_work + self.attack_work >= limit,
+        }
+    }
+
+    /// The work that may still be billed before the caller's deadline; `None`
+    /// on the wall clock, where only whether it has passed can be known.
+    fn work_before_deadline(&self) -> Option<usize> {
+        match self.clock {
+            Clock::Wall(_) => None,
+            #[cfg(test)]
+            Clock::Work { limit } => {
+                Some(limit.saturating_sub(self.work + self.probe_work + self.attack_work))
+            }
+        }
+    }
+
+    /// Whether an apply costing `cost` would end before the caller's deadline.
+    fn fits_in_time(&self, cost: usize) -> bool {
+        !self.expired() && self.work_before_deadline().is_none_or(|left| cost <= left)
+    }
+
+    /// The caller's deadline as an engine deadline, and the applies of `cost`
+    /// that fit before it.
+    fn witness_time(&self, cost: usize) -> (Deadline, usize) {
+        let deadline = self.clock.deadline();
+        let applies = self
+            .work_before_deadline()
+            .map_or(usize::MAX, |left| left / cost.max(1));
+        (deadline, applies)
+    }
+
+    /// The work the search may spend trying to finish lines in combat.
+    fn attack_allowance(&self) -> usize {
+        self.max_work / ATTACK_SHARE
+    }
+
+    /// Charge `cost` to the allowance applies are billed to now, under `kind`
+    /// in the ledger.
+    fn bill(&mut self, cost: usize, kind: &'static str) {
+        match self.billing {
+            Billing::Line => self.work += cost,
+            Billing::Selections => self.probe_work += cost,
+            Billing::Attack => self.attack_work += cost,
+        }
+        *self.ledger.work.entry(kind).or_default() += cost;
     }
 
     fn apply(&mut self, state: &mut GameState, action: GameAction) -> bool {
         let cost = apply_cost(state, &action);
+        // An attack trial never spends past its allowance or the caller's
+        // deadline: an apply whose whole cost does not fit is not made, the
+        // first take at an offer included.
+        if self.billing == Billing::Attack
+            && (self.attack_work.saturating_add(cost) > self.attack_allowance()
+                || !self.fits_in_time(cost))
+        {
+            return false;
+        }
         #[cfg(test)]
         if let GameAction::DeclareShortcut {
             count: IterationCount::Fixed(count),
@@ -835,20 +1043,12 @@ impl Search<'_> {
                 self.take_stats.probed.insert(key);
             }
         }
-        if self.probing {
-            self.probe_work += cost;
-        } else {
-            self.work += cost;
-        }
-        *self
-            .ledger
-            .work
-            .entry(if self.probing {
-                "probe"
-            } else {
-                state.waiting_for.variant_name()
-            })
-            .or_default() += cost;
+        let kind = match self.billing {
+            Billing::Line => state.waiting_for.variant_name(),
+            Billing::Selections => "probe",
+            Billing::Attack => "attack",
+        };
+        self.bill(cost, kind);
         apply_as_current_for_simulation(state, action).is_ok()
     }
 
@@ -1012,47 +1212,60 @@ impl Search<'_> {
         template: &Option<DecisionTemplate>,
         alive: usize,
     ) -> Option<bool> {
-        let mut probe = state.clone();
-        let declare = GameAction::DeclareShortcut {
-            count: IterationCount::Fixed(laps),
-            template: template.clone(),
-        };
         #[cfg(test)]
         {
             self.take_stats.probing = true;
         }
-        let declared = self.apply(&mut probe, declare);
+        let probe = self.accepted_take(state, laps, template);
         #[cfg(test)]
         {
             self.take_stats.probing = false;
         }
-        // The engine refuses a declaration by handing priority back (the apply
-        // still succeeds), so what follows the apply is read, not assumed.
-        if !declared
-            || !matches!(
-                probe.waiting_for,
-                WaitingFor::RespondToShortcut { .. } | WaitingFor::GameOver { .. }
-            )
-        {
-            return None;
-        }
-        while let WaitingFor::RespondToShortcut { player, .. } = &probe.waiting_for {
-            if *player == self.player || self.spent() {
-                return None;
-            }
-            let accept = GameAction::RespondToShortcut {
-                response: ShortcutResponse::Accept,
-            };
-            if !self.apply(&mut probe, accept) {
-                return None;
-            }
-        }
+        let probe = probe?;
         // A take that ends the game eliminates no one the line goes on from; it
         // is kept like any other, so its declaration doesn't play it again.
         let eliminates = !matches!(probe.waiting_for, WaitingFor::GameOver { .. })
             && self.opponents_alive(&probe) < alive;
         self.probe_takes.insert(laps, Box::new(probe));
         Some(eliminates)
+    }
+
+    /// CR 732.2b + CR 732.2c: a copy of `state` after the seat declares `laps`
+    /// at its offer there and every opponent accepts. `None` when the engine
+    /// refuses the declaration or the budget runs out.
+    fn accepted_take(
+        &mut self,
+        state: &GameState,
+        laps: u32,
+        template: &Option<DecisionTemplate>,
+    ) -> Option<GameState> {
+        let mut take = state.clone();
+        let declare = GameAction::DeclareShortcut {
+            count: IterationCount::Fixed(laps),
+            template: template.clone(),
+        };
+        // The engine refuses a declaration by handing priority back (the apply
+        // still succeeds), so what follows the apply is read, not assumed.
+        if !self.apply(&mut take, declare)
+            || !matches!(
+                take.waiting_for,
+                WaitingFor::RespondToShortcut { .. } | WaitingFor::GameOver { .. }
+            )
+        {
+            return None;
+        }
+        while let WaitingFor::RespondToShortcut { player, .. } = &take.waiting_for {
+            if *player == self.player || self.spent() {
+                return None;
+            }
+            let accept = GameAction::RespondToShortcut {
+                response: ShortcutResponse::Accept,
+            };
+            if !self.apply(&mut take, accept) {
+                return None;
+            }
+        }
+        Some(take)
     }
 
     /// Play everything that is not the seat's own choice: the opponents pass
@@ -1092,6 +1305,12 @@ impl Search<'_> {
                         // To repeat or not is the seat's choice.
                         held_offer = offer.map(Box::new);
                         break;
+                    }
+                    // A take that makes an unbounded resource may make an
+                    // attack lethal. The offer is kept, and an attack tried from
+                    // it only once the search has found no line.
+                    if let Some(kinds) = offer.as_ref().map(|offer| offer.kinds.as_slice()) {
+                        self.keep_trial_site(&state, path, kinds);
                     }
                     if let Some(Declaration {
                         action: declare,
@@ -1183,6 +1402,362 @@ impl Search<'_> {
         }
     }
 
+    /// The only opponent in a game of two seats, while they are still in it.
+    /// The combat finish certifies attacks at one player only (the engine's
+    /// witness does, see [`Self::worst_block`]).
+    fn only_opponent(&self, state: &GameState) -> Option<PlayerId> {
+        if state.players.len() != 2 || state.format_config.team_based {
+            return None;
+        }
+        state
+            .players
+            .iter()
+            .find(|seat| seat.id != self.player && !seat.is_eliminated)
+            .map(|seat| seat.id)
+    }
+
+    /// Keep the seat's resource offer on `state` to try an attack from, once
+    /// the search has found no line. `kinds` are the unbounded resources the
+    /// offer's by-rule declaration takes; none for an offer that is no
+    /// resource. Kept in the seat's precombat main phase of a two-seat game,
+    /// once per offer position, up to [`MAX_TRIAL_SITES`]. Keeping one plays
+    /// nothing.
+    fn keep_trial_site(
+        &mut self,
+        state: &GameState,
+        path: &Path,
+        kinds: &[Discriminant<ResourceAxis>],
+    ) {
+        #[cfg(test)]
+        if !self.attack_trials {
+            return;
+        }
+        if kinds.is_empty()
+            || self.billing != Billing::Line
+            || self.trial_sites.len() >= MAX_TRIAL_SITES
+            || state.phase != Phase::PreCombatMain
+            || self.only_opponent(state).is_none()
+            || !self.attack_tried.insert(position_key(state))
+        {
+            return;
+        }
+        self.trial_sites.push(TrialSite {
+            state: state.clone(),
+            steps: path.steps.clone(),
+        });
+    }
+
+    /// The search found no line: try an attack from each offer it kept, in the
+    /// order it took them, until one wins or the attack allowance
+    /// ([`ATTACK_SHARE`]) or the caller's deadline is spent. Nothing here goes
+    /// ahead of the search's own order: every line the search would find, it
+    /// has found already, in the time and work it had without the trials.
+    fn attack_trials_after(&mut self) -> Option<Vec<LineStep>> {
+        for site in std::mem::take(&mut self.trial_sites) {
+            self.billing = Billing::Attack;
+            let spent = self.spent();
+            let trial = if spent {
+                None
+            } else {
+                self.ledger.attacks += 1;
+                self.attack_trial(&site)
+            };
+            self.billing = Billing::Line;
+            if spent {
+                break;
+            }
+            if let Some(trial) = trial {
+                let mut steps = site.steps;
+                steps.extend(trial);
+                return Some(steps);
+            }
+        }
+        None
+    }
+
+    /// One attack trial from a kept offer. Two takes on copies measure what a
+    /// repetition adds to the seat's attack (a hasty token, a counter on an
+    /// attacker). If it adds any, the take that makes the attack lethal through
+    /// the worst block the opponent's untapped creatures could make is played,
+    /// and the line finished in combat from where the take leaves it
+    /// ([`Self::finish_in_combat`]).
+    ///
+    /// CR 400.2 + CR 401.2 + CR 402.3: a take must leave everything hidden as it
+    /// was (`engine::ai_support::hidden_information_footprint`: libraries,
+    /// hands, private looks and reveals, the random stream), or the trial
+    /// declines: what it measured could rest on what the seat cannot know.
+    fn attack_trial(&mut self, site: &TrialSite) -> Option<Vec<LineStep>> {
+        let state = &site.state;
+        let hidden = engine::ai_support::hidden_information_footprint(state);
+        let Offer {
+            schema,
+            declaration,
+            ..
+        } = own_offer(state, self.player)?;
+        let template = schema.suggestion(declaration).cloned();
+        let room = schema.deliverable_capacity.min(MAX_ATTACK_REPETITIONS);
+        if room < 2 * ATTACK_PROBE {
+            return None;
+        }
+        let take = |search: &mut Self, laps: u32| {
+            let taken = search.accepted_take(state, laps, &template)?;
+            let unchanged = engine::ai_support::hidden_information_footprint(&taken) == hidden;
+            if !unchanged {
+                search.ledger.window += 1;
+            }
+            unchanged.then_some(taken)
+        };
+        let first = take(self, ATTACK_PROBE)?;
+        let second = take(self, 2 * ATTACK_PROBE)?;
+        let laps = self.laps_for_attack(&first, &second, room)?;
+        let taken = match laps {
+            ATTACK_PROBE => first,
+            laps if laps == 2 * ATTACK_PROBE => second,
+            laps => take(self, laps)?,
+        };
+        let mut trial = Path::default();
+        let declare = GameAction::DeclareShortcut {
+            count: IterationCount::Fixed(laps),
+            template,
+        };
+        self.record(&mut trial, state, &declare);
+        let finish = self.finish_in_combat(taken)?;
+        trial.steps.extend(finish);
+        Some(trial.steps)
+    }
+
+    /// The repetitions that make the seat's attack lethal, read off takes of
+    /// [`ATTACK_PROBE`] (`first`) and twice that (`second`): the attack grows by
+    /// the difference over those repetitions, whatever the loop was in the
+    /// middle of when it was offered. CR 509.1a: each untapped creature the
+    /// opponent controls may block one attacker, and the worst block stops the
+    /// strongest, so the attack must reach the opponent's life plus that much.
+    /// `None` when the attack does not grow, or needs more than `room`.
+    fn laps_for_attack(&self, first: &GameState, second: &GameState, room: u32) -> Option<u32> {
+        let opponent = self.only_opponent(second)?;
+        let attack = |state: &GameState| combat_ai::attack_power(state, self.player);
+        let growth = attack(second) - attack(first);
+        if growth <= 0 {
+            return None;
+        }
+        let life = second
+            .players
+            .iter()
+            .find(|seat| seat.id == opponent)
+            .map_or(0, |seat| i64::from(seat.life.max(0)));
+        let blockers = second
+            .battlefield
+            .iter()
+            .filter_map(|id| second.objects.get(id))
+            .filter(|object| {
+                object.controller == opponent
+                    && !object.tapped
+                    && object.card_types.core_types.contains(&CoreType::Creature)
+            })
+            .count();
+        let strongest = combat_ai::strongest_attacker_power(second, self.player);
+        let short = life
+            .saturating_add(strongest.saturating_mul(i64::try_from(blockers).ok()?))
+            .saturating_sub(attack(first));
+        // The repetitions past the first take that close the gap, rounded up.
+        let more = u64::try_from(short.max(0))
+            .ok()?
+            .saturating_mul(u64::from(ATTACK_PROBE));
+        let more = more.div_ceil(u64::try_from(growth).ok()?);
+        u32::try_from(more)
+            .ok()
+            .and_then(|more| more.checked_add(ATTACK_PROBE))
+            .filter(|laps| *laps <= room)
+    }
+
+    /// CR 506.1 + CR 117.4: play on from `state`, where a take left the game,
+    /// through combat. The seat attacks the opponent with every creature that
+    /// can (CR 508.1a); the opponent blocks as the engine's witness found worst
+    /// for the seat (CR 509.1), and combat damage is dealt (CR 510.1). The
+    /// seat's steps, when the reducer ends the game with the seat the winner
+    /// (CR 104.2a).
+    ///
+    /// The window from the take to the witness is closed: the take must leave
+    /// the seat its open precombat main phase, and on the way to the witness
+    /// players only pass priority on an empty stack, which moves the game step
+    /// by step to the declaration of attackers (CR 117.4). Nothing resolves
+    /// there (a trigger at the beginning of combat would; so would one the
+    /// take's last lap left on the stack), no prompt is answered, and what is
+    /// hidden stays as it was (`hidden_information_footprint`, the random
+    /// stream included). Anything else declines the finish: what the attack
+    /// meets is then known to the seat, whatever it is.
+    fn finish_in_combat(&mut self, mut state: GameState) -> Option<Vec<LineStep>> {
+        let opponent = self.only_opponent(&state)?;
+        if !at_open_main(&state, self.player) || state.phase != Phase::PreCombatMain {
+            self.ledger.window += 1;
+            return None;
+        }
+        let hidden = engine::ai_support::hidden_information_footprint(&state);
+        let life = state
+            .players
+            .iter()
+            .find(|seat| seat.id == opponent)
+            .map_or(0, |seat| seat.life);
+        // Not even an unblocked attack would kill: no combat to play.
+        if combat_ai::attack_power(&state, self.player) < i64::from(life) {
+            return None;
+        }
+        let mut finish = Path::default();
+        let mut block: Option<Vec<(ObjectId, ObjectId)>> = None;
+        loop {
+            if let WaitingFor::GameOver { winner } = &state.waiting_for {
+                return (*winner == Some(self.player)).then_some(finish.steps);
+            }
+            let in_combat = matches!(
+                state.phase,
+                Phase::PreCombatMain
+                    | Phase::BeginCombat
+                    | Phase::DeclareAttackers
+                    | Phase::DeclareBlockers
+                    | Phase::CombatDamage
+            );
+            if !in_combat || self.spent() {
+                return None;
+            }
+            let before_attack = block.is_none();
+            let action = match &state.waiting_for {
+                // Before the attack a pass may only move the step: with an
+                // object on the stack it would resolve it.
+                WaitingFor::Priority { .. } if before_attack && !state.stack.is_empty() => {
+                    self.ledger.window += 1;
+                    return None;
+                }
+                WaitingFor::Priority { player } if *player == self.player => {
+                    self.record(&mut finish, &state, &GameAction::PassPriority);
+                    GameAction::PassPriority
+                }
+                WaitingFor::Priority { .. } => GameAction::PassPriority,
+                WaitingFor::DeclareAttackers { .. }
+                    if engine::ai_support::hidden_information_footprint(&state) != hidden =>
+                {
+                    self.ledger.window += 1;
+                    return None;
+                }
+                WaitingFor::DeclareAttackers {
+                    player,
+                    valid_attacker_ids,
+                    valid_attack_targets,
+                    valid_attack_targets_by_attacker,
+                    ..
+                } if *player == self.player => {
+                    let at = AttackTarget::Player(opponent);
+                    let attacks: Vec<(ObjectId, AttackTarget)> = valid_attacker_ids
+                        .iter()
+                        .filter(|id| match valid_attack_targets_by_attacker {
+                            Some(targets) => {
+                                targets.get(id).is_some_and(|targets| targets.contains(&at))
+                            }
+                            None => valid_attack_targets.contains(&at),
+                        })
+                        .map(|id| (*id, at))
+                        .collect();
+                    block = Some(self.worst_block(&state, &attacks)?);
+                    let declare = GameAction::DeclareAttackers {
+                        attacks,
+                        bands: Vec::new(),
+                    };
+                    self.record(&mut finish, &state, &declare);
+                    declare
+                }
+                // The opponent's choice, not the seat's step: the line holds
+                // against every block, and plays the worst.
+                WaitingFor::DeclareBlockers { player, .. } if *player == opponent => {
+                    GameAction::DeclareBlockers {
+                        assignments: block.take()?,
+                    }
+                }
+                _ => {
+                    if before_attack {
+                        self.ledger.window += 1;
+                    }
+                    return None;
+                }
+            };
+            if !self.apply(&mut state, action) {
+                return None;
+            }
+        }
+    }
+
+    /// CR 508.1 + CR 509.1 + CR 510.1: the block the opponent could make that
+    /// leaves them the most life, when the attack wins through every legal
+    /// block. The engine's witness replays `attacks`, declared at `state`,
+    /// through every legal block and combat damage, and says whether each
+    /// replay ended the game with the seat the winner (CR 104.2a): a block that
+    /// costs the defender their whole life does not, if an effect keeps them in
+    /// the game (Platinum Angel, CR 101.2). It declines what it cannot replay
+    /// exactly (trample, a creature that blocks more than one, a trigger or a
+    /// damage replacement on the way), and so does the finish. It debits every
+    /// reducer apply it makes to what the attack allowance has left, and stops
+    /// there or at the caller's deadline.
+    ///
+    /// Like every line, the win holds if the opponent passes priority
+    /// (CR 117.3d): a win through every legal block if the opponent passes
+    /// priority. A Fog, a blocker cast with flash, or any other response is
+    /// outside it, as a response to any certified line is.
+    fn worst_block(
+        &mut self,
+        state: &GameState,
+        attacks: &[(ObjectId, AttackTarget)],
+    ) -> Option<Vec<(ObjectId, ObjectId)>> {
+        if self.billing != Billing::Attack {
+            return None;
+        }
+        let cost = apply_cost(state, &GameAction::PassPriority);
+        let left = self.attack_allowance().saturating_sub(self.attack_work);
+        let (deadline, in_time) = self.witness_time(cost);
+        let mut budget = SwarmWitnessBudget::new((left / cost).min(in_time), deadline);
+        let verdict = adversarial_swarm_witness_within(state, self.player, attacks, &mut budget);
+        self.bill(budget.applies.saturating_mul(cost), "witness");
+        match verdict {
+            SwarmWitnessResult::GuaranteedAttackerWin(witness)
+                if witness.binds_declaration(state, attacks) =>
+            {
+                Some(
+                    witness
+                        .worst_declaration
+                        .iter()
+                        .map(|(blocker, attacker)| (blocker.object_id, attacker.object_id))
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// The answers the engine issues the seat at `state` whose outcome does not
+    /// rest on its library's hidden order. `None` where no answer does.
+    ///
+    /// CR 401.2 + CR 608.2c: in a "repeat this process until …" exile of the
+    /// seat's own library (Tainted Pact) which card each repetition shows, and
+    /// how many it exiles before it stops, rest on the library's hidden order.
+    /// A line through one is no certified line, whatever it answers: no answer
+    /// is generated there at all. CR 401.2: at a reveal of the seat's library
+    /// until a name, the names with a copy in that library rest on hidden
+    /// order too.
+    fn knowable_answers(&self, state: &GameState) -> Option<Vec<GameAction>> {
+        if engine::ai_support::repeat_walks_own_library(state, self.player) {
+            return None;
+        }
+        let mut actions: Vec<GameAction> = AiDecisionContract::issue(state, self.player)
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.action)
+            .collect();
+        actions.retain(|action| match action {
+            GameAction::ChooseOption { choice } => {
+                crate::name_choice::order_free(state, self.player, choice)
+            }
+            _ => true,
+        });
+        Some(actions)
+    }
+
     /// The seat's options at `state`, most promising first, with the positions
     /// some of them were already played to. `known` is the declaration `settle`
     /// already weighed on this same `state`.
@@ -1213,25 +1788,24 @@ impl Search<'_> {
                 played: Vec::new(),
             };
         }
-        // CR 401.2 + CR 608.2c: in a "repeat this process until …" exile of the
-        // seat's own library (Tainted Pact) which card each repetition shows,
-        // and how many it exiles before it stops, rest on the library's hidden
-        // order. A line through one is no certified line, whatever it answers:
-        // no answer is generated there at all.
-        if engine::ai_support::repeat_walks_own_library(state, self.player) {
+        let holds_resource = !path.taken.is_empty();
+        let at_priority = matches!(state.waiting_for, WaitingFor::Priority { .. });
+        // CR 201.4: at an open card-name prompt the line's own names come first,
+        // in their order (a name the seat owns no card of, the combo's cards
+        // still in the library, the best library card); the decision contract
+        // admits any name in the Oracle card reference. The reducer decides
+        // which one wins.
+        let named = crate::name_choice::line_answers(state, self.player, self.pieces);
+        let Some(mut actions) = self.knowable_answers(state) else {
             return Options {
                 actions: Vec::new(),
                 handoff: None,
                 played: Vec::new(),
             };
-        }
-        let holds_resource = !path.taken.is_empty();
-        let at_priority = matches!(state.waiting_for, WaitingFor::Priority { .. });
-        let mut actions: Vec<GameAction> = AiDecisionContract::issue(state, self.player)
-            .candidates
-            .into_iter()
-            .map(|candidate| candidate.action)
-            .collect();
+        };
+        actions.retain(|action| {
+            !matches!(action, GameAction::ChooseOption { choice } if named.contains(choice))
+        });
         if at_priority {
             // CR 605.3a: a mana ability may be activated whenever its controller
             // has priority. The candidate sample leaves a permanent's out; a mana
@@ -1252,21 +1826,6 @@ impl Search<'_> {
                     .iter()
                     .any(|seat| seat.id == *player && !seat.is_eliminated)
         };
-        // CR 201.4: at an open card-name prompt the line's own names come first,
-        // in their order (a name the seat owns no card of, the combo's cards
-        // still in the library, the best library card); the decision contract
-        // admits any name in the Oracle card reference. The reducer decides
-        // which one wins.
-        // CR 401.2: at a reveal of the seat's library until the name, the issued
-        // sample's names with a copy in that library rest on hidden order too.
-        let named = crate::name_choice::line_answers(state, self.player, self.pieces);
-        actions.retain(|action| match action {
-            GameAction::ChooseOption { choice } => {
-                !named.contains(choice)
-                    && crate::name_choice::order_free(state, self.player, choice)
-            }
-            _ => true,
-        });
         // CR 406.3: the ranking reads of an object only what the seat can see
         // of it; a card exiled face down by an opponent's effect is no piece.
         let visible = engine::ai_support::visible_identity_test(state, self.player);
@@ -1438,16 +1997,16 @@ impl Search<'_> {
         for action in selections {
             // A probe starts only if its whole cost fits what the allowance has left.
             let fits = self.probe_work + apply_cost(state, action) <= allowance;
-            if !fits || self.deadline.expired() {
+            if !fits || self.expired() {
                 break;
             }
             let GameAction::SelectCards { cards } = action else {
                 continue;
             };
             let mut next = state.clone();
-            self.probing = true;
+            self.billing = Billing::Selections;
             let applied = self.apply(&mut next, action.clone());
-            self.probing = false;
+            self.billing = Billing::Line;
             if !applied {
                 continue;
             }
@@ -2271,41 +2830,85 @@ mod tests {
         );
     }
 
-    /// Whether a search for `pieces` from `state` within `budget` finds a line,
-    /// ordering answers as the search does now or, with `main_order`, as it did
-    /// before the long-lap orders; and the work its selections played ahead
-    /// cost.
+    /// What a search leaves out, to compare it with the search as it is.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Without {
+        Nothing,
+        /// Orders answers as the search did before the long-lap orders.
+        LongLapOrders,
+        /// Tries no attack after a take; everything else as it is.
+        AttackTrials,
+    }
+
+    /// Whether a search for `pieces` from `state` within `budget`, leaving out
+    /// `without`, finds a line; and the work its selections played ahead cost.
     fn found_within(
         state: &GameState,
         pieces: &[&str],
         budget: usize,
-        main_order: bool,
+        without: Without,
     ) -> (bool, usize) {
-        let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
-        let mut search = Search::new(P0, &pieces, Deadline::none(), budget);
-        search.main_order = main_order;
-        let found = matches!(search.run(state), SearchOutcome::Found(_));
+        let (found, search) = searched_within(state, pieces, budget, without);
         (found, search.probe_work)
     }
 
-    /// At every budget in `budgets` where the search ordered as before finds a
-    /// line from `state`, the search ordered as now finds it too, and plays
-    /// selections ahead within its allowance.
-    fn never_loses_a_line(state: &GameState, pieces: &[&str], budgets: &[usize]) {
+    /// What a search for `pieces` from `state` within `budget`, leaving out
+    /// `without`, spent, and whether it found a line.
+    fn searched_within(
+        state: &GameState,
+        pieces: &[&str],
+        budget: usize,
+        without: Without,
+    ) -> (bool, Spent) {
+        let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
+        let mut search = Search::new(P0, &pieces, Deadline::none(), budget);
+        search.main_order = without == Without::LongLapOrders;
+        search.attack_trials = without != Without::AttackTrials;
+        let found = matches!(search.run(state), SearchOutcome::Found(_));
+        (
+            found,
+            Spent {
+                probe_work: search.probe_work,
+                attack_work: search.attack_work,
+                attacks: search.ledger.attacks,
+            },
+        )
+    }
+
+    /// The allowances a search spent beside its own work.
+    struct Spent {
+        probe_work: usize,
+        attack_work: usize,
+        /// Attack trials it ran.
+        attacks: usize,
+    }
+
+    /// At every budget in `budgets` where the search without `without` finds a
+    /// line from `state`, the search as it is finds it too, and plays
+    /// selections ahead, and tries attacks after takes, within their
+    /// allowances.
+    fn never_loses_a_line(state: &GameState, pieces: &[&str], budgets: &[usize], without: Without) {
         assert!(
             budgets
                 .iter()
-                .any(|budget| found_within(state, pieces, *budget, true).0),
+                .any(|budget| found_within(state, pieces, *budget, without).0),
             "reach: the line is found within the budgets tried"
         );
         for budget in budgets {
-            let (found, probed) = found_within(state, pieces, *budget, false);
+            let (found, spent) = searched_within(state, pieces, *budget, Without::Nothing);
             assert!(
-                probed <= budget / PROBE_SHARE,
-                "the probes spent {probed} of an allowance of {} at {budget}",
+                spent.probe_work <= budget / PROBE_SHARE,
+                "the probes spent {} of an allowance of {} at {budget}",
+                spent.probe_work,
                 budget / PROBE_SHARE
             );
-            if found_within(state, pieces, *budget, true).0 {
+            assert!(
+                spent.attack_work <= budget / ATTACK_SHARE,
+                "the attack trials spent {} of an allowance of {} at {budget}",
+                spent.attack_work,
+                budget / ATTACK_SHARE
+            );
+            if found_within(state, pieces, *budget, without).0 {
                 assert!(found, "the new orders lost the line at {budget}");
             }
         }
@@ -2323,7 +2926,12 @@ mod tests {
             "reach: an apply costs about 32 work"
         );
         let budgets: Vec<usize> = (1..=24).map(|step| step * 32).collect();
-        never_loses_a_line(&state, &["Fling", "Craw Wurm"], &budgets);
+        never_loses_a_line(
+            &state,
+            &["Fling", "Craw Wurm"],
+            &budgets,
+            Without::LongLapOrders,
+        );
     }
 
     /// Goblin Bombardment ("Sacrifice a creature: This enchantment deals 1
@@ -2341,7 +2949,12 @@ mod tests {
             1,
         );
         let budgets: Vec<usize> = (1..=96).collect();
-        never_loses_a_line(&state, &["Goblin Bombardment"], &budgets);
+        never_loses_a_line(
+            &state,
+            &["Goblin Bombardment"],
+            &budgets,
+            Without::LongLapOrders,
+        );
     }
 
     /// Putting back what the stage began with only breaks ties within a rank.
@@ -2364,7 +2977,12 @@ mod tests {
             2,
         );
         let budgets: Vec<usize> = (1..=96).collect();
-        never_loses_a_line(&state, &["Goblin Bombardment", "Gravecrawler"], &budgets);
+        never_loses_a_line(
+            &state,
+            &["Goblin Bombardment", "Gravecrawler"],
+            &budgets,
+            Without::LongLapOrders,
+        );
     }
 
     /// A lap replay only breaks ties within a rank, and never carries one target
@@ -2388,7 +3006,7 @@ mod tests {
             2,
         );
         let budgets: Vec<usize> = (1..=64).collect();
-        never_loses_a_line(&state, &["Soul's Fire"], &budgets);
+        never_loses_a_line(&state, &["Soul's Fire"], &budgets, Without::LongLapOrders);
     }
 
     /// CR 406.3: two positions that differ only in which card an opponent
@@ -2446,6 +3064,518 @@ mod tests {
                 count: 1,
             }),
             "the line replays its last lap's answer in both"
+        );
+    }
+
+    /// A two-seat game, P0 to act in `phase` of its own turn: `own` placed for
+    /// P0 (each `(name, zone)`), `theirs` on P1's battlefield, P1 at `life`,
+    /// both libraries stocked. The state, P0's ids and P1's ids.
+    fn duel(
+        own: &[(&str, Zone)],
+        theirs: &[&str],
+        life: i32,
+        phase: Phase,
+    ) -> (GameState, Vec<ObjectId>, Vec<ObjectId>) {
+        let db = crate::test_support::shared_integration_card_db();
+        let p1 = engine::game::scenario::P1;
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.with_life(p1, life);
+        scenario.with_library_top(P0, &["Wastes"; 30]);
+        scenario.with_library_top(p1, &["Wastes"; 30]);
+        let mine = own
+            .iter()
+            .map(|(name, zone)| scenario.add_real_card(P0, name, *zone, db))
+            .collect();
+        let others = theirs
+            .iter()
+            .map(|name| scenario.add_real_card(p1, name, Zone::Battlefield, db))
+            .collect();
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.loop_detection = LoopDetectionMode::Interactive;
+        (runner.state().clone(), mine, others)
+    }
+
+    /// A search for P0 billed to the attack allowance, as the combat finish is.
+    fn finishing<'a>(pieces: &'a [String]) -> Search<'a> {
+        let mut search = Search::new(P0, pieces, Deadline::none(), MAX_WORK);
+        search.billing = Billing::Attack;
+        search
+    }
+
+    /// CR 508.1 + CR 509.1 + CR 510.1: Craw Wurm (6/4) and Grizzly Bears
+    /// attack an opponent at 8. Unblocked they kill, so an opponent who blocks
+    /// badly (or a model of one) would die; but an untapped Grizzly Bears of
+    /// theirs can block the Wurm, and then only 2 damage is dealt. The finish
+    /// certifies no attack there. With that creature tapped there is no block,
+    /// and it does.
+    #[test]
+    fn a_combat_finish_holds_against_every_block() {
+        let pieces: Vec<String> = Vec::new();
+        for tapped in [false, true] {
+            let (mut state, _, theirs) = duel(
+                &[
+                    ("Craw Wurm", Zone::Battlefield),
+                    ("Grizzly Bears", Zone::Battlefield),
+                ],
+                &["Grizzly Bears"],
+                8,
+                Phase::PreCombatMain,
+            );
+            state
+                .objects
+                .get_mut(&theirs[0])
+                .expect("their Bears")
+                .tapped = tapped;
+            assert!(
+                combat_ai::attack_power(&state, P0) >= 8,
+                "reach: an unblocked attack kills"
+            );
+            let mut search = finishing(&pieces);
+            let finish = search.finish_in_combat(state);
+            assert!(
+                search.ledger.work.contains_key("witness"),
+                "reach: the witness replayed the attack"
+            );
+            match (tapped, finish) {
+                (false, Some(steps)) => {
+                    panic!("an attack a block survives was certified: {steps:?}")
+                }
+                (true, None) => panic!("reach: the unblockable attack was not certified"),
+                (true, Some(steps)) => assert!(
+                    steps
+                        .iter()
+                        .any(|step| matches!(step.action, GameAction::DeclareAttackers { .. })),
+                    "the finish attacks: {steps:?}"
+                ),
+                (false, None) => {}
+            }
+        }
+    }
+
+    /// The witness debits every reducer apply it makes to what the attack
+    /// allowance has left, and stops there. Thirty Memnites against an
+    /// opponent at 1 with two untapped Grizzly Bears: 31 × 31 blocks to replay
+    /// is more than the allowance holds, so the witness stops and nothing is
+    /// certified, although every block leaves a Memnite through; the trial
+    /// never spends past its allowance. With one blocker it fits.
+    #[test]
+    fn a_combat_finish_stays_within_its_allowance() {
+        let pieces: Vec<String> = Vec::new();
+        for blockers in [2, 1] {
+            let own = vec![("Memnite", Zone::Battlefield); 30];
+            let theirs = vec!["Grizzly Bears"; blockers];
+            let (state, _, _) = duel(&own, &theirs, 1, Phase::PreCombatMain);
+            let mut search = finishing(&pieces);
+            let finish = search.finish_in_combat(state);
+            assert!(
+                search.ledger.work.contains_key("witness"),
+                "reach: the witness ran"
+            );
+            assert!(search.attack_work <= search.attack_allowance());
+            assert_eq!(finish.is_some(), blockers == 1, "{blockers} blockers");
+        }
+    }
+
+    /// Kiki-Jiki, Mirror Breaker and Deceiver Exarch (1/4), the opponent at 40
+    /// with no creature. In the precombat main phase the search, having found
+    /// no line of its own, takes the token offer sized for the attack (Exarch
+    /// tokens add 1 power a repetition) and wins in combat. After combat it
+    /// tries no attack: the offer is made (reach) and no line is found.
+    #[test]
+    fn a_token_loop_wins_by_attacking_only_before_combat() {
+        let pieces = vec![
+            "Kiki-Jiki, Mirror Breaker".to_string(),
+            "Deceiver Exarch".to_string(),
+        ];
+        for phase in [Phase::PreCombatMain, Phase::PostCombatMain] {
+            let (state, _, _) = duel(
+                &[
+                    ("Kiki-Jiki, Mirror Breaker", Zone::Battlefield),
+                    ("Deceiver Exarch", Zone::Battlefield),
+                ],
+                &[],
+                40,
+                phase,
+            );
+            let mut search = Search::new(P0, &pieces, Deadline::none(), MAX_WORK);
+            let outcome = search.run(&state);
+            assert!(
+                search.ledger.offers > 0,
+                "reach: the token loop was offered"
+            );
+            match (phase, outcome) {
+                (Phase::PreCombatMain, SearchOutcome::Found(steps)) => {
+                    let declared = steps.iter().find_map(|step| match step.action {
+                        GameAction::DeclareShortcut {
+                            count: IterationCount::Fixed(count),
+                            ..
+                        } => Some(count),
+                        _ => None,
+                    });
+                    assert!(
+                        declared.is_some_and(|count| count > OBJECT_REPETITIONS),
+                        "the take was sized for the attack: {declared:?}"
+                    );
+                    assert!(steps
+                        .iter()
+                        .any(|step| matches!(step.action, GameAction::DeclareAttackers { .. })));
+                }
+                (Phase::PreCombatMain, _) => panic!("no line before combat"),
+                (_, SearchOutcome::Found(steps)) => {
+                    panic!("a line after combat: {steps:?}")
+                }
+                (_, _) => assert_eq!(search.ledger.attacks, 0, "an attack was tried after combat"),
+            }
+        }
+    }
+
+    /// The window from the take to the witness is closed. Kiki-Jiki with
+    /// Felidar Guardian: the take ends with the last lap's Felidar trigger on
+    /// the stack, which would resolve before combat, so the trial declines
+    /// there (reach: it ran) and the search finds no line.
+    #[test]
+    fn a_take_that_leaves_its_trigger_on_the_stack_is_not_finished() {
+        let pieces = vec![
+            "Kiki-Jiki, Mirror Breaker".to_string(),
+            "Felidar Guardian".to_string(),
+        ];
+        let (state, _, _) = duel(
+            &[
+                ("Kiki-Jiki, Mirror Breaker", Zone::Battlefield),
+                ("Felidar Guardian", Zone::Battlefield),
+            ],
+            &[],
+            40,
+            Phase::PreCombatMain,
+        );
+        let mut search = Search::new(P0, &pieces, Deadline::none(), 400);
+        let outcome = search.run(&state);
+        assert!(search.ledger.attacks > 0, "reach: an attack was tried");
+        assert!(search.ledger.window > 0, "the trial declined at the window");
+        assert!(!matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// The attack trials have their own work and run after the search's own
+    /// passes. Basalt Monolith under Power Artifact with Walking Ballista in
+    /// hand, the opponent at 6: at no budget does the search lose the line it
+    /// finds without the trials. Reach: at a budget too small for the line, a
+    /// trial ran from the mana take (mana adds no attack).
+    #[test]
+    fn an_attack_trial_never_costs_a_line() {
+        let state = basalt_ballista();
+        let pieces = ["Basalt Monolith", "Power Artifact", "Walking Ballista"];
+        let budgets: Vec<usize> = (1..=48).map(|step| step * 8).collect();
+        assert!(
+            budgets.iter().any(|budget| {
+                let (found, spent) = searched_within(&state, &pieces, *budget, Without::Nothing);
+                !found && spent.attacks > 0
+            }),
+            "reach: a trial ran where the search found no line"
+        );
+        never_loses_a_line(&state, &pieces, &budgets, Without::AttackTrials);
+    }
+
+    /// CR 101.2 + CR 104.2a + CR 704.5a: Craw Wurm (6/4) and Grizzly Bears
+    /// attack an opponent at 2 with an untapped 4/4 flier. Every block costs
+    /// them their life, but with Platinum Angel ("You can't lose the game and
+    /// your opponents can't win the game.") only the Angel blocking the Wurm,
+    /// which kills it, ends the game: unblocked, they live below 0. The finish
+    /// certifies nothing there. Reach: with Serra Angel (a vanilla 4/4 flier
+    /// here) every block wins, and it attacks.
+    #[test]
+    fn a_combat_finish_wins_in_every_block_not_only_the_worst() {
+        let pieces: Vec<String> = Vec::new();
+        for (angel, wins) in [("Platinum Angel", false), ("Serra Angel", true)] {
+            let (state, _, _) = duel(
+                &[
+                    ("Craw Wurm", Zone::Battlefield),
+                    ("Grizzly Bears", Zone::Battlefield),
+                ],
+                &[angel],
+                2,
+                Phase::PreCombatMain,
+            );
+            let mut search = finishing(&pieces);
+            let finish = search.finish_in_combat(state);
+            assert!(
+                search.ledger.work.contains_key("witness"),
+                "reach: the witness replayed the attack against {angel}"
+            );
+            assert_eq!(finish.is_some(), wins, "{angel}: {finish:?}");
+        }
+    }
+
+    /// Verbatim Oracle text (Scryfall `cards/named?exact=Phabine, Boss's
+    /// Confidant`).
+    const PHABINE: &str = "Creature tokens you control have haste.\n\
+         Parley — At the beginning of combat on your turn, each player reveals the top card \
+         of their library. For each land card revealed this way, you create a 1/1 green and \
+         white Citizen creature token. Then creatures you control get +1/+1 until end of turn \
+         for each nonland card revealed this way. Then each player draws a card.";
+
+    /// CR 401.2: what a parley reveals is the libraries' hidden order. Kiki-Jiki,
+    /// Felidar Guardian and Phabine against Wurmcoil Engine (lifelink) at 20:
+    /// the take sized for the attack is lethal through Wurmcoil's block only if
+    /// the beginning-of-combat reveal shows nonland cards (+1/+1 each); two
+    /// lands give two 1/1 Citizens instead, and the defender lives. The same
+    /// visible board with the tops two lands, or two nonland cards: the search
+    /// decides the same in both, because a trial that meets a reveal before its
+    /// attack stops (reach: it did, in both). Without that stop the nonland
+    /// order certifies the attack and the land order does not.
+    #[test]
+    fn an_attack_trial_never_rests_on_a_reveal() {
+        let db = crate::test_support::shared_integration_card_db();
+        let p1 = engine::game::scenario::P1;
+        let pieces = vec![
+            "Kiki-Jiki, Mirror Breaker".to_string(),
+            "Felidar Guardian".to_string(),
+        ];
+        let mut found = Vec::new();
+        for lands in [true, false] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.with_life(p1, 20);
+            for seat in [P0, p1] {
+                scenario.with_library_top(seat, &["Library Card"; 29]);
+                if lands {
+                    scenario.add_land_to_library_top(seat, "Revealed Land");
+                } else {
+                    scenario.add_spell_to_library_top(seat, "Revealed Spell", false);
+                }
+            }
+            scenario.add_real_card(P0, "Kiki-Jiki, Mirror Breaker", Zone::Battlefield, db);
+            scenario.add_real_card(P0, "Felidar Guardian", Zone::Battlefield, db);
+            scenario.add_creature_from_oracle(P0, "Phabine, Boss's Confidant", 3, 6, PHABINE);
+            scenario.add_real_card(p1, "Wurmcoil Engine", Zone::Battlefield, db);
+            let mut runner = scenario.build();
+            let state = runner.state_mut();
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.loop_detection = LoopDetectionMode::Interactive;
+            let state = runner.state().clone();
+            let mut search = Search::new(P0, &pieces, Deadline::none(), MAX_WORK);
+            let outcome = search.run(&state);
+            assert!(
+                search.ledger.window > 0,
+                "reach: a trial met the reveal (lands {lands})"
+            );
+            found.push(matches!(outcome, SearchOutcome::Found(_)));
+        }
+        assert_eq!(found[0], found[1], "the decision rested on hidden order");
+    }
+
+    /// A search for `pieces` from `state` with `max_work` and its deadline at
+    /// `limit` units of work billed to any allowance; with or without attack
+    /// trials. Whether it found a line, and what it spent.
+    fn searched_by_the_clock(
+        state: &GameState,
+        pieces: &[&str],
+        max_work: usize,
+        limit: usize,
+        attack_trials: bool,
+    ) -> (bool, Spent, usize) {
+        let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
+        let mut search = Search::new(P0, &pieces, Deadline::none(), max_work);
+        search.clock = Clock::Work { limit };
+        search.attack_trials = attack_trials;
+        let found = matches!(search.run(state), SearchOutcome::Found(_));
+        let ticks = search.work + search.probe_work + search.attack_work;
+        (
+            found,
+            Spent {
+                probe_work: search.probe_work,
+                attack_work: search.attack_work,
+                attacks: search.ledger.attacks,
+            },
+            ticks,
+        )
+    }
+
+    /// Basalt Monolith under Power Artifact with Walking Ballista in hand, the
+    /// opponent at 6, a two-seat game.
+    fn basalt_ballista() -> GameState {
+        let (mut state, ids, _) = duel(
+            &[
+                ("Basalt Monolith", Zone::Battlefield),
+                ("Power Artifact", Zone::Battlefield),
+                ("Walking Ballista", Zone::Hand),
+                ("Mountain", Zone::Battlefield),
+                ("Mountain", Zone::Battlefield),
+            ],
+            &[],
+            6,
+            Phase::PreCombatMain,
+        );
+        engine::game::effects::attach::attach_to(&mut state, ids[1], ids[0]);
+        state
+    }
+
+    /// Attack trials run only after the search's own passes found nothing, so
+    /// at every deadline where the search without them finds Basalt Monolith's
+    /// line to Walking Ballista, the search with them finds it too. Reach: the
+    /// line is found by some deadline in the sweep, and where the passes ran
+    /// out of work before the deadline and found nothing, a trial ran in the
+    /// time left (mana adds no attack).
+    #[test]
+    fn an_attack_trial_never_costs_the_search_its_deadline() {
+        let state = basalt_ballista();
+        let pieces = ["Basalt Monolith", "Power Artifact", "Walking Ballista"];
+        let mut found_alone = false;
+        for limit in (1..=30).map(|step| step * 8) {
+            let (alone, _, _) = searched_by_the_clock(&state, &pieces, MAX_WORK, limit, false);
+            if alone {
+                found_alone = true;
+                let (with, _, _) = searched_by_the_clock(&state, &pieces, MAX_WORK, limit, true);
+                assert!(with, "the trials cost the line at a deadline of {limit}");
+            }
+        }
+        assert!(found_alone, "reach: the line is found by some deadline");
+        let (found, spent, _) = searched_by_the_clock(&state, &pieces, 48, 480, true);
+        assert!(
+            !found && spent.attacks > 0,
+            "reach: a trial ran where the search alone found nothing"
+        );
+    }
+
+    /// Kiki-Jiki and Deceiver Exarch, the opponent at 20, a search of 240 work:
+    /// its own passes run out of work and the trials follow. Wherever the
+    /// deadline falls, the trials never run past it: the search ends by the
+    /// deadline, or where its own passes ended without trials. Reach: at a
+    /// late deadline a trial wins, and at an earlier one a trial ran and was
+    /// cut short.
+    #[test]
+    fn an_attack_trial_never_runs_past_the_deadline() {
+        let (state, _, _) = duel(
+            &[
+                ("Kiki-Jiki, Mirror Breaker", Zone::Battlefield),
+                ("Deceiver Exarch", Zone::Battlefield),
+            ],
+            &[],
+            20,
+            Phase::PreCombatMain,
+        );
+        let pieces = ["Kiki-Jiki, Mirror Breaker", "Deceiver Exarch"];
+        // Where the passes alone end, given all the time they want.
+        let (_, _, passes) = searched_by_the_clock(&state, &pieces, 240, usize::MAX, false);
+        let (mut won, mut cut) = (false, false);
+        // Every deadline from where the passes end, one unit apart near there
+        // (an apply that ran past the deadline would show at one), and eight apart
+        // on to past where a trial wins.
+        for limit in (passes..passes + 24).chain((passes + 24..passes + 100).step_by(8)) {
+            let (found, spent, ticks) = searched_by_the_clock(&state, &pieces, 240, limit, true);
+            assert!(
+                ticks <= limit,
+                "the trials ran to {ticks} past a deadline of {limit} (the passes end at {passes})"
+            );
+            won |= found;
+            cut |= !found && spent.attacks > 0;
+        }
+        assert!(won, "reach: a trial wins by a late deadline");
+        assert!(cut, "reach: a trial was cut short by an earlier one");
+    }
+
+    /// A trial makes no apply its allowance cannot pay for in full, the first
+    /// take at an offer included. Kiki-Jiki and Deceiver Exarch beside sixteen
+    /// Wastes (so every apply costs two units) with the attack allowance used up
+    /// before the search starts: no trial apply at all. With one unit left: a
+    /// trial starts, and its first take is never made.
+    #[test]
+    fn a_spent_allowance_stops_a_trial_before_its_first_take() {
+        let mut own = vec![
+            ("Kiki-Jiki, Mirror Breaker", Zone::Battlefield),
+            ("Deceiver Exarch", Zone::Battlefield),
+        ];
+        own.extend([("Wastes", Zone::Battlefield); 16]);
+        let (state, _, _) = duel(&own, &[], 20, Phase::PreCombatMain);
+        let pieces = vec![
+            "Kiki-Jiki, Mirror Breaker".to_string(),
+            "Deceiver Exarch".to_string(),
+        ];
+        for left in [0, 1] {
+            let mut search = Search::new(P0, &pieces, Deadline::none(), 400);
+            search.attack_work = search.attack_allowance() - left;
+            let outcome = search.run(&state);
+            assert!(
+                search.ledger.offers > 0,
+                "reach: the token loop was offered"
+            );
+            assert!(
+                search.attack_work <= search.attack_allowance(),
+                "{left} left: the trial spent {} of {}",
+                search.attack_work,
+                search.attack_allowance()
+            );
+            assert!(!search.ledger.work.contains_key("attack"), "{left} left");
+            if left > 0 {
+                assert!(search.ledger.attacks > 0, "reach: a trial started");
+            }
+            assert!(!matches!(outcome, SearchOutcome::Found(_)));
+        }
+    }
+
+    /// CR 401.2 + CR 732.2a: a random choice is hidden until it is made.
+    /// Crystalline Giant gets a random counter at the beginning of combat;
+    /// with flying, menace or first strike Sacred Cat (lifelink) cannot save
+    /// its controller from the take sized for the attack, with any other it
+    /// can. Kiki-Jiki and Deceiver Exarch beside the Giant, the opponent at 12
+    /// with the Cat: the same visible board under random streams that give the
+    /// Giant each kind of counter (reach) is decided the same way, because the
+    /// trial declines at the Giant's trigger.
+    #[test]
+    fn an_attack_trial_never_rests_on_a_random_counter() {
+        let (state, ids, _) = duel(
+            &[
+                ("Kiki-Jiki, Mirror Breaker", Zone::Battlefield),
+                ("Deceiver Exarch", Zone::Battlefield),
+                ("Crystalline Giant", Zone::Battlefield),
+            ],
+            &["Sacred Cat"],
+            12,
+            Phase::PreCombatMain,
+        );
+        let giant = ids[2];
+        let evasive = |seed: u64| {
+            let mut state = state.clone();
+            state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+            for _ in 0..16 {
+                if !state.objects[&giant].counters.is_empty() {
+                    break;
+                }
+                act(&mut state, GameAction::PassPriority);
+            }
+            let counters = format!("{:?}", state.objects[&giant].counters);
+            assert!(!counters.is_empty(), "reach: the Giant got a counter");
+            ["Flying", "Menace", "FirstStrike"]
+                .iter()
+                .any(|kind| counters.contains(kind))
+        };
+        let (lethal, safe) = (
+            (0..64).find(|seed| evasive(*seed)),
+            (0..64).find(|seed| !evasive(*seed)),
+        );
+        let (Some(lethal), Some(safe)) = (lethal, safe) else {
+            panic!("reach: some stream gives the Giant evasion and some does not");
+        };
+        let pieces = vec![
+            "Kiki-Jiki, Mirror Breaker".to_string(),
+            "Deceiver Exarch".to_string(),
+        ];
+        let mut found = Vec::new();
+        for seed in [lethal, safe] {
+            let mut state = state.clone();
+            state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+            let mut search = Search::new(P0, &pieces, Deadline::none(), 1200);
+            let outcome = search.run(&state);
+            assert!(search.ledger.window > 0, "reach: the trial met the trigger");
+            found.push(matches!(outcome, SearchOutcome::Found(_)));
+        }
+        assert_eq!(
+            found[0], found[1],
+            "the decision rested on the random stream"
         );
     }
 }

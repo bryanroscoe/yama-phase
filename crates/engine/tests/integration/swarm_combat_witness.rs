@@ -1,5 +1,6 @@
 use engine::ai_support::{
-    adversarial_swarm_witness, SwarmWitnessIndeterminate, SwarmWitnessResult,
+    adversarial_swarm_witness, adversarial_swarm_witness_within, SwarmWitnessBudget,
+    SwarmWitnessIndeterminate, SwarmWitnessResult,
 };
 #[cfg(feature = "test-support")]
 use engine::ai_support::{
@@ -128,7 +129,7 @@ fn swarm_witness_reaches_equal_count_fliers_against_ground_blockers() {
         &declared_attacks,
         &mut counters,
     );
-    let SwarmWitnessResult::Certified(witness) = result else {
+    let Some(witness) = result.witness() else {
         panic!("equal-count flying alpha must certify: {result:?}");
     };
     assert_eq!(witness.resulting_life_loss, 3);
@@ -161,7 +162,7 @@ fn swarm_witness_certifies_lethal_after_worst_legal_block() {
     runner.advance_to_combat();
 
     let result = adversarial_swarm_witness(runner.state(), P0, &attacks(&attackers));
-    let SwarmWitnessResult::Certified(witness) = result else {
+    let Some(witness) = result.witness() else {
         panic!("ordinary one-blocker combat must produce a witness: {result:?}");
     };
     assert_eq!(witness.defending_player, P1);
@@ -192,7 +193,7 @@ fn swarm_witness_reports_near_miss_from_actual_life_loss() {
     runner.advance_to_combat();
 
     let result = adversarial_swarm_witness(runner.state(), P0, &attacks(&attackers));
-    let SwarmWitnessResult::Certified(witness) = result else {
+    let Some(witness) = result.witness() else {
         panic!("ordinary one-blocker combat must produce a witness: {result:?}");
     };
     assert_eq!(witness.resulting_life_loss, 6);
@@ -219,6 +220,193 @@ fn swarm_witness_fails_closed_on_declaration_cap() {
         SwarmWitnessResult::Indeterminate(SwarmWitnessIndeterminate::DeclarationCap),
         "revert guard: an unbounded blocker cartesian product must never certify lethal"
     );
+}
+
+/// Verbatim Oracle text (Scryfall `cards/named?exact=Platinum Angel`).
+const PLATINUM_ANGEL: &str = "Flying\n\
+     You can't lose the game and your opponents can't win the game.";
+
+/// CR 101.2 + CR 104.2a + CR 704.5a: a 6/4 and a 2/2 attack a defender at 2 who controls an
+/// untapped 4/4. Every block costs the defender at least 2 life, so the attack is lethal by life
+/// loss. With Platinum Angel as the 4/4, only the block that kills it (the Angel on the 6/4) ends
+/// the game; not blocking, or blocking the 2/2, leaves the defender alive below 0 life. The
+/// witness reports that not every block wins. Reach: a vanilla 4/4 there, and every block wins.
+#[test]
+fn swarm_witness_requires_a_win_through_every_block() {
+    for angel in [true, false] {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let attackers = vec![
+            scenario.add_creature(P0, "Wurm", 6, 4).id(),
+            scenario.add_creature(P0, "Bear", 2, 2).id(),
+        ];
+        if angel {
+            scenario.add_creature_from_oracle(P1, "Platinum Angel", 4, 4, PLATINUM_ANGEL);
+        } else {
+            scenario.add_creature(P1, "Wall", 4, 4);
+        }
+        let mut runner = scenario.build();
+        runner.state_mut().players[P1.0 as usize].life = 2;
+        runner.advance_to_combat();
+
+        let result = adversarial_swarm_witness(runner.state(), P0, &attacks(&attackers));
+        let Some(witness) = result.witness() else {
+            panic!("ordinary one-blocker combat must produce a witness: {result:?}");
+        };
+        assert!(witness.is_lethal, "reach: every block costs the defender 2");
+        assert_eq!(
+            matches!(result, SwarmWitnessResult::GuaranteedAttackerWin(_)),
+            !angel,
+            "angel {angel}: a block that leaves the defender in the game is no win: {result:?}"
+        );
+        if let SwarmWitnessResult::Counterexample { block, .. } = &result {
+            assert!(
+                block
+                    .iter()
+                    .all(|(_, attacker)| attacker.object_id != attackers[0]),
+                "the counterexample leaves the Wurm unblocked by the Angel: {block:?}"
+            );
+        }
+    }
+}
+
+/// The witness counts every reducer apply against its budget and abstains when it runs out.
+#[test]
+fn swarm_witness_stops_at_its_budget() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attackers: Vec<_> = (0..3)
+        .map(|_| scenario.add_creature(P0, "Bear", 3, 3).id())
+        .collect();
+    scenario.add_creature(P1, "Wall", 0, 4);
+    let mut runner = scenario.build();
+    runner.state_mut().players[P1.0 as usize].life = 5;
+    runner.advance_to_combat();
+
+    let mut unbounded = SwarmWitnessBudget::unbounded();
+    let result =
+        adversarial_swarm_witness_within(runner.state(), P0, &attacks(&attackers), &mut unbounded);
+    assert!(matches!(
+        result,
+        SwarmWitnessResult::GuaranteedAttackerWin(_)
+    ));
+    assert!(
+        unbounded.applies > 4,
+        "reach: the replays take several applies"
+    );
+
+    let mut short = SwarmWitnessBudget::new(unbounded.applies - 1, Default::default());
+    assert_eq!(
+        adversarial_swarm_witness_within(runner.state(), P0, &attacks(&attackers), &mut short),
+        SwarmWitnessResult::Indeterminate(SwarmWitnessIndeterminate::Budget)
+    );
+    assert_eq!(
+        short.applies,
+        unbounded.applies - 1,
+        "no apply past the budget"
+    );
+}
+
+/// CR 104.2a + CR 704.5c: the verdict is about winning, not life. Three 4/4 infect attackers give
+/// an unblocking defender at 20 life twelve poison counters and no life loss: a guaranteed win,
+/// though not lethal by life.
+#[test]
+fn swarm_witness_counts_a_poison_win() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attackers: Vec<_> = (0..3)
+        .map(|_| {
+            scenario
+                .add_creature_from_oracle(P0, "Infect Bear", 4, 4, "Infect")
+                .id()
+        })
+        .collect();
+    let mut runner = scenario.build();
+    runner.advance_to_combat();
+
+    let result = adversarial_swarm_witness(runner.state(), P0, &attacks(&attackers));
+    let SwarmWitnessResult::GuaranteedAttackerWin(witness) = &result else {
+        panic!("twelve poison counters win the game: {result:?}");
+    };
+    assert_eq!(witness.resulting_life_loss, 0);
+    assert!(!witness.is_lethal, "reach: the win is not by life");
+}
+
+/// Verbatim Oracle text (Scryfall `cards/named?exact=Spitemare`).
+const SPITEMARE: &str =
+    "Whenever this creature is dealt damage, it deals that much damage to any target.";
+
+/// CR 510.2 + CR 603.2: a defender's trigger on combat damage can turn the combat. A 3/3 attacks a
+/// defender at 3 whose Spitemare (3/3) may block it; the attacker is at 1 life. Blocked, the
+/// Spitemare is dealt 3 and deals 3 to any target, the attacker included. The witness must not
+/// call that a guaranteed win.
+#[test]
+fn swarm_witness_never_guarantees_through_a_defenders_damage_trigger() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attacker = scenario.add_creature(P0, "Bear", 3, 3).id();
+    scenario.add_creature_from_oracle(P1, "Spitemare", 3, 3, SPITEMARE);
+    let mut runner = scenario.build();
+    runner.state_mut().players[P0.0 as usize].life = 1;
+    runner.state_mut().players[P1.0 as usize].life = 3;
+    runner.advance_to_combat();
+
+    let result = adversarial_swarm_witness(runner.state(), P0, &attacks(&[attacker]));
+    assert!(
+        !matches!(result, SwarmWitnessResult::GuaranteedAttackerWin(_)),
+        "a block whose damage trigger may kill the attacker is no guaranteed win: {result:?}"
+    );
+}
+
+/// The witness checks its deadline before every reducer apply: one already past stops it before
+/// the first.
+#[test]
+fn swarm_witness_checks_its_deadline_before_each_apply() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attackers: Vec<_> = (0..3)
+        .map(|_| scenario.add_creature(P0, "Bear", 3, 3).id())
+        .collect();
+    scenario.add_creature(P1, "Wall", 0, 4);
+    let mut runner = scenario.build();
+    runner.advance_to_combat();
+
+    let mut past = SwarmWitnessBudget::new(usize::MAX, engine::util::Deadline::after(0));
+    assert_eq!(
+        adversarial_swarm_witness_within(runner.state(), P0, &attacks(&attackers), &mut past),
+        SwarmWitnessResult::Indeterminate(SwarmWitnessIndeterminate::Budget)
+    );
+    assert_eq!(past.applies, 0, "no apply after the deadline");
+}
+
+/// CR 509.1a: each blocking creature blocks one attacker, so three blockers stop at most three
+/// attackers. Forty-six 1/1 attackers against three untapped 0/4 Walls and a defender at 40 kill
+/// through every legal block (43 damage at the worst), yet the witness enumerates each declaration
+/// (47³ of them, past its cap) and abstains. A token loop that wins by attacking (Kiki-Jiki,
+/// Mirror Breaker with Felidar Guardian, whose hasty tokens are 1/4) meets exactly this board,
+/// and the AI's combat finish certifies only what the witness does.
+#[test]
+#[ignore = "engine gap: the witness enumerates blocks, so a wide attack against a few blockers \
+            passes its declaration cap; a bound on what blocks can stop would certify it"]
+fn swarm_witness_certifies_a_wide_attack_through_a_few_blockers() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attackers: Vec<_> = (0..46)
+        .map(|_| scenario.add_creature(P0, "Bear", 1, 1).id())
+        .collect();
+    for _ in 0..3 {
+        scenario.add_creature(P1, "Wall", 0, 4);
+    }
+    let mut runner = scenario.build();
+    runner.state_mut().players[P1.0 as usize].life = 40;
+    runner.advance_to_combat();
+
+    let result = adversarial_swarm_witness(runner.state(), P0, &attacks(&attackers));
+    let Some(witness) = result.witness() else {
+        panic!("a wide attack against three blockers must produce a witness: {result:?}");
+    };
+    assert!(witness.is_lethal);
+    assert_eq!(witness.resulting_life_loss, 43);
 }
 
 /// Input-shape exclusions fail closed before this helper makes a combat claim.

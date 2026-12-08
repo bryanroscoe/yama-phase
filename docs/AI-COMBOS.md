@@ -94,7 +94,11 @@ The bench again, with each case's cards given to the seat as a catalog entry
 | Basalt Monolith + Power Artifact, Ballista | 0 of 4 | 4 of 4 | about 340 ms |
 | Devoted Druid + Vizier of Remedies, Ballista | 0 of 4 | 4 of 4 | about 340 ms |
 | Food Chain + Eternal Scourge, Ballista | 0 of 4 | 4 of 4 | about 360 ms |
-| Kiki-Jiki + Felidar Guardian | 0 of 4 | 0 of 4 | about 5 s, then gives up |
+| Kiki-Jiki + Felidar Guardian | 0 of 4 | 4 of 4 (since 2026-12-08; see "Token loops") | 4,001 work, then 75 for the attack trials |
+| Kiki-Jiki + Zealous Conscripts (added 2026-12-08) | 0 of 4 | 4 of 4 | 2,344 work, then 36 |
+| Kiki-Jiki + Restoration Angel in hand (added 2026-12-08) | 0 of 4 | 0 of 4 | the take leaves a trigger on the stack; the trial declines |
+| Kiki-Jiki + Deceiver Exarch (added 2026-12-08) | 0 of 4 | 4 of 4 | 2,025 work, then 53 |
+| Splinter Twin in hand + Pestermite (added 2026-12-08) | 0 of 4 | 4 of 4 | 840 work, then 37 |
 | Mikaeus + Triskelion | 0 of 4 | 0 of 4 | no lethal offer: an engine gap (see "Long laps" below) |
 | Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 4 of 4 (since 2026-12-07; see "Long laps") | 4,361 work in two passes |
 | Thassa's Oracle + Demonic Consultation | 0 of 4 | 4 of 4 (since 2026-12-06; see below) | a few ms |
@@ -188,7 +192,8 @@ can decide the answer for the whole game. One the clock cuts short is not kept.
 What the four misses need:
 
 - **Kiki-Jiki + Felidar Guardian**: the search has to hand back to ordinary play after it
-  takes the tokens, so the seat attacks with them.
+  takes the tokens, so the seat attacks with them. Found since 2026-12-08 by finishing the line
+  in combat instead (see "Token loops" below).
 - **Mikaeus + Triskelion, Altar + Gravecrawler + Blood Artist**: the lap is long and has
   many answers (which creature, which color, which target), and the search runs out of
   budget. The Altar loop is found since 2026-12-07; Mikaeus waits on the engine (see "Long
@@ -284,6 +289,71 @@ Still missing:
   a loop: over eight laps the engine offers only to shoot the opponent once more (the ignored
   test records it). The corpus keeps the row `Deferred(ObjectReentry)`.
 - **Tainted Pact** waits for a knowledge-projected library (see above).
+
+### Token loops that win by attacking (2026-12-08)
+
+A loop that makes hasty tokens (Kiki-Jiki or Splinter Twin with an untapper or a blinker) wins
+in combat, which the search never reached: it never passed priority on an empty stack. Now the
+search keeps each offer of an unbounded resource it takes in its precombat main phase of a
+two-seat game, and if its own passes find no line, it tries an attack from those offers, in the
+order it took them (`Search::attack_trials_after` in `combo/certify.rs`):
+
+- **Last, and on its own budget.** The trials run only after the search's own passes found
+  nothing, with their own work (a quarter of the search's) and only in the time left before the
+  caller's deadline. Every trial apply checks both first, the first take at an offer included.
+  So the search keeps every line it finds without them, in the same work and time.
+- **Measure.** Takes of 4 and 8 repetitions on copies show what a repetition adds to the
+  seat's attack power (`combat_ai::attack_power`: creatures that could attack now, CR 508.1a +
+  CR 702.10b). The difference is used, not the total, so whatever the loop was in the middle of
+  when it was offered (Kiki-Jiki tapped or not) does not skew it. A take that adds nothing
+  (mana) ends the trial.
+- **Size.** Enough repetitions to reach the opponent's life plus, for each untapped creature
+  of theirs, the seat's strongest attacker (CR 509.1a: each blocker stops one attacker), at
+  most 120 and within the offer's capacity. Deceiver Exarch is 1/4, so against 40 life the take
+  is 35.
+- **A closed window.** The take must leave the seat its open precombat main phase, and from
+  there to the witness players only pass priority on an empty stack, which moves the game to
+  the declaration of attackers (CR 117.4). If anything would resolve there (a trigger at the
+  beginning of combat, a trigger the take's last lap left on the stack), if a prompt comes up,
+  or if what is hidden changes, the trial declines. The measuring takes and the take itself
+  must leave what is hidden as it was too. What is hidden is the engine's
+  `ai_support::hidden_information_footprint`: libraries in order, hands, private looks,
+  reveals and the random stream (CR 400.2, CR 401.2, CR 402.3). A parley (Phabine) or a random
+  counter (Crystalline Giant) at the beginning of combat cannot decide the line.
+- **Every block.** Before attacking, the engine's combat witness
+  (`ai_support::adversarial_swarm_witness_within`, CR 508.1 + CR 509.1 + CR 510.1) replays that
+  attack through every legal block and combat damage, and gives a typed verdict:
+  `GuaranteedAttackerWin` (every replay ends the game with the attacker the winner, CR 104.2a),
+  `Counterexample` (a block whose replay does not), or `Indeterminate`. Only a guaranteed win is
+  played. Life loss alone is not enough, since Platinum Angel keeps a player at 0 life in the
+  game (CR 101.2). The witness declines what it cannot replay exactly: trample, a creature that
+  can block more than one, a trigger or damage replacement on the way. It debits every reducer
+  apply it makes (`SwarmWitnessBudget`) and stops at the allowance or the deadline.
+- **The claim.** A win through every legal block if the opponent passes priority. Like every
+  certified line, it assumes the opponent passes (CR 117.3d): a Fog, a blocker cast with flash,
+  or any other response is outside it.
+
+Bench, catalogued, against main: Kiki-Jiki with Felidar Guardian, Zealous Conscripts or Deceiver
+Exarch, and Splinter Twin on Pestermite, 0 of 4 each before and 4 of 4 each after. Kiki-Jiki
+with Restoration Angel stays 0 of 4: every take of its loop leaves the last Angel trigger on
+the stack, so the window declines it. Felidar Guardian wins from a different offer, whose take
+leaves the stack empty. Every other row is unchanged (44 of 56). Since the trials run last, a
+row first spends the search's own work: Felidar 4,001 (all of it, about 18 s a row in a debug
+build) and then 75 for its trials; Conscripts 2,344 and 36; Exarch 2,025 and 53; Twin 840 and 37.
+
+Still missing:
+
+- **More than one blocker.** The witness enumerates blocks (up to 4,096), so two untapped
+  creatures against forty tokens is past its cap and past the trial's allowance. A bound on
+  what blocks can stop would certify these; the engine test
+  `swarm_witness_certifies_a_wide_attack_through_a_few_blockers` (ignored) records the gap.
+- **Several opponents.** The witness certifies an attack at one player in a two-seat game.
+- **Tokens without haste** (Midnight Guard + Presence of Gond) make no attack this turn, and
+  nothing keeps them for the next: the hand-back unit of the plan is not built.
+- **A take that ends mid-lap.** Restoration Angel's loop is offered with the last Angel trigger
+  still to resolve, so its take never leaves an empty stack. Finishing it needs the take's
+  own tail certified with the loop (an engine shortcut ending point after the lap), not a
+  resolution in the window.
 
 ## Design
 

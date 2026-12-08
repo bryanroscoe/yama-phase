@@ -21,6 +21,7 @@ use crate::types::phase::Phase;
 use crate::types::player::PlayerId;
 use crate::types::proposed_event::ProposedEvent;
 use crate::types::statics::StaticMode;
+use crate::util::Deadline;
 
 /// Bound the declaration cartesian product before cloning reducer states.
 pub const SWARM_WITNESS_MAX_DECLARATIONS: usize = 4_096;
@@ -37,6 +38,44 @@ pub enum SwarmWitnessIndeterminate {
     DamageChoice,
     CostOrPrompt,
     TriggerOrReplacement,
+    /// The caller's [`SwarmWitnessBudget`] ran out before every block was replayed.
+    Budget,
+}
+
+/// What one witness may spend: reducer applies, and wall-clock time. Every apply
+/// the witness makes is counted in `applies`, whatever the result; once
+/// `max_applies` are spent, or the deadline passes, it abstains with
+/// [`SwarmWitnessIndeterminate::Budget`] before the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwarmWitnessBudget {
+    pub max_applies: usize,
+    pub deadline: Deadline,
+    /// Reducer applies made so far.
+    pub applies: usize,
+}
+
+impl SwarmWitnessBudget {
+    pub fn new(max_applies: usize, deadline: Deadline) -> Self {
+        Self {
+            max_applies,
+            deadline,
+            applies: 0,
+        }
+    }
+
+    /// No bound but the witness's own declaration cap.
+    pub fn unbounded() -> Self {
+        Self::new(usize::MAX, Deadline::none())
+    }
+
+    /// Count one reducer apply, or refuse it when the budget is spent.
+    fn spend(&mut self) -> Result<(), SwarmWitnessIndeterminate> {
+        if self.applies >= self.max_applies || self.deadline.expired() {
+            return Err(SwarmWitnessIndeterminate::Budget);
+        }
+        self.applies += 1;
+        Ok(())
+    }
 }
 
 /// Exact, reducer-observed worst legal block declaration for one player attack.
@@ -78,11 +117,38 @@ impl SwarmCombatWitness {
     }
 }
 
-/// A complete witness or an explicit conservative abstention.
+/// The witness's verdict on one attack: a guaranteed win for the attacker, a
+/// block that refutes one, or an explicit conservative abstention.
+///
+/// CR 104.2a: the verdict is about who wins, not about life. Life loss alone
+/// does not decide it: an effect such as Platinum Angel's ("You can't lose the
+/// game") keeps a player at 0 or less life in the game, because the "can't"
+/// effect takes precedence (CR 101.2 + CR 704.5a), so one block may end the
+/// game while another the defender prefers leaves them alive. The life-loss
+/// replay is kept as data on either complete verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwarmWitnessResult {
-    Certified(SwarmCombatWitness),
+    /// Every legal block replayed ended the game with the attacker the winner.
+    GuaranteedAttackerWin(SwarmCombatWitness),
+    /// Some legal block's replay did not end the game with the attacker the
+    /// winner: `block` is the first such declaration replayed.
+    Counterexample {
+        witness: SwarmCombatWitness,
+        block: Vec<(ObjectIncarnationRef, ObjectIncarnationRef)>,
+    },
     Indeterminate(SwarmWitnessIndeterminate),
+}
+
+impl SwarmWitnessResult {
+    /// The replay data of a complete verdict, either way.
+    pub fn witness(&self) -> Option<&SwarmCombatWitness> {
+        match self {
+            Self::GuaranteedAttackerWin(witness) | Self::Counterexample { witness, .. } => {
+                Some(witness)
+            }
+            Self::Indeterminate(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +172,24 @@ pub fn adversarial_swarm_witness(
     attacking_player: PlayerId,
     attacks: &[(crate::types::identifiers::ObjectId, AttackTarget)],
 ) -> SwarmWitnessResult {
-    swarm_witness_inner(state, attacking_player, attacks, None)
+    swarm_witness_inner(
+        state,
+        attacking_player,
+        attacks,
+        &mut SwarmWitnessBudget::unbounded(),
+        None,
+    )
+}
+
+/// [`adversarial_swarm_witness`] within `budget`: every reducer apply it makes is
+/// counted there, and it abstains once the budget is spent.
+pub fn adversarial_swarm_witness_within(
+    state: &GameState,
+    attacking_player: PlayerId,
+    attacks: &[(crate::types::identifiers::ObjectId, AttackTarget)],
+    budget: &mut SwarmWitnessBudget,
+) -> SwarmWitnessResult {
+    swarm_witness_inner(state, attacking_player, attacks, budget, None)
 }
 
 #[cfg(feature = "test-support")]
@@ -116,13 +199,20 @@ pub fn adversarial_swarm_witness_with_counters(
     attacks: &[(crate::types::identifiers::ObjectId, AttackTarget)],
     counters: &mut SwarmWitnessCounters,
 ) -> SwarmWitnessResult {
-    swarm_witness_inner(state, attacking_player, attacks, Some(counters))
+    swarm_witness_inner(
+        state,
+        attacking_player,
+        attacks,
+        &mut SwarmWitnessBudget::unbounded(),
+        Some(counters),
+    )
 }
 
 fn swarm_witness_inner(
     state: &GameState,
     attacking_player: PlayerId,
     attacks: &[(crate::types::identifiers::ObjectId, AttackTarget)],
+    budget: &mut SwarmWitnessBudget,
     #[allow(unused_mut, unused_variables)] mut counters: Option<&mut SwarmWitnessCounters>,
 ) -> SwarmWitnessResult {
     if state.players.len() != 2 || state.format_config.team_based {
@@ -176,6 +266,9 @@ fn swarm_witness_inner(
         counters.root_clone_applies += 1;
     }
     let mut after_attack = state.clone();
+    if let Err(reason) = budget.spend() {
+        return indeterminate(reason);
+    }
     let attack_events = match apply_as_current_for_simulation(
         &mut after_attack,
         GameAction::DeclareAttackers {
@@ -197,7 +290,8 @@ fn swarm_witness_inner(
     if has_applicable_combat_damage_replacement(&after_attack) {
         return indeterminate(SwarmWitnessIndeterminate::TriggerOrReplacement);
     }
-    if let Err(reason) = advance_to_blocker_declaration(&mut after_attack, defending_player) {
+    if let Err(reason) = advance_to_blocker_declaration(&mut after_attack, defending_player, budget)
+    {
         return indeterminate(reason);
     }
     // CR 509.1a: The reducer may have submitted the unique empty declaration
@@ -244,6 +338,7 @@ fn swarm_witness_inner(
     let defending_life_before = player_life(&after_attack, defending_player);
 
     let mut worst: Option<(u32, Vec<(ObjectIncarnationRef, ObjectIncarnationRef)>)> = None;
+    let mut counterexample: Option<Vec<(ObjectIncarnationRef, ObjectIncarnationRef)>> = None;
     let mut failure = None;
     let mut scratch = Vec::new();
     let _ = stream_declarations(
@@ -268,6 +363,10 @@ fn swarm_witness_inner(
             }
             let mut branch = after_attack.clone();
             if !blockers_auto_declared {
+                if let Err(reason) = budget.spend() {
+                    failure = Some(reason);
+                    return ControlFlow::Break(());
+                }
                 let result = match apply_as_current_for_simulation(
                     &mut branch,
                     GameAction::DeclareBlockers {
@@ -290,10 +389,15 @@ fn swarm_witness_inner(
                 return ControlFlow::Break(());
             }
             let life_before = player_life(&branch, defending_player);
-            if let Err(reason) = advance_to_damage_completion(&mut branch, attacking_player) {
+            if let Err(reason) = advance_to_damage_completion(&mut branch, attacking_player, budget)
+            {
                 failure = Some(reason);
                 return ControlFlow::Break(());
             }
+            let attacker_won = matches!(
+                branch.waiting_for,
+                WaitingFor::GameOver { winner: Some(winner) } if winner == attacking_player
+            );
             let life_loss = life_before
                 .saturating_sub(player_life(&branch, defending_player))
                 .max(0) as u32;
@@ -311,6 +415,9 @@ fn swarm_witness_inner(
                     ObjectIncarnationRef::from_object(attacker),
                 ));
             }
+            if !attacker_won && counterexample.is_none() {
+                counterexample = Some(bound_declaration.clone());
+            }
             if worst
                 .as_ref()
                 .is_none_or(|(least_loss, _)| life_loss < *least_loss)
@@ -327,7 +434,7 @@ fn swarm_witness_inner(
     let Some((resulting_life_loss, worst_declaration)) = worst else {
         return indeterminate(SwarmWitnessIndeterminate::InvalidAttack);
     };
-    SwarmWitnessResult::Certified(SwarmCombatWitness {
+    let witness = SwarmCombatWitness {
         attacking_player,
         defending_player,
         declaration,
@@ -337,7 +444,11 @@ fn swarm_witness_inner(
         defending_life_before,
         resulting_life_loss,
         is_lethal: defending_life_before > 0 && resulting_life_loss >= defending_life_before as u32,
-    })
+    };
+    match counterexample {
+        None => SwarmWitnessResult::GuaranteedAttackerWin(witness),
+        Some(block) => SwarmWitnessResult::Counterexample { witness, block },
+    }
 }
 
 fn indeterminate(reason: SwarmWitnessIndeterminate) -> SwarmWitnessResult {
@@ -404,6 +515,7 @@ fn stream_declarations(
 fn advance_to_blocker_declaration(
     state: &mut GameState,
     defender: PlayerId,
+    budget: &mut SwarmWitnessBudget,
 ) -> Result<(), SwarmWitnessIndeterminate> {
     for _ in 0..SWARM_WITNESS_MAX_REDUCER_STEPS {
         if matches!(state.waiting_for, WaitingFor::DeclareBlockers { player, .. } if player == defender)
@@ -426,6 +538,7 @@ fn advance_to_blocker_declaration(
         if !matches!(state.waiting_for, WaitingFor::Priority { .. }) || !state.stack.is_empty() {
             return Err(SwarmWitnessIndeterminate::CostOrPrompt);
         }
+        budget.spend()?;
         let Ok(result) = apply_as_current_for_simulation(state, GameAction::PassPriority) else {
             return Err(SwarmWitnessIndeterminate::CostOrPrompt);
         };
@@ -439,6 +552,7 @@ fn advance_to_blocker_declaration(
 fn advance_to_damage_completion(
     state: &mut GameState,
     attacking_player: PlayerId,
+    budget: &mut SwarmWitnessBudget,
 ) -> Result<(), SwarmWitnessIndeterminate> {
     for _ in 0..SWARM_WITNESS_MAX_REDUCER_STEPS {
         // CR 104.1 / CR 104.2a: A combat terminal state completes this bounded
@@ -461,6 +575,7 @@ fn advance_to_damage_completion(
         if !matches!(state.waiting_for, WaitingFor::Priority { .. }) || !state.stack.is_empty() {
             return Err(SwarmWitnessIndeterminate::DamageChoice);
         }
+        budget.spend()?;
         let Ok(result) = apply_as_current_for_simulation(state, GameAction::PassPriority) else {
             return Err(SwarmWitnessIndeterminate::DamageChoice);
         };

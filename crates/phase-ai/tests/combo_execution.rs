@@ -219,6 +219,53 @@ fn kiki_felidar(db: &CardDatabase) -> GameState {
     board.build()
 }
 
+/// Kiki-Jiki, Mirror Breaker with Zealous Conscripts ("Haste / When this creature enters, gain
+/// control of target permanent until end of turn. Untap that permanent. It gains haste until end of
+/// turn."). Each hasty 3/3 token untaps Kiki-Jiki.
+fn kiki_conscripts(db: &CardDatabase) -> GameState {
+    let mut board = Board::new(db);
+    board.battlefield("Kiki-Jiki, Mirror Breaker");
+    board.battlefield("Zealous Conscripts");
+    board.lands("Mountain", 2);
+    board.build()
+}
+
+/// Kiki-Jiki, Mirror Breaker with Restoration Angel in hand ("Flash / Flying / When this creature
+/// enters, you may exile target non-Angel creature you control, then return that card to the
+/// battlefield under your control."), and the mana to cast it. Each hasty 3/4 flying token blinks
+/// Kiki-Jiki back untapped.
+fn kiki_restoration_angel(db: &CardDatabase) -> GameState {
+    let mut board = Board::new(db);
+    board.battlefield("Kiki-Jiki, Mirror Breaker");
+    board.hand("Restoration Angel");
+    board.lands("Plains", 1);
+    board.lands("Mountain", 3);
+    board.build()
+}
+
+/// Kiki-Jiki, Mirror Breaker with Deceiver Exarch ("When this creature enters, choose one — •
+/// Untap target permanent you control. • Tap target permanent an opponent controls."). Each hasty
+/// 1/4 token untaps Kiki-Jiki.
+fn kiki_exarch(db: &CardDatabase) -> GameState {
+    let mut board = Board::new(db);
+    board.battlefield("Kiki-Jiki, Mirror Breaker");
+    board.battlefield("Deceiver Exarch");
+    board.lands("Mountain", 2);
+    board.build()
+}
+
+/// Pestermite ("Flash / Flying / When this creature enters, you may tap or untap target
+/// permanent.") with Splinter Twin in hand ("Enchanted creature has "{T}: Create a token that's a
+/// copy of this creature, except it has haste. Exile that token at the beginning of the next end
+/// step.""), and the mana to cast it. Each hasty 2/1 flying token untaps the Pestermite.
+fn twin_pestermite(db: &CardDatabase) -> GameState {
+    let mut board = Board::new(db);
+    board.battlefield("Pestermite");
+    board.hand("Splinter Twin");
+    board.lands("Mountain", 4);
+    board.build()
+}
+
 /// Mikaeus, the Unhallowed (other non-Human creatures you control get +1/+1 and have undying)
 /// with Triskelion (enters with three +1/+1 counters; "Remove a +1/+1 counter from this
 /// creature: It deals 1 damage to any target."). Triskelion shoots the opponent, kills itself
@@ -353,6 +400,26 @@ const CASES: &[Case] = &[
         name: "kiki-jiki + felidar guardian",
         board: kiki_felidar,
         pieces: &["Kiki-Jiki, Mirror Breaker", "Felidar Guardian"],
+    },
+    Case {
+        name: "kiki-jiki + zealous conscripts",
+        board: kiki_conscripts,
+        pieces: &["Kiki-Jiki, Mirror Breaker", "Zealous Conscripts"],
+    },
+    Case {
+        name: "kiki-jiki + restoration angel in hand",
+        board: kiki_restoration_angel,
+        pieces: &["Kiki-Jiki, Mirror Breaker", "Restoration Angel"],
+    },
+    Case {
+        name: "kiki-jiki + deceiver exarch",
+        board: kiki_exarch,
+        pieces: &["Kiki-Jiki, Mirror Breaker", "Deceiver Exarch"],
+    },
+    Case {
+        name: "splinter twin in hand + pestermite",
+        board: twin_pestermite,
+        pieces: &["Splinter Twin", "Pestermite"],
     },
     Case {
         name: "mikaeus + triskelion",
@@ -2525,5 +2592,102 @@ fn a_seat_wins_with_a_catalogued_sacrifice_loop() {
             .any(|offer| offer.contains("LethalDamage")),
         "the engine offered the loop as lethal: {:?}",
         report.offered
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Token loops that win by attacking.
+// ---------------------------------------------------------------------------------------------
+
+/// The repetitions each shortcut P0 declared, in order.
+fn declared_counts(report: &Report) -> Vec<u32> {
+    report
+        .line
+        .iter()
+        .filter_map(|(text, _)| {
+            text.strip_prefix("declare Fixed(")?
+                .strip_suffix(')')?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+/// Whether P0 declared attackers in the turn played.
+fn attacked(report: &Report) -> bool {
+    report
+        .line
+        .iter()
+        .any(|(text, _)| text.starts_with("DeclareAttackers"))
+}
+
+/// CR 508.1 + CR 509.1 + CR 510.1: a loop whose every repetition makes a hasty token (CR 707.9a:
+/// "except it has haste" is part of the copy) wins by attacking. Kiki-Jiki with Deceiver Exarch,
+/// the opponent at 40 with an empty board: the search finds no line of its own, then takes the
+/// token loop sized for the attack, passes to combat and attacks for the win.
+#[test]
+fn a_seat_wins_with_a_catalogued_token_loop_by_attacking() {
+    let db = integration_card_db();
+    let kiki = case("kiki-jiki + deceiver exarch");
+    for difficulty in [AiDifficulty::Medium, AiDifficulty::Hard] {
+        let report = play_turn(
+            (kiki.board)(&db),
+            difficulty,
+            LoopDetectionMode::Interactive,
+            kiki.pieces,
+        );
+        assert_eq!(report.outcome, "WON", "{difficulty:?}: {:?}", report.line);
+        assert!(
+            attacked(&report),
+            "the win was an attack: {:?}",
+            report.line
+        );
+        assert_eq!(
+            declared_counts(&report).len(),
+            1,
+            "one take: {:?}",
+            report.line
+        );
+    }
+}
+
+/// CR 509.1a: an untapped creature of the opponent's may block one attacker, and the line must
+/// win through every block. Kiki-Jiki with Deceiver Exarch against an opponent with an untapped
+/// Grizzly Bears: the seat still wins, and takes more tokens than against an empty board.
+#[test]
+fn a_token_loop_counts_the_defenders_blocker() {
+    let db = integration_card_db();
+    let mut counts = Vec::new();
+    for blocker in [false, true] {
+        let mut board = Board::new(&db);
+        board.battlefield("Kiki-Jiki, Mirror Breaker");
+        board.battlefield("Deceiver Exarch");
+        board.lands("Mountain", 2);
+        if blocker {
+            board
+                .scenario
+                .add_real_card(P1, "Grizzly Bears", Zone::Battlefield, &db);
+        }
+        let report = play_turn(
+            board.build(),
+            AiDifficulty::Medium,
+            LoopDetectionMode::Interactive,
+            &["Kiki-Jiki, Mirror Breaker", "Deceiver Exarch"],
+        );
+        assert_eq!(
+            report.outcome, "WON",
+            "blocker {blocker}: {:?}",
+            report.line
+        );
+        assert!(
+            attacked(&report),
+            "the win was an attack: {:?}",
+            report.line
+        );
+        counts.push(declared_counts(&report));
+    }
+    assert!(
+        counts[1].first() > counts[0].first(),
+        "the take covers the blocker: {counts:?}"
     );
 }
