@@ -311,17 +311,26 @@ the search tries a take sized for an attack before the take it always declared
   prompt is answered with the engine's issued answers, two prompts deep), and the line passes
   to combat (CR 117.4) and attacks the opponent with every creature that can.
 - **Every block.** Before attacking, the engine's combat witness
-  (`ai_support::adversarial_swarm_witness`, CR 508.1 + CR 509.1 + CR 510.1) replays that
-  attack through every legal block and combat damage. Only an attack that kills through the
-  block that leaves the opponent the most life is played, and the reducer must end the game
-  with the seat the winner (the line plays that worst block). The witness declines what it
+  (`ai_support::adversarial_swarm_witness_within`, CR 508.1 + CR 509.1 + CR 510.1) replays that
+  attack through every legal block and combat damage. The attack is played only if every replay
+  ends the game with the seat the winner (`wins_through_every_block`, CR 104.2a); life loss
+  alone is not enough, since Platinum Angel keeps a player at 0 life in the game (CR 101.2). The
+  line plays the block that leaves the opponent the most life. The witness declines what it
   cannot replay exactly: trample, a creature that can block more than one, a trigger or damage
-  replacement on the way. Like every line, it assumes the opponent passes priority (CR 117.3d),
-  so casts no blocker.
-- **Billed apart.** The trial has its own allowance, a quarter of the search's work, and no
-  apply runs past it; the witness's replays are charged ahead at their most (each untapped
-  blocker on any attacker or none). A trial that finds nothing leaves the search exactly as it
-  was: the same take, the same lines.
+  replacement on the way.
+- **The claim.** A win through every legal block if the opponent passes priority. Like every
+  certified line, it assumes the opponent passes (CR 117.3d): a Fog, a blocker cast with flash,
+  or any other response is outside it.
+- **Nothing hidden.** From the take to the attack, a draw, a mill, a reveal, a hidden search,
+  a card leaving another player's hand, or any change to a library ends the trial (CR 400.2,
+  CR 401.2, CR 402.3). A parley at the beginning of combat (Phabine) would otherwise decide the
+  take on the libraries' hidden order.
+- **Billed apart, in work and time.** The trial has its own allowance, a quarter of the
+  search's work, and no apply runs past it; the witness debits every reducer apply it makes
+  (`SwarmWitnessBudget`) and stops at what is left or at the trials' time. Trials get a quarter
+  of the search's time too, and the lines' clock leaves out the time they spend: a trial that
+  finds nothing leaves the search the same take, the same lines and the same time. A live
+  decision may take up to a quarter longer than the search's budget for it.
 
 Bench, catalogued: the five token rows (Kiki-Jiki with Felidar Guardian, Zealous Conscripts,
 Restoration Angel or Deceiver Exarch; Splinter Twin on Pestermite) 0 of 4 each before, 4 of 4
