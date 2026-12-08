@@ -745,16 +745,23 @@ fn searches_own_library(target_player: Option<&TargetFilter>) -> bool {
     matches!(target_player, None | Some(TargetFilter::Controller))
 }
 
-/// Whether the chain that follows a search delivers the card it found where
-/// its caster can play it: into a hand or onto the battlefield (including from
-/// where an earlier step parked it, as Beseech the Mirror's exiled card
-/// reaches the hand), or onto the top of the library, where the next draw
-/// takes it (CR 121.1: Vampiric Tutor). A search the chain never
-/// delivers from, or delivers only to a graveyard or exile, does not.
+/// Whether the abilities that follow a search deliver the card it found where
+/// its caster can play it, on any branch (a step, or the branch an "if you
+/// don't" takes): into a hand or onto the battlefield (including from where an
+/// earlier step parked it), cast from where it was put (Beseech the Mirror
+/// exiles the card, then casts it or, if it isn't cast, puts it into the hand),
+/// or onto the top of the library, where the next draw takes it (CR 121.1:
+/// Vampiric Tutor). A search that only reveals the card and shuffles it back
+/// (Grim Reminder), or puts it into a graveyard or exile and no further,
+/// delivers nothing.
 fn delivers_found_card(search: &AbilityDefinition) -> bool {
     let usable = |zone: &Zone| matches!(zone, Zone::Hand | Zone::Battlefield);
-    let mut step = search.sub_ability.as_deref();
-    while let Some(ability) = step {
+    let mut pending: Vec<&AbilityDefinition> = search
+        .sub_ability
+        .iter()
+        .map(|ability| &**ability)
+        .collect();
+    while let Some(ability) = pending.pop() {
         match &*ability.effect {
             Effect::ChangeZone { destination, .. } | Effect::ChangeZoneAll { destination, .. }
                 if usable(destination) =>
@@ -764,10 +771,12 @@ fn delivers_found_card(search: &AbilityDefinition) -> bool {
             Effect::PutAtLibraryPosition {
                 position: LibraryPosition::Top,
                 ..
-            } => return true,
+            }
+            | Effect::CastFromZone { .. } => return true,
             _ => {}
         }
-        step = ability.sub_ability.as_deref();
+        pending.extend(ability.sub_ability.as_deref());
+        pending.extend(ability.else_ability.as_deref());
     }
     false
 }
@@ -1113,13 +1122,16 @@ mod tests {
     /// The real-card board of the hidden-identity test. P0 holds Power Artifact, Walking
     /// Ballista, Demonic Tutor ("Search your library for a card, put that card into your hand,
     /// then shuffle."), Praetor's Grasp ("Search target opponent's library for a card and exile
-    /// it face down. ...") and Grim Reminder ("Search your library for a nonland card and
-    /// reveal it. ... Then shuffle."), so Basalt Monolith is the one card its combo is
+    /// it face down. ..."), Grim Reminder ("Search your library for a nonland card and
+    /// reveal it. ... Then shuffle.") and Beseech the Mirror ("Search your library for a card,
+    /// exile it face down, then shuffle. If this spell was bargained, you may cast the exiled
+    /// card ... Put the exiled card into your hand if it wasn't cast this way."), so Basalt
+    /// Monolith is the one card its combo is
     /// missing. Of its Basalt Monolith and a Swamp, one is in its library and the other was
     /// exiled face down by another player's effect (CR 406.3), which P0 cannot look at.
     /// `basalt_exiled` says which. Returns the state and Power Artifact, Demonic Tutor,
-    /// Praetor's Grasp and Grim Reminder.
-    fn hidden_identity_board(basalt_exiled: bool) -> (GameState, [ObjectId; 4]) {
+    /// Praetor's Grasp, Grim Reminder and Beseech the Mirror.
+    fn hidden_identity_board(basalt_exiled: bool) -> (GameState, [ObjectId; 5]) {
         use engine::game::scenario::GameScenario;
         use engine::game::scenario_db::GameScenarioDbExt;
         let db = crate::test_support::shared_integration_card_db();
@@ -1129,6 +1141,7 @@ mod tests {
         let tutor = scenario.add_real_card(P0, "Demonic Tutor", Zone::Hand, db);
         let grasp = scenario.add_real_card(P0, "Praetor's Grasp", Zone::Hand, db);
         let reminder = scenario.add_real_card(P0, "Grim Reminder", Zone::Hand, db);
+        let beseech = scenario.add_real_card(P0, "Beseech the Mirror", Zone::Hand, db);
         let (exiled, kept) = if basalt_exiled {
             ("Basalt Monolith", "Swamp")
         } else {
@@ -1146,7 +1159,7 @@ mod tests {
             !engine::ai_support::visible_identity_test(&state, P0)(face_down),
             "fixture premise: P0 cannot see the face-down card"
         );
-        (state, [artifact, tutor, grasp, reminder])
+        (state, [artifact, tutor, grasp, reminder, beseech])
     }
 
     /// CR 401.1 + CR 406.3: P0 infers what may still be in its library from its deck list
@@ -1155,8 +1168,9 @@ mod tests {
     /// found, so every card's role and what the seat wants are the same in both.
     ///
     /// Only a search that delivers the found card counts as a tutor: Demonic Tutor puts it in
-    /// hand; Praetor's Grasp searches an opponent's library, and Grim Reminder only reveals
-    /// the card and shuffles it back.
+    /// hand, and Beseech the Mirror casts it or puts it in hand on its other branch; Praetor's
+    /// Grasp searches an opponent's library, and Grim Reminder only reveals the card and
+    /// shuffles it back.
     #[test]
     fn roles_do_not_depend_on_which_hidden_card_is_which() {
         let answers: Vec<_> = [true, false]
@@ -1173,7 +1187,13 @@ mod tests {
         assert_eq!(answers[0], answers[1]);
         assert_eq!(
             answers[0].0,
-            Some([Some(PieceRole::Piece), Some(PieceRole::Tutor), None, None])
+            Some([
+                Some(PieceRole::Piece),
+                Some(PieceRole::Tutor),
+                None,
+                None,
+                Some(PieceRole::Tutor)
+            ])
         );
         assert_eq!(answers[0].1, vec![("basalt monolith".to_string(), 1.0)]);
     }
