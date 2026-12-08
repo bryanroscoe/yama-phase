@@ -41,7 +41,8 @@ use engine::types::card::CardFace;
 use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{
-    CastPaymentMode, GameState, LoopDetectionMode, PlayerDeckPool, WaitingFor,
+    CastPaymentMode, GameState, LoopDetectionMode, MulliganDecisionEntry, MulliganDecisionPhase,
+    PendingMulliganAction, PlayerDeckPool, WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
 use engine::types::phase::Phase;
@@ -73,6 +74,8 @@ struct Board<'a> {
     scenario: GameScenario,
     db: &'a CardDatabase,
     attachments: Vec<(ObjectId, ObjectId)>,
+    /// Register each seat's deck list as a deck-loading host does ([`register_deck_lists`]).
+    deck_lists: bool,
 }
 
 impl<'a> Board<'a> {
@@ -106,7 +109,19 @@ impl<'a> Board<'a> {
             scenario,
             db,
             attachments: Vec::new(),
+            deck_lists: false,
         }
+    }
+
+    /// A two-player board whose P0 library holds the real cards `p0_library`, top first
+    /// (CR 401.1: the library is a pile; `library[0]` is its top). `with_p0_library` stages
+    /// named placeholders, which a decision that reads a card's characteristics cannot use.
+    fn with_real_p0_library(db: &'a CardDatabase, p0_library: &[&str]) -> Self {
+        let mut board = Self::with_p0_library(db, 2, &[]);
+        for card in p0_library {
+            board.library(card);
+        }
+        board
     }
 
     fn battlefield(&mut self, name: &str) -> ObjectId {
@@ -138,9 +153,18 @@ impl<'a> Board<'a> {
     }
 
     /// The built game, as a runner a test can drive by hand.
+    /// The built game registers each seat's deck list, so the seat can infer what may still
+    /// be in its library (CR 401.1).
+    fn knows_its_deck(&mut self) {
+        self.deck_lists = true;
+    }
+
     fn runner(self) -> GameRunner {
         let mut runner = self.scenario.build();
         let state = runner.state_mut();
+        if self.deck_lists {
+            register_deck_lists(state, self.db);
+        }
         state.active_player = P0;
         state.priority_player = P0;
         // CR 201.4: the open card-name domain, seeded from the card database as every live
@@ -150,6 +174,43 @@ impl<'a> Board<'a> {
             engine::game::effects::attach::attach_to(state, attachment, host);
         }
         runner
+    }
+}
+
+/// CR 401.1: register every seat's deck list as a deck-loading host does
+/// (`deck_loading::load_decks`), for a board built card by card: one entry per name of the
+/// cards the seat owns, with the database's printed face. The AI infers what may still be in a
+/// library from this list, so a board where a combo card is still to be found needs it.
+fn register_deck_lists(state: &mut GameState, db: &CardDatabase) {
+    let players: Vec<PlayerId> = state.players.iter().map(|player| player.id).collect();
+    for player in players {
+        let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
+        for object in state.objects.values() {
+            if object.owner == player && !object.is_token && !object.is_copy {
+                *counts.entry(object.name.clone()).or_default() += 1;
+            }
+        }
+        let main: Vec<DeckEntry> = counts
+            .into_iter()
+            .map(|(name, count)| DeckEntry {
+                card: db
+                    .get_face_by_name(&name)
+                    .cloned()
+                    .unwrap_or_else(|| CardFace {
+                        name,
+                        ..CardFace::default()
+                    }),
+                count,
+            })
+            .collect();
+        let main = Arc::new(main);
+        state.deck_pools.retain(|pool| pool.player != player);
+        state.deck_pools.push(PlayerDeckPool {
+            player,
+            registered_main: Arc::clone(&main),
+            current_main: main,
+            ..PlayerDeckPool::default()
+        });
     }
 }
 
@@ -1109,6 +1170,7 @@ fn cast_with_ballista_in_hand(
         }
     }
     board.lands("Wastes", 4);
+    board.knows_its_deck();
     let mut state = board.build();
     state.loop_detection = LoopDetectionMode::Interactive;
     let entry = combo("mana", &["Basalt Monolith", "Power Artifact"]);
@@ -1192,6 +1254,7 @@ fn first_decision_with_ballista_in_hand(
     board.library("Basalt Monolith");
     board.library("Power Artifact");
     board.lands("Wastes", 4);
+    board.knows_its_deck();
     let mut state = board.build();
     state.loop_detection = LoopDetectionMode::Interactive;
     if controller.is_some() {
@@ -1243,6 +1306,452 @@ fn a_controlled_turn_is_decided_without_the_controlled_seats_rehearsal() {
         first_decision_with_ballista_in_hand(&db, wins, Some(P1)),
         first_decision_with_ballista_in_hand(&db, Rehearsal::NoWin, Some(P1)),
         "P0's rehearsal changed what P1 decided for it"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Giving cards up: a seat keeps the cards of the combo it is putting together.
+// ---------------------------------------------------------------------------------------------
+
+/// What P0's rehearsal of Basalt Monolith with Power Artifact showed in the give-up tests: a
+/// win, with Walking Ballista spending the mana and Power Artifact cast by the line.
+fn mana_combo_wins() -> Rehearsal {
+    Rehearsal::Wins {
+        with: vec!["Walking Ballista".to_string()],
+        cast: vec!["Power Artifact".to_string()],
+    }
+}
+
+/// How P0 answers the decision at `state`, through the issued-contract chooser. With
+/// `pursues`, P0's session holds the Basalt Monolith + Power Artifact combo and its winning
+/// rehearsal; without it, the session has no catalog at all, as for every seat a host gives
+/// no combos.
+fn p0_answer(state: &GameState, pursues: bool) -> GameAction {
+    let mut session = AiSession::from_game(state);
+    if pursues {
+        let entry = combo("mana", &["Basalt Monolith", "Power Artifact"]);
+        session = session
+            .with_combos(P0, vec![entry.clone()])
+            .with_rehearsals(P0, [(entry.id.clone(), mana_combo_wins())]);
+    }
+    let session = Arc::new(session);
+    let config =
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    let contract = AiDecisionContract::issue(state, P0);
+    assert_eq!(contract.authorized_actor, P0, "fixture premise: P0 decides");
+    choose_action_with_issued_contract(state, &config, &mut rng, &session, &contract)
+        .expect("P0 owes an answer")
+}
+
+/// The names of the cards a `SelectCards` answer chose.
+fn selected_names(state: &GameState, action: &GameAction) -> Vec<String> {
+    let GameAction::SelectCards { cards } = action else {
+        panic!("expected a selection, got {action:?}");
+    };
+    cards.iter().map(|&id| object_name(state, id)).collect()
+}
+
+/// P0's answer at `state` with the combo rehearsed and without a catalog, by card name.
+fn selected_with_and_without(state: &GameState) -> (Vec<String>, Vec<String>) {
+    (
+        selected_names(state, &p0_answer(state, true)),
+        selected_names(state, &p0_answer(state, false)),
+    )
+}
+
+/// Pass priority until `ready` holds for the pending decision, at most eight times.
+fn pass_until(runner: &mut GameRunner, ready: impl Fn(&WaitingFor) -> bool) {
+    for _ in 0..8 {
+        if ready(&runner.state().waiting_for) {
+            return;
+        }
+        runner
+            .act(GameAction::PassPriority)
+            .expect("passing priority is legal while the prompt is not up");
+    }
+    panic!("the prompt never came up: {:?}", runner.state().waiting_for);
+}
+
+/// CR 514.1 + CR 701.9a: P0 ends its turn with eight cards, Power Artifact and seven Walking
+/// Corpses, while Basalt Monolith and Walking Ballista are still in its library. Ranked by the
+/// card scalar alone, Power Artifact ({U}{U}, no body) is the least valuable card in hand and is
+/// discarded; a seat putting the combo together discards a Walking Corpse instead.
+#[test]
+fn a_seat_keeps_a_combo_piece_through_its_cleanup_discard() {
+    let db = integration_card_db();
+    let mut board = Board::new(&db);
+    board.hand("Power Artifact");
+    for _ in 0..7 {
+        board.hand("Walking Corpse");
+    }
+    board.library("Basalt Monolith");
+    board.library("Walking Ballista");
+    board.scenario.at_phase(Phase::End);
+    board.knows_its_deck();
+    let mut runner = board.runner();
+    pass_until(
+        &mut runner,
+        |waiting| matches!(waiting, WaitingFor::DiscardToHandSize { player, .. } if *player == P0),
+    );
+    let (pursuing, control) = selected_with_and_without(runner.state());
+    assert_eq!(pursuing, vec!["Walking Corpse".to_string()]);
+    assert_eq!(control, vec!["Power Artifact".to_string()]);
+}
+
+/// Impulse ("Look at the top four cards of your library. Put one of them into your hand and
+/// the rest on the bottom of your library in any order.") shows Power Artifact beside a Walking
+/// Corpse. The card scalar takes the Corpse; a seat putting the combo together takes the piece
+/// it looked at. CR 701.20e: looking at a card shows it to that player only, and CR 401.2 keeps
+/// every other card of the library, and the order, hidden from it.
+#[test]
+fn a_seat_takes_a_combo_piece_from_a_dig() {
+    let db = integration_card_db();
+    let mut board = Board::with_real_p0_library(
+        &db,
+        &[
+            "Power Artifact",
+            "Walking Corpse",
+            "Wastes",
+            "Wastes",
+            "Basalt Monolith",
+            "Walking Ballista",
+            "Wastes",
+            "Wastes",
+        ],
+    );
+    let impulse = board.hand("Impulse");
+    board.lands("Island", 2);
+    board.knows_its_deck();
+    let mut runner = board.runner();
+    drop(runner.cast(impulse).commit());
+    pass_until(
+        &mut runner,
+        |waiting| matches!(waiting, WaitingFor::DigChoice { player, .. } if *player == P0),
+    );
+    let (pursuing, control) = selected_with_and_without(runner.state());
+    assert_eq!(pursuing, vec!["Power Artifact".to_string()]);
+    assert_eq!(control, vec!["Walking Corpse".to_string()]);
+}
+
+/// CR 701.25a: Consider ("Surveil 1. Draw a card.") looks at Basalt Monolith. Keeping the
+/// better half of one card keeps none, so the card scalar mills it; a seat putting the combo
+/// together keeps the piece on top.
+#[test]
+fn a_seat_keeps_a_combo_piece_on_top_when_it_surveils() {
+    let db = integration_card_db();
+    let mut board = Board::with_real_p0_library(
+        &db,
+        &[
+            "Basalt Monolith",
+            "Power Artifact",
+            "Walking Ballista",
+            "Wastes",
+            "Wastes",
+        ],
+    );
+    let consider = board.hand("Consider");
+    board.lands("Island", 1);
+    board.knows_its_deck();
+    let mut runner = board.runner();
+    drop(runner.cast(consider).commit());
+    pass_until(
+        &mut runner,
+        |waiting| matches!(waiting, WaitingFor::SurveilChoice { player, .. } if *player == P0),
+    );
+    let (pursuing, control) = selected_with_and_without(runner.state());
+    assert_eq!(pursuing, vec!["Basalt Monolith".to_string()]);
+    assert_eq!(control, Vec::<String>::new());
+}
+
+/// P0's board for the sacrifice tests: Walking Ballista with one +1/+1 counter (the combo's
+/// payoff, already cast) beside a Hill Giant, Basalt Monolith and Power Artifact still in the
+/// library.
+fn ballista_and_giant(board: &mut Board<'_>) -> (ObjectId, ObjectId) {
+    let ballista = board.battlefield("Walking Ballista");
+    board
+        .scenario
+        .with_counter(ballista, CounterType::Plus1Plus1, 1);
+    let giant = board.battlefield("Hill Giant");
+    board.library("Basalt Monolith");
+    board.library("Power Artifact");
+    (ballista, giant)
+}
+
+/// CR 701.21a: Diabolic Edict ("Target player sacrifices a creature of their choice.") makes P0
+/// choose between Walking Ballista, a 1/1 here, and a Hill Giant. The cheapest sacrifice is the
+/// Ballista; a seat putting the combo together gives up the Giant and keeps its payoff.
+#[test]
+fn a_seat_keeps_a_combo_permanent_through_a_forced_sacrifice() {
+    let db = integration_card_db();
+    let mut board = Board::new(&db);
+    ballista_and_giant(&mut board);
+    let edict = board
+        .scenario
+        .add_real_card(P1, "Diabolic Edict", Zone::Hand, &db);
+    for _ in 0..2 {
+        board
+            .scenario
+            .add_real_card(P1, "Swamp", Zone::Battlefield, &db);
+    }
+    board.knows_its_deck();
+    let mut runner = board.runner();
+    // P1 casts it in P0's main phase, holding priority after P0 passes.
+    runner
+        .act(GameAction::PassPriority)
+        .expect("P0 passes priority");
+    drop(runner.cast(edict).target_player(P0).commit());
+    pass_until(
+        &mut runner,
+        |waiting| matches!(waiting, WaitingFor::EffectZoneChoice { player, .. } if *player == P0),
+    );
+    let (pursuing, control) = selected_with_and_without(runner.state());
+    assert_eq!(pursuing, vec!["Hill Giant".to_string()]);
+    assert_eq!(control, vec!["Walking Ballista".to_string()]);
+}
+
+/// CR 118.1 + CR 701.21a: P0 activates Spawning Pit ("Sacrifice a creature: Put a charge
+/// counter on this artifact."). The cost could take Walking Ballista or the Hill Giant; the
+/// cheapest is the Ballista, and a seat putting the combo together pays it with the Giant.
+#[test]
+fn a_seat_keeps_a_combo_permanent_out_of_a_sacrifice_cost() {
+    let db = integration_card_db();
+    let mut board = Board::new(&db);
+    ballista_and_giant(&mut board);
+    let pit = board.battlefield("Spawning Pit");
+    board.knows_its_deck();
+    let mut runner = board.runner();
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: pit,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("Spawning Pit's sacrifice ability is activatable");
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::PayCost { player, .. } if player == P0),
+        "{:?}",
+        runner.state().waiting_for
+    );
+    let (pursuing, control) = selected_with_and_without(runner.state());
+    assert_eq!(pursuing, vec!["Hill Giant".to_string()]);
+    assert_eq!(control, vec!["Walking Ballista".to_string()]);
+}
+
+/// CR 701.25a: Concoct (the second half of Connive // Concoct: "Surveil 3, then return a creature card from your graveyard to the
+/// battlefield.") looks at Basalt Monolith, Power Artifact and a Walking Corpse. The engine
+/// issues no keep, one card or all three (it does not enumerate pairs), so a seat putting the
+/// combo together keeps both pieces by keeping all three: one of the issued answers, never a
+/// pair it built itself.
+#[test]
+fn a_seat_keeps_its_combo_pieces_from_a_surveil_among_the_issued_answers() {
+    let db = integration_card_db();
+    let mut board = Board::with_real_p0_library(
+        &db,
+        &[
+            "Basalt Monolith",
+            "Power Artifact",
+            "Walking Corpse",
+            "Walking Ballista",
+            "Wastes",
+        ],
+    );
+    let concoct = board.hand("Concoct");
+    // Its return needs a creature card in the graveyard to target.
+    board
+        .scenario
+        .add_real_card(P0, "Hill Giant", Zone::Graveyard, &db);
+    board.lands("Island", 2);
+    board.lands("Swamp", 3);
+    board.knows_its_deck();
+    let mut runner = board.runner();
+    drop(runner.cast(concoct).modal_back_face(false).commit());
+    pass_until(
+        &mut runner,
+        |waiting| matches!(waiting, WaitingFor::SurveilChoice { player, .. } if *player == P0),
+    );
+    let mut pursuing = selected_names(runner.state(), &p0_answer(runner.state(), true));
+    pursuing.sort();
+    assert_eq!(
+        pursuing,
+        vec![
+            "Basalt Monolith".to_string(),
+            "Power Artifact".to_string(),
+            "Walking Corpse".to_string()
+        ]
+    );
+}
+
+/// CR 401.2 + CR 406.3: P0 knows what its library holds, not which of its hidden cards is which.
+/// It ends its turn with Power Artifact and seven Walking Corpses; of its Basalt Monolith and a
+/// Swamp, one is in its library and the other was exiled face down by another player's effect,
+/// which P0 cannot look at. Whichever it is, the seat sees the same game and discards the same
+/// card: a Walking Corpse, keeping the piece of a combo it may still find.
+#[test]
+fn a_seats_cleanup_discard_does_not_depend_on_which_hidden_card_is_which() {
+    let db = integration_card_db();
+    let discard = |basalt_exiled: bool| {
+        let mut board = Board::new(&db);
+        board.hand("Power Artifact");
+        for _ in 0..7 {
+            board.hand("Walking Corpse");
+        }
+        board.library("Walking Ballista");
+        let (exiled, kept) = if basalt_exiled {
+            ("Basalt Monolith", "Swamp")
+        } else {
+            ("Swamp", "Basalt Monolith")
+        };
+        board.library(kept);
+        let face_down = board.scenario.add_real_card(P0, exiled, Zone::Exile, &db);
+        board.scenario.at_phase(Phase::End);
+        board.knows_its_deck();
+        let mut runner = board.runner();
+        runner
+            .state_mut()
+            .objects
+            .get_mut(&face_down)
+            .unwrap()
+            .face_down = true;
+        assert!(
+            !engine::ai_support::visible_identity_test(runner.state(), P0)(face_down),
+            "fixture premise: P0 cannot see the face-down card"
+        );
+        pass_until(
+            &mut runner,
+            |waiting| matches!(waiting, WaitingFor::DiscardToHandSize { player, .. } if *player == P0),
+        );
+        selected_names(runner.state(), &p0_answer(runner.state(), true))
+    };
+    assert_eq!(discard(true), discard(false));
+    assert_eq!(discard(true), vec!["Walking Corpse".to_string()]);
+}
+
+/// CR 401.1 + CR 701.58a: Etrata, Deadly Fugitive ("Whenever an Assassin you control deals
+/// combat damage to an opponent, cloak the top card of that player's library.") hits P0, and
+/// its trigger cloaks P0's top card under P1: a nameless face-down 2/2 P0 cannot look at
+/// (CR 406.3). Whether that card was P0's only Basalt Monolith or a Swamp, P0 sees the same
+/// game; at its next cleanup it holds Power Artifact and seven Walking Corpses and discards
+/// the same card, a Walking Corpse, keeping the piece of a combo it may still find.
+#[test]
+fn a_seats_cleanup_discard_does_not_depend_on_which_card_was_cloaked() {
+    let db = integration_card_db();
+    let discard = |cloak_basalt: bool| {
+        let (top, next) = if cloak_basalt {
+            ("Basalt Monolith", "Swamp")
+        } else {
+            ("Swamp", "Basalt Monolith")
+        };
+        let mut board =
+            Board::with_real_p0_library(&db, &[top, next, "Walking Ballista", "Wastes", "Wastes"]);
+        board.hand("Power Artifact");
+        for _ in 0..7 {
+            board.hand("Walking Corpse");
+        }
+        let etrata =
+            board
+                .scenario
+                .add_real_card(P1, "Etrata, Deadly Fugitive", Zone::Battlefield, &db);
+        board.knows_its_deck();
+        let mut runner = board.runner();
+        {
+            let state = runner.state_mut();
+            state.active_player = P1;
+            state.priority_player = P1;
+            state.waiting_for = WaitingFor::Priority { player: P1 };
+        }
+        runner.advance_to_combat();
+        runner
+            .declare_attackers(&[(etrata, engine::game::combat::AttackTarget::Player(P0))])
+            .expect("Etrata attacks P0");
+        let cloaked = |state: &GameState| {
+            state.battlefield.iter().copied().find(|id| {
+                state
+                    .objects
+                    .get(id)
+                    .is_some_and(|object| object.owner == P0 && object.face_down)
+            })
+        };
+        for _ in 0..12 {
+            if cloaked(runner.state()).is_some() {
+                break;
+            }
+            let action = match runner.state().waiting_for {
+                WaitingFor::DeclareBlockers { .. } => GameAction::DeclareBlockers {
+                    assignments: Vec::new(),
+                },
+                _ => GameAction::PassPriority,
+            };
+            runner.act(action).expect("combat proceeds");
+        }
+        let card = cloaked(runner.state()).expect("Etrata's trigger cloaked P0's top card");
+        assert!(
+            runner.state().objects[&card].controller == P1
+                && !engine::ai_support::visible_identity_test(runner.state(), P0)(card),
+            "fixture premise: P1 controls the cloaked card and P0 cannot see it"
+        );
+        // P0's own end step, its hand over the limit.
+        {
+            let state = runner.state_mut();
+            state.combat = None;
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.phase = Phase::End;
+            state.waiting_for = WaitingFor::Priority { player: P0 };
+        }
+        pass_until(
+            &mut runner,
+            |waiting| matches!(waiting, WaitingFor::DiscardToHandSize { player, .. } if *player == P0),
+        );
+        selected_names(runner.state(), &p0_answer(runner.state(), true))
+    };
+    assert_eq!(discard(true), discard(false));
+    assert_eq!(discard(true), vec!["Walking Corpse".to_string()]);
+}
+
+/// CR 103.5: after one mulligan in a two-player game, P0 keeps seven cards and puts one on the
+/// bottom: Power Artifact, Demonic Tutor ("Search your library for a card, put that card into
+/// your hand, then shuffle."), Walking Corpse, Gifted Aetherborn, Barony Vampire and two lands.
+/// The card scalar bottoms Power Artifact or Demonic Tutor, the two cheapest; a seat putting the
+/// combo together keeps both (the tutor can find Basalt Monolith) and bottoms the Corpse.
+#[test]
+fn a_seat_keeps_its_combo_cards_when_it_bottoms_after_a_mulligan() {
+    let db = integration_card_db();
+    let mut board = Board::new(&db);
+    for card in [
+        "Power Artifact",
+        "Demonic Tutor",
+        "Walking Corpse",
+        "Gifted Aetherborn",
+        "Barony Vampire",
+        "Swamp",
+        "Island",
+    ] {
+        board.hand(card);
+    }
+    board.library("Basalt Monolith");
+    board.library("Walking Ballista");
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.waiting_for = WaitingFor::MulliganDecision {
+        pending: vec![MulliganDecisionEntry {
+            free_reveals_taken: 0,
+            player: P0,
+            mulligan_count: 1,
+            phase: MulliganDecisionPhase::BottomCards {
+                count: 1,
+                then: PendingMulliganAction::Keep,
+            },
+        }],
+        free_first_mulligan: false,
+        declared: Vec::new(),
+    };
+    let (pursuing, control) = selected_with_and_without(&state);
+    assert_eq!(pursuing, vec!["Walking Corpse".to_string()]);
+    assert_eq!(control.len(), 1);
+    assert!(
+        ["Power Artifact", "Demonic Tutor"].contains(&control[0].as_str()),
+        "{control:?}"
     );
 }
 

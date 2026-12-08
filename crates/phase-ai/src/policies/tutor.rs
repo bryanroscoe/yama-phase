@@ -55,14 +55,7 @@ impl TutorPolicy {
 /// library search could find ([`crate::combo::plan::PursuitView::wanted`]);
 /// zero when it wants none of them. A search for a land finds no creature.
 fn most_wanted_findable(ctx: &PolicyContext<'_>, facts: &crate::cast_facts::CastFacts<'_>) -> f64 {
-    let filters: Vec<&engine::types::ability::TargetFilter> = facts
-        .primary_effects
-        .iter()
-        .filter_map(|ability| match &*ability.effect {
-            engine::types::ability::Effect::SearchLibrary { filter, .. } => Some(filter),
-            _ => None,
-        })
-        .collect();
+    let filters = crate::combo::plan::library_search_filters(facts.object);
     ctx.context
         .pursuit
         .most_wanted_findable(ctx.state, ctx.ai_player, facts.object.id, &filters)
@@ -777,6 +770,7 @@ mod tests {
             "Sink".to_string(),
             Zone::Library,
         );
+        crate::test_support::register_deck_lists(&mut state, None);
         let combo = CatalogCombo {
             id: "c".to_string(),
             cards: vec!["Engine Piece".to_string(), "Last Piece".to_string()],
