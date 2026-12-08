@@ -2715,6 +2715,48 @@ mod tests {
         assert_eq!(found, vec![true; 4]);
     }
 
+    /// A booster pack whose every possible content is one card is no random result. Booster
+    /// Tutor ("Open a sealed Magic booster pack, reveal the cards, and put one of them into your
+    /// hand.") opens a pack from a Cube source whose cards are all Lightning Bolt, so the Bolt it
+    /// puts into hand kills an opponent at 3 whatever the game's generator holds: the search
+    /// certifies that line.
+    #[test]
+    fn a_booster_pack_that_cannot_vary_does_not_stop_a_line() {
+        let db = crate::test_support::shared_integration_card_db();
+        let bolt = db
+            .get_face_by_name("Lightning Bolt")
+            .cloned()
+            .expect("the fixture has Lightning Bolt");
+        let pieces = vec!["Booster Tutor".to_string(), "Lightning Bolt".to_string()];
+        let found: Vec<bool> = (0..4u64)
+            .map(|seed| {
+                let p1 = engine::game::scenario::P1;
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                scenario.with_life(p1, 3);
+                scenario.with_library_top(P0, &["Wastes"; 10]);
+                scenario.with_library_top(p1, &["Wastes"; 10]);
+                scenario.add_real_card(P0, "Swamp", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Mountain", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Booster Tutor", Zone::Hand, db);
+                let mut runner = scenario.build();
+                let state = runner.state_mut();
+                state.active_player = P0;
+                state.priority_player = P0;
+                state.loop_detection = LoopDetectionMode::Interactive;
+                state.booster_shelf = std::sync::Arc::new(
+                    engine::types::game_state::BoosterShelf::Cube(vec![bolt.clone(); 4]),
+                );
+                state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+                matches!(
+                    find_winning_line(runner.state(), P0, &pieces, Deadline::none()),
+                    SearchOutcome::Found(_)
+                )
+            })
+            .collect();
+        assert_eq!(found, vec![true; 4]);
+    }
+
     fn oracle_and(spell: &str, library: &[&str]) -> GameState {
         let db = crate::test_support::shared_integration_card_db();
         let mut scenario = GameScenario::new();
