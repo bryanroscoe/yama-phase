@@ -40,11 +40,16 @@
 //! measuring takes show what a repetition adds to the seat's attack, the take
 //! that makes it lethal through the worst block is played, and the line passes
 //! to combat and attacks with everything. The engine's combat witness
-//! (`engine::ai_support::adversarial_swarm_witness`) replays that attack
-//! through every legal block (CR 509.1); only an attack that kills through all
-//! of them is played, and the reducer must end the game with the seat the
-//! winner. A trial that finds nothing changes nothing: the search goes on from
-//! the take it would have declared without it.
+//! (`engine::ai_support::adversarial_swarm_witness_within`) replays that attack
+//! through every legal block (CR 509.1); only an attack that ends the game with
+//! the seat the winner in every one of them is played (CR 104.2a). What it
+//! certifies is a win through every legal block if the opponent passes
+//! priority: a Fog, a blocker cast with flash or any other response is outside
+//! it, as a response to any certified line is (CR 117.3d). A trial stops on a
+//! draw, mill, reveal or library change before its attack (CR 401.2), so it
+//! never rests on hidden cards. Its work and its time are its own: a trial
+//! that finds nothing leaves the search the take, the lines and the time it
+//! had without it.
 //!
 //! ## What it does not do
 //!
@@ -53,10 +58,9 @@
 //!   ordinary play already attacks from there.
 //! - The combat finish certifies an attack at one opponent only, as the witness
 //!   does: two seats, no trample, no creature that blocks more than one, no
-//!   trigger or damage replacement on the way. It assumes, as every line does,
-//!   that the opponent passes priority (CR 117.3d) and so casts no blocker. The
-//!   witness replays each block, so a defender with many potential blocks (two
-//!   untapped creatures against dozens of tokens) is beyond its allowance.
+//!   trigger or damage replacement on the way. The witness replays each block,
+//!   so a defender with many potential blocks (two untapped creatures against
+//!   dozens of tokens) is beyond its allowance.
 //! - Until a line holds an unbounded resource it tries only the cards the
 //!   catalog names. After that it tries every cast and activation the seat
 //!   has, so a payoff the entry does not list is found if the budget reaches
@@ -3315,10 +3319,12 @@ mod tests {
     /// CR 401.2: what a parley reveals is the libraries' hidden order. Kiki-Jiki,
     /// Felidar Guardian and Phabine against Wurmcoil Engine (lifelink) at 20:
     /// the take sized for the attack is lethal through Wurmcoil's block only if
-    /// the beginning-of-combat reveal shows nonland cards (+1/+1 each). The
-    /// same visible board with the tops two lands, or two nonland cards: the
-    /// search decides the same in both, because a trial that meets a reveal
-    /// before its attack stops (reach: it did, in both).
+    /// the beginning-of-combat reveal shows nonland cards (+1/+1 each); two
+    /// lands give two 1/1 Citizens instead, and the defender lives. The same
+    /// visible board with the tops two lands, or two nonland cards: the search
+    /// decides the same in both, because a trial that meets a reveal before its
+    /// attack stops (reach: it did, in both). Without that stop the nonland
+    /// order certifies the attack and the land order does not.
     #[test]
     fn an_attack_trial_never_rests_on_a_reveal() {
         let db = crate::test_support::shared_integration_card_db();
@@ -3328,14 +3334,17 @@ mod tests {
             "Felidar Guardian".to_string(),
         ];
         let mut found = Vec::new();
-        for top in ["Wastes", "Grizzly Bears"] {
+        for lands in [true, false] {
             let mut scenario = GameScenario::new();
             scenario.at_phase(Phase::PreCombatMain);
             scenario.with_life(p1, 20);
             for seat in [P0, p1] {
-                let mut library = vec!["Wastes"; 29];
-                library.insert(0, top);
-                scenario.with_library_top(seat, &library);
+                scenario.with_library_top(seat, &["Library Card"; 29]);
+                if lands {
+                    scenario.add_land_to_library_top(seat, "Revealed Land");
+                } else {
+                    scenario.add_spell_to_library_top(seat, "Revealed Spell", false);
+                }
             }
             scenario.add_real_card(P0, "Kiki-Jiki, Mirror Breaker", Zone::Battlefield, db);
             scenario.add_real_card(P0, "Felidar Guardian", Zone::Battlefield, db);
@@ -3351,7 +3360,7 @@ mod tests {
             let outcome = search.run(&state);
             assert!(
                 search.ledger.hidden > 0,
-                "reach: a trial met the reveal ({top})"
+                "reach: a trial met the reveal (lands {lands})"
             );
             found.push(matches!(outcome, SearchOutcome::Found(_)));
         }
