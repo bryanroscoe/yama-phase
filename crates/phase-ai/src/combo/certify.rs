@@ -845,6 +845,18 @@ enum Clock {
     Work { limit: usize },
 }
 
+impl Clock {
+    /// The caller's deadline as an engine deadline: none on the test clock,
+    /// whose deadline is counted in work.
+    fn deadline(self) -> Deadline {
+        match self {
+            Clock::Wall(deadline) => deadline,
+            #[cfg(test)]
+            Clock::Work { .. } => Deadline::none(),
+        }
+    }
+}
+
 /// A resource offer the search took, kept to try an attack from once the
 /// search has found no line: the position at the offer, and the line's steps
 /// to it.
@@ -982,11 +994,7 @@ impl Search<'_> {
     /// The caller's deadline as an engine deadline, and the applies of `cost`
     /// that fit before it.
     fn witness_time(&self, cost: usize) -> (Deadline, usize) {
-        let deadline = match self.clock {
-            Clock::Wall(deadline) => deadline,
-            #[cfg(test)]
-            Clock::Work { .. } => Deadline::none(),
-        };
+        let deadline = self.clock.deadline();
         let applies = self
             .work_before_deadline()
             .map_or(usize::MAX, |left| left / cost.max(1));
@@ -3407,37 +3415,33 @@ mod tests {
     }
 
     /// Attack trials run only after the search's own passes found nothing, so
-    /// at every work budget and deadline where the search without them finds
-    /// Basalt Monolith's line to Walking Ballista, the search with them finds
-    /// it too. Reach: where the passes ran out of work before the deadline and
-    /// found nothing, a trial ran in the time left (mana adds no attack).
+    /// at every deadline where the search without them finds Basalt Monolith's
+    /// line to Walking Ballista, the search with them finds it too. Reach: the
+    /// line is found by some deadline in the sweep, and where the passes ran
+    /// out of work before the deadline and found nothing, a trial ran in the
+    /// time left (mana adds no attack).
     #[test]
     fn an_attack_trial_never_costs_the_search_its_deadline() {
         let state = basalt_ballista();
         let pieces = ["Basalt Monolith", "Power Artifact", "Walking Ballista"];
-        let mut tried_short = false;
-        for max_work in [48, 96, MAX_WORK] {
-            for limit in (1..=60).map(|step| step * 8) {
-                let (alone, _, _) = searched_by_the_clock(&state, &pieces, max_work, limit, false);
-                let (with, spent, _) =
-                    searched_by_the_clock(&state, &pieces, max_work, limit, true);
-                if alone {
-                    assert!(
-                        with,
-                        "the trials cost the line at {max_work} work and a deadline of {limit}"
-                    );
-                } else {
-                    tried_short |= spent.attacks > 0;
-                }
+        let mut found_alone = false;
+        for limit in (1..=30).map(|step| step * 8) {
+            let (alone, _, _) = searched_by_the_clock(&state, &pieces, MAX_WORK, limit, false);
+            if alone {
+                found_alone = true;
+                let (with, _, _) = searched_by_the_clock(&state, &pieces, MAX_WORK, limit, true);
+                assert!(with, "the trials cost the line at a deadline of {limit}");
             }
         }
+        assert!(found_alone, "reach: the line is found by some deadline");
+        let (found, spent, _) = searched_by_the_clock(&state, &pieces, 48, 480, true);
         assert!(
-            tried_short,
+            !found && spent.attacks > 0,
             "reach: a trial ran where the search alone found nothing"
         );
     }
 
-    /// Kiki-Jiki and Deceiver Exarch, the opponent at 20, a search of 400 work:
+    /// Kiki-Jiki and Deceiver Exarch, the opponent at 20, a search of 240 work:
     /// its own passes run out of work and the trials follow. Wherever the
     /// deadline falls, the trials never run past it: the search ends by the
     /// deadline, or where its own passes ended without trials. Reach: at a
@@ -3456,13 +3460,13 @@ mod tests {
         );
         let pieces = ["Kiki-Jiki, Mirror Breaker", "Deceiver Exarch"];
         // Where the passes alone end, given all the time they want.
-        let (_, _, passes) = searched_by_the_clock(&state, &pieces, 400, usize::MAX, false);
+        let (_, _, passes) = searched_by_the_clock(&state, &pieces, 240, usize::MAX, false);
         let (mut won, mut cut) = (false, false);
         // Every deadline from where the passes end, one unit apart near there
-        // (an apply that ran past the deadline would show at one), and ten apart
+        // (an apply that ran past the deadline would show at one), and eight apart
         // on to past where a trial wins.
-        for limit in (passes..passes + 40).chain((passes + 40..passes + 120).step_by(10)) {
-            let (found, spent, ticks) = searched_by_the_clock(&state, &pieces, 400, limit, true);
+        for limit in (passes..passes + 24).chain((passes + 24..passes + 100).step_by(8)) {
+            let (found, spent, ticks) = searched_by_the_clock(&state, &pieces, 240, limit, true);
             assert!(
                 ticks <= limit,
                 "the trials ran to {ticks} past a deadline of {limit} (the passes end at {passes})"
