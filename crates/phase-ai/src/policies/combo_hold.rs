@@ -113,6 +113,8 @@ mod tests {
             .card_types
             .core_types
             .push(CoreType::Creature);
+        // CR 401.1: P1 knows its deck list, without which it pursues nothing.
+        crate::test_support::register_deck_lists(&mut state, None);
         state.active_player = P1;
         state.priority_player = P1;
         state.waiting_for = WaitingFor::Priority { player: P1 };
