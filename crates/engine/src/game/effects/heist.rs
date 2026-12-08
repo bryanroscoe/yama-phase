@@ -113,7 +113,10 @@ pub fn resolve(
     // cards using the seeded RNG. Clamp to [1, pool size].
     let look = (look_count.max(1) as usize).min(nonland.len());
     let candidates: Vec<ObjectId> = nonland
-        .choose_multiple(state.rng.draw(RandomDraw::Outcome), look)
+        .choose_multiple(
+            state.rng.draw_among(RandomDraw::Outcome, nonland.len()),
+            look,
+        )
         .copied()
         .collect();
 

@@ -6,11 +6,80 @@
 //! which of its deck's combinations it can actually play.
 
 use crate::game::zone_pipeline::{move_object, ZoneMoveRequest, ZoneMoveResult};
+use crate::types::ability::{Effect, ThisWayCause};
 use crate::types::card_type::{CoreType, Supertype};
-use crate::types::game_state::GameState;
+use crate::types::game_state::{GameRng, GameState};
 use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
+
+/// A copy of `state` holding only what `viewer` may know: every object whose
+/// identity `viewer` may not look at is blanked, as a loop-shortcut proposal's
+/// view is (CR 732.2a). That covers the cards of every library and of other
+/// players' hands (CR 400.2, CR 401.2), cards exiled face down that `viewer`
+/// may not examine (CR 406.3), and face-down permanents and spells another
+/// player controls (CR 708.5). The copy can be played on, so an analysis that
+/// starts from it cannot read a hidden card even by playing into it: a card it
+/// draws or finds there is blank.
+///
+/// Nor can it read what the game's next random result will be (a coin flip,
+/// CR 705.1; a die roll, CR 706.1; a shuffle): no player knows that. The copy's
+/// generator is a fresh one with a fixed seed, so it is the same in two games
+/// that differ only in their generators, and an analysis that wants to know
+/// whether it relied on a random result compares
+/// [`GameRng::uncertain_outcome_draws`](crate::types::game_state::GameRng::uncertain_outcome_draws)
+/// before and after.
+///
+/// A blank card carries no commander designation either. CR 903.3 makes the
+/// designation an attribute of the card that it keeps as it changes zones, but
+/// a commander's owner may let it go into a library or a hand (CR 903.9b only
+/// lets them put it into the command zone instead), and a shuffle or a draw
+/// then moves it where no player may follow it (CR 401.2). Its designation on
+/// a blank card would say which hidden card it is, so the copy keeps none of
+/// it there: not the flag, not the tax shown on it, and no record the game
+/// keys by that card (casts from the command zone, a declined return, the
+/// combat damage it dealt).
+pub fn known_position(state: &GameState, viewer: PlayerId) -> GameState {
+    use crate::game::visibility::{identity_projection_for_viewer, IdentityProjection};
+    let mut view = crate::game::visibility::proposer_hidden_view(state, viewer);
+    view.rng_seed = KNOWN_POSITION_SEED;
+    view.rng_word_pos = 0;
+    view.rng = GameRng::seed_from_u64(KNOWN_POSITION_SEED);
+    for (id, projection) in identity_projection_for_viewer(state, viewer) {
+        if matches!(
+            projection,
+            IdentityProjection::Hidden | IdentityProjection::FaceDownRedacted
+        ) {
+            forget_commander(&mut view, id);
+        }
+    }
+    view
+}
+
+/// Remove every commander attribute of the blank card `id` in `view`
+/// ([`known_position`]).
+fn forget_commander(view: &mut GameState, id: ObjectId) {
+    if let Some(object) = view.objects.get_mut(&id) {
+        object.is_commander = false;
+        object.commander_tax = None;
+        object.signature_spell = None;
+    }
+    view.commander_cast_count.remove(&id);
+    view.commander_cast_owners.remove(&id);
+    view.commander_declined_zone_return.remove(&id);
+    view.commander_damage.retain(|entry| entry.commander != id);
+}
+
+/// The seed of every [`known_position`]'s generator.
+const KNOWN_POSITION_SEED: u64 = 0;
+
+/// CR 608.2c: the producer action a resolving `effect` stamps on the objects it
+/// moves into its resolution's tracked set ("exiled this way"), as the resolver
+/// reads it, for an analysis that follows a card through an ability's
+/// instructions.
+pub fn this_way_cause(effect: &Effect) -> Option<ThisWayCause> {
+    crate::game::effects::this_way_cause_for_effect(effect)
+}
 
 /// What a practice position holds beyond the game it was copied from.
 #[derive(Debug, Clone, Copy)]

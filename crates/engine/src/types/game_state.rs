@@ -133,6 +133,9 @@ pub struct GameRng {
     generator: ChaCha20Rng,
     /// Outcome draws made through this generator; not part of the game's identity.
     outcome_draws: u64,
+    /// Of those, the ones that could have come out more than one way; not part of the game's
+    /// identity.
+    uncertain_outcome_draws: u64,
 }
 
 impl GameRng {
@@ -140,18 +143,39 @@ impl GameRng {
         Self {
             generator: ChaCha20Rng::seed_from_u64(seed),
             outcome_draws: 0,
+            uncertain_outcome_draws: 0,
         }
     }
 
+    /// A draw over a fixed range of results (a coin, CR 705.1; a die, CR 706.1), every one of
+    /// them possible.
     pub fn draw(&mut self, kind: RandomDraw) -> &mut ChaCha20Rng {
+        self.draw_among(kind, usize::MAX)
+    }
+
+    /// A draw that picks among `choices` things: one of them, some of them, or their order (a
+    /// card discarded at random, a random target or mode, a hand revealed in random order). With
+    /// one choice or none, the draw cannot come out more than one way, so it is no uncertain
+    /// outcome. The generator advances exactly as [`Self::draw`] would have it, so the game's
+    /// random stream is the same whichever a site calls.
+    pub fn draw_among(&mut self, kind: RandomDraw, choices: usize) -> &mut ChaCha20Rng {
         if kind == RandomDraw::Outcome {
             self.outcome_draws += 1;
+            if choices > 1 {
+                self.uncertain_outcome_draws += 1;
+            }
         }
         &mut self.generator
     }
 
     pub fn outcome_draws(&self) -> u64 {
         self.outcome_draws
+    }
+
+    /// The outcome draws that could have come out more than one way ([`Self::draw_among`]): what
+    /// an analysis counts to tell whether a line rested on a random result no player could know.
+    pub fn uncertain_outcome_draws(&self) -> u64 {
+        self.uncertain_outcome_draws
     }
 
     pub fn get_word_pos(&self) -> u128 {

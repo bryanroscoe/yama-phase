@@ -3537,8 +3537,9 @@ pub fn random_select_targets_for_ability(
                 "No legal targets available for random selection".to_string(),
             ));
         }
+        let choices = candidate_targets.len();
         let pick = candidate_targets
-            .choose(state.rng.draw(RandomDraw::Outcome))
+            .choose(state.rng.draw_among(RandomDraw::Outcome, choices))
             .cloned()
             .ok_or(EngineError::ActionNotAllowed(
                 "Random selection failed to draw a target".to_string(),
@@ -3611,7 +3612,8 @@ pub fn random_select_modal_indices(
             if affordable.is_empty() {
                 break;
             }
-            let pick = *affordable.choose(state.rng.draw(RandomDraw::Outcome))?;
+            let choices = affordable.len();
+            let pick = *affordable.choose(state.rng.draw_among(RandomDraw::Outcome, choices))?;
             spent += u32::from(modal.mode_pawprints[pick]);
             indices.push(pick);
             // "up to" — once the minimum is met, randomly decide to stop.
@@ -3654,11 +3656,12 @@ pub fn random_select_modal_indices(
     let mut indices = Vec::with_capacity(count);
     if modal.allow_repeat_modes {
         for _ in 0..count {
-            indices.push(*legal.choose(state.rng.draw(RandomDraw::Outcome))?);
+            indices.push(*legal.choose(state.rng.draw_among(RandomDraw::Outcome, legal.len()))?);
         }
     } else {
         let mut pool = legal;
-        pool.shuffle(state.rng.draw(RandomDraw::Outcome));
+        let choices = pool.len();
+        pool.shuffle(state.rng.draw_among(RandomDraw::Outcome, choices));
         indices.extend(pool.into_iter().take(count));
     }
     Some(indices)

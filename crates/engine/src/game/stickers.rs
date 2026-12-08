@@ -116,7 +116,10 @@ pub(super) fn select_pregame_sticker_sheets(state: &mut GameState) {
                 Vec::new()
             } else {
                 eligible
-                    .choose_multiple(state.rng.draw(RandomDraw::Outcome), ACTIVE_SHEET_LIMIT)
+                    .choose_multiple(
+                        state.rng.draw_among(RandomDraw::Outcome, eligible.len()),
+                        ACTIVE_SHEET_LIMIT,
+                    )
                     .map(|&name| name.to_owned())
                     .collect()
             };

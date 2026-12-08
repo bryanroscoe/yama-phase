@@ -110,6 +110,7 @@ use crate::config::AiConfig;
 use crate::session::AiSession;
 
 use super::catalog::CatalogCombo;
+use super::plan::Sight;
 
 /// The work one search may spend across every depth it tries: one unit for each
 /// reducer apply, and more for a shortcut, which the engine plays out cycle by
@@ -474,16 +475,23 @@ pub(crate) fn at_open_main(state: &GameState, ai_player: PlayerId) -> bool {
 
 /// Whether `ai_player` has a card named `name` somewhere it can use it: on the
 /// battlefield while the seat controls it; anywhere else but the library and
-/// the stack, while the seat owns it.
-pub(crate) fn usable(state: &GameState, ai_player: PlayerId, name: &str) -> bool {
-    state.objects.values().any(|object| {
-        object.name.eq_ignore_ascii_case(name)
-            && match object.zone {
-                Zone::Library | Zone::Stack => false,
-                Zone::Battlefield => object.controller == ai_player,
-                _ => object.owner == ai_player,
-            }
+/// the stack, while the seat owns it. CR 406.3 + CR 708.5: only a card whose
+/// identity the seat sees (`sight`) counts; a card of its exiled face down by
+/// another player's effect is no card it knows it has.
+pub(crate) fn usable(sight: &Sight<'_>, ai_player: PlayerId, name: &str) -> bool {
+    sight.state().objects.values().any(|object| {
+        object.name.eq_ignore_ascii_case(name) && mine(object, ai_player) && sight.sees(object)
     })
+}
+
+/// On the battlefield a card is the seat's to use while the seat controls it;
+/// anywhere else but the library and the stack, while the seat owns it.
+fn mine(object: &GameObject, ai_player: PlayerId) -> bool {
+    match object.zone {
+        Zone::Library | Zone::Stack => false,
+        Zone::Battlefield => object.controller == ai_player,
+        _ => object.owner == ai_player,
+    }
 }
 
 /// Whether a search for a combo line would start at `state`: a combo is live,
@@ -513,14 +521,8 @@ fn live_pieces(
     ai_player: PlayerId,
     combos: &[CatalogCombo],
 ) -> Option<(Vec<String>, u64)> {
-    // On the battlefield a card is the seat's to use while the seat controls it;
-    // anywhere else, while the seat owns it.
-    let mine = |object: &GameObject| match object.zone {
-        Zone::Library | Zone::Stack => false,
-        Zone::Battlefield => object.controller == ai_player,
-        _ => object.owner == ai_player,
-    };
-    let usable = |name: &str| usable(state, ai_player, name);
+    let sight = Sight::new(state, ai_player);
+    let usable = |name: &str| usable(&sight, ai_player, name);
     let mut pieces: Vec<String> = Vec::new();
     for combo in combos {
         if combo.cards.iter().all(|card| usable(card)) {
@@ -540,10 +542,11 @@ fn live_pieces(
         .objects
         .values()
         .filter(|object| {
-            mine(object)
+            mine(object, ai_player)
                 && pieces
                     .iter()
                     .any(|piece| piece.eq_ignore_ascii_case(&object.name))
+                && sight.sees(object)
         })
         .map(|object| (object.name.to_lowercase(), object.zone))
         .collect();
@@ -595,6 +598,7 @@ impl<'a> Search<'a> {
             stage_depth: 0,
             cut_short: false,
             held_resource: false,
+            outcomes_at_root: 0,
             probe_takes: HashMap::new(),
             stage_baseline: None,
             ledger: Ledger::default(),
@@ -611,10 +615,23 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Whether the line that reached `state` drew a random outcome on the way
+    /// that could have come out more than one way (a coin flip, CR 705.1; a
+    /// die roll, CR 706.1; a card discarded at random from a hand of two). No
+    /// player can know such a result before it is drawn, so a win that rested
+    /// on one is no certified line, whatever the game's generator would have
+    /// said: the search would have read the generator's hidden state. A draw
+    /// that cannot vary (the last card of a hand discarded at random) is no
+    /// such result.
+    fn rests_on_chance(&self, state: &GameState) -> bool {
+        state.rng.uncertain_outcome_draws() != self.outcomes_at_root
+    }
+
     /// A search from `state`: its own iterative-deepening passes, then, only if
     /// they found no line, attacks tried from the resource offers they took
     /// ([`Self::attack_trials_after`]).
     fn run(&mut self, state: &GameState) -> SearchOutcome {
+        self.outcomes_at_root = state.rng.uncertain_outcome_draws();
         match self.passes(state) {
             SearchOutcome::Found(steps) => SearchOutcome::Found(steps),
             outcome => {
@@ -898,6 +915,9 @@ struct Search<'a> {
     cut_short: bool,
     /// Whether any line tried took an unbounded resource.
     held_resource: bool,
+    /// The uncertain random outcomes the game had drawn where the search
+    /// started ([`engine::types::game_state::GameRng::uncertain_outcome_draws`]).
+    outcomes_at_root: u64,
     /// The takes the probe running now played to the table's acceptance, by
     /// count.
     probe_takes: HashMap<u32, Box<GameState>>,
@@ -1288,7 +1308,7 @@ impl Search<'_> {
             // CR 104.2: only a game the seat won certifies a line. Read before the
             // budget, so the apply that won the game is not thrown away.
             if let WaitingFor::GameOver { winner } = &state.waiting_for {
-                return if *winner == Some(self.player) {
+                return if *winner == Some(self.player) && !self.rests_on_chance(&state) {
                     Settled::Won
                 } else {
                     Settled::Dead
@@ -1606,7 +1626,8 @@ impl Search<'_> {
         let mut block: Option<Vec<(ObjectId, ObjectId)>> = None;
         loop {
             if let WaitingFor::GameOver { winner } = &state.waiting_for {
-                return (*winner == Some(self.player)).then_some(finish.steps);
+                return (*winner == Some(self.player) && !self.rests_on_chance(&state))
+                    .then_some(finish.steps);
             }
             let in_combat = matches!(
                 state.phase,
@@ -2620,6 +2641,122 @@ mod tests {
     /// Thassa's Oracle and `spell` in a two-seat game, P0's library `library`
     /// top first, with lands enough to cast both and the card reference seeded
     /// as live hosts seed it.
+    /// CR 705.1: no player knows how a coin will land before it is flipped. Krark, the
+    /// Thumbless ("Whenever you cast an instant or sorcery spell, flip a coin. ... If you win
+    /// the flip, copy that spell, ...") is in play with a Mountain, Lightning Bolt in hand, the
+    /// opponent at 5: Bolt and its copy kill only on a won flip. Whatever the game's generator
+    /// holds, the search certifies no line: one that won would have read the generator.
+    #[test]
+    fn a_line_that_rests_on_a_coin_flip_is_not_certified() {
+        let db = crate::test_support::shared_integration_card_db();
+        let pieces = vec![
+            "Krark, the Thumbless".to_string(),
+            "Lightning Bolt".to_string(),
+        ];
+        let found: Vec<bool> = (0..8u64)
+            .map(|seed| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                scenario.with_life(engine::game::scenario::P1, 5);
+                scenario.with_library_top(P0, &["Wastes"; 10]);
+                scenario.with_library_top(engine::game::scenario::P1, &["Wastes"; 10]);
+                scenario.add_real_card(P0, "Krark, the Thumbless", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Mountain", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Lightning Bolt", Zone::Hand, db);
+                let mut runner = scenario.build();
+                let state = runner.state_mut();
+                state.active_player = P0;
+                state.priority_player = P0;
+                state.loop_detection = LoopDetectionMode::Interactive;
+                state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+                matches!(
+                    find_winning_line(runner.state(), P0, &pieces, Deadline::none()),
+                    SearchOutcome::Found(_)
+                )
+            })
+            .collect();
+        assert_eq!(found, vec![false; 8]);
+    }
+
+    /// CR 701.9b: a card discarded at random from a hand of one is no random result: it is that
+    /// card. Hymn to Tourach ("Target player discards two cards at random.") with Megrim
+    /// ("Whenever an opponent discards a card, this enchantment deals 2 damage to that player.")
+    /// in play kills an opponent at 2 whose hand is one Swamp, whatever the game's generator
+    /// holds: the search certifies that line.
+    #[test]
+    fn a_random_discard_that_cannot_vary_does_not_stop_a_line() {
+        let db = crate::test_support::shared_integration_card_db();
+        let pieces = vec!["Hymn to Tourach".to_string(), "Megrim".to_string()];
+        let found: Vec<bool> = (0..4u64)
+            .map(|seed| {
+                let p1 = engine::game::scenario::P1;
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                scenario.with_life(p1, 2);
+                scenario.with_library_top(P0, &["Wastes"; 10]);
+                scenario.with_library_top(p1, &["Wastes"; 10]);
+                scenario.add_real_card(P0, "Megrim", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Swamp", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Swamp", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Hymn to Tourach", Zone::Hand, db);
+                scenario.add_real_card(p1, "Swamp", Zone::Hand, db);
+                let mut runner = scenario.build();
+                let state = runner.state_mut();
+                state.active_player = P0;
+                state.priority_player = P0;
+                state.loop_detection = LoopDetectionMode::Interactive;
+                state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+                matches!(
+                    find_winning_line(runner.state(), P0, &pieces, Deadline::none()),
+                    SearchOutcome::Found(_)
+                )
+            })
+            .collect();
+        assert_eq!(found, vec![true; 4]);
+    }
+
+    /// A booster pack whose every possible content is one card is no random result. Booster
+    /// Tutor ("Open a sealed Magic booster pack, reveal the cards, and put one of them into your
+    /// hand.") opens a pack from a Cube source whose cards are all Lightning Bolt, so the Bolt it
+    /// puts into hand kills an opponent at 3 whatever the game's generator holds: the search
+    /// certifies that line.
+    #[test]
+    fn a_booster_pack_that_cannot_vary_does_not_stop_a_line() {
+        let db = crate::test_support::shared_integration_card_db();
+        let bolt = db
+            .get_face_by_name("Lightning Bolt")
+            .cloned()
+            .expect("the fixture has Lightning Bolt");
+        let pieces = vec!["Booster Tutor".to_string(), "Lightning Bolt".to_string()];
+        let found: Vec<bool> = (0..4u64)
+            .map(|seed| {
+                let p1 = engine::game::scenario::P1;
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                scenario.with_life(p1, 3);
+                scenario.with_library_top(P0, &["Wastes"; 10]);
+                scenario.with_library_top(p1, &["Wastes"; 10]);
+                scenario.add_real_card(P0, "Swamp", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Mountain", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Booster Tutor", Zone::Hand, db);
+                let mut runner = scenario.build();
+                let state = runner.state_mut();
+                state.active_player = P0;
+                state.priority_player = P0;
+                state.loop_detection = LoopDetectionMode::Interactive;
+                state.booster_shelf = std::sync::Arc::new(
+                    engine::types::game_state::BoosterShelf::Cube(vec![bolt.clone(); 4]),
+                );
+                state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+                matches!(
+                    find_winning_line(runner.state(), P0, &pieces, Deadline::none()),
+                    SearchOutcome::Found(_)
+                )
+            })
+            .collect();
+        assert_eq!(found, vec![true; 4]);
+    }
+
     fn oracle_and(spell: &str, library: &[&str]) -> GameState {
         let db = crate::test_support::shared_integration_card_db();
         let mut scenario = GameScenario::new();

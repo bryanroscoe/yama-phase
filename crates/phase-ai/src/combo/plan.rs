@@ -12,6 +12,13 @@
 //! If it does not, the combo is tried once more with every card in hand, for a
 //! combo that wins as a card is cast or enters.
 //!
+//! The copy holds only what the seat knows ([`engine::ai_support::known_position`]):
+//! every card it may not look at is blank there. A card the seat holds where it
+//! can see it is set out as it is; one that may still be in its library, as
+//! its registered deck list infers (CR 401.1), is set out as the list's printed
+//! card. So the rehearsal, and every decision that reads what it showed, is the
+//! same in two games that differ only in which hidden card is which.
+//!
 //! A combo that makes an unbounded resource and stops (a mana loop with nothing
 //! to spend it on) is rehearsed once more with the deck's X spells in hand. If
 //! that wins, the X spell that did it is remembered as part of the goal.
@@ -66,8 +73,9 @@ use engine::game::deck_loading::DeckEntry;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, Effect, LibraryPosition, TargetFilter,
+    AbilityDefinition, AbilityKind, Effect, LibraryPosition, TargetFilter, ThisWayCause,
 };
+use engine::types::card::CardFace;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, PlayerDeckPool};
 use engine::types::identifiers::ObjectId;
@@ -137,8 +145,12 @@ pub(crate) struct DeckPlan {
 
 /// Rehearse `combo` for `player` from `state`. `None` when `state` is not a
 /// position a rehearsal can start from (the player's own main phase, the stack
-/// empty, the player to act, loop detection interactive) or the player owns no
-/// card of one of the combo's names.
+/// empty, the player to act, loop detection interactive), the player has no
+/// registered deck list, or the player can neither see nor infer a card of one
+/// of the combo's names.
+///
+/// The rehearsal reads only what `player` knows ([`PracticeBase`]), so two games
+/// that differ only in which hidden card is which rehearse alike.
 pub fn rehearse(state: &GameState, player: PlayerId, combo: &CatalogCombo) -> Option<Rehearsal> {
     rehearse_within(state, player, combo, Deadline::none())
 }
@@ -152,31 +164,25 @@ fn rehearse_within(
     if !certify::search_may_start(state, player) || combo.cards.is_empty() {
         return None;
     }
-    // The cards to set out. One already in play, or somewhere the live search
-    // would use it from, stays where it is.
-    let mut staged: Vec<&GameObject> = Vec::new();
-    for card in &combo.cards {
-        let object = held_copy(state, player, card)?;
-        if matches!(object.zone, Zone::Library | Zone::Hand) {
-            staged.push(object);
-        }
-    }
+    let base = PracticeBase::new(state, player, combo)?;
     // First with what stays in play already in play. If that makes nothing,
     // with every card in hand: a combo that wins as a card is cast or enters
     // (CR 603.6a) has to cast it.
-    let ahead: Vec<ObjectId> = staged
+    let ahead: Vec<ObjectId> = base
+        .staged
         .iter()
-        .filter(|object| enters_ahead(object))
-        .map(|object| object.id)
+        .copied()
+        .filter(|id| enters_ahead(&base.game.objects[id]))
         .collect();
     let all_in_hand = (!ahead.is_empty()).then(Vec::new);
     for battlefield in std::iter::once(ahead).chain(all_in_hand) {
-        let hand: Vec<&GameObject> = staged
+        let hand: Vec<ObjectId> = base
+            .staged
             .iter()
             .copied()
-            .filter(|object| !battlefield.contains(&object.id))
+            .filter(|id| !battlefield.contains(id))
             .collect();
-        match rehearse_set_out(state, player, combo, &battlefield, &hand, deadline) {
+        match rehearse_set_out(&base, player, combo, &battlefield, &hand, deadline) {
             SetOut::Won { with, cast } => return Some(Rehearsal::Wins { with, cast }),
             // A combo that makes its resource and has nothing to spend it on
             // would make it again from hand.
@@ -202,25 +208,21 @@ enum SetOut {
 }
 
 fn rehearse_set_out(
-    state: &GameState,
+    base: &PracticeBase,
     player: PlayerId,
     combo: &CatalogCombo,
     battlefield: &[ObjectId],
-    in_hand: &[&GameObject],
+    in_hand: &[ObjectId],
     deadline: Deadline,
 ) -> SetOut {
     let hand_cost: usize = in_hand
         .iter()
-        .map(|object| {
-            object.mana_cost.mana_value() as usize
-                + if object.mana_cost.has_x() {
-                    X_SPELL_LANDS
-                } else {
-                    0
-                }
+        .map(|id| {
+            let cost = &base.game.objects[id].mana_cost;
+            cost.mana_value() as usize + if cost.has_x() { X_SPELL_LANDS } else { 0 }
         })
         .sum();
-    let mut hand: Vec<ObjectId> = in_hand.iter().map(|object| object.id).collect();
+    let mut hand: Vec<ObjectId> = in_hand.to_vec();
     let lands = (hand_cost + SPARE_LANDS).min(MAX_LANDS);
     let setup = PracticeSetup {
         battlefield,
@@ -228,13 +230,13 @@ fn rehearse_set_out(
         lands,
     };
     // A combo that cannot be set out is one this rehearsal cannot vouch for.
-    let Some(practice) = practice_position(state, player, &setup) else {
+    let Some(practice) = practice_position(&base.game, player, &setup) else {
         return SetOut::Nothing;
     };
     let (outcome, held_resource) =
         certify::search_line(&practice, player, &combo.cards, deadline, REHEARSAL_WORK);
     if let SearchOutcome::Found(steps) = &outcome {
-        return line_cards(state, steps, &combo.cards);
+        return line_cards(&base.game, steps, &combo.cards);
     }
     if !held_resource {
         return SetOut::Nothing;
@@ -242,18 +244,17 @@ fn rehearse_set_out(
 
     // The combo makes something and has nothing to spend it on. Try again with
     // the deck's X spells in hand.
-    let payoffs = x_spells(state, player, &combo.cards);
-    if payoffs.is_empty() {
+    if base.payoffs.is_empty() {
         return SetOut::HeldResource;
     }
-    hand.extend(payoffs.iter().map(|object| object.id));
+    hand.extend(&base.payoffs);
     let setup = PracticeSetup {
         battlefield,
         hand: &hand,
         // The resource may not be mana.
         lands: (lands + X_SPELL_LANDS).min(MAX_LANDS),
     };
-    let Some(practice) = practice_position(state, player, &setup) else {
+    let Some(practice) = practice_position(&base.game, player, &setup) else {
         return SetOut::HeldResource;
     };
     let (outcome, _) =
@@ -261,18 +262,18 @@ fn rehearse_set_out(
     let SearchOutcome::Found(steps) = outcome else {
         return SetOut::HeldResource;
     };
-    line_cards(state, &steps, &combo.cards)
+    line_cards(&base.game, &steps, &combo.cards)
 }
 
 /// What a winning line cast: the combo's own cards (`cast`), and the cards
 /// outside it that are cast for X (`with`: the spells that spent what the combo
-/// made). Named as `state` names them; a practice copy keeps the ids of the
-/// game it was made from.
-fn line_cards(state: &GameState, steps: &[certify::LineStep], named: &[String]) -> SetOut {
+/// made). Named as `game`, the position the practice was set out from, names
+/// them; a practice copy keeps the ids of the game it was made from.
+fn line_cards(game: &GameState, steps: &[certify::LineStep], named: &[String]) -> SetOut {
     let mut with: Vec<String> = Vec::new();
     let mut cast: Vec<String> = Vec::new();
     for id in steps.iter().filter_map(certify::LineStep::cast) {
-        let Some(object) = state.objects.get(&id) else {
+        let Some(object) = game.objects.get(&id) else {
             continue;
         };
         let piece = named
@@ -292,29 +293,212 @@ fn line_cards(state: &GameState, steps: &[certify::LineStep], named: &[String]) 
     SetOut::Won { with, cast }
 }
 
-/// `player`'s copy of the card named `name`: one already on the battlefield if
-/// there is one, then one in hand, then one in the library (which a rehearsal
-/// can set out), then anywhere else. The lowest id of equals, so the answer
-/// does not depend on map order.
-fn held_copy<'a>(state: &'a GameState, player: PlayerId, name: &str) -> Option<&'a GameObject> {
+/// The position a rehearsal sets a combo out from: the game as `player` knows
+/// it, its library filled from its deck list.
+///
+/// The game is [`engine::ai_support::known_position`]: every card `player` may
+/// not look at is blank there (its library, CR 401.2; other players' hands,
+/// CR 400.2; a card exiled face down, CR 406.3; a face-down permanent another
+/// player controls, CR 708.5). Each blank card of its library then becomes a
+/// printed card of its deck list that may still be there ([`LibraryAccount`],
+/// CR 401.1), less the library cards it sees: first the combo's cards it does
+/// not hold where it can see them, then the X spells that may spend what the
+/// combo makes, then lands, then the rest in deck-list order. The library keeps
+/// its size, which every player may count (CR 401.3): a combo card with no
+/// blank left for it is not staged, and a combo that needs it is not
+/// rehearsed. A practice set out from this, and every line played on that
+/// practice, can read nothing the seat does not know: which card sits where is
+/// a function of the deck list and of what the seat sees alone.
+struct PracticeBase {
+    game: GameState,
+    /// The combo's cards a practice puts in hand or onto the battlefield: the
+    /// seat's own hand cards and library cards. A card the seat already has on
+    /// the battlefield, or in another zone it can see, stays.
+    staged: Vec<ObjectId>,
+    /// The X spells tried as the payoff of a combo that only makes a resource,
+    /// one of each name, in name order.
+    payoffs: Vec<ObjectId>,
+}
+
+impl PracticeBase {
+    /// `None` when `player` has no registered deck list, or a card of `combo`
+    /// is neither where `player` sees it nor possibly in its library.
+    fn new(state: &GameState, player: PlayerId, combo: &CatalogCombo) -> Option<Self> {
+        let sight = Sight::new(state, player);
+        let account = LibraryAccount::new(state, player, &sight)?;
+        let mut stock = account.stock();
+        let mut library = LibrarySlots {
+            game: engine::ai_support::known_position(state, player),
+            player,
+            blanks: std::collections::VecDeque::new(),
+        };
+        // A library card the seat sees (one it looked at) stays as it is and
+        // is not printed again; the others are blank in the known position.
+        for id in state.library_of(player) {
+            let Some(object) = state.objects.get(id) else {
+                continue;
+            };
+            if sight.sees(object) {
+                stock.remove_printed(object);
+            } else {
+                library.blanks.push_back(*id);
+            }
+        }
+        let mut staged = Vec::new();
+        for card in &combo.cards {
+            match seen_copy(&library.game, player, card) {
+                // A permanent it controls is in play already.
+                Some((_, Zone::Battlefield)) => {}
+                Some((id, Zone::Hand | Zone::Library)) => staged.push(id),
+                // One it does not see may be in a library card it does not
+                // see, if one is left for it.
+                seen => match stock
+                    .take(|face| face.name.eq_ignore_ascii_case(card))
+                    .and_then(|face| library.print(&face))
+                {
+                    Some(id) => staged.push(id),
+                    // A copy it sees in a zone a line may use it from stays.
+                    None if seen.is_some() => {}
+                    None => return None,
+                },
+            }
+        }
+        let payoffs = payoffs(&mut library, &mut stock, &combo.cards);
+        // The lands a practice may put onto the battlefield beside them, then
+        // the rest of what may be in the library.
+        let is_land = |face: &CardFace| face.card_type.core_types.contains(&CoreType::Land);
+        while let Some(face) = stock.take(is_land) {
+            if library.print(&face).is_none() {
+                break;
+            }
+        }
+        while let Some(face) = stock.take(|_| true) {
+            if library.print(&face).is_none() {
+                break;
+            }
+        }
+        Some(Self {
+            game: library.game,
+            staged,
+            payoffs,
+        })
+    }
+}
+
+/// A known position whose blank library cards are being replaced by printed
+/// cards of the deck list ([`PracticeBase`]).
+struct LibrarySlots {
+    game: GameState,
+    player: PlayerId,
+    /// The blank cards of the library, top first.
+    blanks: std::collections::VecDeque<ObjectId>,
+}
+
+impl LibrarySlots {
+    /// Put the printed card `face` of the deck list into the library in place
+    /// of the next blank card; `None`, and nothing put, when no blank is left:
+    /// the library never grows (CR 401.3). The card gets its other face from
+    /// the game's card database where there is one (an adventure, a modal or
+    /// transforming double-faced card, CR 712 + CR 715).
+    fn print(&mut self, face: &CardFace) -> Option<ObjectId> {
+        let slot = self.blanks.pop_front()?;
+        let game = &mut self.game;
+        let id = engine::game::deck_loading::create_object_from_card_face(game, face, self.player);
+        if let Some(db) = game.card_db.clone() {
+            if let Some(object) = game.objects.get_mut(&id) {
+                engine::game::printed_cards::populate_back_face_if_dfc(object, db.arc(), face);
+            }
+        }
+        // The printed card takes the blank's place: same id, same position.
+        game.library_of_mut(self.player).retain(|card| *card != id);
+        let mut object = game.objects.remove(&id)?;
+        object.id = slot;
+        game.objects.insert(slot, object);
+        Some(slot)
+    }
+}
+
+/// `player`'s copy of the card named `name` that `game` shows, with its zone:
+/// one on the battlefield under its control if there is one, then one in its
+/// hand, then one in its library, then one it owns in another zone outside the
+/// stack. The lowest id of equals, so the answer does not depend on map order.
+/// `game` is a [`engine::ai_support::known_position`], where a card the seat
+/// may not look at has no name.
+fn seen_copy(game: &GameState, player: PlayerId, name: &str) -> Option<(ObjectId, Zone)> {
     let rank = |object: &GameObject| match object.zone {
         Zone::Battlefield => 0,
         Zone::Hand => 1,
         Zone::Library => 2,
         _ => 3,
     };
-    state
-        .objects
+    game.objects
         .values()
         .filter(|object| {
             object.name.eq_ignore_ascii_case(name)
-                && object.zone != Zone::Stack
                 && match object.zone {
+                    Zone::Stack => false,
                     Zone::Battlefield => object.controller == player,
                     _ => object.owner == player,
                 }
         })
         .min_by_key(|object| (rank(object), object.id))
+        .map(|object| (object.id, object.zone))
+}
+
+/// The X spells a rehearsal may try as a payoff, at most [`MAX_PAYOFFS`], one
+/// of each name, that `named` does not already list: first the ones the seat
+/// sees in its hand or its library (a revealed top card), in name order; then,
+/// in name order, the ones its deck list may still have in a library card it
+/// does not see, printed there from `stock`. Only a card that can be set out
+/// takes a place: a guess with no unknown library card left for it takes none,
+/// so it never crowds out a payoff the seat sees.
+fn payoffs(library: &mut LibrarySlots, stock: &mut DeckStock, named: &[String]) -> Vec<ObjectId> {
+    let player = library.player;
+    let unnamed = |name: &str| !named.iter().any(|card| card.eq_ignore_ascii_case(name));
+    // In the known position a library card the seat does not see is blank,
+    // and the combo's own printed cards are named, so this reads only cards it
+    // sees.
+    let mut seen: Vec<(String, ObjectId)> = library
+        .game
+        .objects
+        .values()
+        .filter(|object| {
+            object.owner == player
+                && matches!(object.zone, Zone::Hand | Zone::Library)
+                && object.mana_cost.has_x()
+                && unnamed(&object.name)
+        })
+        .map(|object| (object.name.clone(), object.id))
+        .collect();
+    seen.sort_unstable();
+    seen.dedup_by(|later, earlier| later.0 == earlier.0);
+    seen.truncate(MAX_PAYOFFS);
+    let mut guessed: Vec<String> = stock
+        .faces()
+        .filter(|face| {
+            face.mana_cost.has_x()
+                && unnamed(&face.name)
+                && !seen.iter().any(|(name, _)| *name == face.name)
+        })
+        .map(|face| face.name.clone())
+        .collect();
+    guessed.sort_unstable();
+    guessed.dedup();
+    let mut payoffs: Vec<ObjectId> = seen.into_iter().map(|(_, id)| id).collect();
+    for name in guessed {
+        if payoffs.len() == MAX_PAYOFFS {
+            break;
+        }
+        let Some(face) = stock.take(|face| face.name == name) else {
+            continue;
+        };
+        match library.print(&face) {
+            Some(id) => payoffs.push(id),
+            // No unknown library card is left for any guess.
+            None => break,
+        }
+    }
+    payoffs
 }
 
 /// Whether a practice position puts this card onto the battlefield rather than
@@ -326,31 +510,6 @@ fn enters_ahead(object: &GameObject) -> bool {
         && !types.core_types.contains(&CoreType::Sorcery)
         && !types.subtypes.iter().any(|subtype| subtype == "Aura")
         && !object.mana_cost.has_x()
-}
-
-/// The X spells in `player`'s library and hand that `named` does not already
-/// list, one of each name, in name order.
-fn x_spells<'a>(state: &'a GameState, player: PlayerId, named: &[String]) -> Vec<&'a GameObject> {
-    let mut spells: Vec<&GameObject> = state
-        .objects
-        .values()
-        .filter(|object| {
-            object.owner == player
-                && matches!(object.zone, Zone::Library | Zone::Hand)
-                && object.mana_cost.has_x()
-                && !named
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&object.name))
-        })
-        .collect();
-    spells.sort_unstable_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    spells.dedup_by(|later, earlier| later.name == earlier.name);
-    spells.truncate(MAX_PAYOFFS);
-    spells
 }
 
 /// The combo this seat would rehearse now, if one is due: none this turn yet,
@@ -369,12 +528,13 @@ fn next_to_rehearse<'a>(
     {
         return None;
     }
+    let sight = Sight::new(state, player);
     combos.iter().find(|combo| {
         !plan.is_some_and(|plan| plan.known.contains_key(&combo.id))
             && !combo
                 .cards
                 .iter()
-                .all(|card| certify::usable(state, player, card))
+                .all(|card| certify::usable(&sight, player, card))
     })
 }
 
@@ -650,7 +810,7 @@ pub(crate) enum PieceRole {
 /// and the library cards it is looking at. A card's role never depends on
 /// where in the library a card sits, or on which of its hidden cards is
 /// which: what may still be in the library is inferred from its deck list
-/// ([`may_be_in_library`]), and a tutor is tested against that list's printed
+/// ([`LibraryAccount`]), and a tutor is tested against that list's printed
 /// cards ([`DeckProbe`]).
 pub(crate) struct ComboRoles<'a> {
     state: &'a GameState,
@@ -717,26 +877,36 @@ impl ComboRoles<'_> {
 
 /// The filters of the searches `card` makes of its caster's own library when
 /// it resolves as a spell (CR 701.23a) and then delivers the card it found
-/// where the caster can use it: what a tutor fetches for its caster. A search
-/// of another player's library (Praetor's Grasp: "Search target opponent's
-/// library for a card") finds nothing of the caster's; a search that only
-/// reveals the card and shuffles it back (Grim Reminder) or puts it into a
-/// graveyard (CR 404.1: Entomb) delivers nothing a combo can be cast from.
+/// where the caster can use it: what a tutor fetches for its caster. Every
+/// search of the spell counts, a later one too (Increasing Ambition: "If this
+/// spell was cast from a graveyard, instead search your library for two
+/// cards"). A search of another player's library (Praetor's Grasp: "Search
+/// target opponent's library for a card") finds nothing of the caster's; a
+/// search that only reveals the card and shuffles it back (Grim Reminder) or
+/// puts it into a graveyard (CR 404.1: Entomb) delivers nothing a combo can be
+/// cast from.
 pub(crate) fn library_search_filters(card: &GameObject) -> Vec<&TargetFilter> {
-    card.abilities
+    let mut filters = Vec::new();
+    let mut pending: Vec<&AbilityDefinition> = card
+        .abilities
         .iter()
         .filter(|ability| ability.kind == AbilityKind::Spell)
-        .filter_map(|ability| match &*ability.effect {
-            Effect::SearchLibrary {
-                filter,
-                target_player,
-                ..
-            } if searches_own_library(target_player.as_ref()) && delivers_found_card(ability) => {
-                Some(filter)
+        .collect();
+    while let Some(ability) = pending.pop() {
+        if let Effect::SearchLibrary {
+            filter,
+            target_player,
+            ..
+        } = &*ability.effect
+        {
+            if searches_own_library(target_player.as_ref()) && delivers_found_card(ability) {
+                filters.push(filter);
             }
-            _ => None,
-        })
-        .collect()
+        }
+        pending.extend(ability.sub_ability.as_deref());
+        pending.extend(ability.else_ability.as_deref());
+    }
+    filters
 }
 
 /// Whether a search's player binding is its caster's own library: no binding,
@@ -745,40 +915,171 @@ fn searches_own_library(target_player: Option<&TargetFilter>) -> bool {
     matches!(target_player, None | Some(TargetFilter::Controller))
 }
 
-/// Whether the abilities that follow a search deliver the card it found where
-/// its caster can play it, on any branch (a step, or the branch an "if you
-/// don't" takes): into a hand or onto the battlefield (including from where an
-/// earlier step parked it), cast from where it was put (Beseech the Mirror
-/// exiles the card, then casts it or, if it isn't cast, puts it into the hand),
-/// or onto the top of the library, where the next draw takes it (CR 121.1:
-/// Vampiric Tutor). A search that only reveals the card and shuffles it back
-/// (Grim Reminder), or puts it into a graveyard or exile and no further,
-/// delivers nothing.
+/// Whether a search delivers the card it found where its caster can play it,
+/// on any branch of what follows it.
+///
+/// - A search that splits what it found between two zones (CR 608.2c: Final
+///   Parting, "Put one into your hand and the other into your graveyard") lets
+///   the searcher choose which card goes where, so it delivers one when either
+///   zone is a hand or the battlefield.
+/// - Otherwise the found card is followed through the instructions after the
+///   search ([`follows_to_use`]). It is delivered by a move of that card into a
+///   hand or onto the battlefield (including from where an earlier step parked
+///   it), a cast of it from where it was put (Beseech the Mirror exiles the
+///   card, then casts it or, if it isn't cast, puts it into the hand), or a move
+///   of it onto the top of the library, where the next draw takes it (CR 121.1:
+///   Vampiric Tutor). A search that only reveals the card and shuffles it back
+///   (Grim Reminder), or puts it into a graveyard or exile and no further,
+///   delivers nothing; nor does a later move or cast of some other card.
 fn delivers_found_card(search: &AbilityDefinition) -> bool {
-    let usable = |zone: &Zone| matches!(zone, Zone::Hand | Zone::Battlefield);
-    let mut pending: Vec<&AbilityDefinition> = search
+    if let Effect::SearchLibrary {
+        split: Some(split), ..
+    } = &*search.effect
+    {
+        return usable_zone(split.primary_destination) || usable_zone(split.rest_destination);
+    }
+    let found = FoundCard {
+        zone: Zone::Library,
+        bound: true,
+        tracked: None,
+    };
+    search
         .sub_ability
-        .iter()
-        .map(|ability| &**ability)
-        .collect();
-    while let Some(ability) = pending.pop() {
-        match &*ability.effect {
-            Effect::ChangeZone { destination, .. } | Effect::ChangeZoneAll { destination, .. }
-                if usable(destination) =>
-            {
+        .as_deref()
+        .is_some_and(|next| follows_to_use(next, found))
+}
+
+/// A zone a card can be played or used from once it is there: a hand, or the
+/// battlefield.
+fn usable_zone(zone: Zone) -> bool {
+    matches!(zone, Zone::Hand | Zone::Battlefield)
+}
+
+/// Where a search's found card is, as the instructions after the search
+/// resolve in order (CR 608.2c).
+#[derive(Debug, Clone, Copy)]
+struct FoundCard {
+    /// The zone it is in.
+    zone: Zone,
+    /// Whether "it" in the next instruction is still the found card: no
+    /// instruction since chose objects of its own.
+    bound: bool,
+    /// Whether a move of the chain put the found card into the resolution's
+    /// tracked set, and the producer action it was stamped with
+    /// ([`engine::ai_support::this_way_cause`]): `Some(Some(Exiled))` once it
+    /// was exiled this way. `None` while it is not a member.
+    tracked: Option<Option<ThisWayCause>>,
+}
+
+impl FoundCard {
+    /// "it", "that card": the object the search bound for what follows.
+    fn named_by(self, target: &TargetFilter) -> bool {
+        self.bound
+            && matches!(
+                target,
+                TargetFilter::Any
+                    | TargetFilter::ParentTarget
+                    | TargetFilter::ParentTargetSlot { .. }
+            )
+    }
+
+    /// CR 608.2c: "the exiled card", "those cards": a reference to the
+    /// resolution's own tracked set (the parser's sentinel id 0, which the
+    /// resolver binds to the chain's set) that the found card is a member of,
+    /// with the producer action it was stamped with where the reference names
+    /// one (`caused_by`). A named set of some other resolution is not this one.
+    fn in_set(self, target: &TargetFilter) -> bool {
+        let Some(cause) = self.tracked else {
+            return false;
+        };
+        match target {
+            TargetFilter::TrackedSet { id } => id.0 == 0,
+            TargetFilter::TrackedSetFiltered { id, caused_by, .. } => {
+                id.0 == 0 && caused_by.is_none_or(|wanted| cause == Some(wanted))
+            }
+            _ => false,
+        }
+    }
+
+    /// The card after `effect` moved it to `destination`: it is there, and a
+    /// member of the tracked set with the producer action `effect` stamps.
+    fn moved(self, effect: &Effect, destination: Zone) -> Self {
+        Self {
+            zone: destination,
+            tracked: Some(engine::ai_support::this_way_cause(effect)),
+            ..self
+        }
+    }
+}
+
+/// Whether `ability`, or an instruction after it on any branch, delivers the
+/// found card ([`delivers_found_card`]), the card standing as `found` says when
+/// `ability` starts. `ability`'s continuation follows it with the card as
+/// `ability` left it; the branch an "if you don't" or "otherwise" takes runs
+/// instead of `ability`, so it starts with the card as `ability` found it.
+fn follows_to_use(ability: &AbilityDefinition, found: FoundCard) -> bool {
+    let from_where_it_is = |origin: &Option<Zone>| origin.is_none_or(|zone| zone == found.zone);
+    let mut after = found;
+    match &*ability.effect {
+        Effect::ChangeZone {
+            origin,
+            destination,
+            target,
+            ..
+        } if found.named_by(target) && from_where_it_is(origin) => {
+            if usable_zone(*destination) {
                 return true;
             }
-            Effect::PutAtLibraryPosition {
-                position: LibraryPosition::Top,
-                ..
-            }
-            | Effect::CastFromZone { .. } => return true,
-            _ => {}
+            after = found.moved(&ability.effect, *destination);
         }
-        pending.extend(ability.sub_ability.as_deref());
-        pending.extend(ability.else_ability.as_deref());
+        Effect::ChangeZoneAll {
+            origin,
+            destination,
+            target,
+            ..
+        } if found.in_set(target) && from_where_it_is(origin) => {
+            if usable_zone(*destination) {
+                return true;
+            }
+            after = found.moved(&ability.effect, *destination);
+        }
+        Effect::CastFromZone { target, .. } if found.named_by(target) || found.in_set(target) => {
+            return true;
+        }
+        Effect::PutAtLibraryPosition {
+            target,
+            position: LibraryPosition::Top,
+            ..
+        } if found.named_by(target) && found.zone == Zone::Library => return true,
+        // A later search binds what follows it to the cards it finds
+        // ([`library_search_filters`] asks about those). Only the branch that
+        // skips it, where it is done "instead" on a condition, goes on with
+        // this card (Increasing Ambition).
+        Effect::SearchLibrary { .. } => {
+            return ability.condition.is_some()
+                && ability
+                    .else_ability
+                    .as_deref()
+                    .is_some_and(|skipped| follows_to_use(skipped, found));
+        }
+        _ => {}
     }
-    false
+    // An instruction that chooses objects of its own rebinds "it".
+    let chooses_own = engine::types::ability::extract_target_filter_from_effect(&ability.effect)
+        .is_some_and(|target| {
+            !target.is_context_ref() && !found.named_by(target) && !found.in_set(target)
+        });
+    if chooses_own {
+        after.bound = false;
+    }
+    ability
+        .sub_ability
+        .as_deref()
+        .is_some_and(|next| follows_to_use(next, after))
+        || ability
+            .else_ability
+            .as_deref()
+            .is_some_and(|otherwise| follows_to_use(otherwise, found))
 }
 
 /// The printed definitions of some of `player`'s deck-list cards, each staged
@@ -846,14 +1147,17 @@ fn deck_entries(pool: &PlayerDeckPool) -> impl Iterator<Item = &DeckEntry> {
 
 /// The cards of `combo` and its `with` that `player` does not have in reach at
 /// `state`, if every one of them may still be in the library to be found
-/// ([`may_be_in_library`]); empty once every card is in reach. `None` when the
-/// combo is not pursued: a card the seat sees in the graveyard or exile cannot
-/// be cast from there.
+/// ([`LibraryAccount`]); empty once every card is in reach. `None` when the
+/// combo is not pursued: the seat has no registered deck list (CR 401.1), so it
+/// cannot infer what is left to find, or a card it is missing cannot be in its
+/// library (it sees every copy elsewhere, and one in the graveyard or exile
+/// cannot be cast from there).
 fn missing<'a>(
     state: &GameState,
     player: PlayerId,
     combo: &'a PursuedCombo,
 ) -> Option<Vec<&'a str>> {
+    state.deck_pool_of(player)?;
     let missing: Vec<&str> = combo
         .pieces
         .iter()
@@ -861,25 +1165,26 @@ fn missing<'a>(
         .map(String::as_str)
         .filter(|card| !in_reach(state, player, card))
         .collect();
+    if missing.is_empty() {
+        return Some(missing);
+    }
     let sight = Sight::new(state, player);
-    missing
-        .iter()
-        .all(|card| may_be_in_library(state, player, card, &sight))
-        .then_some(missing)
+    let account = LibraryAccount::new(state, player, &sight)?;
+    account.may_hold_all(&missing).then_some(missing)
 }
 
-/// What `player` sees of its own cards' identities, by
+/// What `player` sees of cards' identities, by
 /// [`engine::ai_support::visible_identity_test`], built only when a card is not
 /// plainly visible: a face-up card in a public zone (CR 400.2) and a card in
 /// its own hand (CR 402.3) are.
-struct Sight<'a> {
+pub(crate) struct Sight<'a> {
     state: &'a GameState,
     player: PlayerId,
     test: std::cell::OnceCell<Box<dyn Fn(ObjectId) -> bool>>,
 }
 
 impl<'a> Sight<'a> {
-    fn new(state: &'a GameState, player: PlayerId) -> Self {
+    pub(crate) fn new(state: &'a GameState, player: PlayerId) -> Self {
         Self {
             state,
             player,
@@ -887,7 +1192,11 @@ impl<'a> Sight<'a> {
         }
     }
 
-    fn sees(&self, object: &GameObject) -> bool {
+    pub(crate) fn state(&self) -> &'a GameState {
+        self.state
+    }
+
+    pub(crate) fn sees(&self, object: &GameObject) -> bool {
         let public = matches!(
             object.zone,
             Zone::Graveyard | Zone::Battlefield | Zone::Stack | Zone::Exile | Zone::Command
@@ -912,36 +1221,186 @@ impl<'a> Sight<'a> {
     }
 }
 
-/// Whether a card named `name` may still be in `player`'s library, as far as
-/// `player` can infer. Its deck list says how many copies it started with
-/// (CR 401.1: a player's deck becomes its library); every copy it sees outside
-/// the library accounts for one, and if fewer are accounted for, one may still
-/// be there. Only cards the seat sees are counted: a card it cannot see (exiled
-/// face down by another player's effect, or cloaked, CR 406.3 + CR 701.58a)
-/// leaves the count untouched, so the answer is the same whichever card it is.
-/// Without a registered deck list the seat cannot infer it, and nothing is
-/// pursued.
-fn may_be_in_library(state: &GameState, player: PlayerId, name: &str, sight: &Sight<'_>) -> bool {
-    let Some(pool) = state.deck_pool_of(player) else {
-        return false;
-    };
-    let in_deck: u32 = deck_entries(pool)
-        .filter(|entry| entry.card.name.eq_ignore_ascii_case(name))
-        .map(|entry| entry.count)
-        .sum();
-    let seen_elsewhere = state
-        .objects
-        .values()
-        .filter(|object| {
-            object.owner == player
-                && object.zone != Zone::Library
-                && !object.is_token
-                && !object.is_copy
+/// What `player` can infer of the cards that may still be in its library: its
+/// registered deck list (CR 401.1: a player's deck becomes its library), less
+/// every copy it sees outside the library. The one authority for it: whether a
+/// combo is still pursued, and what a rehearsal may stage from the library.
+///
+/// - Only cards it sees count (CR 400.2, CR 406.3, CR 708.5). A card it cannot
+///   see (in another player's hand, exiled face down, a face-down permanent)
+///   leaves the count untouched, so the answer is the same whichever card it
+///   is. A face-down card it may look at counts as unseen too: its face-down
+///   characteristics are not the card's.
+/// - A card counts as the card it is printed as, never as what it currently
+///   looks like: a Sculpting Steel copying a Basalt Monolith (CR 707.2) is a
+///   Sculpting Steel. Tokens and cast copies are no deck card (CR 111.1,
+///   CR 707.10).
+/// - The library is the pool's: where a format shares one pile (Dandân), the
+///   pile's deck list is the pool's holder's, and a card of the pool any seat
+///   shows counts against it, whoever owns it.
+/// - A card the account cannot place anywhere the seat sees can be in the
+///   library only in a library card the seat does not see: one it knows is
+///   there needs none, and every other needs one of its own. Where the seat
+///   sees every card of its library (the top revealed, nothing under it), a
+///   card it cannot see elsewhere is not there.
+pub(crate) struct LibraryAccount<'a> {
+    pool: &'a PlayerDeckPool,
+    /// The face-up cards of the pool the seat sees outside the library.
+    seen: Vec<&'a GameObject>,
+    /// The library cards the seat sees (a revealed top card, one it looked at).
+    in_library: Vec<&'a GameObject>,
+    /// How many library cards it does not see.
+    unknown_slots: usize,
+}
+
+impl<'a> LibraryAccount<'a> {
+    /// `None` when `player` has no registered deck list.
+    pub(crate) fn new(state: &'a GameState, player: PlayerId, sight: &Sight<'a>) -> Option<Self> {
+        let pool = state.deck_pool_of(player)?;
+        let seen = state
+            .objects
+            .values()
+            .filter(|object| {
+                object.zone != Zone::Library
+                    && object.is_represented_by_a_card()
+                    && !object.face_down
+                    && state
+                        .deck_pool_of(object.owner)
+                        .is_some_and(|owners| owners.player == pool.player)
+            })
+            .filter(|object| sight.sees(object))
+            .collect();
+        let (in_library, unknown): (Vec<&GameObject>, Vec<&GameObject>) = state
+            .library_of(player)
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|object| object.zone == Zone::Library)
+            .partition(|object| sight.sees(object));
+        Some(Self {
+            pool,
+            seen,
+            in_library,
+            unknown_slots: unknown.len(),
         })
-        .filter(|object| sight.sees(object))
-        .filter(|object| object.name.eq_ignore_ascii_case(name))
-        .count();
-    in_deck as usize > seen_elsewhere
+    }
+
+    /// Whether every card of `names` (distinct cards the seat is missing) may
+    /// be in the library at once: each one the seat sees there is, and the
+    /// others need an unknown library card each.
+    pub(crate) fn may_hold_all(&self, names: &[&str]) -> bool {
+        let mut unknown_needed = 0;
+        for name in names {
+            let known = self.known_in_library(name);
+            if known > 0 {
+                continue;
+            }
+            if self.remaining_named(name) == 0 {
+                return false;
+            }
+            unknown_needed += 1;
+        }
+        unknown_needed <= self.unknown_slots
+    }
+
+    /// How many library cards the seat sees are printed as a card named `name`.
+    fn known_in_library(&self, name: &str) -> usize {
+        self.in_library
+            .iter()
+            .filter(|object| {
+                deck_entries(self.pool).any(|entry| {
+                    entry.card.name.eq_ignore_ascii_case(name) && is_printed(object, &entry.card)
+                })
+            })
+            .count()
+    }
+
+    /// How many cards named `name` may still be in the library.
+    pub(crate) fn remaining_named(&self, name: &str) -> u32 {
+        let entries: Vec<&DeckEntry> = deck_entries(self.pool)
+            .filter(|entry| entry.card.name.eq_ignore_ascii_case(name))
+            .collect();
+        let listed: u32 = entries.iter().map(|entry| entry.count).sum();
+        let seen = self
+            .seen
+            .iter()
+            .filter(|object| entries.iter().any(|entry| is_printed(object, &entry.card)))
+            .count();
+        listed.saturating_sub(u32::try_from(seen).unwrap_or(u32::MAX))
+    }
+
+    /// The deck list's cards that may still be in the library, one printed card
+    /// for each name with how many, in deck-list order.
+    fn stock(&self) -> DeckStock {
+        let mut cards: Vec<(CardFace, u32)> = Vec::new();
+        for entry in deck_entries(self.pool) {
+            if cards
+                .iter()
+                .any(|(face, _)| face.name.eq_ignore_ascii_case(&entry.card.name))
+            {
+                continue;
+            }
+            let remaining = self.remaining_named(&entry.card.name);
+            if remaining > 0 {
+                cards.push((entry.card.clone(), remaining));
+            }
+        }
+        DeckStock { cards }
+    }
+}
+
+/// Whether `object` is printed as the card `face`: its own card, whatever a copy
+/// effect (CR 707.2) makes it look like. By Oracle id where both carry one, else
+/// by printed name.
+fn is_printed(object: &GameObject, face: &CardFace) -> bool {
+    match (&object.base_printed_ref, &face.scryfall_oracle_id) {
+        (Some(printed), Some(oracle_id)) => printed.oracle_id == *oracle_id,
+        _ => {
+            let printed_name = if object.base_name.is_empty() {
+                &object.name
+            } else {
+                &object.base_name
+            };
+            printed_name.eq_ignore_ascii_case(&face.name)
+        }
+    }
+}
+
+/// The deck-list cards a rehearsal may still stage from the library
+/// ([`LibraryAccount::stock`]), taken one at a time.
+struct DeckStock {
+    cards: Vec<(CardFace, u32)>,
+}
+
+impl DeckStock {
+    /// One printed card that `wanted` accepts, the first in deck-list order,
+    /// if one is left.
+    fn take(&mut self, wanted: impl Fn(&CardFace) -> bool) -> Option<CardFace> {
+        let (face, count) = self
+            .cards
+            .iter_mut()
+            .find(|(face, count)| *count > 0 && wanted(face))?;
+        *count -= 1;
+        Some(face.clone())
+    }
+
+    /// Take out the card `object` is printed as: it is accounted for.
+    fn remove_printed(&mut self, object: &GameObject) {
+        if let Some((_, count)) = self
+            .cards
+            .iter_mut()
+            .find(|(face, count)| *count > 0 && is_printed(object, face))
+        {
+            *count -= 1;
+        }
+    }
+
+    /// The cards left, one of each name.
+    fn faces(&self) -> impl Iterator<Item = &CardFace> {
+        self.cards
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(face, _)| face)
+    }
 }
 
 /// Whether a library search with one of `filters`, made by the source of
@@ -1125,13 +1584,13 @@ mod tests {
     /// it face down. ..."), Grim Reminder ("Search your library for a nonland card and
     /// reveal it. ... Then shuffle.") and Beseech the Mirror ("Search your library for a card,
     /// exile it face down, then shuffle. If this spell was bargained, you may cast the exiled
-    /// card ... Put the exiled card into your hand if it wasn't cast this way."), so Basalt
-    /// Monolith is the one card its combo is
-    /// missing. Of its Basalt Monolith and a Swamp, one is in its library and the other was
+    /// card ... Put the exiled card into your hand if it wasn't cast this way.") and Final Parting
+    /// ("Search your library for two cards. Put one into your hand and the other into your
+    /// graveyard. Then shuffle."), so Basalt Monolith is the one card its combo is missing. Of its Basalt Monolith and a Swamp, one is in its library and the other was
     /// exiled face down by another player's effect (CR 406.3), which P0 cannot look at.
     /// `basalt_exiled` says which. Returns the state and Power Artifact, Demonic Tutor,
-    /// Praetor's Grasp, Grim Reminder and Beseech the Mirror.
-    fn hidden_identity_board(basalt_exiled: bool) -> (GameState, [ObjectId; 5]) {
+    /// Praetor's Grasp, Grim Reminder, Beseech the Mirror and Final Parting.
+    fn hidden_identity_board(basalt_exiled: bool) -> (GameState, [ObjectId; 6]) {
         use engine::game::scenario::GameScenario;
         use engine::game::scenario_db::GameScenarioDbExt;
         let db = crate::test_support::shared_integration_card_db();
@@ -1142,6 +1601,7 @@ mod tests {
         let grasp = scenario.add_real_card(P0, "Praetor's Grasp", Zone::Hand, db);
         let reminder = scenario.add_real_card(P0, "Grim Reminder", Zone::Hand, db);
         let beseech = scenario.add_real_card(P0, "Beseech the Mirror", Zone::Hand, db);
+        let parting = scenario.add_real_card(P0, "Final Parting", Zone::Hand, db);
         let (exiled, kept) = if basalt_exiled {
             ("Basalt Monolith", "Swamp")
         } else {
@@ -1159,7 +1619,7 @@ mod tests {
             !engine::ai_support::visible_identity_test(&state, P0)(face_down),
             "fixture premise: P0 cannot see the face-down card"
         );
-        (state, [artifact, tutor, grasp, reminder, beseech])
+        (state, [artifact, tutor, grasp, reminder, beseech, parting])
     }
 
     /// CR 401.1 + CR 406.3: P0 infers what may still be in its library from its deck list
@@ -1168,9 +1628,10 @@ mod tests {
     /// found, so every card's role and what the seat wants are the same in both.
     ///
     /// Only a search that delivers the found card counts as a tutor: Demonic Tutor puts it in
-    /// hand, and Beseech the Mirror casts it or puts it in hand on its other branch; Praetor's
-    /// Grasp searches an opponent's library, and Grim Reminder only reveals the card and
-    /// shuffles it back.
+    /// hand, Beseech the Mirror casts it or puts it in hand on its other branch, and Final
+    /// Parting splits what it finds (CR 608.2c), the seat choosing the card that goes to its
+    /// hand; Praetor's Grasp searches an opponent's library, and Grim Reminder only reveals the
+    /// card and shuffles it back.
     #[test]
     fn roles_do_not_depend_on_which_hidden_card_is_which() {
         let answers: Vec<_> = [true, false]
@@ -1192,6 +1653,7 @@ mod tests {
                 Some(PieceRole::Tutor),
                 None,
                 None,
+                Some(PieceRole::Tutor),
                 Some(PieceRole::Tutor)
             ])
         );
@@ -1199,12 +1661,14 @@ mod tests {
     }
 
     /// CR 401.1: a tutor is tested against the printed card of the seat's deck list, never a
-    /// live copy. P0 owns two Basalt Monoliths and is missing one: the older is on the
-    /// battlefield under P1's control (Confiscate: "You control enchanted permanent."), made a
-    /// land by Song of the Dryads ("Enchanted permanent is a colorless Forest land."), and the
-    /// other is in P0's library. Fabricate ("Search your library for an artifact card, ...,
-    /// put it into your hand") can find the Basalt in the library, so it is a tutor whatever
-    /// the Song did to the copy P0 can see.
+    /// live copy. P0's deck list has two Basalt Monoliths and its combo is missing one. The
+    /// older is on the battlefield under P1's control (Confiscate: "You control enchanted
+    /// permanent."), made a land by Song of the Dryads ("Enchanted permanent is a colorless
+    /// Forest land."): P0 sees it, and it is no artifact. The other was exiled face down by
+    /// P1's effect, which P0 cannot look at (CR 406.3), so for all P0 can tell it may still be
+    /// in its library (CR 401.2), though no Basalt is. Fabricate ("Search your library for an
+    /// artifact card, ..., put it into your hand") can find the deck list's printed Basalt, so it
+    /// is a tutor: neither live copy could say so.
     #[test]
     fn a_tutor_is_tested_against_the_deck_lists_printed_card() {
         use engine::game::scenario::GameScenario;
@@ -1219,7 +1683,8 @@ mod tests {
         scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
         scenario.add_real_card(P0, "Walking Ballista", Zone::Hand, db);
         let fabricate = scenario.add_real_card(P0, "Fabricate", Zone::Hand, db);
-        scenario.add_real_card(P0, "Basalt Monolith", Zone::Library, db);
+        let exiled = scenario.add_real_card(P0, "Basalt Monolith", Zone::Exile, db);
+        scenario.add_real_card(P0, "Swamp", Zone::Library, db);
         let mut state = scenario.build().state().clone();
         crate::test_support::register_deck_lists(&mut state, Some(db));
         for aura in [confiscate, song] {
@@ -1228,16 +1693,612 @@ mod tests {
             state.objects.get_mut(&aura).unwrap().zone = Zone::Battlefield;
             engine::game::effects::attach::attach_to(&mut state, aura, stolen);
         }
+        let face_down = state.objects.get_mut(&exiled).unwrap();
+        face_down.face_down = true;
+        face_down.controller = P1;
         engine::game::layers::evaluate_layers(&mut state);
         let live = &state.objects[&stolen];
         assert!(
             live.controller == P1 && !live.card_types.core_types.contains(&CoreType::Artifact),
             "fixture premise: P1 controls the older Basalt, which is no longer an artifact"
         );
+        assert!(
+            !engine::ai_support::visible_identity_test(&state, P0)(exiled)
+                && !state
+                    .library_of(P0)
+                    .iter()
+                    .any(|id| state.objects[id].name == "Basalt Monolith"),
+            "fixture premise: P0 cannot see the exiled Basalt, and none is in its library"
+        );
         assert_eq!(
             roles_of(&state, [fabricate]),
             Some([Some(PieceRole::Tutor)])
         );
+    }
+
+    /// CR 401.2 + CR 401.3: the library a rehearsal plays on has the real library's size, which
+    /// any player may count, and its cards are the deck list's that may still be there, each
+    /// once; which card sits where never depends on the library's hidden order. P0 holds Power
+    /// Artifact; its library holds Basalt Monolith, Walking Ballista, two Islands and a Swamp,
+    /// in one order or the reverse.
+    #[test]
+    fn a_rehearsals_library_is_the_deck_lists_and_keeps_its_size() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let library = |reversed: bool| {
+            let mut cards = vec![
+                "Basalt Monolith",
+                "Walking Ballista",
+                "Island",
+                "Island",
+                "Swamp",
+            ];
+            if reversed {
+                cards.reverse();
+            }
+            let mut scenario = GameScenario::new();
+            scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+            for card in cards {
+                scenario.add_real_card(P0, card, Zone::Library, db);
+            }
+            let mut state = scenario.build().state().clone();
+            crate::test_support::register_deck_lists(&mut state, Some(db));
+            let combo = CatalogCombo {
+                id: "mana".to_string(),
+                cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+            };
+            let base = PracticeBase::new(&state, P0, &combo).expect("the seat knows its deck");
+            let names: Vec<String> = base
+                .game
+                .library_of(P0)
+                .iter()
+                .map(|id| base.game.objects[id].name.clone())
+                .collect();
+            (state.library_of(P0).len(), names)
+        };
+        let (size, names) = library(false);
+        assert_eq!(library(true), (size, names.clone()));
+        assert_eq!(names.len(), size);
+        let mut sorted = names;
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            [
+                "Basalt Monolith",
+                "Island",
+                "Island",
+                "Swamp",
+                "Walking Ballista"
+            ]
+        );
+    }
+
+    /// CR 401.1 + CR 707.2: a card counts against the deck list as the card it is printed as.
+    /// P0's deck list has one Basalt Monolith, in its library, and one Sculpting Steel ("You may
+    /// have this artifact enter as a copy of any artifact on the battlefield."), which entered
+    /// as a copy of P1's Basalt and which P1 then took (Confiscate). The Steel is named Basalt
+    /// Monolith now, and P0 sees it; it is still P0's Sculpting Steel, so P0's own Basalt may
+    /// still be in its library and its combo is still pursued.
+    #[test]
+    fn a_copy_does_not_use_up_the_deck_lists_count_of_what_it_copies() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        let steel = scenario.add_real_card(P0, "Sculpting Steel", Zone::Hand, db);
+        for _ in 0..3 {
+            scenario.add_real_card(P0, "Wastes", Zone::Battlefield, db);
+        }
+        let model = scenario.add_real_card(P1, "Basalt Monolith", Zone::Battlefield, db);
+        let confiscate = scenario.add_real_card(P1, "Confiscate", Zone::Exile, db);
+        scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+        scenario.add_real_card(P0, "Walking Ballista", Zone::Hand, db);
+        scenario.add_real_card(P0, "Basalt Monolith", Zone::Library, db);
+        let mut runner = scenario.build();
+        crate::test_support::register_deck_lists(runner.state_mut(), Some(db));
+        runner.cast(steel).replacement_choice(0).resolve();
+        runner
+            .act(engine::types::actions::GameAction::ChooseTarget {
+                target: Some(engine::types::ability::TargetRef::Object(model)),
+            })
+            .expect("Sculpting Steel copies P1's Basalt Monolith");
+        let mut state = runner.state().clone();
+        state.exile.retain(|id| *id != confiscate);
+        state.battlefield.push_back(confiscate);
+        state.objects.get_mut(&confiscate).unwrap().zone = Zone::Battlefield;
+        engine::game::effects::attach::attach_to(&mut state, confiscate, steel);
+        engine::game::layers::evaluate_layers(&mut state);
+        let copy = &state.objects[&steel];
+        assert!(
+            copy.zone == Zone::Battlefield
+                && copy.controller == P1
+                && copy.owner == P0
+                && copy.name == "Basalt Monolith",
+            "fixture premise: P1 controls P0's Sculpting Steel, a copy of a Basalt Monolith"
+        );
+        let session = mana_combo_session(&state);
+        let view = PursuitView::of(&session, P0);
+        let wanted: Vec<_> = view.wanted(&state, P0).into_iter().collect();
+        assert_eq!(wanted, vec![("basalt monolith".to_string(), 1.0)]);
+    }
+
+    /// CR 401.1: without its deck list a seat cannot say what is left to find, so it pursues
+    /// nothing, even a combo whose every card it has in reach: it holds nothing back for it.
+    #[test]
+    fn a_seat_without_its_deck_list_pursues_nothing() {
+        let mut state = GameState::new_two_player(42);
+        card(&mut state, 1, P0, "Engine", Zone::Battlefield);
+        card(&mut state, 2, P0, "Spark", Zone::Hand);
+        let session = AiSession::from_game(&state)
+            .with_combos(P0, vec![combo("won", &["Engine", "Spark"])])
+            .with_rehearsals(P0, [("won".to_string(), wins(&[], &["Spark"]))]);
+        let view = PursuitView::of(&session, P0);
+        assert!(!view.holds(&state, P0, "Spark"));
+        assert!(view.roles(&state).is_none());
+
+        crate::test_support::register_deck_lists(&mut state, None);
+        assert!(
+            view.holds(&state, P0, "Spark"),
+            "control: with its deck list"
+        );
+        assert!(view.roles(&state).is_some());
+    }
+
+    /// CR 400.1 + CR 401.1: in a game with one shared library (Dandân) the pile's deck list is
+    /// its pool holder's, and a card of the pile counts against it whichever seat shows it. P0
+    /// holds the pool; each seat has Engine on the battlefield and is missing Spark, whose one
+    /// copy is in the pile. Once the other seat's Spark is in its graveyard, neither seat pursues
+    /// the combo.
+    #[test]
+    fn a_shared_pile_counts_every_seats_cards_against_its_deck_list() {
+        use engine::game::deck_loading::DeckEntry;
+        use engine::types::format::FormatConfig;
+        let mut state = GameState::new(FormatConfig::dandan(), 2, 42);
+        let entry = |name: &str, count| DeckEntry {
+            card: CardFace {
+                name: name.to_string(),
+                ..Default::default()
+            },
+            count,
+        };
+        state.deck_pools.push(PlayerDeckPool {
+            player: P0,
+            current_main: std::sync::Arc::new(vec![
+                entry("Engine", 2),
+                entry("Spark", 1),
+                entry("Island", 1),
+            ]),
+            ..Default::default()
+        });
+        card(&mut state, 1, P0, "Engine", Zone::Battlefield);
+        card(&mut state, 2, P1, "Engine", Zone::Battlefield);
+        // A pile card neither seat sees, so the pile has room for a Spark.
+        card(&mut state, 4, P0, "Island", Zone::Library);
+        let spark = card(&mut state, 3, P0, "Spark", Zone::Library);
+        let session = AiSession::from_game(&state)
+            .with_combos(P0, vec![combo("won", &["Engine", "Spark"])])
+            .with_rehearsals(P0, [("won".to_string(), wins(&[], &[]))])
+            .with_combos(P1, vec![combo("won", &["Engine", "Spark"])])
+            .with_rehearsals(P1, [("won".to_string(), wins(&[], &[]))]);
+        let wants_spark = |state: &GameState, seat: PlayerId| {
+            PursuitView::of(&session, seat)
+                .wanted(state, seat)
+                .contains_key("spark")
+        };
+        assert!(wants_spark(&state, P0) && wants_spark(&state, P1));
+
+        for (owner, other) in [(P0, P1), (P1, P0)] {
+            let mut shown = state.clone();
+            shown.library_of_mut(P0).retain(|id| *id != spark);
+            let object = shown.objects.get_mut(&spark).unwrap();
+            object.owner = owner;
+            object.zone = Zone::Graveyard;
+            shown.graveyard_of_mut(owner).push_back(spark);
+            assert!(
+                !wants_spark(&shown, other),
+                "{owner:?}'s Spark in its graveyard is the pile's last"
+            );
+        }
+    }
+
+    /// CR 705.1 + CR 701.24a: no player knows the game's next random result. The position a
+    /// rehearsal starts from holds none of the game's generator: two games whose generators
+    /// differ give positions whose generators draw alike.
+    #[test]
+    fn a_known_position_holds_no_random_state() {
+        let next_draws = |seed: u64| {
+            let mut state = GameState::new_two_player(seed);
+            state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+            let _ = state
+                .rng
+                .draw(engine::types::game_state::RandomDraw::Outcome);
+            let mut known = engine::ai_support::known_position(&state, P0);
+            let generator = known
+                .rng
+                .draw(engine::types::game_state::RandomDraw::Outcome);
+            (
+                rand::RngCore::next_u64(generator),
+                known.rng.outcome_draws(),
+                known.rng_seed,
+            )
+        };
+        assert_eq!(next_draws(1), next_draws(2));
+    }
+
+    /// The payoff the seat sees is tried before any guess. P0 holds Basalt Monolith and Power
+    /// Artifact, with six Islands out; Courser of Kruphix ("Play with the top card of your
+    /// library revealed.") shows its library's one card, Walking Ballista. Six X spells of its
+    /// deck list whose names sort before the Ballista's were exiled face down by another
+    /// player's effect, which P0 cannot look at (CR 406.3): for all P0 knows they may be in its
+    /// library, but it has no library card it does not see to hold one. They take no payoff
+    /// place, and the rehearsal wins with the Ballista.
+    #[test]
+    fn a_seen_payoff_is_tried_before_guesses_the_library_has_no_room_for() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{LoopDetectionMode, WaitingFor};
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        scenario.add_real_card(P0, "Courser of Kruphix", Zone::Battlefield, db);
+        for _ in 0..6 {
+            scenario.add_real_card(P0, "Island", Zone::Battlefield, db);
+        }
+        scenario.add_real_card(P0, "Basalt Monolith", Zone::Hand, db);
+        scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+        let ballista = scenario.add_real_card(P0, "Walking Ballista", Zone::Library, db);
+        let guesses: Vec<ObjectId> = [
+            "Banefire",
+            "Blaze",
+            "Bond of Agony",
+            "Braingeyser",
+            "Consume Spirit",
+            "Crackle with Power",
+        ]
+        .into_iter()
+        .map(|name| scenario.add_real_card(P0, name, Zone::Exile, db))
+        .collect();
+        for _ in 0..3 {
+            scenario.add_real_card(P1, "Island", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        for id in &guesses {
+            state.objects.get_mut(id).unwrap().face_down = true;
+        }
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        engine::game::derived::sync_continuous_reveals(&mut state);
+        let sees = engine::ai_support::visible_identity_test(&state, P0);
+        assert!(
+            state.library_of(P0).len() == 1
+                && sees(ballista)
+                && guesses.iter().all(|id| !sees(*id)),
+            "fixture premise: P0 sees its one library card, the Ballista, and none of the six"
+        );
+        let combo = CatalogCombo {
+            id: "mana".to_string(),
+            cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+        };
+        assert_eq!(
+            rehearse(&state, P0, &combo),
+            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
+        );
+    }
+
+    /// CR 903.3 + CR 903.9b + CR 401.2: P1's commander, Krark, the Thumbless, went into P1's
+    /// library or hand (P1 declined to put it into the command zone), where P0 cannot follow
+    /// it. Whether it sits on top of P1's library, at its bottom, or in P1's hand, P0's
+    /// rehearsal shows the same thing, and the position it starts from marks no card P0 cannot
+    /// see as a commander: not by the flag, nor by a record the game keys by that card (its
+    /// casts from the command zone, the combat damage it dealt). P0's own commander in the
+    /// command zone, which every player sees, keeps its designation.
+    #[test]
+    fn a_known_position_marks_no_hidden_card_as_a_commander() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{CommanderDamageEntry, LoopDetectionMode, WaitingFor};
+        let db = crate::test_support::shared_integration_card_db();
+        let combo = CatalogCombo {
+            id: "mana".to_string(),
+            cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+        };
+        let rehearsed = |where_krark: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+            let heliod = scenario.add_real_card(P0, "Heliod, Sun-Crowned", Zone::Command, db);
+            scenario.add_real_card(P0, "Basalt Monolith", Zone::Hand, db);
+            scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+            scenario.add_real_card(P0, "Walking Ballista", Zone::Library, db);
+            for _ in 0..4 {
+                scenario.add_real_card(P0, "Island", Zone::Library, db);
+            }
+            let krark_zone = if where_krark == "hand" {
+                Zone::Hand
+            } else {
+                Zone::Library
+            };
+            let krark = scenario.add_real_card(P1, "Krark, the Thumbless", krark_zone, db);
+            for _ in 0..3 {
+                scenario.add_real_card(P1, "Island", Zone::Library, db);
+            }
+            let mut state = scenario.build().state().clone();
+            crate::test_support::register_deck_lists(&mut state, Some(db));
+            if where_krark == "bottom" {
+                let library = state.library_of_mut(P1);
+                library.retain(|id| *id != krark);
+                library.push_back(krark);
+            } else if where_krark == "top" {
+                let library = state.library_of_mut(P1);
+                library.retain(|id| *id != krark);
+                library.push_front(krark);
+            }
+            for commander in [heliod, krark] {
+                state.objects.get_mut(&commander).unwrap().is_commander = true;
+            }
+            state.commander_cast_count.insert(krark, 1);
+            state.commander_cast_owners.insert(krark, P1);
+            state.commander_damage.push(CommanderDamageEntry {
+                player: P0,
+                commander: krark,
+                damage: 5,
+            });
+            state.loop_detection = LoopDetectionMode::Interactive;
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.waiting_for = WaitingFor::Priority { player: P0 };
+
+            let sees = engine::ai_support::visible_identity_test(&state, P0);
+            assert!(
+                !sees(krark),
+                "fixture premise: P0 cannot see P1's commander"
+            );
+            let known = engine::ai_support::known_position(&state, P0);
+            let blank_commanders: Vec<ObjectId> = known
+                .objects
+                .values()
+                .filter(|object| !sees(object.id) && object.is_commander)
+                .map(|object| object.id)
+                .collect();
+            assert!(
+                blank_commanders.is_empty(),
+                "{where_krark}: {blank_commanders:?}"
+            );
+            assert!(
+                !known.commander_cast_count.contains_key(&krark)
+                    && !known.commander_cast_owners.contains_key(&krark)
+                    && known
+                        .commander_damage
+                        .iter()
+                        .all(|entry| entry.commander != krark),
+                "{where_krark}: a record keyed by the hidden commander"
+            );
+            assert!(
+                known.objects[&heliod].is_commander,
+                "P0's own commander keeps its designation"
+            );
+            rehearse(&state, P0, &combo)
+        };
+        let outcomes: Vec<_> = ["top", "bottom", "hand"]
+            .into_iter()
+            .map(rehearsed)
+            .collect();
+        assert!(
+            outcomes.iter().all(|outcome| *outcome == outcomes[0]),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            outcomes[0],
+            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
+        );
+    }
+
+    /// A search whose continuation is `continuation` (JSON, as the parser writes it), for
+    /// the tutor-follower tests.
+    fn search_then(continuation: serde_json::Value) -> AbilityDefinition {
+        serde_json::from_value(serde_json::json!({
+            "kind": "Spell",
+            "effect": {
+                "type": "SearchLibrary",
+                "filter": {"type": "Typed", "type_filters": ["Card"]},
+                "count": {"type": "Fixed", "value": 1}
+            },
+            "sub_ability": continuation
+        }))
+        .expect("a well-formed ability")
+    }
+
+    /// A spell instruction moving "it" from `origin` to `destination`.
+    fn move_it(origin: &str, destination: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "Spell",
+            "effect": {
+                "type": "ChangeZone",
+                "origin": origin,
+                "destination": destination,
+                "target": {"type": "Any"}
+            }
+        })
+    }
+
+    /// CR 608.2c: "if [a condition], exile it; otherwise, put it into your hand". The branch
+    /// that runs instead of the exile finds the card where the search left it, in the library,
+    /// and puts it into the hand: that delivers it.
+    #[test]
+    fn the_branch_taken_instead_starts_where_the_card_was() {
+        let mut exile = move_it("Library", "Exile");
+        exile["condition"] = serde_json::json!({"type": "AdditionalCostPaid"});
+        exile["else_ability"] = move_it("Library", "Hand");
+        assert!(delivers_found_card(&search_then(exile)));
+        // Control: without the branch, exiling it delivers nothing.
+        assert!(!delivers_found_card(&search_then(move_it(
+            "Library", "Exile"
+        ))));
+    }
+
+    /// CR 608.2c: a cast "of the card exiled this way" reads the resolution's tracked set as
+    /// the resolver binds it: the chain's own set (the sentinel id 0), and of its members only
+    /// those stamped with the producer action the reference names. The found card put into the
+    /// graveyard is no card exiled this way, and a set some other resolution named is not this
+    /// resolution's; the found card exiled this way is.
+    #[test]
+    fn a_cast_from_a_tracked_set_delivers_only_a_set_holding_the_found_card() {
+        let cast_from = |id: u64| {
+            serde_json::json!({
+                "kind": "Spell",
+                "effect": {
+                    "type": "CastFromZone",
+                    "target": {
+                        "type": "TrackedSetFiltered",
+                        "id": id,
+                        "filter": {"type": "Any"},
+                        "caused_by": "Exiled"
+                    },
+                    "without_paying_mana_cost": true,
+                    "mode": "Cast",
+                    "driver": "DuringResolution"
+                }
+            })
+        };
+        let then = |moved: serde_json::Value, cast: serde_json::Value| {
+            let mut moved = moved;
+            moved["sub_ability"] = cast;
+            search_then(moved)
+        };
+        assert!(!delivers_found_card(&then(
+            move_it("Library", "Graveyard"),
+            cast_from(0)
+        )));
+        assert!(!delivers_found_card(&then(
+            move_it("Library", "Exile"),
+            cast_from(7)
+        )));
+        assert!(delivers_found_card(&then(
+            move_it("Library", "Exile"),
+            cast_from(0)
+        )));
+    }
+
+    /// CR 401.2 + CR 401.3: a card the seat cannot place anywhere it sees can be in its library
+    /// only in a library card it does not see. P0's only Basalt Monolith was exiled face down by
+    /// another player's effect, which P0 cannot look at (CR 406.3). While its one library card
+    /// is face down to it, the Basalt may be there and the combo is pursued; once that card is
+    /// revealed (an Island), the Basalt cannot be in the library and nothing is pursued.
+    #[test]
+    fn a_card_may_be_in_the_library_only_in_a_card_the_seat_does_not_see() {
+        let mut state = GameState::new_two_player(42);
+        card(&mut state, 1, P0, "Engine", Zone::Battlefield);
+        let island = card(&mut state, 2, P0, "Island", Zone::Library);
+        let exiled = card(&mut state, 3, P0, "Spark", Zone::Exile);
+        state.objects.get_mut(&exiled).unwrap().face_down = true;
+        crate::test_support::register_deck_lists(&mut state, None);
+        let session = AiSession::from_game(&state)
+            .with_combos(P0, vec![combo("won", &["Engine", "Spark"])])
+            .with_rehearsals(P0, [("won".to_string(), wins(&[], &["Spark"]))]);
+        let view = PursuitView::of(&session, P0);
+        assert!(
+            view.wanted(&state, P0).contains_key("spark"),
+            "control: the library card is face down to P0"
+        );
+
+        let mut revealed = state.clone();
+        revealed.revealed_cards.insert(island);
+        assert!(
+            engine::ai_support::visible_identity_test(&revealed, P0)(island),
+            "fixture premise: P0 sees its one library card"
+        );
+        assert!(view.wanted(&revealed, P0).is_empty());
+        assert!(view.roles(&revealed).is_none());
+    }
+
+    /// The X spell that spends what a combo makes may be a library card the seat sees. P0 holds
+    /// Basalt Monolith and Power Artifact; Courser of Kruphix ("Play with the top card of your
+    /// library revealed.") shows its only Walking Ballista on top of its library, Islands under
+    /// it. The rehearsal sets the Ballista out as the payoff and wins with it.
+    #[test]
+    fn a_rehearsal_uses_a_payoff_the_seat_sees_in_its_library() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{LoopDetectionMode, WaitingFor};
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        scenario.add_real_card(P0, "Courser of Kruphix", Zone::Battlefield, db);
+        scenario.add_real_card(P0, "Basalt Monolith", Zone::Hand, db);
+        scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+        let ballista = scenario.add_real_card(P0, "Walking Ballista", Zone::Library, db);
+        for _ in 0..4 {
+            scenario.add_real_card(P0, "Island", Zone::Library, db);
+        }
+        for _ in 0..3 {
+            scenario.add_real_card(P1, "Island", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        engine::game::derived::sync_continuous_reveals(&mut state);
+        assert!(
+            state.library_of(P0).front() == Some(&ballista)
+                && engine::ai_support::visible_identity_test(&state, P0)(ballista),
+            "fixture premise: the Ballista is the revealed top card"
+        );
+        let combo = CatalogCombo {
+            id: "mana".to_string(),
+            cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+        };
+        assert_eq!(
+            rehearse(&state, P0, &combo),
+            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
+        );
+    }
+
+    /// CR 608.2c: a search's continuation delivers the card it found only through an
+    /// instruction that is about that card. A search that puts the card it found into the
+    /// graveyard and then returns some other target card from there to its hand fetches nothing
+    /// it chose; with the return about "it", the found card is delivered.
+    #[test]
+    fn a_later_move_delivers_only_the_card_the_search_found() {
+        let spell = |returned: serde_json::Value| -> AbilityDefinition {
+            serde_json::from_value(serde_json::json!({
+                "kind": "Spell",
+                "effect": {
+                    "type": "SearchLibrary",
+                    "filter": {"type": "Typed", "type_filters": ["Card"]},
+                    "count": {"type": "Fixed", "value": 1}
+                },
+                "sub_ability": {
+                    "kind": "Spell",
+                    "effect": {
+                        "type": "ChangeZone",
+                        "origin": "Library",
+                        "destination": "Graveyard",
+                        "target": {"type": "Any"}
+                    },
+                    "sub_ability": {
+                        "kind": "Spell",
+                        "effect": {
+                            "type": "ChangeZone",
+                            "origin": "Graveyard",
+                            "destination": "Hand",
+                            "target": returned
+                        }
+                    }
+                }
+            }))
+            .expect("a well-formed ability")
+        };
+        let other_card = serde_json::json!({"type": "Typed", "type_filters": ["Creature"]});
+        assert!(!delivers_found_card(&spell(other_card)));
+        assert!(delivers_found_card(&spell(
+            serde_json::json!({"type": "Any"})
+        )));
     }
 
     /// The view keeps names, not positions: a state where a piece went to the
