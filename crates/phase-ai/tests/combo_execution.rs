@@ -1350,7 +1350,8 @@ fn a_seat_keeps_a_combo_piece_through_its_cleanup_discard() {
 /// Impulse ("Look at the top four cards of your library. Put one of them into your hand and
 /// the rest on the bottom of your library in any order.") shows Power Artifact beside a Walking
 /// Corpse. The card scalar takes the Corpse; a seat putting the combo together takes the piece
-/// it looked at (CR 406.3 lets it see the cards it looks at, nothing deeper in the library).
+/// it looked at. CR 701.20e: looking at a card shows it to that player only, and CR 401.2 keeps
+/// every other card of the library, and the order, hidden from it.
 #[test]
 fn a_seat_takes_a_combo_piece_from_a_dig() {
     let db = integration_card_db();
@@ -1485,6 +1486,21 @@ fn a_seat_keeps_a_combo_permanent_out_of_a_sacrifice_cost() {
 /// counter, the combo's payoff. P0 is at `life`; Basalt Monolith and Power Artifact are still in
 /// its library. Returns P0's blocks.
 fn blocks_against_a_giant(db: &CardDatabase, life: i32, pursues: bool) -> Vec<(String, String)> {
+    blocks_against(db, life, 0, pursues, &|scenario| {
+        scenario.add_real_card(P1, "Hill Giant", Zone::Battlefield, db)
+    })
+}
+
+/// P0's blocks when the creature `attacker` puts onto P1's battlefield attacks P0, whose only
+/// creature is Walking Ballista with one +1/+1 counter, the combo's payoff. P0 is at `life` with
+/// `poison` poison counters; Basalt Monolith and Power Artifact are still in its library.
+fn blocks_against(
+    db: &CardDatabase,
+    life: i32,
+    poison: u32,
+    pursues: bool,
+    attacker: &dyn Fn(&mut GameScenario) -> ObjectId,
+) -> Vec<(String, String)> {
     let mut board = Board::new(db);
     let ballista = board.battlefield("Walking Ballista");
     board
@@ -1493,12 +1509,11 @@ fn blocks_against_a_giant(db: &CardDatabase, life: i32, pursues: bool) -> Vec<(S
     board.library("Basalt Monolith");
     board.library("Power Artifact");
     board.scenario.with_life(P0, life);
-    let giant = board
-        .scenario
-        .add_real_card(P1, "Hill Giant", Zone::Battlefield, db);
+    let giant = attacker(&mut board.scenario);
     let mut runner = board.runner();
     {
         let state = runner.state_mut();
+        state.players[P0.0 as usize].poison_counters = poison;
         state.active_player = P1;
         state.priority_player = P1;
         state.waiting_for = WaitingFor::Priority { player: P1 };
@@ -1506,7 +1521,7 @@ fn blocks_against_a_giant(db: &CardDatabase, life: i32, pursues: bool) -> Vec<(S
     runner.advance_to_combat();
     runner
         .declare_attackers(&[(giant, engine::game::combat::AttackTarget::Player(P0))])
-        .expect("the Giant attacks P0");
+        .expect("the attacker attacks P0");
     pass_until(
         &mut runner,
         |waiting| matches!(waiting, WaitingFor::DeclareBlockers { player, .. } if *player == P0),
@@ -1532,6 +1547,133 @@ fn a_seat_does_not_chump_with_a_combo_permanent_unless_it_must() {
     assert_eq!(blocks_against_a_giant(&db, 6, true), Vec::new());
     assert_eq!(blocks_against_a_giant(&db, 3, true), chump);
     assert_eq!(blocks_against_a_giant(&db, 3, false), chump);
+}
+
+/// The withheld payoff still blocks wherever the attack, unblocked, could make the seat lose
+/// this combat, read as the engine reads combat damage. A nontrampling 3/3 with double strike
+/// (CR 702.4b) deals 6 to a player at 6 life (CR 704.5a); a 3/3 with infect deals its 3 as
+/// poison counters (CR 702.90b) to a player with 7 (CR 704.5c). Neither counts as lethal by
+/// power against life alone. In each the seat blocks as a seat without a catalog does, and
+/// the block keeps it alive.
+#[test]
+fn a_seat_blocks_with_a_combo_permanent_when_the_attack_could_kill_it() {
+    let db = integration_card_db();
+    let double_striker = |scenario: &mut GameScenario| {
+        scenario
+            .add_creature(P1, "Double Striker", 3, 3)
+            .double_strike()
+            .id()
+    };
+    let infect = |scenario: &mut GameScenario| {
+        scenario
+            .add_creature(P1, "Infector", 3, 3)
+            .with_keyword(engine::types::keywords::Keyword::Infect)
+            .id()
+    };
+    for (what, life, poison, attacker) in [
+        (
+            "double strike",
+            6,
+            0,
+            &double_striker as &dyn Fn(&mut GameScenario) -> ObjectId,
+        ),
+        ("infect", 6, 7, &infect),
+    ] {
+        let pursuing = blocks_against(&db, life, poison, true, attacker);
+        assert!(!pursuing.is_empty(), "{what}: the seat must block");
+        assert_eq!(
+            pursuing,
+            blocks_against(&db, life, poison, false, attacker),
+            "{what}: blocks as a seat without a catalog"
+        );
+    }
+}
+
+/// CR 701.25a: Concoct (the second half of Connive // Concoct: "Surveil 3, then return a creature card from your graveyard to the
+/// battlefield.") looks at Basalt Monolith, Power Artifact and a Walking Corpse. The engine
+/// issues no keep, one card or all three (it does not enumerate pairs), so a seat putting the
+/// combo together keeps both pieces by keeping all three: one of the issued answers, never a
+/// pair it built itself.
+#[test]
+fn a_seat_keeps_its_combo_pieces_from_a_surveil_among_the_issued_answers() {
+    let db = integration_card_db();
+    let mut board = Board::with_real_p0_library(
+        &db,
+        &[
+            "Basalt Monolith",
+            "Power Artifact",
+            "Walking Corpse",
+            "Walking Ballista",
+            "Wastes",
+        ],
+    );
+    let concoct = board.hand("Concoct");
+    // Its return needs a creature card in the graveyard to target.
+    board
+        .scenario
+        .add_real_card(P0, "Hill Giant", Zone::Graveyard, &db);
+    board.lands("Island", 2);
+    board.lands("Swamp", 3);
+    let mut runner = board.runner();
+    drop(runner.cast(concoct).modal_back_face(false).commit());
+    pass_until(
+        &mut runner,
+        |waiting| matches!(waiting, WaitingFor::SurveilChoice { player, .. } if *player == P0),
+    );
+    let mut pursuing = selected_names(runner.state(), &p0_answer(runner.state(), true));
+    pursuing.sort();
+    assert_eq!(
+        pursuing,
+        vec![
+            "Basalt Monolith".to_string(),
+            "Power Artifact".to_string(),
+            "Walking Corpse".to_string()
+        ]
+    );
+}
+
+/// CR 401.2 + CR 406.3: P0 knows what its library holds, not which of its hidden cards is which.
+/// It ends its turn with Power Artifact and seven Walking Corpses; of its Basalt Monolith and a
+/// Swamp, one is in its library and the other was exiled face down by another player's effect,
+/// which P0 cannot look at. Whichever it is, the seat sees the same game and discards the same
+/// card: a Walking Corpse, keeping the piece of a combo it may still find.
+#[test]
+fn a_seats_cleanup_discard_does_not_depend_on_which_hidden_card_is_which() {
+    let db = integration_card_db();
+    let discard = |basalt_exiled: bool| {
+        let mut board = Board::new(&db);
+        board.hand("Power Artifact");
+        for _ in 0..7 {
+            board.hand("Walking Corpse");
+        }
+        board.library("Walking Ballista");
+        let (exiled, kept) = if basalt_exiled {
+            ("Basalt Monolith", "Swamp")
+        } else {
+            ("Swamp", "Basalt Monolith")
+        };
+        board.library(kept);
+        let face_down = board.scenario.add_real_card(P0, exiled, Zone::Exile, &db);
+        board.scenario.at_phase(Phase::End);
+        let mut runner = board.runner();
+        runner
+            .state_mut()
+            .objects
+            .get_mut(&face_down)
+            .unwrap()
+            .face_down = true;
+        assert!(
+            !engine::ai_support::visible_identity_test(runner.state(), P0)(face_down),
+            "fixture premise: P0 cannot see the face-down card"
+        );
+        pass_until(
+            &mut runner,
+            |waiting| matches!(waiting, WaitingFor::DiscardToHandSize { player, .. } if *player == P0),
+        );
+        selected_names(runner.state(), &p0_answer(runner.state(), true))
+    };
+    assert_eq!(discard(true), discard(false));
+    assert_eq!(discard(true), vec!["Walking Corpse".to_string()]);
 }
 
 /// CR 103.5: after one mulligan in a two-player game, P0 keeps seven cards and puts one on the

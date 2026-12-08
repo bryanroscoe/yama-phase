@@ -182,7 +182,7 @@ pub(crate) fn gate_prepared_candidates(
     config: &AiConfig,
     context: &AiContext,
 ) -> Vec<GatedCandidate> {
-    candidates
+    let gated = candidates
         .into_iter()
         .filter_map(|prepared| {
             let source_index = prepared.source_index;
@@ -214,7 +214,8 @@ pub(crate) fn gate_prepared_candidates(
                 }),
             }
         })
-        .collect()
+        .collect();
+    keep_combo_cards(state, &decision.waiting_for, context, gated)
 }
 
 fn assess_candidate(ctx: &PolicyContext<'_>) -> GateDecision {
@@ -288,7 +289,6 @@ fn assess_candidate(ctx: &PolicyContext<'_>) -> GateDecision {
         // `search::fallback_action`, which emits CancelCast when the scored
         // pool is empty.
         GameAction::CancelCast => GateDecision::Reject,
-        GameAction::SelectCards { cards } => keep_combo_cards(ctx, cards),
         _ => GateDecision::Allow,
     }
 }
@@ -322,47 +322,51 @@ fn gives_up_selected_cards(waiting_for: &WaitingFor) -> bool {
 }
 
 /// The combo tier at a cost that gives cards up (`gives_up_selected_cards`):
-/// a selection that gives up more of the cards of a combo the deciding seat
-/// is putting together than another offered selection does is not
-/// considered ([`crate::combo::plan::ComboRoles`]). Roles compare as a tier,
-/// highest first (a piece outranks any number of tutors), so a cost is paid
-/// with the fewest and least important such cards the offered selections
-/// allow; the search and the policies choose among what is left. Every
-/// selection stays when none gives up fewer, and a seat with no live combo
-/// is never narrowed.
-fn keep_combo_cards(ctx: &PolicyContext<'_>, cards: &[ObjectId]) -> GateDecision {
-    if !gives_up_selected_cards(&ctx.decision.waiting_for) {
-        return GateDecision::Allow;
+/// of the selections still standing after validation and the gate, the ones
+/// that give up more of the cards of a combo the deciding seat is putting
+/// together than another standing selection does are not considered
+/// ([`crate::combo::plan::ComboRoles`]). Roles compare as a tier, highest
+/// first (a piece outranks any number of tutors), so a cost is paid with the
+/// fewest and least important such cards that still complete it; the search
+/// and the policies choose among what is left.
+///
+/// The comparison is over the standing candidates only, never the raw offer:
+/// a selection the payment cannot finish (the validation's witness dropped it)
+/// is not a cheaper alternative, so the least-giving selection that remains is
+/// always kept. A seat with no live combo is never narrowed.
+fn keep_combo_cards(
+    state: &GameState,
+    waiting_for: &WaitingFor,
+    context: &AiContext,
+    mut gated: Vec<GatedCandidate>,
+) -> Vec<GatedCandidate> {
+    if !gives_up_selected_cards(waiting_for) {
+        return gated;
     }
-    let Some(roles) = ctx.context.pursuit.roles(ctx.state) else {
-        return GateDecision::Allow;
+    let Some(roles) = context.pursuit.roles(state) else {
+        return gated;
     };
     // The roles a selection gives up, highest first: comparing two of these
     // lexicographically compares their most important card first.
-    let given_up = |cards: &[ObjectId]| {
-        let mut given: Vec<_> = cards.iter().filter_map(|&card| roles.of(card)).collect();
-        given.sort_unstable_by(|a, b| b.cmp(a));
-        given
+    let given_up = |action: &GameAction| match action {
+        GameAction::SelectCards { cards } => {
+            let mut given: Vec<_> = cards.iter().filter_map(|&card| roles.of(card)).collect();
+            given.sort_unstable_by(|a, b| b.cmp(a));
+            Some(given)
+        }
+        _ => None,
     };
-    let this = given_up(cards);
-    if this.is_empty() {
-        return GateDecision::Allow;
-    }
-    let least = ctx
-        .decision
-        .candidates
+    let Some(least) = gated
         .iter()
-        .filter_map(|candidate| match &candidate.action {
-            GameAction::SelectCards { cards } => Some(given_up(cards)),
-            _ => None,
-        })
+        .filter_map(|candidate| given_up(&candidate.candidate.action))
         .min()
-        .unwrap_or_default();
-    if this > least {
-        GateDecision::Reject
-    } else {
-        GateDecision::Allow
-    }
+    else {
+        return gated;
+    };
+    gated.retain(|candidate| {
+        given_up(&candidate.candidate.action).is_none_or(|given| given <= least)
+    });
+    gated
 }
 
 fn assess_pre_cast(ctx: &PolicyContext<'_>) -> GateDecision {
@@ -12673,5 +12677,131 @@ mod tests {
                 "lethal {lethal}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod combo_cost_gate_tests {
+    use std::sync::Arc;
+
+    use engine::ai_support::{AiDecisionContext, AiDecisionContract};
+    use engine::game::scenario::{GameScenario, P0};
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::counter::CounterType;
+    use engine::types::game_state::CastPaymentMode;
+    use engine::types::phase::Phase;
+    use engine::types::zones::Zone;
+
+    use super::*;
+    use crate::combo::{CatalogCombo, Rehearsal};
+    use crate::config::{create_config, AiDifficulty, Platform};
+    use crate::planner::PreparedCandidate;
+    use crate::search::build_ai_context_with_session;
+    use crate::session::AiSession;
+
+    /// P0 casts Centaur Courser ({2}{G}, CR 601.2g-h) with Llanowar Elves ("{T}: Add {G}."),
+    /// two Wastes, Ashnod's Altar ("Sacrifice a creature: Add {C}{C}.") and Walking Ballista,
+    /// the payoff of its rehearsed Basalt Monolith + Power Artifact combo, and activates the
+    /// Altar. Returns the cost prompt's state and the two offered sacrifices, Elves first.
+    fn altar_payment() -> (GameState, CandidateAction, CandidateAction) {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let elves = scenario.add_real_card(P0, "Llanowar Elves", Zone::Battlefield, db);
+        for _ in 0..2 {
+            scenario.add_real_card(P0, "Wastes", Zone::Battlefield, db);
+        }
+        let altar = scenario.add_real_card(P0, "Ashnod's Altar", Zone::Battlefield, db);
+        let ballista = scenario.add_real_card(P0, "Walking Ballista", Zone::Battlefield, db);
+        scenario.with_counter(ballista, CounterType::Plus1Plus1, 1);
+        scenario.add_real_card(P0, "Basalt Monolith", Zone::Library, db);
+        scenario.add_real_card(P0, "Power Artifact", Zone::Library, db);
+        let courser = scenario.add_real_card(P0, "Centaur Courser", Zone::Hand, db);
+        let mut runner = scenario.build();
+        drop(
+            runner
+                .cast(courser)
+                .payment_mode(CastPaymentMode::Manual)
+                .commit(),
+        );
+        runner
+            .act(GameAction::ActivateAbility {
+                source_id: altar,
+                ability_index: 0,
+                payment_mode: CastPaymentMode::Auto,
+            })
+            .expect("the Altar's mana ability is activatable while paying");
+        let state = runner.state().clone();
+        let offered = AiDecisionContract::issue(&state, P0).candidates;
+        let sacrificing = |id: ObjectId| {
+            offered
+                .iter()
+                .find(|candidate| {
+                    matches!(&candidate.action, GameAction::SelectCards { cards } if cards == &vec![id])
+                })
+                .cloned()
+                .expect("both creatures are offered")
+        };
+        (state.clone(), sacrificing(elves), sacrificing(ballista))
+    }
+
+    /// The standing sacrifices after the gate, for a seat that has rehearsed the combo
+    /// (`pursues`) or has no catalog, when `standing` are the candidates validation kept.
+    fn gate(pursues: bool, standing: &[&CandidateAction]) -> Vec<GameAction> {
+        let (state, elves, ballista) = altar_payment();
+        let mut session = AiSession::from_game(&state);
+        if pursues {
+            let combo = CatalogCombo {
+                id: "mana".to_string(),
+                cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+            };
+            session = session.with_combos(P0, vec![combo]).with_rehearsals(
+                P0,
+                [(
+                    "mana".to_string(),
+                    Rehearsal::Wins {
+                        with: vec!["Walking Ballista".to_string()],
+                        cast: vec!["Power Artifact".to_string()],
+                    },
+                )],
+            );
+        }
+        let config = create_config(AiDifficulty::Medium, Platform::Native);
+        let context = build_ai_context_with_session(&state, P0, &config, Arc::new(session));
+        let decision = AiDecisionContext {
+            waiting_for: state.waiting_for.clone(),
+            candidates: vec![elves, ballista],
+        };
+        let prepared = standing
+            .iter()
+            .enumerate()
+            .map(|(source_index, candidate)| PreparedCandidate {
+                source_index,
+                candidate: (*candidate).clone(),
+                payment_successor: None,
+                payment_step: None,
+                payment_trace: None,
+            })
+            .collect();
+        gate_prepared_candidates(&state, &decision, prepared, P0, &config, &context)
+            .into_iter()
+            .map(|gated| gated.candidate.action)
+            .collect()
+    }
+
+    /// CR 118.3 + CR 601.2h: the combo tier picks among the sacrifices still standing, never
+    /// against the raw offer. With both standing, the seat pays with the Elves and keeps its
+    /// payoff. Where validation kept only the Ballista (the Elves would leave the {G} unpaid),
+    /// the Ballista is the payment, and the gate never leaves the decision without one. A seat
+    /// without a catalog is never narrowed.
+    #[test]
+    fn the_combo_cost_gate_compares_only_standing_payments() {
+        let (_, elves, ballista) = altar_payment();
+        assert_eq!(gate(true, &[&elves, &ballista]), vec![elves.action.clone()]);
+        assert_eq!(gate(true, &[&ballista]), vec![ballista.action.clone()]);
+        assert_eq!(
+            gate(false, &[&elves, &ballista]),
+            vec![elves.action.clone(), ballista.action.clone()]
+        );
     }
 }

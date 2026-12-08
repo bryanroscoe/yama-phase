@@ -4671,6 +4671,53 @@ fn combo_roles<'a>(context: Option<&'a AiContext>, state: &'a GameState) -> Opti
     context?.pursuit.roles(state)
 }
 
+/// The combo roles of `cards`, highest first. Two of these compare by their
+/// most important card first, so a selection that takes (or gives up) a piece
+/// ranks above one that takes any number of tutors.
+fn combo_roles_in(roles: &ComboRoles<'_>, cards: &[ObjectId]) -> Vec<PieceRole> {
+    let mut found: Vec<PieceRole> = cards.iter().filter_map(|&card| roles.of(card)).collect();
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    found
+}
+
+/// CR 608.2d: a seam answers with one of the selections the engine issued,
+/// never one it builds. `ideal` is the seam's own pick; when the engine issued
+/// that set of cards (in any order) it is the answer, as it is when nothing
+/// was issued (the search's quiescence decides without a domain). Otherwise
+/// the answer is the issued selection with the highest `rank`, then the one
+/// closest to `ideal` (fewest cards in one and not the other), then the first
+/// issued.
+fn issued_selection_nearest<K: Ord>(
+    actions: &[GameAction],
+    ideal: Vec<ObjectId>,
+    rank: impl Fn(&[ObjectId]) -> K,
+) -> Vec<ObjectId> {
+    let ideal_set: std::collections::HashSet<ObjectId> = ideal.iter().copied().collect();
+    let mut issued = issued_selections(actions).peekable();
+    if issued.peek().is_none() {
+        return ideal;
+    }
+    let same_set = |cards: &[ObjectId]| {
+        cards.len() == ideal_set.len() && cards.iter().all(|card| ideal_set.contains(card))
+    };
+    let mut best: Option<(K, i64, &Vec<ObjectId>)> = None;
+    for cards in issued {
+        if same_set(cards) {
+            return ideal;
+        }
+        let shared = cards.iter().filter(|card| ideal_set.contains(card)).count() as i64;
+        let apart = (cards.len() as i64 - shared) + (ideal_set.len() as i64 - shared);
+        let key = (rank(cards), -apart);
+        if best
+            .as_ref()
+            .is_none_or(|(rank, closeness, _)| (&key.0, key.1) > (rank, *closeness))
+        {
+            best = Some((key.0, key.1, cards));
+        }
+    }
+    best.map_or(ideal, |(_, _, cards)| cards.clone())
+}
+
 /// The deciding seat's permanents that a block should not throw away: the
 /// cards of its live combos and their payoffs. Empty without roles.
 fn combo_permanents(roles: Option<ComboRoles<'_>>) -> std::collections::HashSet<ObjectId> {
@@ -4797,6 +4844,12 @@ pub(crate) fn deterministic_choice(
                     exclude,
                     roles.as_ref(),
                 );
+                let to_bottom = match roles.as_ref() {
+                    Some(roles) => issued_selection_nearest(actions, to_bottom, |cards| {
+                        std::cmp::Reverse(combo_roles_in(roles, cards))
+                    }),
+                    None => to_bottom,
+                };
                 return Some(GameAction::SelectCards { cards: to_bottom });
             }
             MulliganDecisionPhase::Declare => {
@@ -4912,6 +4965,12 @@ pub(crate) fn deterministic_choice(
         } else {
             scored.iter().take(*keep_count).map(|(id, _)| *id).collect()
         };
+        let kept = match roles.as_ref() {
+            Some(roles) => {
+                issued_selection_nearest(actions, kept, |cards| combo_roles_in(roles, cards))
+            }
+            None => kept,
+        };
         return Some(GameAction::SelectCards { cards: kept });
     }
 
@@ -5005,6 +5064,14 @@ pub(crate) fn deterministic_choice(
             .count();
         let keep_count = (scored.len() / 2).max(combo_cards);
         let top_cards: Vec<_> = scored.iter().take(keep_count).map(|(id, _)| *id).collect();
+        // The engine issues no keep, one card or every card (CR 701.25a), so
+        // keeping every combo card can mean keeping every card.
+        let top_cards = match roles.as_ref() {
+            Some(roles) => {
+                issued_selection_nearest(actions, top_cards, |cards| combo_roles_in(roles, cards))
+            }
+            None => top_cards,
+        };
         return Some(GameAction::SelectCards { cards: top_cards });
     }
 
