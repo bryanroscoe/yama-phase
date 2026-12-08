@@ -1234,10 +1234,11 @@ fn discard_at_random_recording_members(
         if remaining.is_empty() {
             break;
         }
+        let choices = remaining.len();
         let index = state
             .rng
-            .draw(RandomDraw::Outcome)
-            .random_range(0..remaining.len());
+            .draw_among(RandomDraw::Outcome, choices)
+            .random_range(0..choices);
         let obj_id = remaining.swap_remove(index);
         let object = state
             .objects

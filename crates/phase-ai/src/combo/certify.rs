@@ -616,19 +616,22 @@ impl<'a> Search<'a> {
     }
 
     /// Whether the line that reached `state` drew a random outcome on the way
-    /// (a coin flip, CR 705.1; a die roll, CR 706.1). No player can know such
-    /// a result before it is drawn, so a win that rested on one is no
-    /// certified line, whatever the game's generator would have said: the
-    /// search would have read the generator's hidden state.
+    /// that could have come out more than one way (a coin flip, CR 705.1; a
+    /// die roll, CR 706.1; a card discarded at random from a hand of two). No
+    /// player can know such a result before it is drawn, so a win that rested
+    /// on one is no certified line, whatever the game's generator would have
+    /// said: the search would have read the generator's hidden state. A draw
+    /// that cannot vary (the last card of a hand discarded at random) is no
+    /// such result.
     fn rests_on_chance(&self, state: &GameState) -> bool {
-        state.rng.outcome_draws() != self.outcomes_at_root
+        state.rng.uncertain_outcome_draws() != self.outcomes_at_root
     }
 
     /// A search from `state`: its own iterative-deepening passes, then, only if
     /// they found no line, attacks tried from the resource offers they took
     /// ([`Self::attack_trials_after`]).
     fn run(&mut self, state: &GameState) -> SearchOutcome {
-        self.outcomes_at_root = state.rng.outcome_draws();
+        self.outcomes_at_root = state.rng.uncertain_outcome_draws();
         match self.passes(state) {
             SearchOutcome::Found(steps) => SearchOutcome::Found(steps),
             outcome => {
@@ -912,8 +915,8 @@ struct Search<'a> {
     cut_short: bool,
     /// Whether any line tried took an unbounded resource.
     held_resource: bool,
-    /// The random outcomes the game had drawn where the search started
-    /// ([`engine::types::game_state::GameRng::outcome_draws`]).
+    /// The uncertain random outcomes the game had drawn where the search
+    /// started ([`engine::types::game_state::GameRng::uncertain_outcome_draws`]).
     outcomes_at_root: u64,
     /// The takes the probe running now played to the table's acceptance, by
     /// count.
@@ -2673,6 +2676,43 @@ mod tests {
             })
             .collect();
         assert_eq!(found, vec![false; 8]);
+    }
+
+    /// CR 701.9b: a card discarded at random from a hand of one is no random result: it is that
+    /// card. Hymn to Tourach ("Target player discards two cards at random.") with Megrim
+    /// ("Whenever an opponent discards a card, this enchantment deals 2 damage to that player.")
+    /// in play kills an opponent at 2 whose hand is one Swamp, whatever the game's generator
+    /// holds: the search certifies that line.
+    #[test]
+    fn a_random_discard_that_cannot_vary_does_not_stop_a_line() {
+        let db = crate::test_support::shared_integration_card_db();
+        let pieces = vec!["Hymn to Tourach".to_string(), "Megrim".to_string()];
+        let found: Vec<bool> = (0..4u64)
+            .map(|seed| {
+                let p1 = engine::game::scenario::P1;
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                scenario.with_life(p1, 2);
+                scenario.with_library_top(P0, &["Wastes"; 10]);
+                scenario.with_library_top(p1, &["Wastes"; 10]);
+                scenario.add_real_card(P0, "Megrim", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Swamp", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Swamp", Zone::Battlefield, db);
+                scenario.add_real_card(P0, "Hymn to Tourach", Zone::Hand, db);
+                scenario.add_real_card(p1, "Swamp", Zone::Hand, db);
+                let mut runner = scenario.build();
+                let state = runner.state_mut();
+                state.active_player = P0;
+                state.priority_player = P0;
+                state.loop_detection = LoopDetectionMode::Interactive;
+                state.rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+                matches!(
+                    find_winning_line(runner.state(), P0, &pieces, Deadline::none()),
+                    SearchOutcome::Found(_)
+                )
+            })
+            .collect();
+        assert_eq!(found, vec![true; 4]);
     }
 
     fn oracle_and(spell: &str, library: &[&str]) -> GameState {

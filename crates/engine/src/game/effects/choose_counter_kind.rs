@@ -127,7 +127,7 @@ pub fn resolve(
     if matches!(chooser, CounterKindChooser::Random) {
         use rand::seq::IndexedRandom; // rand 0.9: `choose` on `[T]`
         let drawn = kinds
-            .choose(state.rng.draw(RandomDraw::Outcome))
+            .choose(state.rng.draw_among(RandomDraw::Outcome, kinds.len()))
             .expect("non-empty: the zero-kind branch returned above")
             .as_str()
             .into_owned();

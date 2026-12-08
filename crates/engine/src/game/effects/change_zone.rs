@@ -2238,10 +2238,11 @@ pub(super) fn resolve_with_arrivals(
             && !choice_up_to
             && choice_count == 1
         {
+            let choices = eligible.len();
             let index = state
                 .rng
-                .draw(RandomDraw::Outcome)
-                .random_range(0..eligible.len());
+                .draw_among(RandomDraw::Outcome, choices)
+                .random_range(0..choices);
             let chosen = eligible[index];
             // CR 400.6 + CR 608.2c: a zone-union choice moves from the
             // selected object's zone, not the prompt's default scan zone.

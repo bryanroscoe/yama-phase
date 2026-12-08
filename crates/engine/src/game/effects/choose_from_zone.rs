@@ -914,8 +914,11 @@ pub(crate) fn resolve_random_in_chain(
                 let pool = spec.pool(state, ability, player, None);
                 let clamped = count.min(pool.len());
                 picked.extend(
-                    pool.choose_multiple(state.rng.draw(RandomDraw::Outcome), clamped)
-                        .copied(),
+                    pool.choose_multiple(
+                        state.rng.draw_among(RandomDraw::Outcome, pool.len()),
+                        clamped,
+                    )
+                    .copied(),
                 );
             }
         }
@@ -959,7 +962,10 @@ pub(crate) fn resolve_random_in_chain(
     // CR 608.2d (override): the game selects `count` distinct cards at random.
     let clamped = count.min(cards.len());
     let picked: Vec<ObjectId> = cards
-        .choose_multiple(state.rng.draw(RandomDraw::Outcome), clamped)
+        .choose_multiple(
+            state.rng.draw_among(RandomDraw::Outcome, cards.len()),
+            clamped,
+        )
         .copied()
         .collect();
     ability.set_unpinned_targets(picked.iter().map(|&id| TargetRef::Object(id)).collect());

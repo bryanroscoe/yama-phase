@@ -103,7 +103,7 @@ pub fn resolve(
             }
             let index = state
                 .rng
-                .draw(RandomDraw::Outcome)
+                .draw_among(RandomDraw::Outcome, candidates)
                 .random_range(0..candidates);
             db.faces_in_scan_order()
                 .filter(eligible)

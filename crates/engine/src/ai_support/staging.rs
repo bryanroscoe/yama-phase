@@ -27,7 +27,7 @@ use crate::types::zones::Zone;
 /// generator is a fresh one with a fixed seed, so it is the same in two games
 /// that differ only in their generators, and an analysis that wants to know
 /// whether it relied on a random result compares
-/// [`GameRng::outcome_draws`](crate::types::game_state::GameRng::outcome_draws)
+/// [`GameRng::uncertain_outcome_draws`](crate::types::game_state::GameRng::uncertain_outcome_draws)
 /// before and after.
 pub fn known_position(state: &GameState, viewer: PlayerId) -> GameState {
     let mut view = crate::game::visibility::proposer_hidden_view(state, viewer);
