@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use engine::ai_support::{adversarial_swarm_witness, SwarmWitnessResult};
+use engine::ai_support::adversarial_swarm_witness;
 use engine::game::combat::{
     can_block_pair, can_block_pair_with_precomputed, collect_block_restriction_statics,
     collect_blocker_allowed_statics, collect_blocker_restriction_statics, AttackTarget,
@@ -441,11 +441,14 @@ pub(crate) fn choose_attackers_with_targets_with_profile_and_deadline_and_threat
             .iter()
             .map(|&id| (id, AttackTarget::Player(opponents[0])))
             .collect();
-        if matches!(
-            adversarial_swarm_witness(state, player, &certified_attacks),
-            SwarmWitnessResult::Certified(witness)
-                if witness.is_lethal && witness.binds_declaration(state, &certified_attacks)
-        ) {
+        // Promotes on the life-loss replay of either complete verdict, as before
+        // the witness distinguished them.
+        if adversarial_swarm_witness(state, player, &certified_attacks)
+            .witness()
+            .is_some_and(|witness| {
+                witness.is_lethal && witness.binds_declaration(state, &certified_attacks)
+            })
+        {
             emit_attack_trace(player, &candidates, &certified_attacks);
             return certified_attacks;
         }
@@ -4495,6 +4498,7 @@ mod tests {
     use crate::config::{create_config, AiDifficulty, Platform};
     use crate::planner::quick_state_hash;
     use crate::projection::ProjectionKey;
+    use engine::ai_support::SwarmWitnessResult;
     use engine::game::combat::{AttackerInfo, CombatState};
     use engine::game::game_object::ObjectIncarnationRefExt;
     use engine::game::scenario::{GameScenario, P0};
@@ -8692,7 +8696,7 @@ mod tests {
             .map(|id| (id, AttackTarget::Player(PlayerId(1))))
             .collect();
         let result = adversarial_swarm_witness(runner.state(), PlayerId(0), &alpha_attacks);
-        let SwarmWitnessResult::Certified(witness) = result else {
+        let Some(witness) = result.witness() else {
             panic!("equal-count flying alpha must certify: {result:?}");
         };
         assert!(witness.is_lethal);
@@ -8710,7 +8714,7 @@ mod tests {
         );
         assert_eq!(
             attacks, alpha_attacks,
-            "only the engine Certified(lethal) witness may promote this hostile alpha strike"
+            "only a lethal engine witness may promote this hostile alpha strike"
         );
         runner
             .declare_attackers(&attacks)
@@ -8758,7 +8762,7 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &alpha_attacks),
-            SwarmWitnessResult::Certified(witness) if witness.is_lethal
+            ref result if result.witness().is_some_and(|witness| witness.is_lethal)
         ));
         assert!(
             6.0 <= evaluate_creature(runner.state(), bears[0]),
@@ -8776,7 +8780,7 @@ mod tests {
         );
         assert_eq!(
             attacks, alpha_attacks,
-            "only the engine Certified(lethal) witness may promote this hostile alpha strike"
+            "only a lethal engine witness may promote this hostile alpha strike"
         );
         runner
             .declare_attackers(&attacks)
@@ -8885,7 +8889,7 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &certified_attacks),
-            SwarmWitnessResult::Certified(witness) if witness.is_lethal
+            ref result if result.witness().is_some_and(|witness| witness.is_lethal)
         ));
         assert!(
             crackback_damage(runner.state(), PlayerId(0), &[PlayerId(1)], &bears, None) >= 5,
@@ -8945,8 +8949,9 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &certified_attacks),
-            SwarmWitnessResult::Certified(witness)
-                if witness.is_lethal && witness.resulting_life_loss == 12
+            ref result if result.witness().is_some_and(
+                |witness| witness.is_lethal && witness.resulting_life_loss == 12
+            )
         ));
         assert!(
             bears
@@ -9044,7 +9049,7 @@ mod tests {
                 None,
             )
             .is_empty(),
-            "without a Certified(lethal) engine witness, the hostile alpha strike must abstain"
+            "without a lethal engine witness, the hostile alpha strike must abstain"
         );
     }
 

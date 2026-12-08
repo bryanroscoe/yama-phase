@@ -136,6 +136,40 @@ pub fn castable_from_its_zone(state: &GameState, object: ObjectId, player: Playe
         .is_some_and(|obj| casting::castable_from_current_zone(state, obj, player, None))
 }
 
+/// CR 400.2 + CR 401.2 + CR 402.3: a fingerprint of what no player may know
+/// ahead in `state`: every library in order, every hand, the cards anyone has
+/// privately looked at or seen revealed (with the knowledge recorded of them),
+/// and how far the game's random stream has run. A simulation whose result must
+/// not rest on hidden information compares it across what it plays: if the
+/// fingerprint is unchanged, nothing hidden was drawn, milled, shuffled,
+/// revealed, looked at, or decided at random on the way.
+pub fn hidden_information_footprint(state: &GameState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for seat in &state.players {
+        state
+            .library_of(seat.id)
+            .iter()
+            .for_each(|id| id.hash(&mut hasher));
+        seat.hand.len().hash(&mut hasher);
+        seat.hand.iter().for_each(|id| id.hash(&mut hasher));
+    }
+    state.private_look_ids.hash(&mut hasher);
+    let mut revealed: Vec<ObjectId> = state.revealed_cards.iter().copied().collect();
+    revealed.sort_unstable();
+    revealed.hash(&mut hasher);
+    let mut public: Vec<ObjectId> = state.public_revealed_cards.iter().copied().collect();
+    public.sort_unstable();
+    public.hash(&mut hasher);
+    state.product_knowledge_state.facts.len().hash(&mut hasher);
+    state
+        .product_knowledge_state
+        .library_epochs
+        .hash(&mut hasher);
+    state.rng.get_word_pos().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Filter `candidate_actions` down to the actions that are actually legal now.
 ///
 /// Runs the default [`FilterPipeline`] — cheap structural checks first, then

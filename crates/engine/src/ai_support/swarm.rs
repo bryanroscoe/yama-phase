@@ -92,13 +92,6 @@ pub struct SwarmCombatWitness {
     pub defending_life_before: i32,
     pub resulting_life_loss: u32,
     pub is_lethal: bool,
-    /// CR 104.2a: whether every legal block replayed ended the game with the
-    /// attacking player the winner. Life loss alone does not say so. An effect
-    /// such as Platinum Angel's ("You can't lose the game") keeps a player at 0
-    /// or less life in the game, because the "can't" effect takes precedence
-    /// (CR 101.2 + CR 704.5a). So one block may win while another the defender
-    /// prefers leaves them alive.
-    pub wins_through_every_block: bool,
 }
 
 impl SwarmCombatWitness {
@@ -124,11 +117,38 @@ impl SwarmCombatWitness {
     }
 }
 
-/// A complete witness or an explicit conservative abstention.
+/// The witness's verdict on one attack: a guaranteed win for the attacker, a
+/// block that refutes one, or an explicit conservative abstention.
+///
+/// CR 104.2a: the verdict is about who wins, not about life. Life loss alone
+/// does not decide it: an effect such as Platinum Angel's ("You can't lose the
+/// game") keeps a player at 0 or less life in the game, because the "can't"
+/// effect takes precedence (CR 101.2 + CR 704.5a), so one block may end the
+/// game while another the defender prefers leaves them alive. The life-loss
+/// replay is kept as data on either complete verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwarmWitnessResult {
-    Certified(SwarmCombatWitness),
+    /// Every legal block replayed ended the game with the attacker the winner.
+    GuaranteedAttackerWin(SwarmCombatWitness),
+    /// Some legal block's replay did not end the game with the attacker the
+    /// winner: `block` is the first such declaration replayed.
+    Counterexample {
+        witness: SwarmCombatWitness,
+        block: Vec<(ObjectIncarnationRef, ObjectIncarnationRef)>,
+    },
     Indeterminate(SwarmWitnessIndeterminate),
+}
+
+impl SwarmWitnessResult {
+    /// The replay data of a complete verdict, either way.
+    pub fn witness(&self) -> Option<&SwarmCombatWitness> {
+        match self {
+            Self::GuaranteedAttackerWin(witness) | Self::Counterexample { witness, .. } => {
+                Some(witness)
+            }
+            Self::Indeterminate(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -318,7 +338,7 @@ fn swarm_witness_inner(
     let defending_life_before = player_life(&after_attack, defending_player);
 
     let mut worst: Option<(u32, Vec<(ObjectIncarnationRef, ObjectIncarnationRef)>)> = None;
-    let mut every_block_wins = true;
+    let mut counterexample: Option<Vec<(ObjectIncarnationRef, ObjectIncarnationRef)>> = None;
     let mut failure = None;
     let mut scratch = Vec::new();
     let _ = stream_declarations(
@@ -374,7 +394,7 @@ fn swarm_witness_inner(
                 failure = Some(reason);
                 return ControlFlow::Break(());
             }
-            every_block_wins &= matches!(
+            let attacker_won = matches!(
                 branch.waiting_for,
                 WaitingFor::GameOver { winner: Some(winner) } if winner == attacking_player
             );
@@ -395,6 +415,9 @@ fn swarm_witness_inner(
                     ObjectIncarnationRef::from_object(attacker),
                 ));
             }
+            if !attacker_won && counterexample.is_none() {
+                counterexample = Some(bound_declaration.clone());
+            }
             if worst
                 .as_ref()
                 .is_none_or(|(least_loss, _)| life_loss < *least_loss)
@@ -411,7 +434,7 @@ fn swarm_witness_inner(
     let Some((resulting_life_loss, worst_declaration)) = worst else {
         return indeterminate(SwarmWitnessIndeterminate::InvalidAttack);
     };
-    SwarmWitnessResult::Certified(SwarmCombatWitness {
+    let witness = SwarmCombatWitness {
         attacking_player,
         defending_player,
         declaration,
@@ -421,8 +444,11 @@ fn swarm_witness_inner(
         defending_life_before,
         resulting_life_loss,
         is_lethal: defending_life_before > 0 && resulting_life_loss >= defending_life_before as u32,
-        wins_through_every_block: every_block_wins,
-    })
+    };
+    match counterexample {
+        None => SwarmWitnessResult::GuaranteedAttackerWin(witness),
+        Some(block) => SwarmWitnessResult::Counterexample { witness, block },
+    }
 }
 
 fn indeterminate(reason: SwarmWitnessIndeterminate) -> SwarmWitnessResult {
