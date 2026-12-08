@@ -1,5 +1,6 @@
 use engine::ai_support::{
-    adversarial_swarm_witness, SwarmWitnessIndeterminate, SwarmWitnessResult,
+    adversarial_swarm_witness, adversarial_swarm_witness_within, SwarmWitnessBudget,
+    SwarmWitnessIndeterminate, SwarmWitnessResult,
 };
 #[cfg(feature = "test-support")]
 use engine::ai_support::{
@@ -218,6 +219,79 @@ fn swarm_witness_fails_closed_on_declaration_cap() {
         adversarial_swarm_witness(runner.state(), P0, &attacks(&attackers)),
         SwarmWitnessResult::Indeterminate(SwarmWitnessIndeterminate::DeclarationCap),
         "revert guard: an unbounded blocker cartesian product must never certify lethal"
+    );
+}
+
+/// Verbatim Oracle text (Scryfall `cards/named?exact=Platinum Angel`).
+const PLATINUM_ANGEL: &str = "Flying\n\
+     You can't lose the game and your opponents can't win the game.";
+
+/// CR 101.2 + CR 104.2a + CR 704.5a: a 6/4 and a 2/2 attack a defender at 2 who controls an
+/// untapped 4/4. Every block costs the defender at least 2 life, so the attack is lethal by life
+/// loss. With Platinum Angel as the 4/4, only the block that kills it (the Angel on the 6/4) ends
+/// the game; not blocking, or blocking the 2/2, leaves the defender alive below 0 life. The
+/// witness reports that not every block wins. Reach: a vanilla 4/4 there, and every block wins.
+#[test]
+fn swarm_witness_requires_a_win_through_every_block() {
+    for angel in [true, false] {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let attackers = vec![
+            scenario.add_creature(P0, "Wurm", 6, 4).id(),
+            scenario.add_creature(P0, "Bear", 2, 2).id(),
+        ];
+        if angel {
+            scenario.add_creature_from_oracle(P1, "Platinum Angel", 4, 4, PLATINUM_ANGEL);
+        } else {
+            scenario.add_creature(P1, "Wall", 4, 4);
+        }
+        let mut runner = scenario.build();
+        runner.state_mut().players[P1.0 as usize].life = 2;
+        runner.advance_to_combat();
+
+        let result = adversarial_swarm_witness(runner.state(), P0, &attacks(&attackers));
+        let SwarmWitnessResult::Certified(witness) = result else {
+            panic!("ordinary one-blocker combat must produce a witness: {result:?}");
+        };
+        assert!(witness.is_lethal, "reach: every block costs the defender 2");
+        assert_eq!(
+            witness.wins_through_every_block, !angel,
+            "angel {angel}: a block that leaves the defender in the game is no win"
+        );
+    }
+}
+
+/// The witness counts every reducer apply against its budget and abstains when it runs out.
+#[test]
+fn swarm_witness_stops_at_its_budget() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attackers: Vec<_> = (0..3)
+        .map(|_| scenario.add_creature(P0, "Bear", 3, 3).id())
+        .collect();
+    scenario.add_creature(P1, "Wall", 0, 4);
+    let mut runner = scenario.build();
+    runner.state_mut().players[P1.0 as usize].life = 5;
+    runner.advance_to_combat();
+
+    let mut unbounded = SwarmWitnessBudget::unbounded();
+    let result =
+        adversarial_swarm_witness_within(runner.state(), P0, &attacks(&attackers), &mut unbounded);
+    assert!(matches!(result, SwarmWitnessResult::Certified(_)));
+    assert!(
+        unbounded.applies > 4,
+        "reach: the replays take several applies"
+    );
+
+    let mut short = SwarmWitnessBudget::new(unbounded.applies - 1, Default::default());
+    assert_eq!(
+        adversarial_swarm_witness_within(runner.state(), P0, &attacks(&attackers), &mut short),
+        SwarmWitnessResult::Indeterminate(SwarmWitnessIndeterminate::Budget)
+    );
+    assert_eq!(
+        short.applies,
+        unbounded.applies - 1,
+        "no apply past the budget"
     );
 }
 

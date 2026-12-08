@@ -100,7 +100,8 @@ pub use prospective_mana::{
 };
 pub use staging::{practice_position, PracticeSetup};
 pub use swarm::{
-    adversarial_swarm_witness, SwarmCombatWitness, SwarmWitnessIndeterminate, SwarmWitnessResult,
+    adversarial_swarm_witness, adversarial_swarm_witness_within, SwarmCombatWitness,
+    SwarmWitnessBudget, SwarmWitnessIndeterminate, SwarmWitnessResult,
     SWARM_WITNESS_MAX_DECLARATIONS,
 };
 #[cfg(feature = "test-support")]
