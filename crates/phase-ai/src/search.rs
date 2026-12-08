@@ -34,7 +34,7 @@ use crate::card_value::{cmp_draw, cmp_keep, draw_key, intrinsic_value, keep_key}
 use crate::cast_facts::cast_facts_for_action;
 use crate::combat_ai::{
     choose_attackers_with_targets_with_profile_and_deadline_and_threat, choose_blocker_declaration,
-    choose_blocker_declaration_withholding, AttackTargetingContext, CombatLookahead,
+    AttackTargetingContext, CombatLookahead,
 };
 use crate::combo::plan::{ComboRoles, PieceRole, PursuitView};
 use crate::config::{AiConfig, PlannerMode, ThreatAwareness};
@@ -4129,7 +4129,6 @@ fn score_candidates_core_for_root(
             ai_player,
             &effective_profile,
             Some(session.as_ref()),
-            Some(&services.context.pursuit),
             services.context.opponent_threat.as_ref(),
             Some(services.deadline),
         ) {
@@ -4715,12 +4714,6 @@ fn issued_selection_nearest<K: Ord>(
         }
     }
     best.map_or(ideal, |(_, _, cards)| cards.clone())
-}
-
-/// The deciding seat's permanents that a block should not throw away: the
-/// cards of its live combos and their payoffs. Empty without roles.
-fn combo_permanents(roles: Option<ComboRoles<'_>>) -> std::collections::HashSet<ObjectId> {
-    roles.map(|roles| roles.permanents()).unwrap_or_default()
 }
 
 /// Handle deterministic decisions that don't benefit from search or parallelism.
@@ -5574,7 +5567,6 @@ fn deterministic_combat_choice(
     ai_player: PlayerId,
     profile: &crate::config::AiProfile,
     session: Option<&AiSession>,
-    pursuit: Option<&PursuitView>,
     opponent_threat: Option<&ThreatProfile>,
     comparison_deadline: Option<engine::util::Deadline>,
 ) -> Option<GameAction> {
@@ -5625,13 +5617,12 @@ fn deterministic_combat_choice(
         let features = session
             .and_then(|session| session.features.get(&ai_player))
             .unwrap_or(&default_features);
-        return Some(choose_blocker_declaration_withholding(
+        return Some(choose_blocker_declaration(
             state,
             ai_player,
             profile,
             valid_block_targets,
             features,
-            &combo_permanents(pursuit.and_then(|pursuit| pursuit.roles(state))),
         ));
     }
 

@@ -2587,24 +2587,6 @@ pub(crate) fn choose_blocker_declaration(
     valid_block_targets: &HashMap<ObjectId, Vec<ObjectId>>,
     features: &DeckFeatures,
 ) -> GameAction {
-    choose_blocker_declaration_withholding(
-        state,
-        player,
-        profile,
-        valid_block_targets,
-        features,
-        &HashSet::new(),
-    )
-}
-
-pub(crate) fn choose_blocker_declaration_withholding(
-    state: &GameState,
-    player: PlayerId,
-    profile: &AiProfile,
-    valid_block_targets: &HashMap<ObjectId, Vec<ObjectId>>,
-    features: &DeckFeatures,
-    withheld: &HashSet<ObjectId>,
-) -> GameAction {
     use engine::game::combat::{
         complete_blocker_proposal, distinct_blocker_allowance, find_blocker_proposal,
         is_attacker_in_play,
@@ -2624,13 +2606,12 @@ pub(crate) fn choose_blocker_declaration_withholding(
         .iter()
         .map(|attacker| attacker.object_id)
         .collect();
-    let proposed = choose_blockers_withholding(
+    let proposed = choose_blockers_with_profile(
         state,
         player,
         &attacker_ids,
         profile,
         Some(valid_block_targets),
-        withheld,
     );
     let posture = crate::combat_tax::plan_block_tax(state, player, features, &proposed);
     let action = complete_blocker_proposal(state, player, &proposed, posture);
@@ -2700,80 +2681,6 @@ pub fn choose_blockers_with_profile(
     attacker_ids: &[ObjectId],
     profile: &AiProfile,
     valid_block_targets: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
-) -> Vec<(ObjectId, ObjectId)> {
-    choose_blockers_withholding(
-        state,
-        player,
-        attacker_ids,
-        profile,
-        valid_block_targets,
-        &HashSet::new(),
-    )
-}
-
-/// Poison counters that make a player lose (CR 704.5c).
-const POISON_LOSS: u32 = 10;
-
-/// Whether the creatures attacking `player`, every one unblocked, could make it
-/// lose in this combat: by damage to its life total (CR 704.5a), by poison
-/// counters from infect (CR 702.90b), toxic (CR 702.164c) or poisonous
-/// (CR 702.70a) reaching ten (CR 704.5c), or by one commander's combat damage
-/// reaching the format's threshold (CR 704.6c). Each attacker's damage is the
-/// engine's own reading of the combat (`combat_damage_to_defender`: first and
-/// double strike, CR 702.4b, and what the creature assigns). Damage prevention
-/// and replacement are not counted, so the answer errs toward "could".
-fn unblocked_attack_could_kill(
-    state: &GameState,
-    player: PlayerId,
-    attacker_ids: &[ObjectId],
-) -> bool {
-    let defender = &state.players[player.0 as usize];
-    let mut life_damage: i64 = 0;
-    let mut poison: u64 = u64::from(defender.poison_counters);
-    for &attacker_id in attacker_ids {
-        let Some(attacker) = state.objects.get(&attacker_id) else {
-            continue;
-        };
-        let damage =
-            engine::game::combat_damage::combat_damage_to_defender(state, attacker_id, &[]).max(0);
-        if damage == 0 {
-            continue;
-        }
-        if attacker.has_keyword(&Keyword::Infect) {
-            poison += damage as u64;
-        } else {
-            life_damage += i64::from(damage);
-        }
-        for keyword in attacker.keywords.iter() {
-            if let Keyword::Toxic(count) | Keyword::Poisonous(count) = keyword {
-                poison += u64::from(*count);
-            }
-        }
-        if commander_lethal_headroom(state, player, attacker_id)
-            .is_some_and(|headroom| damage as u32 >= headroom)
-        {
-            return true;
-        }
-    }
-    life_damage >= i64::from(defender.life) || poison >= u64::from(POISON_LOSS)
-}
-
-/// [`choose_blockers_with_profile`], keeping `withheld` out of every block it
-/// would not survive (CR 509.1a: which creatures block is the defender's
-/// choice) unless the block is what keeps the player alive this combat:
-/// a chump or a losing trade is never made with one, nor a gang block for
-/// value, unless the attack, all unblocked, could make the player lose this
-/// combat ([`unblocked_attack_could_kill`]). The survival passes may still use
-/// it. `withheld` are the permanents of a combo the defender is putting
-/// together ([`crate::combo::plan::ComboRoles::permanents`]); with none, the
-/// blocks are exactly [`choose_blockers_with_profile`]'s.
-pub(crate) fn choose_blockers_withholding(
-    state: &GameState,
-    player: PlayerId,
-    attacker_ids: &[ObjectId],
-    profile: &AiProfile,
-    valid_block_targets: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
-    withheld: &HashSet<ObjectId>,
 ) -> Vec<(ObjectId, ObjectId)> {
     let mut assignments = Vec::new();
     // CR 509.1b: Each pass spends the engine's distinct-blocker allowance in
@@ -2869,21 +2776,6 @@ pub(crate) fn choose_blockers_withholding(
         .collect();
     sorted_attackers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    let incoming_power = sum_power(state, attacker_ids);
-    let p_life = state.players[player.0 as usize].life;
-    // A withheld creature blocks only where it survives, or where the attack
-    // could make the player lose this combat and every body counts.
-    let attack_could_kill =
-        !withheld.is_empty() && unblocked_attack_could_kill(state, player, attacker_ids);
-    let withheld_from = |blocker: &engine::game::game_object::GameObject,
-                         attacker: &engine::game::game_object::GameObject,
-                         survival_critical: bool| {
-        withheld.contains(&blocker.id)
-            && !survival_critical
-            && !attack_could_kill
-            && !evaluate_block_outcome(blocker, attacker).1
-    };
-
     // First pass: assign deathtouch blockers to highest-value attackers.
     // CR 509.1b: Skip attackers with a minimum-blocker floor above 1 — a lone
     // blocker is an illegal declaration against them (handled in gang-block pass).
@@ -2891,9 +2783,9 @@ pub(crate) fn choose_blockers_withholding(
         if used_blockers.len() >= allowance {
             break;
         }
-        let Some(attacker) = state.objects.get(&attacker_id) else {
+        if !state.objects.contains_key(&attacker_id) {
             continue;
-        };
+        }
         if required_blockers(&attacker_id) > 1 {
             continue;
         }
@@ -2907,7 +2799,6 @@ pub(crate) fn choose_blockers_withholding(
                 None => return false,
             };
             blocker.has_keyword(&Keyword::Deathtouch)
-                && !withheld_from(blocker, attacker, incoming_power >= p_life)
                 && can_block_with_engine_map(state, bid, attacker_id, valid_block_targets)
         }) {
             let blocker_id = available_blockers[pos];
@@ -2936,6 +2827,8 @@ pub(crate) fn choose_blockers_withholding(
     // Deathtouch blockers already committed above are skipped, and a blocker that
     // reflects damage to its controller is never reserved because blocking with it
     // costs life on top of the exchange (handled per-attacker below).
+    let incoming_power = sum_power(state, attacker_ids);
+    let p_life = state.players[player.0 as usize].life;
     let favorable_kill_targets: HashMap<ObjectId, Vec<ObjectId>> = if matches!(
         objective,
         CombatObjective::Race | CombatObjective::Stabilize
@@ -3002,7 +2895,7 @@ pub(crate) fn choose_blockers_withholding(
         let attacker = match state.objects.get(&attacker_id) {
             Some(a) => a,
             None => continue,
-        };
+        }
         if required_blockers(&attacker_id) > 1 {
             continue;
         }
@@ -3030,9 +2923,6 @@ pub(crate) fn choose_blockers_withholding(
             })
             .filter_map(|&bid| {
                 let blocker = state.objects.get(&bid)?;
-                if withheld_from(blocker, attacker, chump_is_survival_critical) {
-                    return None;
-                }
                 let (kills, survives) = evaluate_block_outcome(blocker, attacker);
                 // Prefer: survives and kills > survives > kills > neither
                 let priority = (survives as u8) * 2 + (kills as u8);
@@ -3218,12 +3108,6 @@ pub(crate) fn choose_blockers_withholding(
             .iter()
             .copied()
             .filter(|&(bid, _, _)| {
-                // A gang for value never spends a withheld creature unless the
-                // attack could kill; the survival gang below draws from every
-                // legal blocker.
-                if withheld.contains(&bid) && !attack_could_kill {
-                    return false;
-                }
                 if !attacker_has_first_strike {
                     return true;
                 }
