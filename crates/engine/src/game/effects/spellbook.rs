@@ -88,10 +88,11 @@ pub fn resolve(
         // for the controller to choose. It shares the card-creation path
         // (`complete_draft`) with the interactive selections.
         SpellbookSelection::Random => {
+            let choices = spellbook.len();
             let index = state
                 .rng
-                .draw(RandomDraw::Outcome)
-                .random_range(0..spellbook.len());
+                .draw_among(RandomDraw::Outcome, choices)
+                .random_range(0..choices);
             let card = spellbook[index].clone();
             return complete_draft(
                 state,
@@ -132,7 +133,7 @@ pub fn resolve(
 fn draft_offer(state: &mut GameState, spellbook: &[String]) -> Vec<String> {
     spellbook
         .choose_multiple(
-            state.rng.draw(RandomDraw::Outcome),
+            state.rng.draw_among(RandomDraw::Outcome, spellbook.len()),
             SPELLBOOK_DRAFT_OFFER_SIZE.min(spellbook.len()),
         )
         .cloned()

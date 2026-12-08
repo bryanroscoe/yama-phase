@@ -445,18 +445,20 @@ fn seen_copy(game: &GameState, player: PlayerId, name: &str) -> Option<(ObjectId
         .map(|object| (object.id, object.zone))
 }
 
-/// The X spells a rehearsal may try as a payoff: the ones the seat sees in its
-/// hand or its library (a revealed top card), and the ones its deck list may
-/// still have in a library card it does not see (printed from `stock`), that
-/// `named` does not already list, one of each name, in name order, at most
-/// [`MAX_PAYOFFS`]. A copy it sees is used before a printed one.
+/// The X spells a rehearsal may try as a payoff, at most [`MAX_PAYOFFS`], one
+/// of each name, that `named` does not already list: first the ones the seat
+/// sees in its hand or its library (a revealed top card), in name order; then,
+/// in name order, the ones its deck list may still have in a library card it
+/// does not see, printed there from `stock`. Only a card that can be set out
+/// takes a place: a guess with no unknown library card left for it takes none,
+/// so it never crowds out a payoff the seat sees.
 fn payoffs(library: &mut LibrarySlots, stock: &mut DeckStock, named: &[String]) -> Vec<ObjectId> {
     let player = library.player;
     let unnamed = |name: &str| !named.iter().any(|card| card.eq_ignore_ascii_case(name));
     // In the known position a library card the seat does not see is blank,
     // and the combo's own printed cards are named, so this reads only cards it
     // sees.
-    let mut in_hand: Vec<(String, ObjectId)> = library
+    let mut seen: Vec<(String, ObjectId)> = library
         .game
         .objects
         .values()
@@ -468,27 +470,35 @@ fn payoffs(library: &mut LibrarySlots, stock: &mut DeckStock, named: &[String]) 
         })
         .map(|object| (object.name.clone(), object.id))
         .collect();
-    in_hand.sort_unstable();
-    let mut names: Vec<String> = in_hand.iter().map(|(name, _)| name.clone()).collect();
-    names.extend(
-        stock
-            .faces()
-            .filter(|face| face.mana_cost.has_x() && unnamed(&face.name))
-            .map(|face| face.name.clone()),
-    );
-    names.sort_unstable();
-    names.dedup();
-    names.truncate(MAX_PAYOFFS);
-    names
-        .iter()
-        .filter_map(|name| {
-            if let Some((_, id)) = in_hand.iter().find(|(held, _)| held == name) {
-                return Some(*id);
-            }
-            let face = stock.take(|face| face.name == *name)?;
-            library.print(&face)
+    seen.sort_unstable();
+    seen.dedup_by(|later, earlier| later.0 == earlier.0);
+    seen.truncate(MAX_PAYOFFS);
+    let mut guessed: Vec<String> = stock
+        .faces()
+        .filter(|face| {
+            face.mana_cost.has_x()
+                && unnamed(&face.name)
+                && !seen.iter().any(|(name, _)| *name == face.name)
         })
-        .collect()
+        .map(|face| face.name.clone())
+        .collect();
+    guessed.sort_unstable();
+    guessed.dedup();
+    let mut payoffs: Vec<ObjectId> = seen.into_iter().map(|(_, id)| id).collect();
+    for name in guessed {
+        if payoffs.len() == MAX_PAYOFFS {
+            break;
+        }
+        let Some(face) = stock.take(|face| face.name == name) else {
+            continue;
+        };
+        match library.print(&face) {
+            Some(id) => payoffs.push(id),
+            // No unknown library card is left for any guess.
+            None => break,
+        }
+    }
+    payoffs
 }
 
 /// Whether a practice position puts this card onto the battlefield rather than
@@ -1915,6 +1925,69 @@ mod tests {
             )
         };
         assert_eq!(next_draws(1), next_draws(2));
+    }
+
+    /// The payoff the seat sees is tried before any guess. P0 holds Basalt Monolith and Power
+    /// Artifact, with six Islands out; Courser of Kruphix ("Play with the top card of your
+    /// library revealed.") shows its library's one card, Walking Ballista. Six X spells of its
+    /// deck list whose names sort before the Ballista's were exiled face down by another
+    /// player's effect, which P0 cannot look at (CR 406.3): for all P0 knows they may be in its
+    /// library, but it has no library card it does not see to hold one. They take no payoff
+    /// place, and the rehearsal wins with the Ballista.
+    #[test]
+    fn a_seen_payoff_is_tried_before_guesses_the_library_has_no_room_for() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{LoopDetectionMode, WaitingFor};
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        scenario.add_real_card(P0, "Courser of Kruphix", Zone::Battlefield, db);
+        for _ in 0..6 {
+            scenario.add_real_card(P0, "Island", Zone::Battlefield, db);
+        }
+        scenario.add_real_card(P0, "Basalt Monolith", Zone::Hand, db);
+        scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+        let ballista = scenario.add_real_card(P0, "Walking Ballista", Zone::Library, db);
+        let guesses: Vec<ObjectId> = [
+            "Banefire",
+            "Blaze",
+            "Bond of Agony",
+            "Braingeyser",
+            "Consume Spirit",
+            "Crackle with Power",
+        ]
+        .into_iter()
+        .map(|name| scenario.add_real_card(P0, name, Zone::Exile, db))
+        .collect();
+        for _ in 0..3 {
+            scenario.add_real_card(P1, "Island", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        for id in &guesses {
+            state.objects.get_mut(id).unwrap().face_down = true;
+        }
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        engine::game::derived::sync_continuous_reveals(&mut state);
+        let sees = engine::ai_support::visible_identity_test(&state, P0);
+        assert!(
+            state.library_of(P0).len() == 1
+                && sees(ballista)
+                && guesses.iter().all(|id| !sees(*id)),
+            "fixture premise: P0 sees its one library card, the Ballista, and none of the six"
+        );
+        let combo = CatalogCombo {
+            id: "mana".to_string(),
+            cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+        };
+        assert_eq!(
+            rehearse(&state, P0, &combo),
+            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
+        );
     }
 
     /// A search whose continuation is `continuation` (JSON, as the parser writes it), for

@@ -263,10 +263,11 @@ pub(crate) fn resolve_random_in_chain(
     }
 
     // CR 608.2d (override): the game selects uniformly at random.
+    let choices = options.len();
     let index = state
         .rng
-        .draw(RandomDraw::Outcome)
-        .random_range(0..options.len());
+        .draw_among(RandomDraw::Outcome, choices)
+        .random_range(0..choices);
     let chosen = options[index].clone();
 
     let (mut source, persist_player) =
