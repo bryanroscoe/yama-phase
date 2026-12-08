@@ -1083,7 +1083,7 @@ fn challenge_steps(state: &mut GameState, horde: PlayerId) -> Vec<HeroEventApply
     // A random result (not a placement): Outcome draw.
     let mut outcome_rng = state
         .rng
-        .draw(crate::types::game_state::RandomDraw::Outcome);
+        .draw_among(crate::types::game_state::RandomDraw::Outcome, ninjas.len());
     ninjas
         .choose_multiple(&mut outcome_rng, 2)
         .copied()
