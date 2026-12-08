@@ -61,7 +61,7 @@ use std::collections::{HashMap, HashSet};
 use engine::ai_support::{practice_position, PracticeSetup};
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
-use engine::types::ability::{AbilityKind, Effect, TargetFilter};
+use engine::types::ability::{AbilityDefinition, AbilityKind, Effect, TargetFilter};
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
@@ -605,15 +605,10 @@ impl PursuitView {
         if wanted.is_empty() || filters.is_empty() {
             return 0.0;
         }
-        let filter_ctx = FilterContext::from_source(state, source);
-        state
-            .objects
-            .values()
-            .filter(|object| object.owner == player && object.zone == Zone::Library)
-            .filter_map(|object| {
-                let weight = wanted.get(&object.name.to_lowercase())?;
-                search_finds(state, &filter_ctx, filters, object.id).then_some(*weight)
-            })
+        wanted
+            .iter()
+            .filter(|(name, _)| search_finds_name(state, player, source, filters, name))
+            .map(|(_, weight)| *weight)
             .fold(0.0, f64::max)
     }
 }
@@ -643,8 +638,8 @@ pub(crate) enum PieceRole {
 /// those only the ones whose identity its own view shows
 /// ([`engine::ai_support::visible_identity_test`]): its hand, its permanents,
 /// and the library cards it is looking at. A card's role never depends on
-/// where in the library a card sits. Whether a missing card is still in the
-/// library is read by name, which the seat knows from its own deck.
+/// where in the library a card sits, or on which of its hidden cards is
+/// which ([`may_be_in_library`], [`search_finds_name`]).
 pub(crate) struct ComboRoles<'a> {
     state: &'a GameState,
     player: PlayerId,
@@ -696,10 +691,8 @@ impl ComboRoles<'_> {
             .collect()
     }
 
-    /// Whether `card`'s library search (CR 701.23a) can find a missing card.
-    /// The search is tested against a library card of that name; every copy of
-    /// a name has the same characteristics, so the answer is the one the
-    /// seat's deck list gives, whichever copy is asked.
+    /// Whether `card`'s library search (CR 701.23a) can find a missing card
+    /// ([`search_finds_name`]).
     fn tutors(&self, card: &GameObject) -> bool {
         if self.missing.is_empty() {
             return false;
@@ -708,39 +701,109 @@ impl ComboRoles<'_> {
         if filters.is_empty() {
             return false;
         }
-        let filter_ctx = FilterContext::from_source(self.state, card.id);
-        self.missing.iter().any(|name| {
-            self.state
-                .objects
-                .values()
-                .filter(|object| {
-                    object.owner == self.player
-                        && object.zone == Zone::Library
-                        && object.name.eq_ignore_ascii_case(name)
-                })
-                .min_by_key(|object| object.id)
-                .is_some_and(|object| search_finds(self.state, &filter_ctx, &filters, object.id))
-        })
+        self.missing
+            .iter()
+            .any(|name| search_finds_name(self.state, self.player, card.id, &filters, name))
     }
 }
 
-/// The filters of the library searches `card` makes when it resolves as a
-/// spell (CR 701.23a): what a tutor can find.
+/// The filters of the searches `card` makes of its caster's own library when
+/// it resolves as a spell (CR 701.23a), keeping the card it finds: what a
+/// tutor can fetch for its caster. A search of another player's library
+/// (Praetor's Grasp: "Search target opponent's library for a card") finds
+/// nothing of the caster's, and a search whose card is put into a graveyard
+/// (CR 404.1) leaves a combo piece where it cannot be cast from, so neither
+/// counts.
 pub(crate) fn library_search_filters(card: &GameObject) -> Vec<&TargetFilter> {
     card.abilities
         .iter()
         .filter(|ability| ability.kind == AbilityKind::Spell)
         .filter_map(|ability| match &*ability.effect {
-            Effect::SearchLibrary { filter, .. } => Some(filter),
+            Effect::SearchLibrary {
+                filter,
+                target_player,
+                ..
+            } if searches_own_library(target_player.as_ref())
+                && found_card_destination(ability) != Some(Zone::Graveyard) =>
+            {
+                Some(filter)
+            }
             _ => None,
         })
         .collect()
 }
 
+/// Whether a search's player binding is its caster's own library: no binding,
+/// or the controller (CR 701.23a: "search your library").
+fn searches_own_library(target_player: Option<&TargetFilter>) -> bool {
+    matches!(target_player, None | Some(TargetFilter::Controller))
+}
+
+/// Where the search's ability puts the card it found: the first zone change in
+/// the chain that follows the search. `None` when nothing moves it (a card put
+/// on top of the library is placed, not moved to another zone).
+fn found_card_destination(search: &AbilityDefinition) -> Option<Zone> {
+    let mut step = search.sub_ability.as_deref();
+    while let Some(ability) = step {
+        if let Effect::ChangeZone { destination, .. } = &*ability.effect {
+            return Some(*destination);
+        }
+        step = ability.sub_ability.as_deref();
+    }
+    None
+}
+
+/// Whether a library search by `source` with one of `filters` could find a
+/// card named `name` that `player` owns (CR 701.23a).
+///
+/// It never depends on which of the seat's hidden cards is which. Every copy
+/// of a name has the same characteristics, so the search is tested against a
+/// copy standing in the library: one there already when there is one, or
+/// else, on a copy of the game, the lowest-id copy the seat owns put there
+/// face up. Either way the answer is the one the seat's own deck list gives.
+fn search_finds_name(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    filters: &[&TargetFilter],
+    name: &str,
+) -> bool {
+    let copies = || {
+        state
+            .objects
+            .values()
+            .filter(move |object| is_owned_card_named(object, player, name))
+    };
+    if let Some(copy) = copies().find(|object| object.zone == Zone::Library && !object.face_down) {
+        let filter_ctx = FilterContext::from_source(state, source);
+        return search_finds(state, &filter_ctx, filters, copy.id);
+    }
+    let Some(stand_in) = copies().map(|object| object.id).min() else {
+        return false;
+    };
+    let mut probe = state.clone();
+    if let Some(object) = probe.objects.get_mut(&stand_in) {
+        object.zone = Zone::Library;
+        object.face_down = false;
+    }
+    let filter_ctx = FilterContext::from_source(&probe, source);
+    search_finds(&probe, &filter_ctx, filters, stand_in)
+}
+
+/// A card (not a token or a copy, CR 111.1 + CR 707.10) `player` owns, named
+/// `name`.
+fn is_owned_card_named(object: &GameObject, player: PlayerId, name: &str) -> bool {
+    object.owner == player
+        && !object.is_token
+        && !object.is_copy
+        && object.name.eq_ignore_ascii_case(name)
+}
+
 /// The cards of `combo` and its `with` that `player` does not have in reach at
-/// `state`, if every one of them is still in the library to be found; empty
-/// once every card is in reach. `None` when the combo is not pursued: a card
-/// gone to the graveyard or exile cannot be cast from there.
+/// `state`, if every one of them may still be in the library to be found
+/// ([`may_be_in_library`]); empty once every card is in reach. `None` when the
+/// combo is not pursued: a card the seat sees in the graveyard or exile cannot
+/// be cast from there.
 fn missing<'a>(
     state: &GameState,
     player: PlayerId,
@@ -753,10 +816,70 @@ fn missing<'a>(
         .map(String::as_str)
         .filter(|card| !in_reach(state, player, card))
         .collect();
+    let sight = Sight::new(state, player);
     missing
         .iter()
-        .all(|card| in_library(state, player, card))
+        .all(|card| may_be_in_library(state, player, card, &sight))
         .then_some(missing)
+}
+
+/// What `player` sees of its own cards' identities, by
+/// [`engine::ai_support::visible_identity_test`], built only when a card is
+/// not plainly visible: a face-up card in a public zone (CR 400.2) is.
+struct Sight<'a> {
+    state: &'a GameState,
+    player: PlayerId,
+    test: std::cell::OnceCell<Box<dyn Fn(ObjectId) -> bool>>,
+}
+
+impl<'a> Sight<'a> {
+    fn new(state: &'a GameState, player: PlayerId) -> Self {
+        Self {
+            state,
+            player,
+            test: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn sees(&self, object: &GameObject) -> bool {
+        let public = matches!(
+            object.zone,
+            Zone::Graveyard | Zone::Battlefield | Zone::Stack | Zone::Exile | Zone::Command
+        );
+        if public && !object.face_down {
+            return true;
+        }
+        let test = self.test.get_or_init(|| {
+            Box::new(engine::ai_support::visible_identity_test(
+                self.state,
+                self.player,
+            ))
+        });
+        test(object.id)
+    }
+}
+
+/// Whether a card named `name` may still be in `player`'s library, as far as
+/// `player` can tell (CR 401.2: it knows what its library holds, not the
+/// order). It owns a number of cards of that name (its deck list, and any card
+/// brought into the game since, which it saw); if it sees fewer of them
+/// outside the library, one may be there. A card it cannot see (one exiled
+/// face down by another player's effect, CR 406.3) may be that card, so it
+/// leaves the answer open rather than settling it.
+fn may_be_in_library(state: &GameState, player: PlayerId, name: &str, sight: &Sight<'_>) -> bool {
+    let mut owned = 0usize;
+    let mut seen_elsewhere = 0usize;
+    for object in state
+        .objects
+        .values()
+        .filter(|object| is_owned_card_named(object, player, name))
+    {
+        owned += 1;
+        if object.zone != Zone::Library && sight.sees(object) {
+            seen_elsewhere += 1;
+        }
+    }
+    owned > seen_elsewhere
 }
 
 /// Whether a library search with one of `filters`, made by the source of
@@ -770,15 +893,6 @@ fn search_finds(
     filters
         .iter()
         .any(|filter| matches_target_filter(state, card, filter, filter_ctx))
-}
-
-/// Whether `player`'s library holds a card named `name`.
-fn in_library(state: &GameState, player: PlayerId, name: &str) -> bool {
-    state.objects.values().any(|object| {
-        object.owner == player
-            && object.zone == Zone::Library
-            && object.name.eq_ignore_ascii_case(name)
-    })
 }
 
 /// Whether `player` has a card named `name` it can play with now: on the
@@ -912,6 +1026,79 @@ mod tests {
         let mut gone = state.clone();
         gone.objects.get_mut(&spark).unwrap().zone = Zone::Exile;
         assert!(view.roles(&gone).is_none());
+    }
+
+    /// The real-card board of the hidden-identity tests: P0 holds Power Artifact, Demonic
+    /// Tutor ("Search your library for a card, put that card into your hand, then shuffle.")
+    /// and Praetor's Grasp ("Search target opponent's library for a card and exile it face
+    /// down. ..."), its Walking Ballista is in its library, and of its Basalt Monolith and a
+    /// Swamp one is in the library and the other exiled face down by another player's effect
+    /// (CR 406.3), which P0 cannot look at. `basalt_exiled` says which.
+    fn hidden_identity_board(basalt_exiled: bool) -> (GameState, [ObjectId; 3]) {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        let artifact = scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+        let tutor = scenario.add_real_card(P0, "Demonic Tutor", Zone::Hand, db);
+        let grasp = scenario.add_real_card(P0, "Praetor's Grasp", Zone::Hand, db);
+        scenario.add_real_card(P0, "Walking Ballista", Zone::Library, db);
+        let (exiled, kept) = if basalt_exiled {
+            ("Basalt Monolith", "Swamp")
+        } else {
+            ("Swamp", "Basalt Monolith")
+        };
+        scenario.add_real_card(P0, kept, Zone::Library, db);
+        let face_down = scenario.add_real_card(P0, exiled, Zone::Exile, db);
+        for _ in 0..3 {
+            scenario.add_real_card(P1, "Swamp", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        state.objects.get_mut(&face_down).unwrap().face_down = true;
+        assert!(
+            !engine::ai_support::visible_identity_test(&state, P0)(face_down),
+            "fixture premise: P0 cannot see the face-down card"
+        );
+        (state, [artifact, tutor, grasp])
+    }
+
+    /// CR 401.2 + CR 406.3: P0 knows what its library holds, not which of its hidden cards is
+    /// which. Whether the face-down exiled card is its only Basalt Monolith or a Swamp, the
+    /// combo may still be found, so the combo is live and every card's role is the same in
+    /// both, as is what the seat wants. A tutor of its own library is a tutor; Praetor's
+    /// Grasp, which searches an opponent's library, is not.
+    #[test]
+    fn roles_do_not_depend_on_which_hidden_card_is_which() {
+        let answers: Vec<_> = [true, false]
+            .into_iter()
+            .map(|basalt_exiled| {
+                let (state, [artifact, tutor, grasp]) = hidden_identity_board(basalt_exiled);
+                let session = AiSession::from_game(&state)
+                    .with_combos(
+                        P0,
+                        vec![combo("mana", &["Basalt Monolith", "Power Artifact"])],
+                    )
+                    .with_rehearsals(
+                        P0,
+                        [(
+                            "mana".to_string(),
+                            wins(&["Walking Ballista"], &["Power Artifact"]),
+                        )],
+                    );
+                let view = PursuitView::of(&session, P0);
+                let roles = view
+                    .roles(&state)
+                    .map(|roles| [artifact, tutor, grasp].map(|card| roles.of(card)));
+                let mut wanted: Vec<_> = view.wanted(&state, P0).into_iter().collect();
+                wanted.sort_by(|a, b| a.0.cmp(&b.0));
+                (roles, wanted)
+            })
+            .collect();
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(
+            answers[0].0,
+            Some([Some(PieceRole::Piece), Some(PieceRole::Tutor), None])
+        );
     }
 
     /// The view keeps names, not positions: a state where a piece went to the
