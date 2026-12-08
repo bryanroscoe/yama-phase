@@ -294,22 +294,26 @@ fn line_cards(game: &GameState, steps: &[certify::LineStep], named: &[String]) -
 }
 
 /// The position a rehearsal sets a combo out from: the game as `player` knows
-/// it, and the cards of its deck list it may still find in its library.
+/// it, its library filled from its deck list.
 ///
 /// The game is [`engine::ai_support::known_position`]: every card `player` may
 /// not look at is blank there (its library, CR 401.2; other players' hands,
 /// CR 400.2; a card exiled face down, CR 406.3; a face-down permanent another
-/// player controls, CR 708.5). What the deck list says may still be in the
-/// library ([`LibraryAccount`], CR 401.1) is added at the library's bottom as
-/// the list's printed cards: the combo's cards the seat does not hold where it
-/// can see them, the X spells that may spend what the combo makes, and lands.
-/// A practice set out from it, and every line played on that practice, can
-/// read nothing the seat does not know; a card drawn there is blank.
+/// player controls, CR 708.5). Each blank card of its library then becomes a
+/// printed card of its deck list that may still be there ([`LibraryAccount`],
+/// CR 401.1), less the library cards it sees: first the combo's cards it does
+/// not hold where it can see them, then the X spells that may spend what the
+/// combo makes, then lands, then the rest in deck-list order. The library keeps
+/// its size, which every player may count (CR 401.3); a combo card with no
+/// blank left for it (every other copy is out of sight elsewhere) is added at
+/// the bottom. A practice set out from this, and every line played on that
+/// practice, can read nothing the seat does not know: which card sits where is
+/// a function of the deck list and of what the seat sees alone.
 struct PracticeBase {
     game: GameState,
     /// The combo's cards a practice puts in hand or onto the battlefield: the
-    /// seat's own hand cards and the deck list's printed cards. A card the seat
-    /// already has on the battlefield, or in another zone it can see, stays.
+    /// seat's own hand cards and library cards. A card the seat already has on
+    /// the battlefield, or in another zone it can see, stays.
     staged: Vec<ObjectId>,
     /// The X spells tried as the payoff of a combo that only makes a resource,
     /// one of each name, in name order.
@@ -323,54 +327,117 @@ impl PracticeBase {
         let sight = Sight::new(state, player);
         let account = LibraryAccount::new(state, player, &sight)?;
         let mut stock = account.stock();
-        let mut game = engine::ai_support::known_position(state, player);
+        let mut library = LibrarySlots {
+            game: engine::ai_support::known_position(state, player),
+            player,
+            blanks: std::collections::VecDeque::new(),
+        };
+        // A library card the seat sees (one it looked at) stays as it is and
+        // is not printed again; the others are blank in the known position.
+        for id in state.library_of(player) {
+            let Some(object) = state.objects.get(id) else {
+                continue;
+            };
+            if sight.sees(object) {
+                stock.remove_printed(object);
+            } else {
+                library.blanks.push_back(*id);
+            }
+        }
         let mut staged = Vec::new();
         for card in &combo.cards {
-            match seen_copy(&game, player, card) {
+            match seen_copy(&library.game, player, card) {
                 // A permanent it controls is in play already.
                 Some((_, Zone::Battlefield)) => {}
-                Some((id, Zone::Hand)) => staged.push(id),
-                seen => match stock.take(card) {
-                    Some(face) => staged.push(stage_printed(&mut game, &face, player)),
+                Some((id, Zone::Hand | Zone::Library)) => staged.push(id),
+                seen => match stock.take(|face| face.name.eq_ignore_ascii_case(card)) {
+                    Some(face) => staged.push(library.print(&face, true)?),
                     // A copy it sees in a zone a line may use it from stays.
                     None if seen.is_some() => {}
                     None => return None,
                 },
             }
         }
-        let payoffs = payoffs(&mut game, &mut stock, player, &combo.cards);
-        // The lands a practice may put onto the battlefield beside them.
-        for (face, count) in stock.lands() {
-            for _ in 0..count.min(MAX_LANDS as u32) {
-                stage_printed(&mut game, &face, player);
+        let payoffs = payoffs(&mut library, &mut stock, &combo.cards);
+        // The lands a practice may put onto the battlefield beside them, then
+        // the rest of what may be in the library.
+        let is_land = |face: &CardFace| face.card_type.core_types.contains(&CoreType::Land);
+        while let Some(face) = stock.take(is_land) {
+            if library.print(&face, false).is_none() {
+                break;
+            }
+        }
+        while let Some(face) = stock.take(|_| true) {
+            if library.print(&face, false).is_none() {
+                break;
             }
         }
         Some(Self {
-            game,
+            game: library.game,
             staged,
             payoffs,
         })
     }
 }
 
+/// A known position whose blank library cards are being replaced by printed
+/// cards of the deck list ([`PracticeBase`]).
+struct LibrarySlots {
+    game: GameState,
+    player: PlayerId,
+    /// The blank cards of the library, top first.
+    blanks: std::collections::VecDeque<ObjectId>,
+}
+
+impl LibrarySlots {
+    /// Put the printed card `face` of the deck list into the library in place
+    /// of the next blank card. With no blank left, `extra` adds it at the
+    /// bottom; otherwise nothing is put and `None` is returned. The card gets
+    /// its other face from the game's card database where there is one (an
+    /// adventure, a modal or transforming double-faced card, CR 712 + CR 715).
+    fn print(&mut self, face: &CardFace, extra: bool) -> Option<ObjectId> {
+        let slot = self.blanks.pop_front();
+        if slot.is_none() && !extra {
+            return None;
+        }
+        let game = &mut self.game;
+        let id = engine::game::deck_loading::create_object_from_card_face(game, face, self.player);
+        if let Some(db) = game.card_db.clone() {
+            if let Some(object) = game.objects.get_mut(&id) {
+                engine::game::printed_cards::populate_back_face_if_dfc(object, db.arc(), face);
+            }
+        }
+        let Some(slot) = slot else {
+            return Some(id);
+        };
+        // The printed card takes the blank's place: same id, same position.
+        game.library_of_mut(self.player).retain(|card| *card != id);
+        let mut object = game.objects.remove(&id)?;
+        object.id = slot;
+        game.objects.insert(slot, object);
+        Some(slot)
+    }
+}
+
 /// `player`'s copy of the card named `name` that `game` shows, with its zone:
 /// one on the battlefield under its control if there is one, then one in its
-/// hand, then one it owns in another zone outside the library and the stack.
-/// The lowest id of equals, so the answer does not depend on map order. `game`
-/// is a [`engine::ai_support::known_position`], where a card the seat may not
-/// look at has no name.
+/// hand, then one in its library, then one it owns in another zone outside the
+/// stack. The lowest id of equals, so the answer does not depend on map order.
+/// `game` is a [`engine::ai_support::known_position`], where a card the seat
+/// may not look at has no name.
 fn seen_copy(game: &GameState, player: PlayerId, name: &str) -> Option<(ObjectId, Zone)> {
     let rank = |object: &GameObject| match object.zone {
         Zone::Battlefield => 0,
         Zone::Hand => 1,
-        _ => 2,
+        Zone::Library => 2,
+        _ => 3,
     };
     game.objects
         .values()
         .filter(|object| {
             object.name.eq_ignore_ascii_case(name)
                 && match object.zone {
-                    Zone::Library | Zone::Stack => false,
+                    Zone::Stack => false,
                     Zone::Battlefield => object.controller == player,
                     _ => object.owner == player,
                 }
@@ -379,24 +446,15 @@ fn seen_copy(game: &GameState, player: PlayerId, name: &str) -> Option<(ObjectId
         .map(|object| (object.id, object.zone))
 }
 
-/// Put the printed card `face` of `player`'s deck list into its library in
-/// `game`, at the bottom (CR 401.1).
-fn stage_printed(game: &mut GameState, face: &CardFace, player: PlayerId) -> ObjectId {
-    engine::game::deck_loading::create_object_from_card_face(game, face, player)
-}
-
-/// The X spells a rehearsal may try as a payoff: the ones in `player`'s hand and
-/// the ones its deck list may still have in its library (staged from `stock`),
-/// that `named` does not already list, one of each name, in name order, at most
-/// [`MAX_PAYOFFS`]. A copy in hand is used before a printed one.
-fn payoffs(
-    game: &mut GameState,
-    stock: &mut DeckStock,
-    player: PlayerId,
-    named: &[String],
-) -> Vec<ObjectId> {
+/// The X spells a rehearsal may try as a payoff: the ones in the seat's hand
+/// and the ones its deck list may still have in its library (printed from
+/// `stock`), that `named` does not already list, one of each name, in name
+/// order, at most [`MAX_PAYOFFS`]. A copy in hand is used before a printed one.
+fn payoffs(library: &mut LibrarySlots, stock: &mut DeckStock, named: &[String]) -> Vec<ObjectId> {
+    let player = library.player;
     let unnamed = |name: &str| !named.iter().any(|card| card.eq_ignore_ascii_case(name));
-    let mut in_hand: Vec<(String, ObjectId)> = game
+    let mut in_hand: Vec<(String, ObjectId)> = library
+        .game
         .objects
         .values()
         .filter(|object| {
@@ -424,8 +482,8 @@ fn payoffs(
             if let Some((_, id)) = in_hand.iter().find(|(held, _)| held == name) {
                 return Some(*id);
             }
-            let face = stock.take(name)?;
-            Some(stage_printed(game, &face, player))
+            let face = stock.take(|face| face.name == *name)?;
+            library.print(&face, false)
         })
         .collect()
 }
@@ -1246,14 +1304,26 @@ struct DeckStock {
 }
 
 impl DeckStock {
-    /// One printed card named `name`, if one is left.
-    fn take(&mut self, name: &str) -> Option<CardFace> {
+    /// One printed card that `wanted` accepts, the first in deck-list order,
+    /// if one is left.
+    fn take(&mut self, wanted: impl Fn(&CardFace) -> bool) -> Option<CardFace> {
         let (face, count) = self
             .cards
             .iter_mut()
-            .find(|(face, count)| *count > 0 && face.name.eq_ignore_ascii_case(name))?;
+            .find(|(face, count)| *count > 0 && wanted(face))?;
         *count -= 1;
         Some(face.clone())
+    }
+
+    /// Take out the card `object` is printed as: it is accounted for.
+    fn remove_printed(&mut self, object: &GameObject) {
+        if let Some((_, count)) = self
+            .cards
+            .iter_mut()
+            .find(|(face, count)| *count > 0 && is_printed(object, face))
+        {
+            *count -= 1;
+        }
     }
 
     /// The cards left, one of each name.
@@ -1262,17 +1332,6 @@ impl DeckStock {
             .iter()
             .filter(|(_, count)| *count > 0)
             .map(|(face, _)| face)
-    }
-
-    /// The lands left, with how many.
-    fn lands(&self) -> Vec<(CardFace, u32)> {
-        self.cards
-            .iter()
-            .filter(|(face, count)| {
-                *count > 0 && face.card_type.core_types.contains(&CoreType::Land)
-            })
-            .cloned()
-            .collect()
     }
 }
 
@@ -1586,6 +1645,64 @@ mod tests {
         assert_eq!(
             roles_of(&state, [fabricate]),
             Some([Some(PieceRole::Tutor)])
+        );
+    }
+
+    /// CR 401.2 + CR 401.3: the library a rehearsal plays on has the real library's size, which
+    /// any player may count, and its cards are the deck list's that may still be there, each
+    /// once; which card sits where never depends on the library's hidden order. P0 holds Power
+    /// Artifact; its library holds Basalt Monolith, Walking Ballista, two Islands and a Swamp,
+    /// in one order or the reverse.
+    #[test]
+    fn a_rehearsals_library_is_the_deck_lists_and_keeps_its_size() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let library = |reversed: bool| {
+            let mut cards = vec![
+                "Basalt Monolith",
+                "Walking Ballista",
+                "Island",
+                "Island",
+                "Swamp",
+            ];
+            if reversed {
+                cards.reverse();
+            }
+            let mut scenario = GameScenario::new();
+            scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+            for card in cards {
+                scenario.add_real_card(P0, card, Zone::Library, db);
+            }
+            let mut state = scenario.build().state().clone();
+            crate::test_support::register_deck_lists(&mut state, Some(db));
+            let combo = CatalogCombo {
+                id: "mana".to_string(),
+                cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+            };
+            let base = PracticeBase::new(&state, P0, &combo).expect("the seat knows its deck");
+            let names: Vec<String> = base
+                .game
+                .library_of(P0)
+                .iter()
+                .map(|id| base.game.objects[id].name.clone())
+                .collect();
+            (state.library_of(P0).len(), names)
+        };
+        let (size, names) = library(false);
+        assert_eq!(library(true), (size, names.clone()));
+        assert_eq!(names.len(), size);
+        let mut sorted = names;
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            [
+                "Basalt Monolith",
+                "Island",
+                "Island",
+                "Swamp",
+                "Walking Ballista"
+            ]
         );
     }
 
