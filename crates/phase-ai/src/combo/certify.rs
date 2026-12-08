@@ -78,10 +78,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::{discriminant, Discriminant};
 use std::rc::Rc;
+use std::time::Duration;
 
 use engine::ai_support::{
-    adversarial_swarm_witness, AiDecisionContract, SwarmWitnessResult,
-    SWARM_WITNESS_MAX_DECLARATIONS,
+    adversarial_swarm_witness_within, AiDecisionContract, SwarmWitnessBudget, SwarmWitnessResult,
 };
 use engine::analysis::decision_template::ShortcutDecisionSchema;
 use engine::analysis::loop_check::{LoopCertificate, ShortcutResponse};
@@ -93,6 +93,7 @@ use engine::game::mana_sources::activatable_mana_actions_for_player;
 use engine::types::ability::{AbilityCost, TargetRef};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
+use engine::types::events::GameEvent;
 use engine::types::game_state::{GameState, LoopDetectionMode, ManaChoice, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaType};
@@ -162,10 +163,11 @@ const FREE_DECLARATIONS: usize = 3;
 /// as it would without them, and spends at most this share more in all.
 const PROBE_SHARE: usize = 8;
 
-/// The share of a search's work it may spend, beside that work, trying to
-/// finish a line in combat after a take (one part in this many). Like the
-/// selections played ahead, the trial is billed apart: the lines the search
-/// explores are the ones it would explore without it.
+/// The share of a search's work, and of its time, it may spend beside them
+/// trying to finish a line in combat after a take (one part in this many). Like
+/// the selections played ahead, the trial is billed apart: the lines the search
+/// explores are the ones it would explore without it, and the time a trial takes
+/// is added to the lines' own (see [`Search::lines_expired`]).
 const ATTACK_SHARE: usize = 4;
 
 /// Repetitions of the first of two measuring takes, played to learn what one
@@ -179,10 +181,6 @@ const MAX_ATTACK_REPETITIONS: u32 = 120;
 /// Prompts in a row the combat finish answers between a take and the seat's
 /// open main phase: the last lap's trigger, and what answering it leads to.
 const FINISH_PROMPTS: usize = 2;
-
-/// Reducer applies the engine's combat witness spends on each block it
-/// replays: the declaration, and the passes to combat damage.
-const WITNESS_APPLIES: usize = 4;
 
 /// Times a line hands out the same step for the same state before it gives up:
 /// a step the reducer refused would otherwise be offered for ever.
@@ -589,7 +587,10 @@ impl<'a> Search<'a> {
             pieces,
             work: 0,
             max_work,
-            deadline,
+            clock: Clock::Wall(web_time::Instant::now()),
+            lines_time: deadline.remaining(),
+            trial_time: Duration::ZERO,
+            trial_began: None,
             seen: HashMap::new(),
             stage_depth: 0,
             cut_short: false,
@@ -605,6 +606,8 @@ impl<'a> Search<'a> {
             take_stats: TakeStats::default(),
             #[cfg(test)]
             main_order: false,
+            #[cfg(test)]
+            attack_trials: true,
         }
     }
 
@@ -800,6 +803,19 @@ struct Ledger {
     replays: usize,
     /// Offers an attack after a take was tried from.
     attacks: usize,
+    /// Attack trials that stopped on a card whose identity or order was hidden.
+    hidden: usize,
+}
+
+/// Where a search reads the time.
+#[derive(Debug, Clone, Copy)]
+enum Clock {
+    /// The wall clock, from when the search began.
+    Wall(web_time::Instant),
+    /// Test-only: one millisecond for each unit of work billed to any
+    /// allowance, so a test can put a deadline at an exact point of a search.
+    #[cfg(test)]
+    Work,
 }
 
 /// The allowance a search's applies are billed to.
@@ -821,7 +837,14 @@ struct Search<'a> {
     work: usize,
     /// The work this search may spend.
     max_work: usize,
-    deadline: Deadline,
+    /// Where the search reads the time.
+    clock: Clock,
+    /// The time the search's own lines may take; `None` for no limit.
+    lines_time: Option<Duration>,
+    /// The time attack trials have spent, the one running now excluded.
+    trial_time: Duration,
+    /// When the attack trial running now began.
+    trial_began: Option<Duration>,
     /// Priority positions already searched, with the most depth each was
     /// searched to.
     seen: HashMap<u64, usize>,
@@ -851,11 +874,13 @@ struct Search<'a> {
     billing: Billing,
     #[cfg(test)]
     take_stats: TakeStats,
-    /// Test-only: search as the search did before the long-lap orders (no
-    /// replay, no tie-breaks, no colour demand, no selections played ahead)
-    /// and before the combat finish (no attack after a take).
+    /// Test-only: order answers as the search did before the long-lap orders
+    /// (no replay, no tie-breaks, no colour demand, no selections played ahead).
     #[cfg(test)]
     main_order: bool,
+    /// Test-only: whether attacks after a take are tried.
+    #[cfg(test)]
+    attack_trials: bool,
 }
 
 /// Test-only counts of the takes a search played: by the elimination probe, and
@@ -886,13 +911,64 @@ enum Settled {
 }
 
 impl Search<'_> {
-    /// Whether the allowance applies are billed to now, or the clock, is spent.
+    /// Whether the allowance applies are billed to now, or its time, is spent.
     fn spent(&self) -> bool {
-        self.deadline.expired()
-            || match self.billing {
-                Billing::Line | Billing::Selections => self.work >= self.max_work,
-                Billing::Attack => self.attack_work >= self.attack_allowance(),
+        match self.billing {
+            Billing::Line | Billing::Selections => {
+                self.work >= self.max_work || self.lines_expired()
             }
+            Billing::Attack => self.attack_work >= self.attack_allowance() || self.trial_expired(),
+        }
+    }
+
+    /// The time since the search began.
+    fn now(&self) -> Duration {
+        match self.clock {
+            Clock::Wall(began) => began.elapsed(),
+            #[cfg(test)]
+            Clock::Work => {
+                Duration::from_millis((self.work + self.probe_work + self.attack_work) as u64)
+            }
+        }
+    }
+
+    /// The time attack trials have spent, the one running now included.
+    fn trial_elapsed(&self) -> Duration {
+        self.trial_time
+            + self
+                .trial_began
+                .map_or(Duration::ZERO, |began| self.now().saturating_sub(began))
+    }
+
+    /// Whether the search's own lines are out of time. The time attack trials
+    /// spend is not theirs: a trial that finds nothing leaves the lines every
+    /// moment they had, so it cannot cost a line the search finds without it.
+    fn lines_expired(&self) -> bool {
+        self.lines_time
+            .is_some_and(|limit| self.now().saturating_sub(self.trial_elapsed()) >= limit)
+    }
+
+    /// Whether attack trials have spent their share ([`ATTACK_SHARE`]) of the
+    /// search's time.
+    fn trial_expired(&self) -> bool {
+        self.trial_limit()
+            .is_some_and(|limit| self.trial_elapsed() >= limit)
+    }
+
+    /// The time attack trials may spend in all; `None` for no limit.
+    fn trial_limit(&self) -> Option<Duration> {
+        self.lines_time.map(|limit| limit / ATTACK_SHARE as u32)
+    }
+
+    /// An engine deadline for the time attack trials have left.
+    fn trial_deadline(&self) -> Deadline {
+        match (self.clock, self.trial_limit()) {
+            (Clock::Wall(_), Some(limit)) => {
+                let left = limit.saturating_sub(self.trial_elapsed()).as_millis();
+                Deadline::after(u32::try_from(left).unwrap_or(u32::MAX))
+            }
+            _ => Deadline::none(),
+        }
     }
 
     /// The work the search may spend trying to finish lines in combat.
@@ -941,7 +1017,32 @@ impl Search<'_> {
             Billing::Attack => "attack",
         };
         self.bill(cost, kind);
-        apply_as_current_for_simulation(state, action).is_ok()
+        if self.billing != Billing::Attack {
+            return apply_as_current_for_simulation(state, action).is_ok();
+        }
+        // CR 400.2 + CR 401.2 + CR 402.3: what an attack trial plays from a
+        // take to its attack must not rest on a card whose identity or order is
+        // hidden. A trigger that draws, mills or reveals (a parley at the
+        // beginning of combat), or anything that changes a library, ends the
+        // trial: the seat could not have known the result.
+        let libraries: Vec<Vec<ObjectId>> = state
+            .players
+            .iter()
+            .map(|seat| state.library_of(seat.id).iter().copied().collect())
+            .collect();
+        let Ok(result) = apply_as_current_for_simulation(state, action) else {
+            return false;
+        };
+        let hidden = discloses_hidden(state, self.player, &result.events)
+            || state
+                .players
+                .iter()
+                .zip(&libraries)
+                .any(|(seat, before)| !state.library_of(seat.id).iter().eq(before.iter()));
+        if hidden {
+            self.ledger.hidden += 1;
+        }
+        !hidden
     }
 
     fn is_piece(&self, state: &GameState, id: ObjectId) -> bool {
@@ -1325,7 +1426,7 @@ impl Search<'_> {
         kinds: &[Discriminant<ResourceAxis>],
     ) -> Option<Vec<LineStep>> {
         #[cfg(test)]
-        if self.main_order {
+        if !self.attack_trials {
             return None;
         }
         if kinds.is_empty()
@@ -1338,7 +1439,11 @@ impl Search<'_> {
         }
         self.ledger.attacks += 1;
         self.billing = Billing::Attack;
+        let began = self.now();
+        self.trial_began = Some(began);
         let steps = self.attack_trial(state, path, kinds);
+        self.trial_time += self.now().saturating_sub(began);
+        self.trial_began = None;
         self.billing = Billing::Line;
         steps
     }
@@ -1446,7 +1551,7 @@ impl Search<'_> {
     /// `None` when the attack does not grow, or needs more than `room`.
     fn laps_for_attack(&self, first: &GameState, second: &GameState, room: u32) -> Option<u32> {
         let opponent = self.only_opponent(second)?;
-        let attack = |state: &GameState| i64::from(combat_ai::attack_power(state, self.player));
+        let attack = |state: &GameState| combat_ai::attack_power(state, self.player);
         let growth = attack(second) - attack(first);
         if growth <= 0 {
             return None;
@@ -1466,8 +1571,10 @@ impl Search<'_> {
                     && object.card_types.core_types.contains(&CoreType::Creature)
             })
             .count();
-        let strongest = i64::from(combat_ai::strongest_attacker_power(second, self.player));
-        let short = life + strongest * i64::try_from(blockers).ok()? - attack(first);
+        let strongest = combat_ai::strongest_attacker_power(second, self.player);
+        let short = life
+            .saturating_add(strongest.saturating_mul(i64::try_from(blockers).ok()?))
+            .saturating_sub(attack(first));
         // The repetitions past the first take that close the gap, rounded up.
         let more = u64::try_from(short.max(0))
             .ok()?
@@ -1498,7 +1605,7 @@ impl Search<'_> {
             .find(|seat| seat.id == opponent)
             .map_or(0, |seat| seat.life);
         // Not even an unblocked attack would kill: no combat to play.
-        if combat_ai::attack_power(&state, self.player) < life {
+        if combat_ai::attack_power(&state, self.player) < i64::from(life) {
             return None;
         }
         let mut finish = Path::default();
@@ -1566,49 +1673,38 @@ impl Search<'_> {
     }
 
     /// CR 508.1 + CR 509.1 + CR 510.1: the block the opponent could make that
-    /// leaves them the most life, when even that one kills them. The engine's
-    /// witness replays `attacks`, declared at `state`, through every legal
-    /// block and combat damage; it declines what it cannot replay exactly
-    /// (trample, a creature that blocks more than one, a trigger or a damage
-    /// replacement on the way), and so does the finish. Its replays are billed
-    /// ahead at their most: each untapped creature of the opponent's blocking
-    /// any attacker or none, up to the witness's own bound.
+    /// leaves them the most life, when the attack wins through every legal
+    /// block. The engine's witness replays `attacks`, declared at `state`,
+    /// through every legal block and combat damage, and says whether each
+    /// replay ended the game with the seat the winner (CR 104.2a): a block that
+    /// costs the defender their whole life does not, if an effect keeps them in
+    /// the game (Platinum Angel, CR 101.2). It declines what it cannot replay
+    /// exactly (trample, a creature that blocks more than one, a trigger or a
+    /// damage replacement on the way), and so does the finish. It debits every
+    /// reducer apply it makes to what the attack allowance has left, and stops
+    /// there or at the trials' time.
+    ///
+    /// Like every line, the win holds if the opponent passes priority
+    /// (CR 117.3d): a win through every legal block if the opponent passes
+    /// priority. A Fog, a blocker cast with flash, or any other response is
+    /// outside it, as a response to any certified line is.
     fn worst_block(
         &mut self,
         state: &GameState,
         attacks: &[(ObjectId, AttackTarget)],
     ) -> Option<Vec<(ObjectId, ObjectId)>> {
-        let opponent = self.only_opponent(state)?;
-        let blockers = state
-            .battlefield
-            .iter()
-            .filter_map(|id| state.objects.get(id))
-            .filter(|object| {
-                object.controller == opponent
-                    && !object.tapped
-                    && object.card_types.core_types.contains(&CoreType::Creature)
-            })
-            .count();
-        let blocks = (0..blockers)
-            .try_fold(1usize, |blocks, _| {
-                blocks
-                    .checked_mul(attacks.len() + 1)
-                    .filter(|blocks| *blocks <= SWARM_WITNESS_MAX_DECLARATIONS)
-            })
-            .unwrap_or(SWARM_WITNESS_MAX_DECLARATIONS);
-        let cost = blocks
-            .saturating_mul(WITNESS_APPLIES)
-            .saturating_mul(apply_cost(state, &GameAction::PassPriority));
-        if self.billing != Billing::Attack
-            || self.attack_work.saturating_add(cost) > self.attack_allowance()
-            || self.deadline.expired()
-        {
+        if self.billing != Billing::Attack {
             return None;
         }
-        self.bill(cost, "witness");
-        match adversarial_swarm_witness(state, self.player, attacks) {
+        let cost = apply_cost(state, &GameAction::PassPriority);
+        let left = self.attack_allowance().saturating_sub(self.attack_work);
+        let mut budget = SwarmWitnessBudget::new(left / cost, self.trial_deadline());
+        let witness = adversarial_swarm_witness_within(state, self.player, attacks, &mut budget);
+        self.bill(budget.applies.saturating_mul(cost), "witness");
+        match witness {
             SwarmWitnessResult::Certified(witness)
-                if witness.is_lethal && witness.binds_declaration(state, attacks) =>
+                if witness.wins_through_every_block
+                    && witness.binds_declaration(state, attacks) =>
             {
                 Some(
                     witness
@@ -1889,7 +1985,7 @@ impl Search<'_> {
         for action in selections {
             // A probe starts only if its whole cost fits what the allowance has left.
             let fits = self.probe_work + apply_cost(state, action) <= allowance;
-            if !fits || self.deadline.expired() {
+            if !fits || self.lines_expired() {
                 break;
             }
             let GameAction::SelectCards { cards } = action else {
@@ -2122,6 +2218,29 @@ impl Search<'_> {
         path.rewind(mark);
         false
     }
+}
+
+/// CR 400.2 + CR 401.2 + CR 402.3: whether `events`, from an apply that left
+/// `state`, show `player` a card whose identity or order was hidden from them:
+/// a draw, a mill, a reveal, a search of a hidden zone, or a card leaving
+/// another player's hand.
+fn discloses_hidden(state: &GameState, player: PlayerId, events: &[GameEvent]) -> bool {
+    events.iter().any(|event| match event {
+        GameEvent::CardDrawn { .. }
+        | GameEvent::CardsDrawn { .. }
+        | GameEvent::Milled { .. }
+        | GameEvent::CardsRevealed { .. }
+        | GameEvent::HiddenSearchViewed { .. } => true,
+        GameEvent::ZoneChanged {
+            object_id,
+            from: Some(Zone::Hand),
+            ..
+        } => state
+            .objects
+            .get(object_id)
+            .is_none_or(|object| object.owner != player),
+        _ => false,
+    })
 }
 
 /// The work one apply of `action` at `state` costs: one unit, one more for
@@ -2722,31 +2841,40 @@ mod tests {
         );
     }
 
-    /// Whether a search for `pieces` from `state` within `budget` finds a line,
-    /// ordering answers as the search does now or, with `main_order`, as it did
-    /// before the long-lap orders; and the work its selections played ahead
-    /// cost.
+    /// What a search leaves out, to compare it with the search as it is.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Without {
+        Nothing,
+        /// Orders answers as the search did before the long-lap orders.
+        LongLapOrders,
+        /// Tries no attack after a take; everything else as it is.
+        AttackTrials,
+    }
+
+    /// Whether a search for `pieces` from `state` within `budget`, leaving out
+    /// `without`, finds a line; and the work its selections played ahead cost.
     fn found_within(
         state: &GameState,
         pieces: &[&str],
         budget: usize,
-        main_order: bool,
+        without: Without,
     ) -> (bool, usize) {
-        let (found, search) = searched_within(state, pieces, budget, main_order);
+        let (found, search) = searched_within(state, pieces, budget, without);
         (found, search.probe_work)
     }
 
-    /// What a search for `pieces` from `state` within `budget` spent, and
-    /// whether it found a line; `main_order` as in [`found_within`].
+    /// What a search for `pieces` from `state` within `budget`, leaving out
+    /// `without`, spent, and whether it found a line.
     fn searched_within(
         state: &GameState,
         pieces: &[&str],
         budget: usize,
-        main_order: bool,
+        without: Without,
     ) -> (bool, Spent) {
         let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
         let mut search = Search::new(P0, &pieces, Deadline::none(), budget);
-        search.main_order = main_order;
+        search.main_order = without == Without::LongLapOrders;
+        search.attack_trials = without != Without::AttackTrials;
         let found = matches!(search.run(state), SearchOutcome::Found(_));
         (
             found,
@@ -2766,19 +2894,19 @@ mod tests {
         attacks: usize,
     }
 
-    /// At every budget in `budgets` where the search ordered as before finds a
-    /// line from `state`, the search ordered as now finds it too, and plays
+    /// At every budget in `budgets` where the search without `without` finds a
+    /// line from `state`, the search as it is finds it too, and plays
     /// selections ahead, and tries attacks after takes, within their
     /// allowances.
-    fn never_loses_a_line(state: &GameState, pieces: &[&str], budgets: &[usize]) {
+    fn never_loses_a_line(state: &GameState, pieces: &[&str], budgets: &[usize], without: Without) {
         assert!(
             budgets
                 .iter()
-                .any(|budget| found_within(state, pieces, *budget, true).0),
+                .any(|budget| found_within(state, pieces, *budget, without).0),
             "reach: the line is found within the budgets tried"
         );
         for budget in budgets {
-            let (found, spent) = searched_within(state, pieces, *budget, false);
+            let (found, spent) = searched_within(state, pieces, *budget, Without::Nothing);
             assert!(
                 spent.probe_work <= budget / PROBE_SHARE,
                 "the probes spent {} of an allowance of {} at {budget}",
@@ -2791,7 +2919,7 @@ mod tests {
                 spent.attack_work,
                 budget / ATTACK_SHARE
             );
-            if found_within(state, pieces, *budget, true).0 {
+            if found_within(state, pieces, *budget, without).0 {
                 assert!(found, "the new orders lost the line at {budget}");
             }
         }
@@ -2809,7 +2937,12 @@ mod tests {
             "reach: an apply costs about 32 work"
         );
         let budgets: Vec<usize> = (1..=24).map(|step| step * 32).collect();
-        never_loses_a_line(&state, &["Fling", "Craw Wurm"], &budgets);
+        never_loses_a_line(
+            &state,
+            &["Fling", "Craw Wurm"],
+            &budgets,
+            Without::LongLapOrders,
+        );
     }
 
     /// Goblin Bombardment ("Sacrifice a creature: This enchantment deals 1
@@ -2827,7 +2960,12 @@ mod tests {
             1,
         );
         let budgets: Vec<usize> = (1..=96).collect();
-        never_loses_a_line(&state, &["Goblin Bombardment"], &budgets);
+        never_loses_a_line(
+            &state,
+            &["Goblin Bombardment"],
+            &budgets,
+            Without::LongLapOrders,
+        );
     }
 
     /// Putting back what the stage began with only breaks ties within a rank.
@@ -2850,7 +2988,12 @@ mod tests {
             2,
         );
         let budgets: Vec<usize> = (1..=96).collect();
-        never_loses_a_line(&state, &["Goblin Bombardment", "Gravecrawler"], &budgets);
+        never_loses_a_line(
+            &state,
+            &["Goblin Bombardment", "Gravecrawler"],
+            &budgets,
+            Without::LongLapOrders,
+        );
     }
 
     /// A lap replay only breaks ties within a rank, and never carries one target
@@ -2874,7 +3017,7 @@ mod tests {
             2,
         );
         let budgets: Vec<usize> = (1..=64).collect();
-        never_loses_a_line(&state, &["Soul's Fire"], &budgets);
+        never_loses_a_line(&state, &["Soul's Fire"], &budgets, Without::LongLapOrders);
     }
 
     /// CR 406.3: two positions that differ only in which card an opponent
@@ -3024,11 +3167,12 @@ mod tests {
         }
     }
 
-    /// The witness's replays are billed ahead, at their most, to the attack
-    /// allowance. Thirty Memnites against an opponent at 1 with two untapped
-    /// Grizzly Bears: 31 × 31 blocks to replay cost more than the allowance,
-    /// so the witness does not run and nothing is certified, although every
-    /// block leaves a Memnite through. With one blocker it fits.
+    /// The witness debits every reducer apply it makes to what the attack
+    /// allowance has left, and stops there. Thirty Memnites against an
+    /// opponent at 1 with two untapped Grizzly Bears: 31 × 31 blocks to replay
+    /// is more than the allowance holds, so the witness stops and nothing is
+    /// certified, although every block leaves a Memnite through; the trial
+    /// never spends past its allowance. With one blocker it fits.
     #[test]
     fn a_combat_finish_stays_within_its_allowance() {
         let pieces: Vec<String> = Vec::new();
@@ -3038,14 +3182,12 @@ mod tests {
             let (state, _, _) = duel(&own, &theirs, 1, Phase::PreCombatMain);
             let mut search = finishing(&pieces);
             let finish = search.finish_in_combat(state);
+            assert!(
+                search.ledger.work.contains_key("witness"),
+                "reach: the witness ran"
+            );
             assert!(search.attack_work <= search.attack_allowance());
-            match blockers {
-                2 => assert!(
-                    finish.is_none() && !search.ledger.work.contains_key("witness"),
-                    "the witness ran past its allowance"
-                ),
-                _ => assert!(finish.is_some(), "reach: one blocker fits the allowance"),
-            }
+            assert_eq!(finish.is_some(), blockers == 1, "{blockers} blockers");
         }
     }
 
@@ -3124,11 +3266,152 @@ mod tests {
         engine::game::effects::attach::attach_to(&mut state, ids[1], ids[0]);
         let pieces = ["Basalt Monolith", "Power Artifact", "Walking Ballista"];
         let budgets: Vec<usize> = (1..=48).map(|step| step * 8).collect();
-        let (_, spent) = searched_within(&state, &pieces, MAX_WORK, false);
+        let (_, spent) = searched_within(&state, &pieces, MAX_WORK, Without::Nothing);
         assert!(
             spent.attacks > 0,
             "reach: an attack was tried after the take"
         );
-        never_loses_a_line(&state, &pieces, &budgets);
+        never_loses_a_line(&state, &pieces, &budgets, Without::AttackTrials);
+    }
+
+    /// CR 101.2 + CR 104.2a + CR 704.5a: Craw Wurm (6/4) and Grizzly Bears
+    /// attack an opponent at 2 with an untapped 4/4 flier. Every block costs
+    /// them their life, but with Platinum Angel ("You can't lose the game and
+    /// your opponents can't win the game.") only the Angel blocking the Wurm,
+    /// which kills it, ends the game: unblocked, they live below 0. The finish
+    /// certifies nothing there. Reach: with Serra Angel (a vanilla 4/4 flier
+    /// here) every block wins, and it attacks.
+    #[test]
+    fn a_combat_finish_wins_in_every_block_not_only_the_worst() {
+        let pieces: Vec<String> = Vec::new();
+        for (angel, wins) in [("Platinum Angel", false), ("Serra Angel", true)] {
+            let (state, _, _) = duel(
+                &[
+                    ("Craw Wurm", Zone::Battlefield),
+                    ("Grizzly Bears", Zone::Battlefield),
+                ],
+                &[angel],
+                2,
+                Phase::PreCombatMain,
+            );
+            let mut search = finishing(&pieces);
+            let finish = search.finish_in_combat(state);
+            assert!(
+                search.ledger.work.contains_key("witness"),
+                "reach: the witness replayed the attack against {angel}"
+            );
+            assert_eq!(finish.is_some(), wins, "{angel}: {finish:?}");
+        }
+    }
+
+    /// Verbatim Oracle text (Scryfall `cards/named?exact=Phabine, Boss's
+    /// Confidant`).
+    const PHABINE: &str = "Creature tokens you control have haste.\n\
+         Parley — At the beginning of combat on your turn, each player reveals the top card \
+         of their library. For each land card revealed this way, you create a 1/1 green and \
+         white Citizen creature token. Then creatures you control get +1/+1 until end of turn \
+         for each nonland card revealed this way. Then each player draws a card.";
+
+    /// CR 401.2: what a parley reveals is the libraries' hidden order. Kiki-Jiki,
+    /// Felidar Guardian and Phabine against Wurmcoil Engine (lifelink) at 20:
+    /// the take sized for the attack is lethal through Wurmcoil's block only if
+    /// the beginning-of-combat reveal shows nonland cards (+1/+1 each). The
+    /// same visible board with the tops two lands, or two nonland cards: the
+    /// search decides the same in both, because a trial that meets a reveal
+    /// before its attack stops (reach: it did, in both).
+    #[test]
+    fn an_attack_trial_never_rests_on_a_reveal() {
+        let db = crate::test_support::shared_integration_card_db();
+        let p1 = engine::game::scenario::P1;
+        let pieces = vec![
+            "Kiki-Jiki, Mirror Breaker".to_string(),
+            "Felidar Guardian".to_string(),
+        ];
+        let mut found = Vec::new();
+        for top in ["Wastes", "Grizzly Bears"] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.with_life(p1, 20);
+            for seat in [P0, p1] {
+                let mut library = vec!["Wastes"; 29];
+                library.insert(0, top);
+                scenario.with_library_top(seat, &library);
+            }
+            scenario.add_real_card(P0, "Kiki-Jiki, Mirror Breaker", Zone::Battlefield, db);
+            scenario.add_real_card(P0, "Felidar Guardian", Zone::Battlefield, db);
+            scenario.add_creature_from_oracle(P0, "Phabine, Boss's Confidant", 3, 6, PHABINE);
+            scenario.add_real_card(p1, "Wurmcoil Engine", Zone::Battlefield, db);
+            let mut runner = scenario.build();
+            let state = runner.state_mut();
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.loop_detection = LoopDetectionMode::Interactive;
+            let state = runner.state().clone();
+            let mut search = Search::new(P0, &pieces, Deadline::none(), MAX_WORK);
+            let outcome = search.run(&state);
+            assert!(
+                search.ledger.hidden > 0,
+                "reach: a trial met the reveal ({top})"
+            );
+            found.push(matches!(outcome, SearchOutcome::Found(_)));
+        }
+        assert_eq!(found[0], found[1], "the decision rested on hidden order");
+    }
+
+    /// Whether a search for `pieces` from `state`, its lines given `lines`
+    /// milliseconds of a clock that ticks once for each unit of work billed to
+    /// any allowance, finds a line; with or without attack trials.
+    fn found_by_the_clock(
+        state: &GameState,
+        pieces: &[&str],
+        lines: u64,
+        attack_trials: bool,
+    ) -> (bool, usize) {
+        let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
+        let mut search = Search::new(P0, &pieces, Deadline::none(), usize::MAX / 2);
+        search.clock = Clock::Work;
+        search.lines_time = Some(Duration::from_millis(lines));
+        search.attack_trials = attack_trials;
+        let found = matches!(search.run(state), SearchOutcome::Found(_));
+        (found, search.ledger.attacks)
+    }
+
+    /// The time a trial takes is not the lines': at every deadline where the
+    /// search without attack trials finds Basalt Monolith's line to Walking
+    /// Ballista, the search with them finds it too, though its trial (mana
+    /// adds no attack) spent time before the line went on. The clock is the
+    /// work billed, so the deadline falls at an exact point of the search.
+    #[test]
+    fn an_attack_trial_never_takes_the_lines_time() {
+        let (mut state, ids, _) = duel(
+            &[
+                ("Basalt Monolith", Zone::Battlefield),
+                ("Power Artifact", Zone::Battlefield),
+                ("Walking Ballista", Zone::Hand),
+                ("Mountain", Zone::Battlefield),
+                ("Mountain", Zone::Battlefield),
+            ],
+            &[],
+            6,
+            Phase::PreCombatMain,
+        );
+        engine::game::effects::attach::attach_to(&mut state, ids[1], ids[0]);
+        let pieces = ["Basalt Monolith", "Power Artifact", "Walking Ballista"];
+        let deadlines: Vec<u64> = (1..=60).map(|step| step * 8).collect();
+        let first = deadlines
+            .iter()
+            .copied()
+            .find(|lines| found_by_the_clock(&state, &pieces, *lines, false).0)
+            .expect("reach: the line is found by some deadline");
+        let (_, trials) = found_by_the_clock(&state, &pieces, first, true);
+        assert!(trials > 0, "reach: a trial ran before the line");
+        for lines in deadlines {
+            if found_by_the_clock(&state, &pieces, lines, false).0 {
+                assert!(
+                    found_by_the_clock(&state, &pieces, lines, true).0,
+                    "the trial took the line's time at {lines} ms"
+                );
+            }
+        }
     }
 }

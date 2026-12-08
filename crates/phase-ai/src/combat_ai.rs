@@ -3883,15 +3883,17 @@ pub fn is_lethal_attack_available(state: &GameState, ai_player: PlayerId) -> boo
     if any_untapped_blocker {
         return false;
     }
-    attack_power(state, ai_player) >= min_opp_life
+    attack_power(state, ai_player) >= i64::from(min_opp_life)
 }
 
 /// The power of every creature `player` controls that could attack right now
 /// (CR 508.1a + CR 702.10b: untapped, and controlled since the turn began or
-/// hasty), summed.
-pub(crate) fn attack_power(state: &GameState, player: PlayerId) -> i32 {
+/// hasty), summed. Summed wide: two creatures of a billion power each are past
+/// `i32`.
+pub(crate) fn attack_power(state: &GameState, player: PlayerId) -> i64 {
     attackers_now(state, player)
         .filter_map(|object| object.power)
+        .map(i64::from)
         .sum()
 }
 
@@ -3910,12 +3912,11 @@ fn attackers_now(
 
 /// The greatest power among the creatures `player` controls that could attack
 /// right now; zero when none could.
-pub(crate) fn strongest_attacker_power(state: &GameState, player: PlayerId) -> i32 {
+pub(crate) fn strongest_attacker_power(state: &GameState, player: PlayerId) -> i64 {
     attackers_now(state, player)
         .filter_map(|object| object.power)
         .max()
-        .unwrap_or(0)
-        .max(0)
+        .map_or(0, |power| i64::from(power.max(0)))
 }
 
 /// Check if a creature has the absolute "can't be blocked" static ability.
@@ -5522,6 +5523,18 @@ mod tests {
             blockers.contains(&(blocker, ogre)),
             "facing lethal, the 4/2 must chump the 4/5 rather than hold its trade, got {blockers:?}"
         );
+    }
+
+    /// Two attackers of 1.1 billion power each sum past `i32::MAX` without
+    /// wrapping or panicking.
+    #[test]
+    fn attack_power_sums_past_i32() {
+        let mut state = setup();
+        for _ in 0..2 {
+            add_creature(&mut state, PlayerId(0), "Giant", 1_100_000_000, 1, vec![]);
+        }
+        assert_eq!(attack_power(&state, PlayerId(0)), 2_200_000_000);
+        assert_eq!(strongest_attacker_power(&state, PlayerId(0)), 1_100_000_000);
     }
 
     #[test]
