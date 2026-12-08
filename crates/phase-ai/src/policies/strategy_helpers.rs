@@ -13,6 +13,7 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 
 use crate::cast_facts::cast_facts_for_action;
+use crate::combo::plan::{ComboRoles, PieceRole};
 use crate::config::PolicyPenalties;
 use crate::eval::{
     evaluate_creature, evaluate_creature_intrinsic, opponent_battlefield_creature_threat_value,
@@ -319,6 +320,12 @@ pub(crate) enum SacrificeTier {
     /// both at once. Tiering it as a land
     /// while pricing it by the larger reading is deliberate, not an oversight.
     Land,
+    /// A permanent of a combo its controller is putting together, or that
+    /// combo's payoff ([`crate::combo::plan::ComboRoles`]). Above a land: the
+    /// combo is how the player means to win, and a land is replaced by the next
+    /// land drop. Only [`sacrifice_key`] assigns it, and only for a seat with a
+    /// live combo.
+    ComboPiece(PieceRole),
 }
 
 /// The single land predicate for the sacrifice seam. Used by both
@@ -339,16 +346,20 @@ pub(crate) fn sacrifice_tier(state: &GameState, obj_id: ObjectId) -> SacrificeTi
 }
 
 /// The sort key for a minimizing sacrifice selection: give-up tier first,
-/// [`sacrifice_cost`] as the within-tier tie-break.
+/// [`sacrifice_cost`] as the within-tier tie-break. A permanent with a role in
+/// one of its controller's live combos (`roles`) takes
+/// [`SacrificeTier::ComboPiece`]; without `roles` the key is the land tier
+/// alone.
 pub(crate) fn sacrifice_key(
     state: &GameState,
     obj_id: ObjectId,
     penalties: &PolicyPenalties,
+    roles: Option<&ComboRoles<'_>>,
 ) -> (SacrificeTier, f64) {
-    (
-        sacrifice_tier(state, obj_id),
-        sacrifice_cost(state, obj_id, penalties),
-    )
+    let tier = roles
+        .and_then(|roles| roles.of(obj_id))
+        .map_or_else(|| sacrifice_tier(state, obj_id), SacrificeTier::ComboPiece);
+    (tier, sacrifice_cost(state, obj_id, penalties))
 }
 
 /// The single authority for sacrifice-selection order. Tier dominates; the
@@ -1343,8 +1354,8 @@ mod tests {
 
         assert_eq!(
             cmp_sacrifice(
-                &sacrifice_key(&state, untapped_wall, &penalties),
-                &sacrifice_key(&state, tapped_bear, &penalties),
+                &sacrifice_key(&state, untapped_wall, &penalties, None),
+                &sacrifice_key(&state, tapped_bear, &penalties, None),
             ),
             Ordering::Less,
             "the 0/4 is the lesser permanent and is given up before the tapped 2/2"
@@ -1364,8 +1375,8 @@ mod tests {
         assert_eq!(sacrifice_cost(&state, commander, &penalties), 16.0);
         assert!(
             cmp_sacrifice(
-                &sacrifice_key(&state, bear, &penalties),
-                &sacrifice_key(&state, commander, &penalties),
+                &sacrifice_key(&state, bear, &penalties, None),
+                &sacrifice_key(&state, commander, &penalties, None),
             ) == Ordering::Less,
             "the production sacrifice comparator must surrender the bear first"
         );

@@ -2587,6 +2587,24 @@ pub(crate) fn choose_blocker_declaration(
     valid_block_targets: &HashMap<ObjectId, Vec<ObjectId>>,
     features: &DeckFeatures,
 ) -> GameAction {
+    choose_blocker_declaration_withholding(
+        state,
+        player,
+        profile,
+        valid_block_targets,
+        features,
+        &HashSet::new(),
+    )
+}
+
+pub(crate) fn choose_blocker_declaration_withholding(
+    state: &GameState,
+    player: PlayerId,
+    profile: &AiProfile,
+    valid_block_targets: &HashMap<ObjectId, Vec<ObjectId>>,
+    features: &DeckFeatures,
+    withheld: &HashSet<ObjectId>,
+) -> GameAction {
     use engine::game::combat::{
         complete_blocker_proposal, distinct_blocker_allowance, find_blocker_proposal,
         is_attacker_in_play,
@@ -2606,12 +2624,13 @@ pub(crate) fn choose_blocker_declaration(
         .iter()
         .map(|attacker| attacker.object_id)
         .collect();
-    let proposed = choose_blockers_with_profile(
+    let proposed = choose_blockers_withholding(
         state,
         player,
         &attacker_ids,
         profile,
         Some(valid_block_targets),
+        withheld,
     );
     let posture = crate::combat_tax::plan_block_tax(state, player, features, &proposed);
     let action = complete_blocker_proposal(state, player, &proposed, posture);
@@ -2681,6 +2700,32 @@ pub fn choose_blockers_with_profile(
     attacker_ids: &[ObjectId],
     profile: &AiProfile,
     valid_block_targets: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
+) -> Vec<(ObjectId, ObjectId)> {
+    choose_blockers_withholding(
+        state,
+        player,
+        attacker_ids,
+        profile,
+        valid_block_targets,
+        &HashSet::new(),
+    )
+}
+
+/// [`choose_blockers_with_profile`], keeping `withheld` out of every block it
+/// would not survive (CR 509.1a: which creatures block is the defender's
+/// choice) unless the block is what keeps the player alive this combat:
+/// a chump or a losing trade is never made with one, nor a gang block for
+/// value. The survival passes (an attack that is lethal unblocked) may still
+/// use it. `withheld` are the permanents of a combo the defender is putting
+/// together ([`crate::combo::plan::ComboRoles::permanents`]); with none, the
+/// blocks are exactly [`choose_blockers_with_profile`]'s.
+pub(crate) fn choose_blockers_withholding(
+    state: &GameState,
+    player: PlayerId,
+    attacker_ids: &[ObjectId],
+    profile: &AiProfile,
+    valid_block_targets: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
+    withheld: &HashSet<ObjectId>,
 ) -> Vec<(ObjectId, ObjectId)> {
     let mut assignments = Vec::new();
     // CR 509.1b: Each pass spends the engine's distinct-blocker allowance in
@@ -2776,6 +2821,18 @@ pub fn choose_blockers_with_profile(
         .collect();
     sorted_attackers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
+    let incoming_power = sum_power(state, attacker_ids);
+    let p_life = state.players[player.0 as usize].life;
+    // A withheld creature blocks only where it survives, or where the attack is
+    // lethal (CR 704.5a) and every body counts.
+    let withheld_from = |blocker: &engine::game::game_object::GameObject,
+                         attacker: &engine::game::game_object::GameObject,
+                         survival_critical: bool| {
+        withheld.contains(&blocker.id)
+            && !survival_critical
+            && !evaluate_block_outcome(blocker, attacker).1
+    };
+
     // First pass: assign deathtouch blockers to highest-value attackers.
     // CR 509.1b: Skip attackers with a minimum-blocker floor above 1 — a lone
     // blocker is an illegal declaration against them (handled in gang-block pass).
@@ -2783,9 +2840,9 @@ pub fn choose_blockers_with_profile(
         if used_blockers.len() >= allowance {
             break;
         }
-        if !state.objects.contains_key(&attacker_id) {
+        let Some(attacker) = state.objects.get(&attacker_id) else {
             continue;
-        }
+        };
         if required_blockers(&attacker_id) > 1 {
             continue;
         }
@@ -2799,6 +2856,7 @@ pub fn choose_blockers_with_profile(
                 None => return false,
             };
             blocker.has_keyword(&Keyword::Deathtouch)
+                && !withheld_from(blocker, attacker, incoming_power >= p_life)
                 && can_block_with_engine_map(state, bid, attacker_id, valid_block_targets)
         }) {
             let blocker_id = available_blockers[pos];
@@ -2827,8 +2885,6 @@ pub fn choose_blockers_with_profile(
     // Deathtouch blockers already committed above are skipped, and a blocker that
     // reflects damage to its controller is never reserved because blocking with it
     // costs life on top of the exchange (handled per-attacker below).
-    let incoming_power = sum_power(state, attacker_ids);
-    let p_life = state.players[player.0 as usize].life;
     let favorable_kill_targets: HashMap<ObjectId, Vec<ObjectId>> = if matches!(
         objective,
         CombatObjective::Race | CombatObjective::Stabilize
@@ -2923,6 +2979,9 @@ pub fn choose_blockers_with_profile(
             })
             .filter_map(|&bid| {
                 let blocker = state.objects.get(&bid)?;
+                if withheld_from(blocker, attacker, chump_is_survival_critical) {
+                    return None;
+                }
                 let (kills, survives) = evaluate_block_outcome(blocker, attacker);
                 // Prefer: survives and kills > survives > kills > neither
                 let priority = (survives as u8) * 2 + (kills as u8);
@@ -3108,6 +3167,11 @@ pub fn choose_blockers_with_profile(
             .iter()
             .copied()
             .filter(|&(bid, _, _)| {
+                // A gang for value never spends a withheld creature; the
+                // survival gang below draws from every legal blocker.
+                if withheld.contains(&bid) {
+                    return false;
+                }
                 if !attacker_has_first_strike {
                     return true;
                 }

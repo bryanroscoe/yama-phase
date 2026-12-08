@@ -40,20 +40,28 @@
 //! A combo with a card in the graveyard or in exile is not pursued: the seat
 //! cannot cast it from there.
 //!
+//! Where the seat gives cards up by a fixed order rather than by searching (a
+//! cleanup discard, a dig or surveil, a sacrifice, a chump block, the cards
+//! bottomed after a mulligan), [`PursuitView::roles`] puts the cards of a live
+//! combo, its payoff and the tutors that can find a missing card above every
+//! other card ([`PieceRole`]). The order is only ever a choice among the
+//! answers the engine offers.
+//!
 //! ## What it does not do yet
 //!
-//! - It does not shape mulligans, hold a piece back from a discard or a block,
-//!   or count progress toward a combo in the position score.
+//! - It does not shape the mulligan keep decision, keep a piece out of an
+//!   attack or an effect's discard, or count progress toward a combo in the
+//!   position score.
 //! - The only payoff it looks for is an X spell.
 //! - A rehearsal is one position: what an opponent has in play when it runs
 //!   (a card that stops the combo) decides the answer for the game.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use engine::ai_support::{practice_position, PracticeSetup};
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
-use engine::types::ability::TargetFilter;
+use engine::types::ability::{AbilityKind, Effect, TargetFilter};
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
@@ -552,6 +560,37 @@ impl PursuitView {
             .any(|combo| missing(state, player, combo).is_some())
     }
 
+    /// What each of the deciding seat's cards is to a combo it is putting
+    /// together at `state`, for a decision that gives cards up ([`ComboRoles`]).
+    /// `None` when no combo of the seat's is live there, so a seat without a
+    /// rehearsed win (and every seat without a catalog) decides exactly as it
+    /// did without one.
+    pub(crate) fn roles<'a>(&'a self, state: &'a GameState) -> Option<ComboRoles<'a>> {
+        let player = self.player;
+        let mut pieces: Vec<&'a str> = Vec::new();
+        let mut payoffs: Vec<&'a str> = Vec::new();
+        let mut to_find: Vec<&'a str> = Vec::new();
+        for combo in &self.combos {
+            let Some(still_missing) = missing(state, player, combo) else {
+                continue;
+            };
+            pieces.extend(combo.pieces.iter().map(String::as_str));
+            payoffs.extend(combo.with.iter().map(String::as_str));
+            to_find.extend(still_missing);
+        }
+        if pieces.is_empty() {
+            return None;
+        }
+        Some(ComboRoles {
+            state,
+            player,
+            pieces,
+            payoffs,
+            missing: to_find,
+            visible: Box::new(engine::ai_support::visible_identity_test(state, player)),
+        })
+    }
+
     /// How much `player` wants the card it wants most among those a library
     /// search by `source` with one of `filters` could find (CR 701.23a); zero
     /// when it wants none of them.
@@ -577,6 +616,125 @@ impl PursuitView {
             })
             .fold(0.0, f64::max)
     }
+}
+
+/// What a card is to a combo the deciding seat is putting together. `Ord` is
+/// the give-up contract, as for the tiers that read it
+/// ([`crate::card_value::KeepTier`], `strategy_helpers::SacrificeTier`): a
+/// higher role is kept longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PieceRole {
+    /// A spell in hand whose library search (CR 701.23a) can find a card the
+    /// combo is missing.
+    Tutor,
+    /// A card outside the combo that its rehearsed win needed: the spell that
+    /// spent what the combo made ([`Rehearsal::Wins`]).
+    Payoff,
+    /// One of the combo's own cards.
+    Piece,
+}
+
+/// The deciding seat's live combos at one state, for the decisions that give
+/// cards up: a cleanup discard, a dig or surveil, a sacrifice, a block, the
+/// cards bottomed after a mulligan. Built once per decision by
+/// [`PursuitView::roles`].
+///
+/// It reads only what the seat may know (CR 406.3): its own cards, and of
+/// those only the ones whose identity its own view shows
+/// ([`engine::ai_support::visible_identity_test`]): its hand, its permanents,
+/// and the library cards it is looking at. A card's role never depends on
+/// where in the library a card sits. Whether a missing card is still in the
+/// library is read by name, which the seat knows from its own deck.
+pub(crate) struct ComboRoles<'a> {
+    state: &'a GameState,
+    player: PlayerId,
+    /// Cards of the live combos.
+    pieces: Vec<&'a str>,
+    /// Cards outside them that their wins needed.
+    payoffs: Vec<&'a str>,
+    /// Of both, the ones not in reach yet: what a tutor would fetch.
+    missing: Vec<&'a str>,
+    visible: Box<dyn Fn(ObjectId) -> bool + 'a>,
+}
+
+impl ComboRoles<'_> {
+    /// The role of `object` for one of the seat's live combos, if it has one.
+    /// Only the seat's own cards have roles: its permanents, and the cards it
+    /// owns elsewhere. A card of another player's, or one whose identity the
+    /// seat cannot see, has none.
+    pub(crate) fn of(&self, object: ObjectId) -> Option<PieceRole> {
+        let card = self.state.objects.get(&object)?;
+        let own = match card.zone {
+            Zone::Battlefield => card.controller == self.player,
+            _ => card.owner == self.player,
+        };
+        if !own || !(self.visible)(object) {
+            return None;
+        }
+        let named = |names: &[&str]| {
+            names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&card.name))
+        };
+        if named(&self.pieces) {
+            return Some(PieceRole::Piece);
+        }
+        if named(&self.payoffs) {
+            return Some(PieceRole::Payoff);
+        }
+        (card.zone == Zone::Hand && self.tutors(card)).then_some(PieceRole::Tutor)
+    }
+
+    /// The seat's permanents that are cards of a live combo or its payoff:
+    /// what a block or an attack should not throw away.
+    pub(crate) fn permanents(&self) -> HashSet<ObjectId> {
+        self.state
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|&id| self.of(id).is_some_and(|role| role >= PieceRole::Payoff))
+            .collect()
+    }
+
+    /// Whether `card`'s library search (CR 701.23a) can find a missing card.
+    /// The search is tested against a library card of that name; every copy of
+    /// a name has the same characteristics, so the answer is the one the
+    /// seat's deck list gives, whichever copy is asked.
+    fn tutors(&self, card: &GameObject) -> bool {
+        if self.missing.is_empty() {
+            return false;
+        }
+        let filters = library_search_filters(card);
+        if filters.is_empty() {
+            return false;
+        }
+        let filter_ctx = FilterContext::from_source(self.state, card.id);
+        self.missing.iter().any(|name| {
+            self.state
+                .objects
+                .values()
+                .filter(|object| {
+                    object.owner == self.player
+                        && object.zone == Zone::Library
+                        && object.name.eq_ignore_ascii_case(name)
+                })
+                .min_by_key(|object| object.id)
+                .is_some_and(|object| search_finds(self.state, &filter_ctx, &filters, object.id))
+        })
+    }
+}
+
+/// The filters of the library searches `card` makes when it resolves as a
+/// spell (CR 701.23a): what a tutor can find.
+pub(crate) fn library_search_filters(card: &GameObject) -> Vec<&TargetFilter> {
+    card.abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .filter_map(|ability| match &*ability.effect {
+            Effect::SearchLibrary { filter, .. } => Some(filter),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The cards of `combo` and its `with` that `player` does not have in reach at
@@ -716,6 +874,44 @@ mod tests {
         assert!(PursuitView::of(&AiSession::from_game(&state), P0)
             .wanted(&state, P0)
             .is_empty());
+    }
+
+    /// The roles a give-up decision reads: one of the seat's own cards it can see is a piece
+    /// or the payoff of a live combo. A card in its library it is not looking at shows no
+    /// name (CR 401.2), another player's card has no role whatever its name, and once a piece
+    /// is gone where it cannot be cast from, the combo has no roles at all.
+    #[test]
+    fn roles_answer_for_the_seats_own_visible_cards_of_a_live_combo() {
+        let mut state = GameState::new_two_player(42);
+        let engine = card(&mut state, 1, P0, "Engine", Zone::Hand);
+        let spark = card(&mut state, 2, P0, "Spark", Zone::Library);
+        let sink = card(&mut state, 3, P0, "Sink", Zone::Battlefield);
+        let other = card(&mut state, 4, P0, "Other", Zone::Hand);
+        let rival_engine = card(&mut state, 5, P1, "Engine", Zone::Battlefield);
+        let session = AiSession::from_game(&state)
+            .with_combos(P0, vec![combo("won", &["Engine", "Spark"])])
+            .with_rehearsals(P0, [("won".to_string(), wins(&["Sink"], &[]))]);
+        let view = PursuitView::of(&session, P0);
+
+        let roles = view.roles(&state).expect("the combo is live");
+        assert_eq!(roles.of(engine), Some(PieceRole::Piece));
+        assert_eq!(roles.of(sink), Some(PieceRole::Payoff));
+        assert_eq!(roles.of(other), None);
+        assert_eq!(
+            roles.of(spark),
+            None,
+            "a library card the seat is not looking at"
+        );
+        assert_eq!(roles.of(rival_engine), None, "another player's card");
+        assert_eq!(roles.permanents(), [sink].into_iter().collect());
+
+        // Without a rehearsed win, and once a piece is in exile, nothing has a role.
+        assert!(PursuitView::of(&AiSession::from_game(&state), P0)
+            .roles(&state)
+            .is_none());
+        let mut gone = state.clone();
+        gone.objects.get_mut(&spark).unwrap().zone = Zone::Exile;
+        assert!(view.roles(&gone).is_none());
     }
 
     /// The view keeps names, not positions: a state where a piece went to the

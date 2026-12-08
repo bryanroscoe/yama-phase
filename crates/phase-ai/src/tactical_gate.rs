@@ -47,7 +47,7 @@ use engine::types::ability_visit::visit_ability_def;
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{
-    CastPaymentMode, DayNight, GameState, PendingCast, StackEntryKind, WaitingFor,
+    CastPaymentMode, DayNight, GameState, PayCostKind, PendingCast, StackEntryKind, WaitingFor,
 };
 use engine::types::identifiers::{CardId, ObjectId};
 use engine::types::keywords::{Keyword, KeywordKind};
@@ -288,7 +288,80 @@ fn assess_candidate(ctx: &PolicyContext<'_>) -> GateDecision {
         // `search::fallback_action`, which emits CancelCast when the scored
         // pool is empty.
         GameAction::CancelCast => GateDecision::Reject,
+        GameAction::SelectCards { cards } => keep_combo_cards(ctx, cards),
         _ => GateDecision::Allow,
+    }
+}
+
+/// Whether `waiting_for` asks the deciding player to give cards up as a cost
+/// it pays: CR 118.1 (the player carries out the cost's instructions),
+/// sacrificing (CR 701.21a), discarding (CR 701.9a) or exiling (CR 406.2) the
+/// cards it selects, or the same as a ward cost (CR 702.21a). Revealing,
+/// tapping, removing counters, beholding and unattaching keep the card, and
+/// returning a permanent to hand keeps it too.
+fn gives_up_selected_cards(waiting_for: &WaitingFor) -> bool {
+    match waiting_for {
+        WaitingFor::PayCost { kind, .. } => match kind {
+            PayCostKind::Discard
+            | PayCostKind::Sacrifice
+            | PayCostKind::ExileFromZone { .. }
+            | PayCostKind::ExileMaterials { .. }
+            | PayCostKind::ExilePermanent { .. }
+            | PayCostKind::ExileFromManaZone { .. }
+            | PayCostKind::ExileAggregate { .. } => true,
+            PayCostKind::Reveal { .. }
+            | PayCostKind::ReturnToHand
+            | PayCostKind::UnattachFrom { .. }
+            | PayCostKind::RemoveCounter { .. }
+            | PayCostKind::TapCreatures { .. }
+            | PayCostKind::Behold { .. } => false,
+        },
+        WaitingFor::WardSacrificeChoice { .. } | WaitingFor::WardDiscardChoice { .. } => true,
+        _ => false,
+    }
+}
+
+/// The combo tier at a cost that gives cards up (`gives_up_selected_cards`):
+/// a selection that gives up more of the cards of a combo the deciding seat
+/// is putting together than another offered selection does is not
+/// considered ([`crate::combo::plan::ComboRoles`]). Roles compare as a tier,
+/// highest first (a piece outranks any number of tutors), so a cost is paid
+/// with the fewest and least important such cards the offered selections
+/// allow; the search and the policies choose among what is left. Every
+/// selection stays when none gives up fewer, and a seat with no live combo
+/// is never narrowed.
+fn keep_combo_cards(ctx: &PolicyContext<'_>, cards: &[ObjectId]) -> GateDecision {
+    if !gives_up_selected_cards(&ctx.decision.waiting_for) {
+        return GateDecision::Allow;
+    }
+    let Some(roles) = ctx.context.pursuit.roles(ctx.state) else {
+        return GateDecision::Allow;
+    };
+    // The roles a selection gives up, highest first: comparing two of these
+    // lexicographically compares their most important card first.
+    let given_up = |cards: &[ObjectId]| {
+        let mut given: Vec<_> = cards.iter().filter_map(|&card| roles.of(card)).collect();
+        given.sort_unstable_by(|a, b| b.cmp(a));
+        given
+    };
+    let this = given_up(cards);
+    if this.is_empty() {
+        return GateDecision::Allow;
+    }
+    let least = ctx
+        .decision
+        .candidates
+        .iter()
+        .filter_map(|candidate| match &candidate.action {
+            GameAction::SelectCards { cards } => Some(given_up(cards)),
+            _ => None,
+        })
+        .min()
+        .unwrap_or_default();
+    if this > least {
+        GateDecision::Reject
+    } else {
+        GateDecision::Allow
     }
 }
 
