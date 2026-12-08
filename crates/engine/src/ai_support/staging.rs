@@ -29,12 +29,45 @@ use crate::types::zones::Zone;
 /// whether it relied on a random result compares
 /// [`GameRng::uncertain_outcome_draws`](crate::types::game_state::GameRng::uncertain_outcome_draws)
 /// before and after.
+///
+/// A blank card carries no commander designation either. CR 903.3 makes the
+/// designation an attribute of the card that it keeps as it changes zones, but
+/// a commander's owner may let it go into a library or a hand (CR 903.9b only
+/// lets them put it into the command zone instead), and a shuffle or a draw
+/// then moves it where no player may follow it (CR 401.2). Its designation on
+/// a blank card would say which hidden card it is, so the copy keeps none of
+/// it there: not the flag, not the tax shown on it, and no record the game
+/// keys by that card (casts from the command zone, a declined return, the
+/// combat damage it dealt).
 pub fn known_position(state: &GameState, viewer: PlayerId) -> GameState {
+    use crate::game::visibility::{identity_projection_for_viewer, IdentityProjection};
     let mut view = crate::game::visibility::proposer_hidden_view(state, viewer);
     view.rng_seed = KNOWN_POSITION_SEED;
     view.rng_word_pos = 0;
     view.rng = GameRng::seed_from_u64(KNOWN_POSITION_SEED);
+    for (id, projection) in identity_projection_for_viewer(state, viewer) {
+        if matches!(
+            projection,
+            IdentityProjection::Hidden | IdentityProjection::FaceDownRedacted
+        ) {
+            forget_commander(&mut view, id);
+        }
+    }
     view
+}
+
+/// Remove every commander attribute of the blank card `id` in `view`
+/// ([`known_position`]).
+fn forget_commander(view: &mut GameState, id: ObjectId) {
+    if let Some(object) = view.objects.get_mut(&id) {
+        object.is_commander = false;
+        object.commander_tax = None;
+        object.signature_spell = None;
+    }
+    view.commander_cast_count.remove(&id);
+    view.commander_cast_owners.remove(&id);
+    view.commander_declined_zone_return.remove(&id);
+    view.commander_damage.retain(|entry| entry.commander != id);
 }
 
 /// The seed of every [`known_position`]'s generator.

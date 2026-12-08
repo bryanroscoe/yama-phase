@@ -1990,6 +1990,113 @@ mod tests {
         );
     }
 
+    /// CR 903.3 + CR 903.9b + CR 401.2: P1's commander, Krark, the Thumbless, went into P1's
+    /// library or hand (P1 declined to put it into the command zone), where P0 cannot follow
+    /// it. Whether it sits on top of P1's library, at its bottom, or in P1's hand, P0's
+    /// rehearsal shows the same thing, and the position it starts from marks no card P0 cannot
+    /// see as a commander: not by the flag, nor by a record the game keys by that card (its
+    /// casts from the command zone, the combat damage it dealt). P0's own commander in the
+    /// command zone, which every player sees, keeps its designation.
+    #[test]
+    fn a_known_position_marks_no_hidden_card_as_a_commander() {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{CommanderDamageEntry, LoopDetectionMode, WaitingFor};
+        let db = crate::test_support::shared_integration_card_db();
+        let combo = CatalogCombo {
+            id: "mana".to_string(),
+            cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+        };
+        let rehearsed = |where_krark: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+            let heliod = scenario.add_real_card(P0, "Heliod, Sun-Crowned", Zone::Command, db);
+            scenario.add_real_card(P0, "Basalt Monolith", Zone::Hand, db);
+            scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+            scenario.add_real_card(P0, "Walking Ballista", Zone::Library, db);
+            for _ in 0..4 {
+                scenario.add_real_card(P0, "Island", Zone::Library, db);
+            }
+            let krark_zone = if where_krark == "hand" {
+                Zone::Hand
+            } else {
+                Zone::Library
+            };
+            let krark = scenario.add_real_card(P1, "Krark, the Thumbless", krark_zone, db);
+            for _ in 0..3 {
+                scenario.add_real_card(P1, "Island", Zone::Library, db);
+            }
+            let mut state = scenario.build().state().clone();
+            crate::test_support::register_deck_lists(&mut state, Some(db));
+            if where_krark == "bottom" {
+                let library = state.library_of_mut(P1);
+                library.retain(|id| *id != krark);
+                library.push_back(krark);
+            } else if where_krark == "top" {
+                let library = state.library_of_mut(P1);
+                library.retain(|id| *id != krark);
+                library.push_front(krark);
+            }
+            for commander in [heliod, krark] {
+                state.objects.get_mut(&commander).unwrap().is_commander = true;
+            }
+            state.commander_cast_count.insert(krark, 1);
+            state.commander_cast_owners.insert(krark, P1);
+            state.commander_damage.push(CommanderDamageEntry {
+                player: P0,
+                commander: krark,
+                damage: 5,
+            });
+            state.loop_detection = LoopDetectionMode::Interactive;
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.waiting_for = WaitingFor::Priority { player: P0 };
+
+            let sees = engine::ai_support::visible_identity_test(&state, P0);
+            assert!(
+                !sees(krark),
+                "fixture premise: P0 cannot see P1's commander"
+            );
+            let known = engine::ai_support::known_position(&state, P0);
+            let blank_commanders: Vec<ObjectId> = known
+                .objects
+                .values()
+                .filter(|object| !sees(object.id) && object.is_commander)
+                .map(|object| object.id)
+                .collect();
+            assert!(
+                blank_commanders.is_empty(),
+                "{where_krark}: {blank_commanders:?}"
+            );
+            assert!(
+                !known.commander_cast_count.contains_key(&krark)
+                    && !known.commander_cast_owners.contains_key(&krark)
+                    && known
+                        .commander_damage
+                        .iter()
+                        .all(|entry| entry.commander != krark),
+                "{where_krark}: a record keyed by the hidden commander"
+            );
+            assert!(
+                known.objects[&heliod].is_commander,
+                "P0's own commander keeps its designation"
+            );
+            rehearse(&state, P0, &combo)
+        };
+        let outcomes: Vec<_> = ["top", "bottom", "hand"]
+            .into_iter()
+            .map(rehearsed)
+            .collect();
+        assert!(
+            outcomes.iter().all(|outcome| *outcome == outcomes[0]),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            outcomes[0],
+            Some(wins(&["Walking Ballista"], &["Power Artifact"]))
+        );
+    }
+
     /// A search whose continuation is `continuation` (JSON, as the parser writes it), for
     /// the tutor-follower tests.
     fn search_then(continuation: serde_json::Value) -> AbilityDefinition {
