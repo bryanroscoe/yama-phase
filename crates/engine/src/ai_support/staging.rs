@@ -6,8 +6,9 @@
 //! which of its deck's combinations it can actually play.
 
 use crate::game::zone_pipeline::{move_object, ZoneMoveRequest, ZoneMoveResult};
+use crate::types::ability::{Effect, ThisWayCause};
 use crate::types::card_type::{CoreType, Supertype};
-use crate::types::game_state::GameState;
+use crate::types::game_state::{GameRng, GameState};
 use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
@@ -20,8 +21,31 @@ use crate::types::zones::Zone;
 /// player controls (CR 708.5). The copy can be played on, so an analysis that
 /// starts from it cannot read a hidden card even by playing into it: a card it
 /// draws or finds there is blank.
+///
+/// Nor can it read what the game's next random result will be (a coin flip,
+/// CR 705.1; a die roll, CR 706.1; a shuffle): no player knows that. The copy's
+/// generator is a fresh one with a fixed seed, so it is the same in two games
+/// that differ only in their generators, and an analysis that wants to know
+/// whether it relied on a random result compares
+/// [`GameRng::outcome_draws`](crate::types::game_state::GameRng::outcome_draws)
+/// before and after.
 pub fn known_position(state: &GameState, viewer: PlayerId) -> GameState {
-    crate::game::visibility::proposer_hidden_view(state, viewer)
+    let mut view = crate::game::visibility::proposer_hidden_view(state, viewer);
+    view.rng_seed = KNOWN_POSITION_SEED;
+    view.rng_word_pos = 0;
+    view.rng = GameRng::seed_from_u64(KNOWN_POSITION_SEED);
+    view
+}
+
+/// The seed of every [`known_position`]'s generator.
+const KNOWN_POSITION_SEED: u64 = 0;
+
+/// CR 608.2c: the producer action a resolving `effect` stamps on the objects it
+/// moves into its resolution's tracked set ("exiled this way"), as the resolver
+/// reads it, for an analysis that follows a card through an ability's
+/// instructions.
+pub fn this_way_cause(effect: &Effect) -> Option<ThisWayCause> {
+    crate::game::effects::this_way_cause_for_effect(effect)
 }
 
 /// What a practice position holds beyond the game it was copied from.
