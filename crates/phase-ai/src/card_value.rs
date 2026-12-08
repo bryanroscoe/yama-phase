@@ -14,6 +14,13 @@
 //! divergence from [`intrinsic_value`] is visible in one place instead of
 //! hidden in a policy file.
 //!
+//! **Combo roles.** For a seat putting a rehearsed combo together,
+//! [`keep_key`] and [`draw_key`] rank a card's role in that combo
+//! (`combo::plan::PieceRole`) above everything else: the cards of a live
+//! combo, its payoff and a tutor that can find a missing card are given up
+//! last and taken first. Without a live combo both keys order exactly as
+//! before.
+//!
 //! **Which discard seams are tiered.** [`keep_tier`] reaches exactly one
 //! `deterministic_choice` arm: the CR 514.1 cleanup discard
 //! (`WaitingFor::DiscardToHandSize`). It has one further consumer, which is a
@@ -43,6 +50,7 @@ use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 
+use crate::combo::plan::{ComboRoles, PieceRole};
 use crate::plan::PlanState;
 use crate::zone_eval::is_intrinsic_mana_source;
 
@@ -91,6 +99,11 @@ pub(crate) enum KeepTier {
     Ordinary,
     /// A mana source held while behind the plan's land schedule.
     NeededManaSource,
+    /// A card of a combo the player is putting together, its payoff, or a
+    /// tutor that can find a missing card ([`crate::combo::plan::ComboRoles`]).
+    /// Above every mana source: the combo is how the player means to win.
+    /// Only [`keep_key`] assigns it, and only for a seat with a live combo.
+    ComboCard(PieceRole),
 }
 
 /// Structural classification of a card as a mana source.
@@ -158,16 +171,42 @@ pub(crate) fn keep_tier(state: &GameState, obj_id: ObjectId, plan: Option<PlanSt
 }
 
 /// The sort key for a minimizing selection: give-up tier first, intrinsic
-/// scalar as the within-tier tie-break.
+/// scalar as the within-tier tie-break. A card with a role in one of the
+/// player's live combos (`roles`) takes [`KeepTier::ComboCard`] whatever its
+/// mana role; without `roles` the key is the mana tier alone.
 pub(crate) fn keep_key(
     state: &GameState,
     obj_id: ObjectId,
     plan: Option<PlanState>,
+    roles: Option<&ComboRoles<'_>>,
 ) -> (KeepTier, f64) {
+    let tier = roles
+        .and_then(|roles| roles.of(obj_id))
+        .map_or_else(|| keep_tier(state, obj_id, plan), KeepTier::ComboCard);
+    (tier, intrinsic_value(state, obj_id))
+}
+
+/// The sort key for taking cards (a dig, the cards a surveil keeps on top):
+/// the card's role in one of the player's live combos first, then the
+/// intrinsic scalar. A card with a role is taken ahead of any card without
+/// one; without `roles` every card's role is `None` and the key orders as the
+/// scalar alone.
+pub(crate) fn draw_key(
+    state: &GameState,
+    obj_id: ObjectId,
+    roles: Option<&ComboRoles<'_>>,
+) -> (Option<PieceRole>, f64) {
     (
-        keep_tier(state, obj_id, plan),
+        roles.and_then(|roles| roles.of(obj_id)),
         intrinsic_value(state, obj_id),
     )
+}
+
+/// The single authority for ordering [`draw_key`]s: role dominates, the
+/// scalar breaks ties within a role.
+pub(crate) fn cmp_draw(a: &(Option<PieceRole>, f64), b: &(Option<PieceRole>, f64)) -> Ordering {
+    a.0.cmp(&b.0)
+        .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
 }
 
 /// The single authority for minimizing-selection order. Tier dominates;
@@ -446,6 +485,9 @@ mod tests {
     fn keep_tier_order_is_surrender_order() {
         assert!(KeepTier::Surplus < KeepTier::Ordinary);
         assert!(KeepTier::Ordinary < KeepTier::NeededManaSource);
+        assert!(KeepTier::NeededManaSource < KeepTier::ComboCard(PieceRole::Tutor));
+        assert!(KeepTier::ComboCard(PieceRole::Tutor) < KeepTier::ComboCard(PieceRole::Payoff));
+        assert!(KeepTier::ComboCard(PieceRole::Payoff) < KeepTier::ComboCard(PieceRole::Piece));
     }
 
     /// The fail-safe property, proved rather than asserted: when every card is
