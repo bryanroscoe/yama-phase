@@ -1,0 +1,262 @@
+//! Payoffs that are not X spells: the permanents of a seat's deck list that can
+//! turn what a combo makes without bound into a win from the battlefield.
+//!
+//! A combo that only makes something (mana, deaths, entries, tokens) wins with
+//! another card of the deck. An X spell in hand spends mana; a rehearsal has
+//! tried those since the start ([`super::plan`]). Most other payoffs have to be
+//! on the battlefield before the loop runs: a repeatable mana sink (Walking
+//! Ballista's "{4}: Put a +1/+1 counter on this creature."), a drain on deaths
+//! (Blood Artist, Zulaport Cutthroat), damage on entries (Impact Tremors).
+//!
+//! Which cards those are is read off the engine's static ability graph
+//! ([`engine::analysis::ability_graph::ability_nodes`]), one printed card at a
+//! time: an ability that spends one of the axes the loop made, repeatably (no
+//! tap), and presses an opponent ([`AbilityNode::presses_an_opponent`]), alone
+//! or through one more ability of the same card. That over-approximates on
+//! purpose: nothing here is a claim that the card wins. Only a rehearsal that
+//! plays the line to a won game counts (CR 104.2a).
+
+use std::collections::BTreeSet;
+
+use engine::analysis::ability_graph::{
+    ability_nodes, axis_matches, AbilityNode, AbilitySlot, AbilitySource, AxisKey,
+    ModelCompleteness,
+};
+use engine::types::ability::AbilityKind;
+use engine::types::card::CardFace;
+use engine::types::card_type::CoreType;
+
+/// How a permanent spends a resource on a win: the order payoffs are tried in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Spend {
+    /// One ability spends the resource and presses an opponent.
+    Directly,
+    /// One ability spends the resource on something another ability of the
+    /// same card spends on pressing an opponent (Walking Ballista: mana on a
+    /// counter, a counter on damage).
+    ThroughItself,
+}
+
+/// A permanent that may spend what a loop made, and how sure the graph is of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PayoffRank {
+    spend: Spend,
+    /// Whether some ability on the way has an effect the graph does not model.
+    unmodeled: bool,
+}
+
+/// What a loop that made `made` without bound also made without bound, by the
+/// rules for what those events are:
+///
+/// - CR 111.1 + CR 603.6a: a token is put onto the battlefield, so every token
+///   made is a permanent entering it.
+/// - CR 700.4 + CR 603.6c: a creature that dies leaves the battlefield.
+/// - CR 701.21a + CR 603.6c: a sacrificed permanent moves from the battlefield
+///   to its owner's graveyard, leaving the battlefield.
+pub(crate) fn spendable(made: &BTreeSet<AxisKey>) -> BTreeSet<AxisKey> {
+    let mut axes = made.clone();
+    for axis in made {
+        match axis {
+            AxisKey::Tokens => {
+                axes.insert(AxisKey::Etb);
+            }
+            AxisKey::Death | AxisKey::Sac => {
+                axes.insert(AxisKey::Ltb);
+            }
+            AxisKey::Mana
+            | AxisKey::Damage
+            | AxisKey::Life
+            | AxisKey::Library
+            | AxisKey::Counter(..)
+            | AxisKey::AnyCounter
+            | AxisKey::Trigger(_)
+            | AxisKey::Casts
+            | AxisKey::Draw
+            | AxisKey::Tap
+            | AxisKey::ExtraTurn
+            | AxisKey::Etb
+            | AxisKey::Ltb
+            | AxisKey::Landfall
+            | AxisKey::Combat
+            | AxisKey::ReturnToHand
+            | AxisKey::MainPhase => {}
+        }
+    }
+    axes
+}
+
+/// The events the abilities of `faces` make happen, which a permanent beside
+/// them may trigger on (CR 603.2): what a loop of those cards that the engine
+/// offers as a plain repeat makes each time around, though its certificate
+/// names nothing it makes without bound (nothing in play listens to it yet). A
+/// sacrifice cost, for one, makes a creature die and leave the battlefield
+/// (CR 701.21a, CR 700.4).
+pub(crate) fn events_of<'a>(faces: impl IntoIterator<Item = &'a CardFace>) -> BTreeSet<AxisKey> {
+    let sources: Vec<AbilitySource<'_>> = faces.into_iter().map(AbilitySource::from).collect();
+    let mut events = BTreeSet::new();
+    for node in ability_nodes(&sources) {
+        for axis in node.produces {
+            let event = match axis {
+                AxisKey::Death
+                | AxisKey::Etb
+                | AxisKey::Ltb
+                | AxisKey::Sac
+                | AxisKey::Tokens
+                | AxisKey::Casts
+                | AxisKey::Draw
+                | AxisKey::Landfall
+                | AxisKey::Trigger(_) => true,
+                AxisKey::Mana
+                | AxisKey::Damage
+                | AxisKey::Life
+                | AxisKey::Library
+                | AxisKey::Counter(..)
+                | AxisKey::AnyCounter
+                | AxisKey::Tap
+                | AxisKey::ExtraTurn
+                | AxisKey::Combat
+                | AxisKey::ReturnToHand
+                | AxisKey::MainPhase => false,
+            };
+            if event {
+                events.insert(axis);
+            }
+        }
+    }
+    events
+}
+
+/// How `face` may spend one of `axes` on a win from the battlefield, or `None`
+/// when it cannot: it is no permanent a rehearsal can set out ahead of the
+/// loop (`set_out_ahead`: a land, which a practice position puts out on its own
+/// terms, an instant or sorcery, an Aura, a card cast for X), or none of its
+/// abilities spends one of them on an opponent.
+pub(crate) fn battlefield_payoff(
+    face: &CardFace,
+    axes: &BTreeSet<AxisKey>,
+    set_out_ahead: impl Fn(&CardFace) -> bool,
+) -> Option<PayoffRank> {
+    if face.card_type.core_types.contains(&CoreType::Land) || !set_out_ahead(face) {
+        return None;
+    }
+    // CR 602.1 + CR 701.26a: an ability whose cost taps its source is used once
+    // until something untaps it, so it spends no unbounded resource.
+    let nodes: Vec<AbilityNode> = ability_nodes(&[AbilitySource::from(face)])
+        .into_iter()
+        .filter(|node| !node.requires.contains(&AxisKey::Tap))
+        .collect();
+    let modeled = |node: &AbilityNode| node.completeness == ModelCompleteness::FullyModeled;
+    let mut best: Option<PayoffRank> = None;
+    for spender in nodes
+        .iter()
+        .filter(|node| axes.iter().any(|axis| spends(face, node, *axis)))
+    {
+        let rank = if spender.presses_an_opponent() {
+            Some(PayoffRank {
+                spend: Spend::Directly,
+                unmodeled: !modeled(spender),
+            })
+        } else {
+            nodes
+                .iter()
+                .filter(|finisher| {
+                    finisher.presses_an_opponent()
+                        && spender.produces.iter().any(|produced| {
+                            finisher
+                                .requires
+                                .iter()
+                                .any(|required| axis_matches(produced, required))
+                        })
+                })
+                .map(|finisher| PayoffRank {
+                    spend: Spend::ThroughItself,
+                    unmodeled: !modeled(spender) || !modeled(finisher),
+                })
+                .min()
+        };
+        best = best.into_iter().chain(rank).min();
+    }
+    best
+}
+
+/// Whether `node` of `face` spends the unbounded `axis`. Every cost "requires"
+/// mana, so for mana only an activated ability counts (CR 602.1): one the
+/// controller can pay again and again while the mana lasts. For anything else,
+/// an ability that requires it: a trigger on the event (CR 603.2), or a cost.
+fn spends(face: &CardFace, node: &AbilityNode, axis: AxisKey) -> bool {
+    match axis {
+        AxisKey::Mana => {
+            node.requires.contains(&AxisKey::Mana)
+                && match node.origin.slot {
+                    AbilitySlot::Ability(index) => face
+                        .abilities
+                        .get(index)
+                        .is_some_and(|ability| ability.kind == AbilityKind::Activated),
+                    AbilitySlot::Trigger(_)
+                    | AbilitySlot::Replacement(_)
+                    | AbilitySlot::Granted { .. } => false,
+                }
+        }
+        _ => node
+            .requires
+            .iter()
+            .any(|required| axis_matches(&axis, required)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(name: &str) -> &'static CardFace {
+        crate::test_support::shared_integration_card_db()
+            .get_face_by_name(name)
+            .unwrap_or_else(|| panic!("{name} is in the card fixture"))
+    }
+
+    fn payoff_for(name: &str, made: &[AxisKey]) -> Option<PayoffRank> {
+        let made: BTreeSet<AxisKey> = made.iter().copied().collect();
+        let face = face(name);
+        battlefield_payoff(face, &spendable(&made), |face| {
+            !face.mana_cost.has_x() && !face.card_type.core_types.contains(&CoreType::Sorcery)
+        })
+    }
+
+    /// CR 603.2: a drain on deaths spends deaths, and damage on entries spends the tokens a
+    /// loop makes (CR 111.1 + CR 603.6a: each one enters the battlefield). Neither spends mana.
+    #[test]
+    fn a_trigger_that_drains_or_burns_spends_the_events_it_triggers_on() {
+        let directly = Some(PayoffRank {
+            spend: Spend::Directly,
+            unmodeled: false,
+        });
+        assert_eq!(
+            payoff_for("Zulaport Cutthroat", &[AxisKey::Death]),
+            directly
+        );
+        assert_eq!(payoff_for("Blood Artist", &[AxisKey::Death]), directly);
+        assert_eq!(payoff_for("Impact Tremors", &[AxisKey::Tokens]), directly);
+        assert_eq!(payoff_for("Impact Tremors", &[AxisKey::Death]), None);
+        assert_eq!(payoff_for("Zulaport Cutthroat", &[AxisKey::Mana]), None);
+    }
+
+    /// A card that spends nothing on an opponent, or only once a turn, is no payoff: Soul
+    /// Warden only gains life, Prodigal Pyromancer's ping taps it (CR 701.26a), Grizzly Bears
+    /// has no ability, and Walking Ballista is cast for X (it is tried in hand instead).
+    #[test]
+    fn a_card_that_cannot_spend_a_resource_on_an_opponent_is_no_payoff() {
+        assert_eq!(payoff_for("Soul Warden", &[AxisKey::Tokens]), None);
+        assert_eq!(payoff_for("Prodigal Pyromancer", &[AxisKey::Mana]), None);
+        assert_eq!(payoff_for("Grizzly Bears", &[AxisKey::Mana]), None);
+        assert_eq!(payoff_for("Walking Ballista", &[AxisKey::Mana]), None);
+    }
+
+    /// CR 701.21a + CR 700.4: a sacrifice cost kills a creature, so a loop of Phyrexian Altar
+    /// makes deaths each time around; Grizzly Bears makes nothing.
+    #[test]
+    fn a_sacrifice_cost_makes_deaths() {
+        let events = events_of([face("Phyrexian Altar")]);
+        assert!(events.contains(&AxisKey::Death), "{events:?}");
+        assert!(events_of([face("Grizzly Bears")]).is_empty());
+    }
+}

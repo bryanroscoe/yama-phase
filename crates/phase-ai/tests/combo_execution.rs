@@ -27,7 +27,9 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use engine::ai_support::AiDecisionContract;
+use engine::analysis::ability_graph::AxisKey;
 use engine::analysis::loop_check::ShortcutResponse;
+use engine::analysis::{CounterClass, ObjectClass};
 use engine::analysis::{IterationCount, WinKind};
 use engine::database::CardDatabase;
 use engine::game::bracket_estimate::CommanderBracketTier;
@@ -353,6 +355,36 @@ fn altar_gravecrawler_blood_artist(db: &CardDatabase) -> GameState {
     board.build()
 }
 
+/// Basalt Monolith under Power Artifact makes colorless mana without bound, and Walking Ballista
+/// is already on the battlefield with one +1/+1 counter: its "{4}: Put a +1/+1 counter on this
+/// creature." spends the mana and "Remove a +1/+1 counter from this creature: It deals 1 damage
+/// to any target." the counters. The catalog names the loop, not the payoff.
+fn basalt_power_artifact_ballista_in_play(db: &CardDatabase) -> GameState {
+    let mut board = Board::new(db);
+    let monolith = board.battlefield("Basalt Monolith");
+    let artifact = board.battlefield("Power Artifact");
+    board.attach(artifact, monolith);
+    let ballista = board.battlefield("Walking Ballista");
+    board
+        .scenario
+        .with_counter(ballista, CounterType::Plus1Plus1, 1);
+    board.lands("Island", 2);
+    board.build()
+}
+
+/// Phyrexian Altar sacrificing Gravecrawler beside Walking Corpse, with Zulaport Cutthroat
+/// ("Whenever this creature or another creature you control dies, each opponent loses 1 life and
+/// you gain 1 life.") already on the battlefield. The catalog names the loop, not the payoff.
+fn altar_gravecrawler_zulaport_in_play(db: &CardDatabase) -> GameState {
+    let mut board = Board::new(db);
+    board.battlefield("Phyrexian Altar");
+    board.battlefield("Zulaport Cutthroat");
+    board.battlefield("Walking Corpse");
+    board.battlefield("Gravecrawler");
+    board.lands("Swamp", 2);
+    board.build()
+}
+
 /// Thassa's Oracle ("When this creature enters, look at the top X cards of your library, where
 /// X is your devotion to blue. … If X is greater than or equal to the number of cards in your
 /// library, you win the game.") with Demonic Consultation, which exiles the library. No loop.
@@ -492,6 +524,16 @@ const CASES: &[Case] = &[
         name: "altar + gravecrawler + blood artist",
         board: altar_gravecrawler_blood_artist,
         pieces: &["Phyrexian Altar", "Gravecrawler", "Blood Artist"],
+    },
+    Case {
+        name: "basalt + power artifact, ballista in play (payoff not catalogued)",
+        board: basalt_power_artifact_ballista_in_play,
+        pieces: &["Basalt Monolith", "Power Artifact"],
+    },
+    Case {
+        name: "altar + gravecrawler, zulaport in play (payoff not catalogued)",
+        board: altar_gravecrawler_zulaport_in_play,
+        pieces: &["Phyrexian Altar", "Gravecrawler", "Walking Corpse"],
     },
     Case {
         name: "thassa's oracle + consultation",
@@ -1037,7 +1079,9 @@ fn a_rehearsal_shows_which_combos_a_seat_can_win_with() {
         ),
         Some(Rehearsal::Wins {
             with: Vec::new(),
-            cast: vec!["Walking Ballista".to_string()]
+            cast: vec!["Walking Ballista".to_string()],
+            setup: Vec::new(),
+            makes: Vec::new(),
         })
     );
     assert_eq!(
@@ -1046,10 +1090,7 @@ fn a_rehearsal_shows_which_combos_a_seat_can_win_with() {
             P0,
             &combo("mana", &["Basalt Monolith", "Power Artifact"])
         ),
-        Some(Rehearsal::Wins {
-            with: vec!["Walking Ballista".to_string()],
-            cast: vec!["Power Artifact".to_string()]
-        })
+        Some(mana_combo_wins())
     );
     assert_eq!(
         rehearse(
@@ -1062,7 +1103,9 @@ fn a_rehearsal_shows_which_combos_a_seat_can_win_with() {
             cast: vec![
                 "Demonic Consultation".to_string(),
                 "Thassa's Oracle".to_string()
-            ]
+            ],
+            setup: Vec::new(),
+            makes: Vec::new(),
         })
     );
     // A card the seat does not own, and a position that is not the seat's to act in.
@@ -1122,7 +1165,9 @@ fn a_seat_rehearses_a_combo_at_its_first_main_phase_decision() {
             "damage".to_string(),
             Rehearsal::Wins {
                 with: Vec::new(),
-                cast: vec!["Walking Ballista".to_string()]
+                cast: vec!["Walking Ballista".to_string()],
+                setup: Vec::new(),
+                makes: Vec::new(),
             }
         )]
     );
@@ -1149,6 +1194,8 @@ fn a_seat_rehearses_a_combo_at_its_first_main_phase_decision() {
                 Rehearsal::Wins {
                     with: Vec::new(),
                     cast: vec!["Walking Ballista".to_string()],
+                    setup: Vec::new(),
+                    makes: Vec::new(),
                 },
             )],
         );
@@ -1220,6 +1267,8 @@ fn a_seat_holds_its_payoff_until_the_combo_is_in_place() {
     let wins = Rehearsal::Wins {
         with: vec!["Walking Ballista".to_string()],
         cast: vec!["Power Artifact".to_string()],
+        setup: Vec::new(),
+        makes: Vec::new(),
     };
     assert_eq!(
         cast_with_ballista_in_hand(&db, Some(wins.clone()), false),
@@ -1298,6 +1347,8 @@ fn a_controlled_turn_is_decided_without_the_controlled_seats_rehearsal() {
     let wins = Rehearsal::Wins {
         with: vec!["Walking Ballista".to_string()],
         cast: vec!["Power Artifact".to_string()],
+        setup: Vec::new(),
+        makes: Vec::new(),
     };
     let own_wins = first_decision_with_ballista_in_hand(&db, wins.clone(), None);
     let own_no_win = first_decision_with_ballista_in_hand(&db, Rehearsal::NoWin, None);
@@ -1318,10 +1369,18 @@ fn a_controlled_turn_is_decided_without_the_controlled_seats_rehearsal() {
 
 /// What P0's rehearsal of Basalt Monolith with Power Artifact showed in the give-up tests: a
 /// win, with Walking Ballista spending the mana and Power Artifact cast by the line.
+/// The rehearsed win of Basalt Monolith + Power Artifact: the loop makes colorless mana
+/// without bound, and Walking Ballista, cast for X from it, puts +1/+1 counters on itself
+/// without bound and shoots them.
 fn mana_combo_wins() -> Rehearsal {
     Rehearsal::Wins {
         with: vec!["Walking Ballista".to_string()],
         cast: vec!["Power Artifact".to_string()],
+        setup: Vec::new(),
+        makes: vec![
+            AxisKey::Mana,
+            AxisKey::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature),
+        ],
     }
 }
 
@@ -3344,5 +3403,139 @@ fn a_token_loop_counts_the_defenders_blocker() {
     assert!(
         counts[1].first() > counts[0].first(),
         "the take covers the blocker: {counts:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Payoffs that are not X spells: a permanent set out on the battlefield ahead of the loop.
+// ---------------------------------------------------------------------------------------------
+
+/// Phyrexian Altar ("Sacrifice a creature: Add one mana of any color.") sacrificing Gravecrawler
+/// ("You may cast this card from your graveyard as long as you control a Zombie.") beside
+/// Walking Corpse, a Zombie: the creature dies and comes back each time around, for nothing.
+const ALTAR_LOOP: [&str; 3] = ["Phyrexian Altar", "Gravecrawler", "Walking Corpse"];
+
+/// Kiki-Jiki, Mirror Breaker copies Felidar Guardian, whose copy blinks Kiki-Jiki: a hasty
+/// token each time around.
+const KIKI_LOOP: [&str; 2] = ["Kiki-Jiki, Mirror Breaker", "Felidar Guardian"];
+
+/// A game of `players` seats with nothing drawn yet: `cards` and four of each of `lands` in
+/// P0's library, its deck list registered (CR 401.1), P0 to act in its first main phase.
+fn undrawn_among(db: &CardDatabase, players: u8, cards: &[&str], lands: &[&str]) -> GameState {
+    let mut board = Board::with_p0_library(db, players, &[]);
+    for card in cards {
+        board.library(card);
+    }
+    for land in lands {
+        for _ in 0..4 {
+            board.library(land);
+        }
+    }
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    state
+}
+
+/// `cards` and then `more`.
+fn and(cards: &[&'static str], more: &[&'static str]) -> Vec<&'static str> {
+    cards.iter().chain(more).copied().collect()
+}
+
+/// CR 700.4 + CR 603.2: the Altar loop kills a creature each time around, and its certificate
+/// names nothing it makes without bound: nothing in play cares. With Zulaport Cutthroat
+/// ("Whenever this creature or another creature you control dies, each opponent loses 1 life
+/// and you gain 1 life.") still in the library, the rehearsal sets it out on the battlefield
+/// ahead of the loop and wins; it is the combo's setup, not something cast after it. Without
+/// it in the deck there is no win and nothing made.
+#[test]
+fn a_rehearsal_sets_out_a_drain_on_deaths_ahead_of_the_loop() {
+    let db = integration_card_db();
+    let altar = combo("altar", &ALTAR_LOOP);
+    let with_zulaport = undrawn_among(
+        &db,
+        2,
+        &and(&ALTAR_LOOP, &["Zulaport Cutthroat"]),
+        &["Swamp"],
+    );
+    assert_eq!(
+        rehearse(&with_zulaport, P0, &altar),
+        Some(Rehearsal::Wins {
+            with: Vec::new(),
+            cast: vec!["Gravecrawler".to_string()],
+            setup: vec!["Zulaport Cutthroat".to_string()],
+            makes: Vec::new(),
+        })
+    );
+    let without = undrawn_among(&db, 2, &ALTAR_LOOP, &["Swamp"]);
+    assert_eq!(rehearse(&without, P0, &altar), Some(Rehearsal::NoWin));
+}
+
+/// CR 111.1 + CR 603.6a: in a four-player game (no attack is tried there) the Kiki-Jiki loop
+/// makes tokens without bound and nothing spends them, so it is recorded as making tokens. With
+/// Impact Tremors ("Whenever a creature you control enters, this enchantment deals 1 damage to
+/// each opponent.") in the library, every token entering is damage to each opponent: the
+/// rehearsal sets it out ahead of the loop and wins.
+#[test]
+fn a_rehearsal_sets_out_damage_on_entries_ahead_of_a_token_loop() {
+    let db = integration_card_db();
+    let kiki = combo("kiki", &KIKI_LOOP);
+    let lands = ["Mountain", "Plains"];
+    let alone = undrawn_among(&db, 4, &KIKI_LOOP, &lands);
+    assert_eq!(
+        rehearse(&alone, P0, &kiki),
+        Some(Rehearsal::Makes {
+            makes: vec![AxisKey::Tokens]
+        })
+    );
+    let with_tremors = undrawn_among(&db, 4, &and(&KIKI_LOOP, &["Impact Tremors"]), &lands);
+    assert_eq!(
+        rehearse(&with_tremors, P0, &kiki),
+        Some(Rehearsal::Wins {
+            with: Vec::new(),
+            cast: Vec::new(),
+            setup: vec!["Impact Tremors".to_string()],
+            makes: Vec::new(),
+        })
+    );
+}
+
+/// CR 401.2 + CR 406.3: P0's deck list holds the Altar loop, Zulaport Cutthroat and Swamps.
+/// One Swamp and the Zulaport are where P0 cannot see them: one in its library, the other
+/// exiled face down by another player's effect. Whichever is which, P0 sees the same game and
+/// its rehearsal (with no result handed in) sets out the same payoff and learns the same win.
+#[test]
+fn a_rehearsals_payoff_does_not_depend_on_which_hidden_card_is_which() {
+    let db = integration_card_db();
+    let rehearsed = |zulaport_exiled: bool| {
+        let mut board = Board::with_p0_library(&db, 2, &[]);
+        for card in ALTAR_LOOP {
+            board.library(card);
+        }
+        for _ in 0..4 {
+            board.library("Swamp");
+        }
+        let (exiled, kept) = if zulaport_exiled {
+            ("Zulaport Cutthroat", "Swamp")
+        } else {
+            ("Swamp", "Zulaport Cutthroat")
+        };
+        board.library(kept);
+        let face_down = board.scenario.add_real_card(P0, exiled, Zone::Exile, &db);
+        board.knows_its_deck();
+        let mut state = board.build();
+        state.objects.get_mut(&face_down).unwrap().face_down = true;
+        state.loop_detection = LoopDetectionMode::Interactive;
+        assert!(
+            !engine::ai_support::visible_identity_test(&state, P0)(face_down),
+            "fixture premise: P0 cannot see the face-down card"
+        );
+        rehearse(&state, P0, &combo("altar", &ALTAR_LOOP))
+    };
+    let exiled = rehearsed(true);
+    assert_eq!(exiled, rehearsed(false));
+    assert!(
+        matches!(&exiled, Some(Rehearsal::Wins { setup, .. }) if setup == &["Zulaport Cutthroat"]),
+        "{exiled:?}"
     );
 }

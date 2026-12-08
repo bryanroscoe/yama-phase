@@ -12763,6 +12763,8 @@ mod combo_cost_gate_tests {
                     Rehearsal::Wins {
                         with: vec!["Walking Ballista".to_string()],
                         cast: vec!["Power Artifact".to_string()],
+                        setup: Vec::new(),
+                        makes: Vec::new(),
                     },
                 )],
             );
