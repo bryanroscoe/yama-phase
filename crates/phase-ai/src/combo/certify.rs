@@ -34,22 +34,23 @@
 //! opponents starts a new stage the same way.
 //!
 //! A resource may also win in combat this turn: hasty tokens, or counters on a
-//! creature that can attack. In its precombat main phase of a two-seat game,
-//! before it takes such an offer, the search tries apart (on copies, and billed
-//! to its own allowance, [`ATTACK_SHARE`]) a take sized for an attack: two
+//! creature that can attack. The search keeps each such offer it takes in its
+//! precombat main phase of a two-seat game, and only if its own passes find no
+//! line does it try an attack from them ([`Search::attack_trials_after`]), with
+//! its own allowance of work ([`ATTACK_SHARE`]) and only in the time left before
+//! the caller's deadline: nothing goes ahead of the search's own order. Two
 //! measuring takes show what a repetition adds to the seat's attack, the take
 //! that makes it lethal through the worst block is played, and the line passes
 //! to combat and attacks with everything. The engine's combat witness
 //! (`engine::ai_support::adversarial_swarm_witness_within`) replays that attack
-//! through every legal block (CR 509.1); only an attack that ends the game with
-//! the seat the winner in every one of them is played (CR 104.2a). What it
+//! through every legal block (CR 509.1); only a guaranteed win, the game ending
+//! with the seat the winner in every one of them, is played (CR 104.2a). What it
 //! certifies is a win through every legal block if the opponent passes
 //! priority: a Fog, a blocker cast with flash or any other response is outside
-//! it, as a response to any certified line is (CR 117.3d). A trial stops on a
-//! draw, mill, reveal or library change before its attack (CR 401.2), so it
-//! never rests on hidden cards. Its work and its time are its own: a trial
-//! that finds nothing leaves the search the take, the lines and the time it
-//! had without it.
+//! it, as a response to any certified line is (CR 117.3d). The window from the
+//! take to the witness is closed: players only pass on an empty stack there, so
+//! nothing resolves, and what is hidden (libraries, hands, private looks, the
+//! random stream) stays as it was (CR 401.2), or the trial declines.
 //!
 //! ## What it does not do
 //!
@@ -616,10 +617,23 @@ impl<'a> Search<'a> {
     fn run(&mut self, state: &GameState) -> SearchOutcome {
         match self.passes(state) {
             SearchOutcome::Found(steps) => SearchOutcome::Found(steps),
-            outcome => match self.attack_trials_after() {
-                Some(steps) => SearchOutcome::Found(steps),
-                None => outcome,
-            },
+            outcome => {
+                let sites = self.trial_sites.len();
+                let found = self.attack_trials_after();
+                tracing::debug!(
+                    player = ?self.player,
+                    sites,
+                    trials = self.ledger.attacks,
+                    found = found.is_some(),
+                    attack_work = self.attack_work,
+                    window = self.ledger.window,
+                    "combo line attack trials"
+                );
+                match found {
+                    Some(steps) => SearchOutcome::Found(steps),
+                    None => outcome,
+                }
+            }
         }
     }
 
