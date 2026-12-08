@@ -233,10 +233,6 @@ pub fn build_pool_shelf(db: &CardDatabase, names: &[String]) -> BoosterShelf {
     BoosterShelf::Cube(cards)
 }
 
-/// Open from the active source. Cube entries are sampled without replacement
-/// within each shuffled cycle; small cubes refill until fifteen are dealt.
-/// Every opening starts with the full source, retaining duplicate occurrences.
-/// Returns `None` when the source cannot deal a pack.
 /// How many different packs [`open_pack`] could open from `shelf`, as far as it
 /// matters whether that is more than one: a Cube source whose cards are all
 /// one card makes the same pack every time, so opening it is no uncertain
@@ -254,6 +250,10 @@ pub fn possible_packs(shelf: &BoosterShelf) -> usize {
     }
 }
 
+/// Open from the active source. Cube entries are sampled without replacement
+/// within each shuffled cycle; small cubes refill until fifteen are dealt.
+/// Every opening starts with the full source, retaining duplicate occurrences.
+/// Returns `None` when the source cannot deal a pack.
 pub fn open_pack(shelf: &BoosterShelf, rng: &mut impl Rng) -> Option<(PackOrigin, Vec<CardFace>)> {
     match shelf {
         BoosterShelf::Products(products) => {
