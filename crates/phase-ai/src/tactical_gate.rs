@@ -12718,6 +12718,7 @@ mod combo_cost_gate_tests {
         scenario.add_real_card(P0, "Power Artifact", Zone::Library, db);
         let courser = scenario.add_real_card(P0, "Centaur Courser", Zone::Hand, db);
         let mut runner = scenario.build();
+        crate::test_support::register_deck_lists(runner.state_mut(), Some(db));
         drop(
             runner
                 .cast(courser)

@@ -770,6 +770,7 @@ mod tests {
             "Sink".to_string(),
             Zone::Library,
         );
+        crate::test_support::register_deck_lists(&mut state, None);
         let combo = CatalogCombo {
             id: "c".to_string(),
             cards: vec!["Engine Piece".to_string(), "Last Piece".to_string()],

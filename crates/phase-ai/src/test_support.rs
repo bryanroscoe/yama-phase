@@ -173,3 +173,44 @@ pub(crate) fn reading_with_reach_count<T>(read: impl FnOnce() -> T) -> (T, u64) 
         engine::game::perf_counters::stack_reach_snapshot().entry_reaches,
     )
 }
+
+/// CR 401.1: register every seat's deck list as a deck-loading host does
+/// (`deck_loading::load_decks`), for a fixture built card by card: one entry
+/// per name of the cards the seat owns, with `db`'s printed face when it has
+/// one. The AI infers what may still be in a library from this list.
+pub(crate) fn register_deck_lists(
+    state: &mut engine::types::game_state::GameState,
+    db: Option<&engine::database::card_db::CardDatabase>,
+) {
+    use engine::game::deck_loading::DeckEntry;
+    use engine::types::game_state::PlayerDeckPool;
+    let players: Vec<_> = state.players.iter().map(|player| player.id).collect();
+    for player in players {
+        let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
+        for object in state.objects.values() {
+            if object.owner == player && !object.is_token && !object.is_copy {
+                *counts.entry(object.name.clone()).or_default() += 1;
+            }
+        }
+        let main: Vec<DeckEntry> = counts
+            .into_iter()
+            .map(|(name, count)| DeckEntry {
+                card: db
+                    .and_then(|db| db.get_face_by_name(&name).cloned())
+                    .unwrap_or_else(|| engine::types::card::CardFace {
+                        name,
+                        ..Default::default()
+                    }),
+                count,
+            })
+            .collect();
+        let main = std::sync::Arc::new(main);
+        state.deck_pools.retain(|pool| pool.player != player);
+        state.deck_pools.push(PlayerDeckPool {
+            player,
+            registered_main: std::sync::Arc::clone(&main),
+            current_main: main,
+            ..PlayerDeckPool::default()
+        });
+    }
+}
