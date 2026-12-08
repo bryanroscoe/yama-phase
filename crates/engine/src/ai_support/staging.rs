@@ -12,6 +12,18 @@ use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
 
+/// A copy of `state` holding only what `viewer` may know: every object whose
+/// identity `viewer` may not look at is blanked, as a loop-shortcut proposal's
+/// view is (CR 732.2a). That covers the cards of every library and of other
+/// players' hands (CR 400.2, CR 401.2), cards exiled face down that `viewer`
+/// may not examine (CR 406.3), and face-down permanents and spells another
+/// player controls (CR 708.5). The copy can be played on, so an analysis that
+/// starts from it cannot read a hidden card even by playing into it: a card it
+/// draws or finds there is blank.
+pub fn known_position(state: &GameState, viewer: PlayerId) -> GameState {
+    crate::game::visibility::proposer_hidden_view(state, viewer)
+}
+
 /// What a practice position holds beyond the game it was copied from.
 #[derive(Debug, Clone, Copy)]
 pub struct PracticeSetup<'a> {

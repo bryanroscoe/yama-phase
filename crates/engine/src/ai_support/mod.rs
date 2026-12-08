@@ -98,7 +98,7 @@ pub use prospective_mana::{
     is_pact_payment_cast, CertifiedFetchFollowUp, CertifiedFetchPrompt, CertifiedPactPlan,
     PactPlanState,
 };
-pub use staging::{practice_position, PracticeSetup};
+pub use staging::{known_position, practice_position, PracticeSetup};
 pub use swarm::{
     adversarial_swarm_witness, adversarial_swarm_witness_within, SwarmCombatWitness,
     SwarmWitnessBudget, SwarmWitnessIndeterminate, SwarmWitnessResult,
