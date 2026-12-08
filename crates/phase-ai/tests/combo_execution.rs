@@ -2622,13 +2622,13 @@ fn attacked(report: &Report) -> bool {
 }
 
 /// CR 508.1 + CR 509.1 + CR 510.1: a loop whose every repetition makes a hasty token (CR 707.9a:
-/// "except it has haste" is part of the copy) wins by attacking. Kiki-Jiki with Felidar
-/// Guardian, the opponent at 40 with an empty board: the seat takes the token loop sized for the
-/// attack, passes to combat and attacks for the win.
+/// "except it has haste" is part of the copy) wins by attacking. Kiki-Jiki with Deceiver Exarch,
+/// the opponent at 40 with an empty board: the search finds no line of its own, then takes the
+/// token loop sized for the attack, passes to combat and attacks for the win.
 #[test]
 fn a_seat_wins_with_a_catalogued_token_loop_by_attacking() {
     let db = integration_card_db();
-    let kiki = case("kiki-jiki + felidar guardian");
+    let kiki = case("kiki-jiki + deceiver exarch");
     for difficulty in [AiDifficulty::Medium, AiDifficulty::Hard] {
         let report = play_turn(
             (kiki.board)(&db),
@@ -2652,8 +2652,8 @@ fn a_seat_wins_with_a_catalogued_token_loop_by_attacking() {
 }
 
 /// CR 509.1a: an untapped creature of the opponent's may block one attacker, and the line must
-/// kill through the worst block. Kiki-Jiki with Felidar Guardian against an opponent with an
-/// untapped Grizzly Bears: the seat still wins, and takes more tokens than against an empty board.
+/// win through every block. Kiki-Jiki with Deceiver Exarch against an opponent with an untapped
+/// Grizzly Bears: the seat still wins, and takes more tokens than against an empty board.
 #[test]
 fn a_token_loop_counts_the_defenders_blocker() {
     let db = integration_card_db();
@@ -2661,7 +2661,7 @@ fn a_token_loop_counts_the_defenders_blocker() {
     for blocker in [false, true] {
         let mut board = Board::new(&db);
         board.battlefield("Kiki-Jiki, Mirror Breaker");
-        board.battlefield("Felidar Guardian");
+        board.battlefield("Deceiver Exarch");
         board.lands("Mountain", 2);
         if blocker {
             board
@@ -2672,7 +2672,7 @@ fn a_token_loop_counts_the_defenders_blocker() {
             board.build(),
             AiDifficulty::Medium,
             LoopDetectionMode::Interactive,
-            &["Kiki-Jiki, Mirror Breaker", "Felidar Guardian"],
+            &["Kiki-Jiki, Mirror Breaker", "Deceiver Exarch"],
         );
         assert_eq!(
             report.outcome, "WON",
