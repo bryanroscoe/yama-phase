@@ -791,6 +791,8 @@ mod tests {
         let wanted = wanted_cards(&known(Rehearsal::Wins {
             with: Vec::new(),
             cast: Vec::new(),
+            setup: Vec::new(),
+            makes: Vec::new(),
         }));
         assert_eq!(wanted.get("last piece"), Some(&1.0));
         assert_eq!(wanted.len(), 1);
@@ -799,6 +801,8 @@ mod tests {
         let with_payoff = wanted_cards(&known(Rehearsal::Wins {
             cast: Vec::new(),
             with: vec!["Sink".to_string()],
+            setup: Vec::new(),
+            makes: Vec::new(),
         }));
         assert_eq!(with_payoff.get("last piece"), Some(&0.5));
         assert_eq!(with_payoff.get("sink"), Some(&0.5));

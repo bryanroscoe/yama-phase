@@ -79,7 +79,7 @@
 //!   to a line: the reducer has already played it to the end.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::{discriminant, Discriminant};
 use std::rc::Rc;
@@ -87,6 +87,7 @@ use std::rc::Rc;
 use engine::ai_support::{
     adversarial_swarm_witness_within, AiDecisionContract, SwarmWitnessBudget, SwarmWitnessResult,
 };
+use engine::analysis::ability_graph::AxisKey;
 use engine::analysis::decision_template::ShortcutDecisionSchema;
 use engine::analysis::loop_check::{LoopCertificate, ShortcutResponse};
 use engine::analysis::{DecisionTemplate, IterationCount, ResourceAxis, WinKind};
@@ -567,22 +568,45 @@ pub(crate) fn find_winning_line(
     pieces: &[String],
     deadline: Deadline,
 ) -> SearchOutcome {
-    search_line(state, ai_player, pieces, deadline, MAX_WORK).0
+    search_line(state, ai_player, pieces, deadline, MAX_WORK).outcome
 }
 
-/// [`find_winning_line`] within `max_work`, and whether any line it tried took
-/// an unbounded resource: a search that found no win but did hold one is a
-/// combo with nothing to spend what it makes.
+/// [`find_winning_line`] within `max_work`, with what its lines made on the way.
 pub(crate) fn search_line(
     state: &GameState,
     ai_player: PlayerId,
     pieces: &[String],
     deadline: Deadline,
     max_work: usize,
-) -> (SearchOutcome, bool) {
+) -> LineSearch {
     let mut search = Search::new(ai_player, pieces, deadline, max_work);
     let outcome = search.run(state);
-    (outcome, search.held_resource)
+    let line_made = match outcome {
+        SearchOutcome::Found(_) => search.line_made.iter().copied().collect(),
+        SearchOutcome::NoLine | SearchOutcome::OutOfBudget => BTreeSet::new(),
+    };
+    LineSearch {
+        outcome,
+        looped: search.ledger.offers > 0,
+        made: search.made,
+        line_made,
+    }
+}
+
+/// What [`search_line`] found, and the unbounded resources its lines took, by
+/// the engine certificate's own axes ([`LoopCertificate::unbounded`]).
+pub(crate) struct LineSearch {
+    pub(crate) outcome: SearchOutcome,
+    /// Whether the engine offered the seat a loop shortcut of its own on any
+    /// line (CR 732.2a): the combo repeats, whether or not the certificate
+    /// named anything it makes without bound.
+    pub(crate) looped: bool,
+    /// What any line the search tried took without bound: a search that found
+    /// no win but made something is a combo with nothing to spend it on.
+    pub(crate) made: BTreeSet<AxisKey>,
+    /// What the line it found took without bound on the way to the win; empty
+    /// when it found none.
+    pub(crate) line_made: BTreeSet<AxisKey>,
 }
 
 impl<'a> Search<'a> {
@@ -597,7 +621,8 @@ impl<'a> Search<'a> {
             seen: HashMap::new(),
             stage_depth: 0,
             cut_short: false,
-            held_resource: false,
+            made: BTreeSet::new(),
+            line_made: Vec::new(),
             outcomes_at_root: 0,
             probe_takes: HashMap::new(),
             stage_baseline: None,
@@ -682,6 +707,7 @@ impl<'a> Search<'a> {
                 "combo line search pass"
             );
             if found {
+                search.line_made = path.made;
                 return SearchOutcome::Found(path.steps);
             }
             if search.spent() {
@@ -740,6 +766,9 @@ struct Declaration {
     action: GameAction,
     /// The kinds of unbounded resource it takes; none for a win or a repeat.
     kinds: Vec<Discriminant<ResourceAxis>>,
+    /// The same resources as the certificate names them, for the record of
+    /// what the line made ([`LineSearch`]).
+    axes: Vec<AxisKey>,
     /// Whether the search takes it without weighing the alternative.
     by_rule: bool,
     /// The take of `action` the elimination probe already played to the
@@ -758,6 +787,10 @@ struct Path {
     /// offer of a kind the line already holds is declined: it has the mana, and
     /// more of it finds nothing new.
     taken: Vec<Discriminant<ResourceAxis>>,
+    /// What those takes made, as the certificates named it. Read only for the
+    /// record of a found line ([`LineSearch::line_made`]), never to order or
+    /// prune the search.
+    made: Vec<AxisKey>,
     /// The answer the line gave at each prompt it answered, by the position's
     /// [`lap_key`], latest last. A lap ends where it began, so the next lap
     /// meets the same positions, and the answers that closed the last lap come
@@ -770,6 +803,7 @@ struct Path {
 struct Mark {
     steps: usize,
     taken: usize,
+    made: usize,
     answers: usize,
 }
 
@@ -778,6 +812,7 @@ impl Path {
         Mark {
             steps: self.steps.len(),
             taken: self.taken.len(),
+            made: self.made.len(),
             answers: self.answers.len(),
         }
     }
@@ -785,6 +820,7 @@ impl Path {
     fn rewind(&mut self, mark: Mark) {
         self.steps.truncate(mark.steps);
         self.taken.truncate(mark.taken);
+        self.made.truncate(mark.made);
         self.answers.truncate(mark.answers);
     }
 
@@ -880,6 +916,8 @@ impl Clock {
 struct TrialSite {
     state: GameState,
     steps: Vec<LineStep>,
+    /// What the line made to reach the offer, and what the offer makes.
+    made: Vec<AxisKey>,
 }
 
 /// The allowance a search's applies are billed to.
@@ -913,8 +951,10 @@ struct Search<'a> {
     stage_depth: usize,
     /// Whether this pass stopped at its depth limit with choices still open.
     cut_short: bool,
-    /// Whether any line tried took an unbounded resource.
-    held_resource: bool,
+    /// What any line tried took without bound ([`LineSearch::made`]).
+    made: BTreeSet<AxisKey>,
+    /// What the line found took without bound ([`LineSearch::line_made`]).
+    line_made: Vec<AxisKey>,
     /// The uncertain random outcomes the game had drawn where the search
     /// started ([`engine::types::game_state::GameRng::uncertain_outcome_draws`]).
     outcomes_at_root: u64,
@@ -1154,12 +1194,19 @@ impl Search<'_> {
             Some(laps) => (laps, Vec::new()),
             None => (count, kinds),
         };
+        let axes: Vec<AxisKey> = if kinds.is_empty() {
+            Vec::new()
+        } else {
+            let axes: BTreeSet<AxisKey> = certificate.unbounded.iter().map(AxisKey::from).collect();
+            axes.into_iter().collect()
+        };
         (count > 0).then(|| Declaration {
             action: GameAction::DeclareShortcut {
                 count: IterationCount::Fixed(count),
                 template,
             },
             kinds,
+            axes,
             // A count that ends the game, and a resource, are always worth
             // taking. A plain repeat of what the seat just did is not: the next
             // lap may need it aimed somewhere else.
@@ -1301,7 +1348,7 @@ impl Search<'_> {
         // would leave. The engine can accept a declaration and still deliver no
         // repetition, so the resource counts as taken only once the board shows
         // it.
-        let mut awaited: Option<(Vec<Discriminant<ResourceAxis>>, u64)> = None;
+        let mut awaited: Option<(Vec<Discriminant<ResourceAxis>>, Vec<AxisKey>, u64)> = None;
         // The declaration `settle` stops at for the search to weigh.
         let mut held_offer: Option<Box<Declaration>> = None;
         loop {
@@ -1329,12 +1376,13 @@ impl Search<'_> {
                     // A take that makes an unbounded resource may make an
                     // attack lethal. The offer is kept, and an attack tried from
                     // it only once the search has found no line.
-                    if let Some(kinds) = offer.as_ref().map(|offer| offer.kinds.as_slice()) {
-                        self.keep_trial_site(&state, path, kinds);
+                    if let Some(offer) = &offer {
+                        self.keep_trial_site(&state, path, &offer.kinds, &offer.axes);
                     }
                     if let Some(Declaration {
                         action: declare,
                         kinds,
+                        axes,
                         accepted,
                         ..
                     }) = offer
@@ -1357,14 +1405,15 @@ impl Search<'_> {
                             if !kinds.is_empty() {
                                 // A second offer arises only from a board the first
                                 // take changed.
-                                if let Some((earlier, _)) = awaited.take() {
+                                if let Some((earlier, made, _)) = awaited.take() {
                                     path.taken.extend(earlier);
-                                    self.held_resource = true;
+                                    self.made.extend(made.iter().copied());
+                                    path.made.extend(made);
                                     new_stage = true;
                                 }
                                 let mut declined = state.clone();
                                 if self.apply(&mut declined, GameAction::DeclineShortcut) {
-                                    awaited = Some((kinds, position_key(&declined)));
+                                    awaited = Some((kinds, axes, position_key(&declined)));
                                 }
                             }
                             self.record(path, &state, &declare);
@@ -1407,10 +1456,11 @@ impl Search<'_> {
                 return Settled::Dead;
             }
         }
-        if let Some((kinds, refused)) = awaited {
+        if let Some((kinds, made, refused)) = awaited {
             if position_key(&state) != refused {
                 path.taken.extend(kinds);
-                self.held_resource = true;
+                self.made.extend(made.iter().copied());
+                path.made.extend(made);
                 new_stage = true;
             }
         }
@@ -1441,12 +1491,13 @@ impl Search<'_> {
     /// offer's by-rule declaration takes; none for an offer that is no
     /// resource. Kept in the seat's precombat main phase of a two-seat game,
     /// once per offer position, up to [`MAX_TRIAL_SITES`]. Keeping one plays
-    /// nothing.
+    /// nothing. `axes` names what `kinds` are, for the record of the line.
     fn keep_trial_site(
         &mut self,
         state: &GameState,
         path: &Path,
         kinds: &[Discriminant<ResourceAxis>],
+        axes: &[AxisKey],
     ) {
         #[cfg(test)]
         if !self.attack_trials {
@@ -1461,9 +1512,12 @@ impl Search<'_> {
         {
             return;
         }
+        let mut made = path.made.clone();
+        made.extend_from_slice(axes);
         self.trial_sites.push(TrialSite {
             state: state.clone(),
             steps: path.steps.clone(),
+            made,
         });
     }
 
@@ -1487,6 +1541,7 @@ impl Search<'_> {
                 break;
             }
             if let Some(trial) = trial {
+                self.line_made = site.made;
                 let mut steps = site.steps;
                 steps.extend(trial);
                 return Some(steps);

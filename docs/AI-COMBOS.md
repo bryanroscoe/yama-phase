@@ -127,7 +127,17 @@ play at all.
   game are rehearsed, in the order the host listed them.
 - **Payoffs.** A combo that makes an unbounded resource and wins nothing is rehearsed once
   more with the deck's X spells in hand (up to six). If that wins, the spell that did it is
-  kept as part of the goal.
+  kept as part of the goal (`with`).
+- **Payoffs on the battlefield (2026-12-08, goal 4 Parts A–B).** Then, after every search
+  above, the deck's permanents that may spend what the loop made are set out ahead of it,
+  one at a time: repeatable mana sinks, drains on deaths, damage on entries
+  (`combo/payoff.rs`, read off the engine's ability graph). This also happens for a loop the
+  engine offers only as a plain repeat, by the events its cards make. A game's rehearsal
+  tries two, a host's six; the first that wins is kept as the combo's `setup`, looked for
+  and kept like its cards but never held. Only what the seat knows is staged.
+- **Typed outcomes.** A rehearsal keeps what the loop made, as the engine's loop
+  certificates name it (`AxisKey`): `Wins { makes }`, and `Makes { makes }` for a loop no
+  payoff it tried turned into a win (it was `NoWin`).
 - **Looking.** For each combo a rehearsal won with, the cards the seat does not have yet
   are what it looks for, as long as they are all still in its library. A search of the
   library takes the last card a combo is missing over any other card; one of two missing
@@ -451,7 +461,9 @@ without Bryan's go-ahead.
 4. **Certified line search** for an assembled route. First version done 2026-11-13; see
    the misses above.
 5. **Deck plan**: catalog type and join done 2026-11-13; rehearsal and X-spell payoffs
-   done 2026-11-15. Still to do: typed outcomes, and payoffs that are not X spells. In the October 2026 Spellbook export about 20% of
+   done 2026-11-15; typed outcomes and payoffs on the battlefield done 2026-12-08 (goal 4
+   Parts A–B). Still to do: ranking a rehearsed payoff in the live search (Part C) and
+   Spellbook's `produces` as hints (Part D). In the October 2026 Spellbook export about 20% of
    Commander-legal variants win by themselves; about 29% only make mana and about 51% only
    make triggers, tokens or cards, so most entries need a payoff from the deck beside them.
    The search now looks for one among the seat's other cards once it holds a resource
