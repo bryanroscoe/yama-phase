@@ -407,10 +407,10 @@ seeds):
 |---|---|---|---|---|---|
 | Fair | Rehearsed | 55 → 64 | 25 | 16 | 78 → 99 |
 | Fair | KnownBeforeGame | 55 → 66 | 27 | 16 | 81 → 103 |
-| Interactive | Rehearsed | 44 → 53 | 18 | 9 | 55 → 70 |
-| Interactive | KnownBeforeGame | 45 → 53 | 18 | 10 | 58 → 74 |
+| Interactive | Rehearsed | 44 → 52 | 17 | 9 | 55 → 70 |
+| Interactive | KnownBeforeGame | 45 → 52 | 17 | 10 | 58 → 74 |
 
-Pooled, 88 games turned into wins and 51 into losses (sign test p = 0.002). The weight was
+Pooled, 86 games turned into wins and 51 into losses (sign test p = 0.004). The weight was
 chosen on seeds 1000-1079: 8 and 16 gained about the same and cannot be told apart over all
 200 seeds; 32 and 48 assembled more often but lost more of those games, and against the
 interactive opponent gave the gain back. 16 is the smallest of them at which a seat made to
