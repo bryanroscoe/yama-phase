@@ -382,13 +382,17 @@ with adds how close it stands (`combo/progress.rs`, `PlannerServices::combo_prog
 - **What it reads.** Only what the seat knew where it began deciding (`RootSight`): the search
   plays on the real game, so a simulated draw takes the real top card (CR 401.2). A card the
   seat could not see there counts at a leaf by where it is, never by what it is: drawing the
-  missing piece and drawing a land score alike. A tutor is credited with the card it was cast
-  for when a card the seat could not see came into its reach other than by a draw (CR 121.1),
-  whatever the simulated search took. Other seats score no progress.
+  missing piece and drawing a land score alike. A cast tutor is credited with the card it was
+  cast for when its own resolution moved a card the seat could not see out of its library into
+  the zone the tutor puts what it finds, and that card is in reach: read from the turn's moves
+  (`zone_changes_this_turn`, CR 400.7), between its cast and its leaving the stack (CR 608.2n),
+  never from which card it was. A draw (CR 121.1), a fetched land, or a card another spell put
+  into the hand finds nothing for it, nor does a tutor discarded or countered. Other seats score
+  no progress.
 - **Simulated tutors.** Quiescence answers the deciding seat's own prompts with its pursuit, so
   a simulated Demonic Tutor takes the missing piece (it took the scalar-best card before). A
   leaf where the seat owes its own prompt while a spell is still resolving (the library search
-  of a tutor whose spell has left the stack, CR 608.2c) is resolved before it is scored; before,
+  of a tutor whose stack entry is gone, CR 608.2c, CR 608.2n) is resolved before it is scored; before,
   the deeper rungs valued the tutor as if it had found nothing.
 - **Unchanged for everyone else.** A seat with no catalog, or whose rehearsal showed no win,
   scores exactly as before: every new path is gated on a pursued win. The combo search
@@ -410,11 +414,16 @@ chosen on seeds 1000-1079: 8 and 16 gained about the same and cannot be told apa
 interactive opponent gave the gain back. 16 is the smallest of them at which a seat made to
 discard keeps a piece it has no other copy of.
 
-Known gaps: a card the seat saw, shuffled back into its library by a line and drawn again,
-counts as itself (whether the line draws it rests on the shuffle); a tutor that puts the card
-on top of the library or into the graveyard (Vampiric Tutor, Entomb) finds nothing once cast;
-the seat still loses many of the games in which it assembled the combo (lost-assembled rises
-with the assembly count).
+Known gaps (`combo/progress.rs`): a card the seat saw, shuffled back into its library by a line
+and drawn again, counts as itself (whether the line draws it rests on the shuffle); a tutor that
+puts the card on top of the library or into the graveyard (Vampiric Tutor, Entomb) finds nothing
+once cast; a tutor cast in the turn the seat decided in finds nothing at a position in a later
+turn, as the turn's moves are cleared; a tutor that puts the card onto the battlefield, countered
+while a land fetched onto the battlefield resolved above it, is taken for one that found it (no
+record says whether a spell left the stack resolved or countered); quiescence's answers to the
+seat's own search and discards read the leaf with no blinds, as main does at every decision; the
+seat still loses many of the games in which it assembled the combo (lost-assembled rises with
+the assembly count).
 
 ## Design
 
