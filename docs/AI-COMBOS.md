@@ -385,10 +385,12 @@ with adds how close it stands (`combo/progress.rs`, `PlannerServices::combo_prog
   missing piece and drawing a land score alike. A cast tutor is credited with the card it was
   cast for when its own resolution moved a card the seat could not see out of its library into
   the zone the tutor puts what it finds, and that card is in reach: read from the turn's moves
-  (`zone_changes_this_turn`, CR 400.7), between its cast and its leaving the stack (CR 608.2n),
-  never from which card it was. A draw (CR 121.1), a fetched land, or a card another spell put
-  into the hand finds nothing for it, nor does a tutor discarded or countered. Other seats score
-  no progress.
+  (`zone_changes_this_turn`, CR 400.7), between its cast in the line and its leaving the stack
+  (CR 608.2n), wherever it goes (Green Sun's Zenith shuffles itself into the library), never
+  from which card it was. A draw (CR 121.1), a fetched land, or a card another spell put into
+  the hand finds nothing for it, nor does a tutor discarded or countered. At a later turn, where
+  those moves are gone, every tutor the seat held counts as held: casting one never scores below
+  holding it. Other seats score no progress.
 - **Simulated tutors.** Quiescence answers the deciding seat's own prompts with its pursuit, so
   a simulated Demonic Tutor takes the missing piece (it took the scalar-best card before). A
   leaf where the seat owes its own prompt while a spell is still resolving (the library search
@@ -417,10 +419,12 @@ discard keeps a piece it has no other copy of.
 Known gaps (`combo/progress.rs`): a card the seat saw, shuffled back into its library by a line
 and drawn again, counts as itself (whether the line draws it rests on the shuffle); a tutor that
 puts the card on top of the library or into the graveyard (Vampiric Tutor, Entomb) finds nothing
-once cast; a tutor cast in the turn the seat decided in finds nothing at a position in a later
-turn, as the turn's moves are cleared; a tutor that puts the card onto the battlefield, countered
-while a land fetched onto the battlefield resolved above it, is taken for one that found it (no
-record says whether a spell left the stack resolved or countered); quiescence's answers to the
+once cast; at a position in a later turn, where the turn's moves are cleared, a tutor counts as
+held whether it found its card or was discarded or countered; a tutor countered while an ability
+of the seat's (a landcycling, an enters-the-battlefield trigger, a fetchland) put a card it could
+not see into the zone the tutor delivers to is taken for one that found it, as no record says
+whether a spell left the stack resolved or countered (the engine's `resolved_rules_journal`,
+which keeps each move's cause, could close this); quiescence's answers to the
 seat's own search and discards read the leaf with no blinds, as main does at every decision; the
 seat still loses many of the games in which it assembled the combo (lost-assembled rises with
 the assembly count).
