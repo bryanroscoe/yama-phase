@@ -1453,8 +1453,9 @@ fn searches_own_library(target_player: Option<&TargetFilter>) -> bool {
     matches!(target_player, None | Some(TargetFilter::Controller))
 }
 
-/// Whether a search delivers the card it found where its caster can play it,
-/// on any branch of what follows it.
+/// The zones a search moves the card it found into out of the library, on the
+/// branches that deliver it where its caster can play it. Empty when the search
+/// delivers nothing.
 ///
 /// - A search that splits what it found between two zones (CR 608.2c: Final
 ///   Parting, "Put one into your hand and the other into your graveyard") lets
@@ -1469,12 +1470,11 @@ fn searches_own_library(target_player: Option<&TargetFilter>) -> bool {
 ///   Vampiric Tutor). A search that only reveals the card and shuffles it back
 ///   (Grim Reminder), or puts it into a graveyard or exile and no further,
 ///   delivers nothing; nor does a later move or cast of some other card.
-/// The zones a search moves the card it found into out of the library, on the
-/// branches that deliver it: a hand or the
-/// battlefield where it is moved there at once, the zone an earlier step parked
-/// it in (Beseech the Mirror's exile), the stack for a card cast straight from
-/// the library, and the library itself for a card put on top of it. Empty when
-/// the search delivers nothing.
+///
+/// The zones returned are a hand or the battlefield where the card is moved
+/// there at once, the zone an earlier step parked it in (Beseech the Mirror's
+/// exile), the stack for a card cast straight from the library, and the library
+/// itself for a card put on top of it.
 fn search_deliveries(search: &AbilityDefinition) -> Vec<Zone> {
     if let Effect::SearchLibrary {
         split: Some(split), ..
