@@ -501,7 +501,7 @@ enum StagedPayoff {
     /// A card the deck list may still hold that no library card was printed
     /// as, printed for this attempt in place of the base's last arbitrary
     /// guess ([`PracticeBase::last_guess`]).
-    Reprinted { slot: ObjectId, face: CardFace },
+    Reprinted { slot: ObjectId, face: Box<CardFace> },
 }
 
 /// The deck's permanents a rehearsal sets out on the battlefield, one at a
@@ -571,7 +571,7 @@ fn battlefield_payoffs(
                     u64::MAX,
                     StagedPayoff::Reprinted {
                         slot,
-                        face: face.clone(),
+                        face: Box::new(face.clone()),
                     },
                 ));
             }
