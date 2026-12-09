@@ -40,9 +40,10 @@
 //! carried by the decision's context. Everything below asks the view.
 //!
 //! [`PursuitView::wanted`] names the cards of those combos the seat does not
-//! have yet and could still find in its library, their payoffs included. A search of the library takes
-//! one of them ahead of any other card, and a spell that searches is worth more
-//! while there is one to find (`policies/tutor.rs`).
+//! have yet and could still find in its library, their payoffs included. A
+//! search of the library takes one of them ahead of any other card, and a
+//! spell that searches is worth more while there is one to find
+//! (`policies/tutor.rs`).
 //!
 //! While it puts a combo together, and once it holds it, [`PursuitView::holds`]
 //! names the cards it should not cast for what they do alone: the ones the
@@ -216,9 +217,9 @@ fn rehearse_within(
         .filter(|id| enters_ahead(&base.game.objects[id]))
         .collect();
     let all_in_hand = (!ahead.is_empty()).then(Vec::new);
-    // The permanents set out as a payoff, across both ways of setting the
-    // combo out.
-    let mut payoffs_left = set_out_payoffs;
+    // Every search main's rehearsal runs comes first, in its order, so a win it
+    // finds is found here the same way and within the same clock.
+    let mut unspent: Vec<(Vec<ObjectId>, Vec<ObjectId>, Unspent)> = Vec::new();
     for battlefield in std::iter::once(ahead).chain(all_in_hand) {
         let hand: Vec<ObjectId> = base
             .staged
@@ -234,19 +235,52 @@ fn rehearse_within(
             in_hand: &hand,
             deadline,
         };
-        match set_out.rehearse(&mut payoffs_left) {
+        let result = set_out.rehearse();
+        match result {
             SetOutResult::Won(won) => return Some(won),
-            // A combo that makes its resource and has nothing to spend it on
-            // would make it again from hand.
-            SetOutResult::Made(made) => {
-                return Some(Rehearsal::Makes {
-                    makes: made.into_iter().collect(),
-                })
+            SetOutResult::Unspent(unspent_here) => {
+                // A combo that makes its resource and has nothing to spend
+                // it on would make it again from hand.
+                let made = matches!(unspent_here, Unspent::Made(..));
+                unspent.push((battlefield, hand, unspent_here));
+                if made {
+                    break;
+                }
             }
             SetOutResult::Nothing => {}
         }
     }
-    Some(Rehearsal::NoWin)
+
+    // Then the permanents that may spend what each way made, set out on the
+    // battlefield ahead of the loop, up to `set_out_payoffs` in all.
+    let mut payoffs_left = set_out_payoffs;
+    let mut made_any = None;
+    for (battlefield, hand, unspent) in unspent {
+        let set_out = SetOut {
+            base: &base,
+            player,
+            combo,
+            battlefield: &battlefield,
+            in_hand: &hand,
+            deadline,
+        };
+        let (axes, lands) = match &unspent {
+            Unspent::Made(made, lands) => (made.clone(), *lands),
+            Unspent::Repeated(lands) => (set_out.events(), *lands),
+        };
+        if let Some(won) = set_out.set_out_payoffs(&axes, lands, &mut payoffs_left) {
+            return Some(won);
+        }
+        if let Unspent::Made(made, _) = unspent {
+            made_any = Some(made);
+        }
+    }
+    Some(match made_any {
+        Some(made) => Rehearsal::Makes {
+            makes: made.into_iter().collect(),
+        },
+        None => Rehearsal::NoWin,
+    })
 }
 
 /// One way of setting a combo out: which of its cards start on the
@@ -260,27 +294,33 @@ struct SetOut<'a> {
     deadline: Deadline,
 }
 
-/// How one way of setting a combo out went.
+/// How one way of setting a combo out went, before any permanent is set out
+/// beside it as a payoff.
 enum SetOutResult {
     /// The seat won: [`line_cards`].
     Won(Rehearsal),
-    /// The seat made these without bound and found no win: not as the combo
-    /// stands, not with the deck's X spells in hand, and not with any of the
-    /// permanents tried on the battlefield.
-    Made(BTreeSet<AxisKey>),
-    /// The seat made nothing, or the cards could not be set out this way.
+    /// The combo looped and nothing spent it.
+    Unspent(Unspent),
+    /// The combo did not loop, or its cards could not be set out this way.
     Nothing,
 }
 
+/// A loop nothing spent, with the lands its practice positions had.
+enum Unspent {
+    /// The loop made these without bound and found no win, as the combo
+    /// stands or with the deck's X spells in hand.
+    Made(BTreeSet<AxisKey>, usize),
+    /// The engine offered the loop only as a plain repeat (CR 732.2a): its
+    /// certificate named nothing it makes without bound, as nothing in play
+    /// cares yet about what it does each time around.
+    Repeated(usize),
+}
+
 impl SetOut<'_> {
-    /// Search the combo set out this way; if it makes something and does not
-    /// win, search it again with the deck's X spells in hand, and then with
-    /// each of up to `payoffs_left` permanents on the battlefield
-    /// ([`Self::set_out_payoffs`]). A loop the engine offers only as a plain
-    /// repeat, its certificate naming nothing it makes without bound, makes
-    /// nothing a payoff in hand can spend; the permanents that may spend what
-    /// its cards make each time around are tried for it all the same.
-    fn rehearse(&self, payoffs_left: &mut usize) -> SetOutResult {
+    /// Search the combo set out this way, as main's rehearsal does: alone,
+    /// then, if it makes something and does not win, with the deck's X spells
+    /// in hand.
+    fn rehearse(&self) -> SetOutResult {
         let Some(lands) = self.lands() else {
             return SetOutResult::Nothing;
         };
@@ -293,22 +333,10 @@ impl SetOut<'_> {
             return self.won(steps, &first.line_made, None);
         }
         if first.made.is_empty() {
-            if !first.looped {
-                return SetOutResult::Nothing;
-            }
-            let events = self.base.game.deck_pool_of(self.player).map(|pool| {
-                payoff::events_of(deck_entries(pool).map(|entry| &entry.card).filter(|face| {
-                    self.combo
-                        .cards
-                        .iter()
-                        .any(|card| card.eq_ignore_ascii_case(&face.name))
-                }))
-            });
-            return match events {
-                Some(events) => self
-                    .set_out_payoffs(&events, lands, payoffs_left)
-                    .unwrap_or(SetOutResult::Nothing),
-                None => SetOutResult::Nothing,
+            return if first.looped {
+                SetOutResult::Unspent(Unspent::Repeated(lands))
+            } else {
+                SetOutResult::Nothing
             };
         }
         let made = first.made;
@@ -326,11 +354,22 @@ impl SetOut<'_> {
                 }
             }
         }
+        SetOutResult::Unspent(Unspent::Made(made, lands))
+    }
 
-        // Then with each permanent that may spend it from the battlefield,
-        // set out ahead of the loop.
-        self.set_out_payoffs(&made, lands, payoffs_left)
-            .unwrap_or(SetOutResult::Made(made))
+    /// The events the combo's own cards make happen each time around
+    /// ([`payoff::events_of`]), read from the seat's deck list.
+    fn events(&self) -> BTreeSet<AxisKey> {
+        let Some(pool) = self.base.game.deck_pool_of(self.player) else {
+            return BTreeSet::new();
+        };
+        let named = |face: &&CardFace| {
+            self.combo
+                .cards
+                .iter()
+                .any(|card| card.eq_ignore_ascii_case(&face.name))
+        };
+        payoff::events_of(deck_entries(pool).map(|entry| &entry.card).filter(named))
     }
 
     /// The combo set out again with each of up to `payoffs_left` permanents
@@ -341,7 +380,7 @@ impl SetOut<'_> {
         made: &BTreeSet<AxisKey>,
         lands: usize,
         payoffs_left: &mut usize,
-    ) -> Option<SetOutResult> {
+    ) -> Option<Rehearsal> {
         let payoffs = battlefield_payoffs(
             self.base,
             self.player,
@@ -433,7 +472,7 @@ impl SetOut<'_> {
         line_made: &BTreeSet<AxisKey>,
         setup: Option<String>,
     ) -> SetOutResult {
-        self.won_in(&self.base.game, steps, line_made, setup)
+        SetOutResult::Won(self.won_in(&self.base.game, steps, line_made, setup))
     }
 
     /// The win of a line found from `game`, which names what it cast.
@@ -443,14 +482,14 @@ impl SetOut<'_> {
         steps: &[certify::LineStep],
         line_made: &BTreeSet<AxisKey>,
         setup: Option<String>,
-    ) -> SetOutResult {
+    ) -> Rehearsal {
         let (with, cast) = line_cards(game, steps, &self.combo.cards);
-        SetOutResult::Won(Rehearsal::Wins {
+        Rehearsal::Wins {
             with,
             cast,
             setup: setup.into_iter().collect(),
             makes: line_made.iter().copied().collect(),
-        })
+        }
     }
 }
 
@@ -613,7 +652,8 @@ struct PracticeBase {
     /// The last library card printed after the combo's cards and the X spells
     /// (the last of the rest of the deck list, else the last land): an
     /// arbitrary guess, which a payoff the deck list may still hold can take
-    /// the place of.
+    /// the place of. Where it is a land, the practice that sets that payoff
+    /// out has one land fewer to put onto the battlefield.
     last_guess: Option<ObjectId>,
     /// What the deck list may still hold that no library card was printed as:
     /// more cards may be unseen than the library has unknown cards for.
@@ -672,7 +712,10 @@ impl PracticeBase {
         while let Some(face) = stock.take(is_land) {
             match library.print(&face) {
                 Some(id) => last_guess = Some(id),
-                None => break,
+                None => {
+                    stock.put_back(&face);
+                    break;
+                }
             }
         }
         while let Some(face) = stock.take(|_| true) {

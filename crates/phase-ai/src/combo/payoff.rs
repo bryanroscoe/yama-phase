@@ -140,10 +140,12 @@ pub(crate) fn battlefield_payoff(
         return None;
     }
     // CR 602.1 + CR 701.26a: an ability whose cost taps its source is used once
-    // until something untaps it, so it spends no unbounded resource.
+    // until something untaps it, so it spends no unbounded resource, unless
+    // what the loop makes without bound is untapping.
+    let untaps = axes.contains(&AxisKey::Tap);
     let nodes: Vec<AbilityNode> = ability_nodes(&[AbilitySource::from(face)])
         .into_iter()
-        .filter(|node| !node.requires.contains(&AxisKey::Tap))
+        .filter(|node| untaps || !node.requires.contains(&AxisKey::Tap))
         .collect();
     let modeled = |node: &AbilityNode| node.completeness == ModelCompleteness::FullyModeled;
     let mut best: Option<PayoffRank> = None;
@@ -197,7 +199,25 @@ fn spends(face: &CardFace, node: &AbilityNode, axis: AxisKey) -> bool {
                     | AbilitySlot::Granted { .. } => false,
                 }
         }
-        _ => node
+        AxisKey::Damage
+        | AxisKey::Life
+        | AxisKey::Library
+        | AxisKey::Counter(..)
+        | AxisKey::AnyCounter
+        | AxisKey::Trigger(_)
+        | AxisKey::Tokens
+        | AxisKey::Casts
+        | AxisKey::Draw
+        | AxisKey::Tap
+        | AxisKey::ExtraTurn
+        | AxisKey::Etb
+        | AxisKey::Ltb
+        | AxisKey::Death
+        | AxisKey::Sac
+        | AxisKey::Landfall
+        | AxisKey::Combat
+        | AxisKey::ReturnToHand
+        | AxisKey::MainPhase => node
             .requires
             .iter()
             .any(|required| axis_matches(&axis, required)),
@@ -240,15 +260,63 @@ mod tests {
         assert_eq!(payoff_for("Zulaport Cutthroat", &[AxisKey::Mana]), None);
     }
 
-    /// A card that spends nothing on an opponent, or only once a turn, is no payoff: Soul
-    /// Warden only gains life, Prodigal Pyromancer's ping taps it (CR 701.26a), Grizzly Bears
-    /// has no ability, and Walking Ballista is cast for X (it is tried in hand instead).
+    /// A card that spends nothing on an opponent is no payoff a rehearsal sets out: Soul Warden
+    /// only gains life, Grizzly Bears has no ability, and Walking Ballista is cast for X (it is
+    /// tried in hand instead).
     #[test]
     fn a_card_that_cannot_spend_a_resource_on_an_opponent_is_no_payoff() {
         assert_eq!(payoff_for("Soul Warden", &[AxisKey::Tokens]), None);
-        assert_eq!(payoff_for("Prodigal Pyromancer", &[AxisKey::Mana]), None);
         assert_eq!(payoff_for("Grizzly Bears", &[AxisKey::Mana]), None);
         assert_eq!(payoff_for("Walking Ballista", &[AxisKey::Mana]), None);
+    }
+
+    /// Rocket Launcher, printed from its Oracle text through the card-data pipeline (it is not
+    /// in the test fixture): "{2}: This artifact deals 1 damage to any target. ..." A
+    /// repeatable mana sink that presses an opponent directly, so it spends mana, not deaths.
+    #[test]
+    fn a_repeatable_mana_sink_spends_mana() {
+        let card: engine::database::mtgjson::AtomicCard = serde_json::from_value(serde_json::json!({
+            "name": "Rocket Launcher",
+            "manaCost": "{4}",
+            "colors": [],
+            "colorIdentity": [],
+            "text": "{2}: Rocket Launcher deals 1 damage to any target. Destroy Rocket Launcher at the beginning of the next end step. Activate only if you've controlled Rocket Launcher continuously since the beginning of your most recent turn.",
+            "layout": "normal",
+            "type": "Artifact",
+            "types": ["Artifact"],
+            "subtypes": [],
+            "supertypes": [],
+            "manaValue": 4.0,
+            "identifiers": {"scryfallOracleId": "11720db4-5b6b-49ba-bf31-4d944921d6f1"},
+            "isGameChanger": false,
+            "foreignData": [],
+            "relatedCards": {},
+        }))
+        .expect("an MTGJSON atomic card");
+        let launcher = engine::database::synthesis::build_oracle_face(&card, None);
+        let made = |axes: &[AxisKey]| spendable(&axes.iter().copied().collect());
+        let ahead = |face: &CardFace| !face.mana_cost.has_x();
+        // Its delayed "destroy" is beyond the graph's model, which the rank says.
+        assert_eq!(
+            battlefield_payoff(&launcher, &made(&[AxisKey::Mana]), ahead),
+            Some(PayoffRank {
+                spend: Spend::Directly,
+                unmodeled: true,
+            })
+        );
+        assert_eq!(
+            battlefield_payoff(&launcher, &made(&[AxisKey::Death]), ahead),
+            None
+        );
+    }
+
+    /// CR 701.26a: Prodigal Pyromancer's "{T}: This creature deals 1 damage to any target." is
+    /// used once until it untaps, so it spends no unbounded mana; a loop that untaps without
+    /// bound pays its cost every time.
+    #[test]
+    fn a_tap_ability_spends_only_an_unbounded_untap() {
+        assert_eq!(payoff_for("Prodigal Pyromancer", &[AxisKey::Mana]), None);
+        assert!(payoff_for("Prodigal Pyromancer", &[AxisKey::Tap]).is_some());
     }
 
     /// CR 701.21a + CR 700.4: a sacrifice cost kills a creature, so a loop of Phyrexian Altar
