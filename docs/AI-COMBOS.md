@@ -399,10 +399,10 @@ seeds):
 
 | Opponent | Knowledge | Wins main → branch | Gained | Lost | Assembled |
 |---|---|---|---|---|---|
-| Fair | Rehearsed | 55 → 64 | 25 | 16 | 78 → 100 |
-| Fair | KnownBeforeGame | 55 → 66 | 27 | 16 | 81 → 104 |
-| Interactive | Rehearsed | 44 → 53 | 18 | 9 | 55 → 69 |
-| Interactive | KnownBeforeGame | 45 → 53 | 18 | 10 | 58 → 73 |
+| Fair | Rehearsed | 55 → 64 | 25 | 16 | 78 → 99 |
+| Fair | KnownBeforeGame | 55 → 66 | 27 | 16 | 81 → 103 |
+| Interactive | Rehearsed | 44 → 53 | 18 | 9 | 55 → 70 |
+| Interactive | KnownBeforeGame | 45 → 53 | 18 | 10 | 58 → 74 |
 
 Pooled, 88 games turned into wins and 51 into losses (sign test p = 0.002). The weight was
 chosen on seeds 1000-1079: 8 and 16 gained about the same and cannot be told apart over all
