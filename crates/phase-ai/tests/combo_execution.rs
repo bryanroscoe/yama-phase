@@ -3557,7 +3557,7 @@ fn a_rehearsal_tries_every_card_in_hand_before_a_payoff() {
         matches!(
             &outcome,
             Some(Rehearsal::Wins { setup, cast, .. })
-                if setup.is_empty() && cast.contains(&"Thassa's Oracle".to_string())
+                if setup.is_empty() && cast.iter().any(|card| card == "Thassa's Oracle")
         ),
         "{outcome:?}"
     );
