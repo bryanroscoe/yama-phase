@@ -68,9 +68,10 @@
 //!
 //! ## What it does not do yet
 //!
-//! - It does not shape the mulligan keep decision, keep a piece out of a
-//!   block, an attack or an effect's discard, or count progress toward a combo
-//!   in the position score.
+//! - It does not shape the mulligan keep decision, or keep a piece out of a
+//!   block or an attack. The position score counts progress toward a pursued
+//!   combo ([`super::progress`]), so a discard the evaluator chooses keeps a
+//!   piece; a piece is not otherwise held back.
 //! - The payoffs it looks for are X spells in hand and permanents that spend a
 //!   resource by themselves. A payoff that needs a third card (a sacrifice
 //!   outlet for tokens) or a land is not tried.
@@ -80,7 +81,7 @@
 //! - A rehearsal is one position: what an opponent has in play when it runs
 //!   (a card that stops the combo) decides the answer for the game.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use engine::ai_support::{practice_position, PracticeSetup};
 use engine::analysis::ability_graph::AxisKey;
@@ -106,6 +107,7 @@ use crate::session::AiSession;
 use super::catalog::CatalogCombo;
 use super::certify::{self, SearchOutcome};
 use super::payoff;
+use super::progress::RootSight;
 
 /// Rehearsals one seat runs in one game.
 const MAX_REHEARSALS: usize = 4;
@@ -1058,13 +1060,17 @@ pub fn combo_work_due(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PursuitView {
     /// The deciding seat.
-    player: PlayerId,
-    combos: Vec<PursuedCombo>,
+    pub(super) player: PlayerId,
+    pub(super) combos: Vec<PursuedCombo>,
+    /// What the seat saw at the position the decision is made from, for scoring
+    /// positions inside the search ([`super::progress`]). `None` for a view not
+    /// built for a decision ([`Self::seen_from`]): it scores no progress.
+    pub(super) root: Option<RootSight>,
 }
 
 /// A combo the deciding seat rehearsed and won with.
 #[derive(Debug, Clone)]
-struct PursuedCombo {
+pub(super) struct PursuedCombo {
     /// The combo's catalog cards.
     pieces: Vec<String>,
     /// Cards outside the combo that the win needed ([`Rehearsal::Wins`]): the
@@ -1084,6 +1090,7 @@ impl PursuitView {
         let empty = Self {
             player,
             combos: Vec::new(),
+            root: None,
         };
         let Some(catalog) = session.combos.get(&player) else {
             return empty;
@@ -1116,12 +1123,34 @@ impl PursuitView {
                 held,
             });
         }
-        Self { player, combos }
+        Self {
+            player,
+            combos,
+            root: None,
+        }
+    }
+
+    /// The view of a decision made at `state`: it also keeps what the seat sees
+    /// there ([`RootSight`]), so the search can score its progress toward a combo
+    /// at the positions its lines reach ([`Self::progress`]) without reading
+    /// anything the seat did not know when it decided. Nothing is kept for a
+    /// seat with nothing to pursue.
+    pub(crate) fn seen_from(mut self, state: &GameState) -> Self {
+        if !self.combos.is_empty() {
+            self.root = Some(RootSight::of(&self, state));
+        }
+        self
+    }
+
+    /// Whether the seat pursues no combo: a seat without a catalog, or one none
+    /// of whose combos a rehearsal won with.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.combos.is_empty()
     }
 
     /// The deciding seat's combos when asked about `player`; none for any
     /// other seat, whose rehearsals the deciding seat does not know.
-    fn combos_of(&self, player: PlayerId) -> &[PursuedCombo] {
+    pub(super) fn combos_of(&self, player: PlayerId) -> &[PursuedCombo] {
         if player == self.player {
             &self.combos
         } else {
@@ -1138,7 +1167,7 @@ impl PursuitView {
     ) -> impl Iterator<Item = Vec<&'a str>> + 'a {
         self.combos_of(player)
             .iter()
-            .filter_map(move |combo| missing(state, player, combo))
+            .filter_map(move |combo| missing(state, player, combo, None))
     }
 
     /// How much `player` wants each card it does not have yet, by lowercased
@@ -1171,7 +1200,7 @@ impl PursuitView {
         self.combos_of(player)
             .iter()
             .filter(|combo| combo.held.contains(&name))
-            .any(|combo| missing(state, player, combo).is_some())
+            .any(|combo| missing(state, player, combo, None).is_some())
     }
 
     /// What each of the deciding seat's cards is to a combo it is putting
@@ -1185,7 +1214,7 @@ impl PursuitView {
         let mut payoffs: Vec<&'a str> = Vec::new();
         let mut to_find: Vec<&'a str> = Vec::new();
         for combo in &self.combos {
-            let Some(still_missing) = missing(state, player, combo) else {
+            let Some(still_missing) = missing(state, player, combo, None) else {
                 continue;
             };
             pieces.extend(combo.pieces.iter().map(String::as_str));
@@ -1300,27 +1329,31 @@ impl ComboRoles<'_> {
         if named(&self.payoffs) {
             return Some(PieceRole::Payoff);
         }
-        (card.zone == Zone::Hand && self.tutors(card)).then_some(PieceRole::Tutor)
+        (card.zone == Zone::Hand && !self.finds(card).is_empty()).then_some(PieceRole::Tutor)
     }
 
-    /// Whether `card`'s library search (CR 701.23a) can find a missing card,
-    /// tested against the printed card of the seat's deck list ([`DeckProbe`]).
-    fn tutors(&self, card: &GameObject) -> bool {
+    /// The missing cards `card`'s library search (CR 701.23a) can find, tested
+    /// against the printed cards of the seat's deck list ([`DeckProbe`]): what
+    /// makes it a tutor.
+    pub(super) fn finds(&self, card: &GameObject) -> Vec<&str> {
         if self.missing.is_empty() {
-            return false;
+            return Vec::new();
         }
         let filters = library_search_filters(card);
         if filters.is_empty() {
-            return false;
+            return Vec::new();
         }
         let probe = self
             .probe
             .get_or_init(|| DeckProbe::new(self.state, self.player, self.missing.iter().copied()));
-        probe.as_ref().is_some_and(|probe| {
-            self.missing
-                .iter()
-                .any(|name| probe.finds(card.id, &filters, name))
-        })
+        let Some(probe) = probe.as_ref() else {
+            return Vec::new();
+        };
+        self.missing
+            .iter()
+            .copied()
+            .filter(|name| probe.finds(card.id, &filters, name))
+            .collect()
     }
 }
 
@@ -1601,10 +1634,16 @@ fn deck_entries(pool: &PlayerDeckPool) -> impl Iterator<Item = &DeckEntry> {
 /// cannot infer what is left to find, or a card it is missing cannot be in its
 /// library (it sees every copy elsewhere, and one in the graveyard or exile
 /// cannot be cast from there).
-fn missing<'a>(
+///
+/// `unseen`, when given, names the cards the seat could not see when it began
+/// deciding ([`RootSight`]): at a position a search reached from there, each of
+/// them counts by where it is, never by what it is, though the search's copy of
+/// the game shows it.
+pub(super) fn missing<'a>(
     state: &GameState,
     player: PlayerId,
     combo: &'a PursuedCombo,
+    unseen: Option<&HashSet<ObjectId>>,
 ) -> Option<Vec<&'a str>> {
     state.deck_pool_of(player)?;
     let missing: Vec<&str> = combo
@@ -1613,12 +1652,15 @@ fn missing<'a>(
         .chain(&combo.with)
         .chain(&combo.setup)
         .map(String::as_str)
-        .filter(|card| !in_reach(state, player, card))
+        .filter(|card| !in_reach(state, player, card, unseen))
         .collect();
     if missing.is_empty() {
         return Some(missing);
     }
-    let sight = Sight::new(state, player);
+    let sight = Sight {
+        blind: unseen,
+        ..Sight::new(state, player)
+    };
     let account = LibraryAccount::new(state, player, &sight)?;
     account.may_hold_all(&missing).then_some(missing)
 }
@@ -1631,6 +1673,9 @@ pub(crate) struct Sight<'a> {
     state: &'a GameState,
     player: PlayerId,
     test: std::cell::OnceCell<Box<dyn Fn(ObjectId) -> bool>>,
+    /// Cards the seat is not to see however `state` shows them: the ones it
+    /// could not see where it began deciding ([`missing`]).
+    blind: Option<&'a HashSet<ObjectId>>,
 }
 
 impl<'a> Sight<'a> {
@@ -1639,6 +1684,7 @@ impl<'a> Sight<'a> {
             state,
             player,
             test: std::cell::OnceCell::new(),
+            blind: None,
         }
     }
 
@@ -1647,6 +1693,9 @@ impl<'a> Sight<'a> {
     }
 
     pub(crate) fn sees(&self, object: &GameObject) -> bool {
+        if self.blind.is_some_and(|blind| blind.contains(&object.id)) {
+            return false;
+        }
         let public = matches!(
             object.zone,
             Zone::Graveyard | Zone::Battlefield | Zone::Stack | Zone::Exile | Zone::Command
@@ -1878,16 +1927,29 @@ fn search_finds(
 }
 
 /// Whether `player` has a card named `name` it can play with now: on the
-/// battlefield under its control, or in its hand or the command zone.
-fn in_reach(state: &GameState, player: PlayerId, name: &str) -> bool {
+/// battlefield under its control, or in its hand or the command zone. A card of
+/// `unseen` ([`missing`]) is no card of any name.
+fn in_reach(
+    state: &GameState,
+    player: PlayerId,
+    name: &str,
+    unseen: Option<&HashSet<ObjectId>>,
+) -> bool {
     state.objects.values().any(|object| {
-        let reachable = match object.zone {
-            Zone::Battlefield => object.controller == player,
-            Zone::Hand | Zone::Command => object.owner == player,
-            _ => false,
-        };
-        reachable && object.name.eq_ignore_ascii_case(name)
+        reachable(object, player)
+            && object.name.eq_ignore_ascii_case(name)
+            && unseen.is_none_or(|unseen| !unseen.contains(&object.id))
     })
+}
+
+/// Whether `object` is where `player` can play with it now: on the battlefield
+/// under its control, or in its hand or the command zone.
+pub(super) fn reachable(object: &GameObject, player: PlayerId) -> bool {
+    match object.zone {
+        Zone::Battlefield => object.controller == player,
+        Zone::Hand | Zone::Command => object.owner == player,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

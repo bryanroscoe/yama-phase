@@ -4654,7 +4654,7 @@ fn build_ai_context(state: &GameState, player: PlayerId, config: &AiConfig) -> A
 /// without it, as the combo line's search does (`combo::certify`).
 fn pursuit_for(state: &GameState, player: PlayerId, session: &AiSession) -> PursuitView {
     if AiDecisionContract::authorized_actor_for(state, player) == player {
-        PursuitView::of(session, player)
+        PursuitView::of(session, player).seen_from(state)
     } else {
         PursuitView::default()
     }
@@ -4662,11 +4662,14 @@ fn pursuit_for(state: &GameState, player: PlayerId, session: &AiSession) -> Purs
 
 /// What the deciding seat's cards are to the combos it is putting together at
 /// `state` ([`crate::combo::plan::PursuitView::roles`]), for a decision that
-/// gives cards up. `None` without a context (the search's quiescence, which
-/// keeps the scalar order) or without a live combo, so a seat with no
-/// rehearsed win decides as it always has.
-fn combo_roles<'a>(context: Option<&'a AiContext>, state: &'a GameState) -> Option<ComboRoles<'a>> {
-    context?.pursuit.roles(state)
+/// gives cards up. `None` without a view (another seat's prompt inside the
+/// search's quiescence, which keeps the scalar order) or without a live combo,
+/// so a seat with no rehearsed win decides as it always has.
+fn combo_roles<'a>(
+    pursuit: Option<&'a PursuitView>,
+    state: &'a GameState,
+) -> Option<ComboRoles<'a>> {
+    pursuit?.roles(state)
 }
 
 /// The combo roles of `cards`, highest first. Two of these compare by their
@@ -4727,6 +4730,41 @@ pub(crate) fn deterministic_choice(
     config: &AiConfig,
     actions: &[GameAction],
     context: Option<&AiContext>,
+) -> Option<GameAction> {
+    deterministic_choice_in(
+        state,
+        ai_player,
+        config,
+        actions,
+        context,
+        context.map(|context| &*context.pursuit),
+    )
+}
+
+/// [`deterministic_choice`] without a decision context, the shape the search's
+/// quiescence answers simulated prompts with, but reading `pursuit` where the
+/// seat gives cards up or searches its library, as a real decision reads its
+/// context's ([`AiContext::pursuit`]). With `pursuit` `None` it is
+/// `deterministic_choice(.., None)`.
+pub(crate) fn deterministic_choice_pursuing(
+    state: &GameState,
+    ai_player: PlayerId,
+    config: &AiConfig,
+    actions: &[GameAction],
+    pursuit: Option<&PursuitView>,
+) -> Option<GameAction> {
+    deterministic_choice_in(state, ai_player, config, actions, None, pursuit)
+}
+
+/// [`deterministic_choice`] with what the seat is putting together given apart
+/// from its context: `pursuit` is the context's own whenever there is one.
+fn deterministic_choice_in(
+    state: &GameState,
+    ai_player: PlayerId,
+    config: &AiConfig,
+    actions: &[GameAction],
+    context: Option<&AiContext>,
+    pursuit: Option<&PursuitView>,
 ) -> Option<GameAction> {
     if let Some(action) = resolving_effect_mana_choice(state, ai_player, actions)
         .or_else(|| evoke_variant_choice(state, ai_player))
@@ -4826,7 +4864,7 @@ pub(crate) fn deterministic_choice(
                     PendingMulliganAction::Keep => None,
                 };
                 // CR 103.5: what the player keeps reads only its own hand.
-                let roles = ctx.pursuit.roles(state);
+                let roles = pursuit.unwrap_or(&ctx.pursuit).roles(state);
                 let to_bottom = plan_aware_bottom_cards(
                     state,
                     player,
@@ -4941,7 +4979,7 @@ pub(crate) fn deterministic_choice(
             return Some(GameAction::SelectCards { cards: Vec::new() });
         }
         // A card of a combo the seat is putting together is taken first.
-        let roles = combo_roles(context, state);
+        let roles = combo_roles(pursuit, state);
         let mut scored: Vec<_> = selectable_cards
             .iter()
             .map(|&id| (id, draw_key(state, id, roles.as_ref())))
@@ -5039,7 +5077,7 @@ pub(crate) fn deterministic_choice(
     }
 
     if let WaitingFor::SurveilChoice { cards, .. } = &state.waiting_for {
-        let roles = combo_roles(context, state);
+        let roles = combo_roles(pursuit, state);
         let mut scored: Vec<_> = cards
             .iter()
             .map(|&id| (id, draw_key(state, id, roles.as_ref())))
@@ -5130,7 +5168,7 @@ pub(crate) fn deterministic_choice(
         {
             // A permanent of a combo the seat is putting together is given up
             // last.
-            let roles = combo_roles(context, state);
+            let roles = combo_roles(pursuit, state);
             if let Some(action) = lowest_value_issued_sacrifice(
                 state,
                 actions,
@@ -5171,8 +5209,8 @@ pub(crate) fn deterministic_choice(
     if matches!(state.waiting_for, WaitingFor::SearchChoice { .. }) {
         // What the seat is looking for: the cards of a combo it has rehearsed
         // and won with that it does not hold yet.
-        let wanted = context
-            .map(|context| context.pursuit.wanted(state, ai_player))
+        let wanted = pursuit
+            .map(|pursuit| pursuit.wanted(state, ai_player))
             .unwrap_or_default();
         let mut scored: Vec<_> = issued_selections(actions)
             .map(|cards| {
@@ -5413,7 +5451,7 @@ pub(crate) fn deterministic_choice(
         // over every other card. The roles answer for the deciding seat's own
         // cards only, so a discard decided for another seat (CR 723.5) reads
         // none of them.
-        let roles = combo_roles(context, state);
+        let roles = combo_roles(pursuit, state);
         let mut scored: Vec<_> = cards
             .iter()
             .map(|&id| (id, keep_key(state, id, plan_state, roles.as_ref())))
