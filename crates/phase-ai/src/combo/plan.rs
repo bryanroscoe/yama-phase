@@ -1000,8 +1000,10 @@ fn keep_rehearsal(
         });
     // A rehearsal the clock cut short before main's own searches were done
     // showed nothing either way ([`Rehearsed::cut_short`]). It is not kept as an
-    // answer, so a later turn may try the combo again and a host is not handed
-    // a result that depends on how fast this machine is.
+    // answer, so a later turn may try the combo again. A payoff pass the clock
+    // cuts off still keeps main's answer (`Makes` / `NoWin`), so a later combo is
+    // not starved of rehearsals; a faster machine might have found the payoff's
+    // `Wins`, so that answer can depend on this machine's speed.
     tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, "combo rehearsed");
     if let Ok(mut plans) = session.combo_plans.write() {
         let plan = plans.entry(player).or_default();
