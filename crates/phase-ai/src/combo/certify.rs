@@ -228,6 +228,11 @@ pub(crate) struct LineStep {
 }
 
 impl LineStep {
+    /// The action this step takes.
+    pub(crate) fn action(&self) -> &GameAction {
+        &self.action
+    }
+
     /// The card this step casts, if it casts one.
     pub(crate) fn cast(&self) -> Option<ObjectId> {
         match &self.action {
@@ -451,6 +456,10 @@ pub(crate) fn next_line_action(
     let SearchOutcome::Found(steps) = outcome else {
         return None;
     };
+    // A new line only: one being played is never held back mid-way.
+    if super::timing::go_off(state, ai_player, &steps, session) == super::timing::GoOff::Wait {
+        return None;
+    }
     let mut line = PlannedLine::new(steps);
     let first = line
         .step_for(state, ai_player)
