@@ -3564,9 +3564,10 @@ fn a_rehearsal_tries_every_card_in_hand_before_a_payoff() {
 }
 
 /// Goal 3, a piece lost costs something: made to discard two of four cards (Mind Rot, "Target
-/// player discards two cards."), a seat pursuing Basalt Monolith + Power Artifact keeps Power
-/// Artifact, the piece it holds, and discards two of the others. Without the progress term the
-/// piece is worth no more than any card in hand, and the same seat with no catalog throws it away.
+/// player discards two cards."), a seat pursuing Basalt Monolith + Power Artifact with both in
+/// hand keeps Power Artifact, the only copy in its deck. It may let Basalt Monolith go: its
+/// library still holds another. Without the progress term a piece is worth no more than any
+/// card in hand, and the same seat with no catalog throws Power Artifact away.
 #[test]
 fn a_seat_keeps_its_combo_piece_when_made_to_discard() {
     let db = integration_card_db();
@@ -3574,17 +3575,17 @@ fn a_seat_keeps_its_combo_piece_when_made_to_discard() {
         &db,
         &[
             "Wastes",
-            "Basalt Monolith",
             "Wastes",
             "Walking Ballista",
             "Wastes",
             "Wastes",
+            "Basalt Monolith",
         ],
     );
     board.hand("Power Artifact");
+    board.hand("Basalt Monolith");
     board.hand("Walking Corpse");
     board.hand("Gifted Aetherborn");
-    board.hand("Sign in Blood");
     let rot = board
         .scenario
         .add_real_card(P1, "Mind Rot", Zone::Hand, &db);
