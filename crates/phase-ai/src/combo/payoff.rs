@@ -310,6 +310,37 @@ mod tests {
         );
     }
 
+    /// CR 120.1 + CR 120.3a: Aether Flash ("Whenever a creature enters, this enchantment deals 2
+    /// damage to it."), printed from its Oracle text, damages the entering creature, never a
+    /// player: no payoff for a token loop, where Impact Tremors, whose damage is dealt to each
+    /// opponent, is.
+    #[test]
+    fn damage_to_the_entering_creature_spends_no_entries() {
+        let card: engine::database::mtgjson::AtomicCard =
+            serde_json::from_value(serde_json::json!({
+                "name": "Aether Flash",
+                "manaCost": "{2}{R}{R}",
+                "colors": ["R"],
+                "colorIdentity": ["R"],
+                "text": "Whenever a creature enters, Aether Flash deals 2 damage to it.",
+                "layout": "normal",
+                "type": "Enchantment",
+                "types": ["Enchantment"],
+                "subtypes": [],
+                "supertypes": [],
+                "manaValue": 4.0,
+                "identifiers": {},
+                "isGameChanger": false,
+                "foreignData": [],
+                "relatedCards": {},
+            }))
+            .expect("an MTGJSON atomic card");
+        let flash = engine::database::synthesis::build_oracle_face(&card, None);
+        let tokens: BTreeSet<AxisKey> = spendable(&BTreeSet::from([AxisKey::Tokens]));
+        assert_eq!(battlefield_payoff(&flash, &tokens, |_| true), None);
+        assert!(battlefield_payoff(face("Impact Tremors"), &tokens, |_| true).is_some());
+    }
+
     /// CR 701.26a: Prodigal Pyromancer's "{T}: This creature deals 1 damage to any target." is
     /// used once until it untaps, so it spends no unbounded mana; a loop that untaps without
     /// bound pays its cost every time.

@@ -193,16 +193,52 @@ pub(crate) struct DeckPlan {
 /// [`MAX_PAYOFFS`] permanents as a payoff, where a game's own sets out
 /// [`GAME_SET_OUT_PAYOFFS`].
 pub fn rehearse(state: &GameState, player: PlayerId, combo: &CatalogCombo) -> Option<Rehearsal> {
-    rehearse_within(state, player, combo, Deadline::none(), MAX_PAYOFFS)
+    rehearse_within(
+        state,
+        player,
+        combo,
+        RehearsalClock::of(Deadline::none()),
+        MAX_PAYOFFS,
+    )
+    .map(|rehearsed| rehearsed.outcome)
+}
+
+/// The deadlines a rehearsal runs on: one for the searches main's rehearsal
+/// runs, one for the payoffs set out after them. A game's rehearsal reads one
+/// deadline for both ([`RehearsalClock::of`]).
+#[derive(Debug, Clone, Copy)]
+struct RehearsalClock {
+    searches: Deadline,
+    payoffs: Deadline,
+}
+
+impl RehearsalClock {
+    fn of(deadline: Deadline) -> Self {
+        Self {
+            searches: deadline,
+            payoffs: deadline,
+        }
+    }
+}
+
+/// What a rehearsal showed, and whether the clock cut it short.
+#[derive(Debug)]
+struct Rehearsed {
+    outcome: Rehearsal,
+    /// The clock ran out before the searches main's rehearsal runs were done,
+    /// and nothing won: the outcome shows nothing either way. A payoff pass
+    /// the clock cut off does not cut the rehearsal short: what came before
+    /// it (`Makes`, `NoWin`) stands, as main's answer did.
+    cut_short: bool,
 }
 
 fn rehearse_within(
     state: &GameState,
     player: PlayerId,
     combo: &CatalogCombo,
-    deadline: Deadline,
+    clock: RehearsalClock,
     set_out_payoffs: usize,
-) -> Option<Rehearsal> {
+) -> Option<Rehearsed> {
     if !certify::search_may_start(state, player) || combo.cards.is_empty() {
         return None;
     }
@@ -233,11 +269,16 @@ fn rehearse_within(
             combo,
             battlefield: &battlefield,
             in_hand: &hand,
-            deadline,
+            deadline: clock.searches,
         };
         let result = set_out.rehearse();
         match result {
-            SetOutResult::Won(won) => return Some(won),
+            SetOutResult::Won(outcome) => {
+                return Some(Rehearsed {
+                    outcome,
+                    cut_short: false,
+                })
+            }
             SetOutResult::Unspent(unspent_here) => {
                 // A combo that makes its resource and has nothing to spend
                 // it on would make it again from hand.
@@ -251,6 +292,10 @@ fn rehearse_within(
         }
     }
 
+    // Whether main's own searches ran within the clock decides whether this
+    // rehearsal stands; the payoff pass below can only add a win.
+    let cut_short = clock.searches.expired();
+
     // Then the permanents that may spend what each way made, set out on the
     // battlefield ahead of the loop, up to `set_out_payoffs` in all.
     let mut payoffs_left = set_out_payoffs;
@@ -262,25 +307,29 @@ fn rehearse_within(
             combo,
             battlefield: &battlefield,
             in_hand: &hand,
-            deadline,
+            deadline: clock.payoffs,
         };
         let (axes, lands) = match &unspent {
             Unspent::Made(made, lands) => (made.clone(), *lands),
             Unspent::Repeated(lands) => (set_out.events(), *lands),
         };
-        if let Some(won) = set_out.set_out_payoffs(&axes, lands, &mut payoffs_left) {
-            return Some(won);
+        if let Some(outcome) = set_out.set_out_payoffs(&axes, lands, &mut payoffs_left) {
+            return Some(Rehearsed {
+                outcome,
+                cut_short: false,
+            });
         }
         if let Unspent::Made(made, _) = unspent {
             made_any = Some(made);
         }
     }
-    Some(match made_any {
+    let outcome = match made_any {
         Some(made) => Rehearsal::Makes {
             makes: made.into_iter().collect(),
         },
         None => Rehearsal::NoWin,
-    })
+    };
+    Some(Rehearsed { outcome, cut_short })
 }
 
 /// One way of setting a combo out: which of its cards start on the
@@ -374,25 +423,23 @@ impl SetOut<'_> {
 
     /// The combo set out again with each of up to `payoffs_left` permanents
     /// that may spend `made` ([`battlefield_payoffs`]) on the battlefield
-    /// beside it, one at a time, until one wins; `None` when none does.
+    /// beside it, one at a time, until one wins; `None` when none does. A
+    /// permanent that cannot be set out takes no try.
     fn set_out_payoffs(
         &self,
         made: &BTreeSet<AxisKey>,
         lands: usize,
         payoffs_left: &mut usize,
     ) -> Option<Rehearsal> {
-        let payoffs = battlefield_payoffs(
-            self.base,
-            self.player,
-            &self.combo.cards,
-            made,
-            *payoffs_left,
-        );
+        if *payoffs_left == 0 || self.deadline.expired() {
+            return None;
+        }
+        let payoffs =
+            battlefield_payoffs(self.base, self.player, &self.combo.cards, made, usize::MAX);
         for (name, payoff) in payoffs {
-            if self.deadline.expired() {
+            if *payoffs_left == 0 || self.deadline.expired() {
                 break;
             }
-            *payoffs_left -= 1;
             let reprinted;
             let (game, id) = match payoff {
                 StagedPayoff::At(id) => (&self.base.game, id),
@@ -410,6 +457,7 @@ impl SetOut<'_> {
             let Some(search) = self.search_in(game, &battlefield, self.in_hand, lands) else {
                 continue;
             };
+            *payoffs_left -= 1;
             if let SearchOutcome::Found(steps) = &search.outcome {
                 return Some(self.won_in(game, steps, &search.line_made, Some(name)));
             }
@@ -931,12 +979,29 @@ pub(crate) fn rehearse_due(
             None => Deadline::after(REHEARSAL_BUDGET_MS),
         }
     };
-    let outcome = rehearse_within(state, player, combo, deadline, GAME_SET_OUT_PAYOFFS)
-        .unwrap_or(Rehearsal::NoWin);
-    // A rehearsal the clock cut short showed nothing either way. It is not kept
-    // as an answer, so a later turn may try the combo again and a host is not
-    // handed a result that depends on how fast this machine is.
-    let cut_short = !matches!(outcome, Rehearsal::Wins { .. }) && deadline.expired();
+    keep_rehearsal(state, player, session, combo, RehearsalClock::of(deadline));
+}
+
+/// Rehearse `combo` for `player` on `clock` and keep what it showed, a game's
+/// rehearsal ([`GAME_SET_OUT_PAYOFFS`]).
+fn keep_rehearsal(
+    state: &GameState,
+    player: PlayerId,
+    session: &AiSession,
+    combo: &CatalogCombo,
+    clock: RehearsalClock,
+) {
+    let Rehearsed { outcome, cut_short } =
+        rehearse_within(state, player, combo, clock, GAME_SET_OUT_PAYOFFS).unwrap_or_else(|| {
+            Rehearsed {
+                outcome: Rehearsal::NoWin,
+                cut_short: clock.searches.expired(),
+            }
+        });
+    // A rehearsal the clock cut short before main's own searches were done
+    // showed nothing either way ([`Rehearsed::cut_short`]). It is not kept as an
+    // answer, so a later turn may try the combo again and a host is not handed
+    // a result that depends on how fast this machine is.
     tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, "combo rehearsed");
     if let Ok(mut plans) = session.combo_plans.write() {
         let plan = plans.entry(player).or_default();
@@ -2776,6 +2841,75 @@ mod tests {
             death_payoffs(&base, &combo),
             vec!["Zulaport Cutthroat", "Blood Artist"]
         );
+    }
+
+    /// The Altar loop (Phyrexian Altar, Gravecrawler, Walking Corpse) in P0's hand, Zulaport
+    /// Cutthroat and Swamps in its library, P0 to act in its main phase with loop detection
+    /// interactive: the loop wins only with Zulaport set out ahead of it.
+    fn altar_rehearsal_game() -> GameState {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{LoopDetectionMode, WaitingFor};
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        for card in ["Phyrexian Altar", "Gravecrawler", "Walking Corpse"] {
+            scenario.add_real_card(P0, card, Zone::Hand, db);
+        }
+        scenario.add_real_card(P0, "Zulaport Cutthroat", Zone::Library, db);
+        for _ in 0..4 {
+            scenario.add_real_card(P0, "Swamp", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        state
+    }
+
+    /// A payoff pass the clock cuts off leaves main's answer standing: the Altar loop's own
+    /// searches ran within the clock and found no win, so the combo is kept as not winning
+    /// (as main kept it), not left to be rehearsed again every turn, and the seat's next
+    /// rehearsal turns to its next combo. With the whole clock, the same rehearsal wins with
+    /// Zulaport Cutthroat set out ahead of the loop.
+    #[test]
+    fn a_payoff_pass_the_clock_cuts_off_still_keeps_mains_answer() {
+        let state = altar_rehearsal_game();
+        let altar = combo(
+            "altar",
+            &["Phyrexian Altar", "Gravecrawler", "Walking Corpse"],
+        );
+        let mana = combo("mana", &["Basalt Monolith", "Power Artifact"]);
+        let combos = vec![altar.clone(), mana];
+        let session = AiSession::from_game(&state).with_combos(P0, combos.clone());
+
+        let whole = rehearse_within(
+            &state,
+            P0,
+            &altar,
+            RehearsalClock::of(Deadline::none()),
+            GAME_SET_OUT_PAYOFFS,
+        )
+        .expect("the loop can be rehearsed");
+        assert!(
+            matches!(&whole.outcome, Rehearsal::Wins { setup, .. } if setup == &["Zulaport Cutthroat"]),
+            "{whole:?}"
+        );
+
+        let cut_off = RehearsalClock {
+            searches: Deadline::none(),
+            payoffs: Deadline::after(0),
+        };
+        keep_rehearsal(&state, P0, &session, &altar, cut_off);
+        let known = session.combo_plans.read().unwrap()[&P0].known.clone();
+        assert_eq!(known.get("altar"), Some(&Rehearsal::NoWin));
+
+        let mut next_turn = state.clone();
+        next_turn.turn_number += 1;
+        let next = next_to_rehearse(&next_turn, P0, &session, &combos).map(|combo| &combo.id);
+        assert_eq!(next.map(String::as_str), Some("mana"));
     }
 
     /// CR 608.2c: a search's continuation delivers the card it found only through an

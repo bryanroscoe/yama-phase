@@ -3539,3 +3539,26 @@ fn a_rehearsals_payoff_does_not_depend_on_which_hidden_card_is_which() {
         "{exiled:?}"
     );
 }
+
+/// Every search main's rehearsal runs comes before any payoff is set out. A combo of the
+/// Altar loop with Thassa's Oracle and Demonic Consultation, Zulaport Cutthroat in the
+/// library: set out with its permanents in play, the loop repeats and nothing wins (the
+/// Oracle was put in play, so its "enters" never happened), and Zulaport set out beside it
+/// would win. With every card in hand, which main tries next, the Oracle line wins by
+/// itself. So the rehearsal wins as main does, with no payoff it needs.
+#[test]
+fn a_rehearsal_tries_every_card_in_hand_before_a_payoff() {
+    let db = integration_card_db();
+    let oracle = ["Thassa's Oracle", "Demonic Consultation"];
+    let cards = and(&and(&ALTAR_LOOP, &oracle), &["Zulaport Cutthroat"]);
+    let state = undrawn_among(&db, 2, &cards, &["Swamp", "Island"]);
+    let outcome = rehearse(&state, P0, &combo("both", &and(&ALTAR_LOOP, &oracle)));
+    assert!(
+        matches!(
+            &outcome,
+            Some(Rehearsal::Wins { setup, cast, .. })
+                if setup.is_empty() && cast.contains(&"Thassa's Oracle".to_string())
+        ),
+        "{outcome:?}"
+    );
+}
