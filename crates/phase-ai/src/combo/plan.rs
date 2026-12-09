@@ -1646,13 +1646,14 @@ pub(super) fn missing<'a>(
     unseen: Option<&HashSet<ObjectId>>,
 ) -> Option<Vec<&'a str>> {
     state.deck_pool_of(player)?;
+    let reach = in_reach(state, player, unseen);
     let missing: Vec<&str> = combo
         .pieces
         .iter()
         .chain(&combo.with)
         .chain(&combo.setup)
         .map(String::as_str)
-        .filter(|card| !in_reach(state, player, card, unseen))
+        .filter(|card| !reach.iter().any(|name| name.eq_ignore_ascii_case(card)))
         .collect();
     if missing.is_empty() {
         return Some(missing);
@@ -1775,11 +1776,26 @@ impl<'a> LibraryAccount<'a> {
             .filter_map(|id| state.objects.get(id))
             .filter(|object| object.zone == Zone::Library)
             .partition(|object| sight.sees(object));
+        // A card the seat could not see where it began deciding stays an
+        // unknown card wherever a line moves it (a draw): it may be any card
+        // the library could hold, so drawing it neither finds a missing card
+        // nor rules one out.
+        let moved_unseen = sight.blind.map_or(0, |blind| {
+            blind
+                .iter()
+                .filter_map(|id| state.objects.get(id))
+                .filter(|object| {
+                    object.zone != Zone::Library
+                        && object.owner == player
+                        && object.is_represented_by_a_card()
+                })
+                .count()
+        });
         Some(Self {
             pool,
             seen,
             in_library,
-            unknown_slots: unknown.len(),
+            unknown_slots: unknown.len() + moved_unseen,
         })
     }
 
@@ -1926,20 +1942,24 @@ fn search_finds(
         .any(|filter| matches_target_filter(state, card, filter, filter_ctx))
 }
 
-/// Whether `player` has a card named `name` it can play with now: on the
-/// battlefield under its control, or in its hand or the command zone. A card of
-/// `unseen` ([`missing`]) is no card of any name.
-fn in_reach(
-    state: &GameState,
+/// The names of the cards `player` can play with now: on the battlefield under
+/// its control, or in its hand or the command zone. A card of `unseen`
+/// ([`missing`]) is no card of any name.
+fn in_reach<'s>(
+    state: &'s GameState,
     player: PlayerId,
-    name: &str,
     unseen: Option<&HashSet<ObjectId>>,
-) -> bool {
-    state.objects.values().any(|object| {
-        reachable(object, player)
-            && object.name.eq_ignore_ascii_case(name)
-            && unseen.is_none_or(|unseen| !unseen.contains(&object.id))
-    })
+) -> Vec<&'s str> {
+    state.players[player.0 as usize]
+        .hand
+        .iter()
+        .chain(state.battlefield.iter())
+        .chain(state.command_zone.iter())
+        .filter(|id| unseen.is_none_or(|unseen| !unseen.contains(id)))
+        .filter_map(|id| state.objects.get(id))
+        .filter(|object| reachable(object, player))
+        .map(|object| object.name.as_str())
+        .collect()
 }
 
 /// Whether `object` is where `player` can play with it now: on the battlefield

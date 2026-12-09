@@ -1845,6 +1845,7 @@ impl<'a> PlannerServices<'a> {
         needs_quiescence(state)
             || (!self.context.pursuit.is_empty()
                 && !state.resolution_stack.is_empty()
+                && !matches!(state.waiting_for, WaitingFor::Priority { .. })
                 && state.waiting_for.acting_player() == Some(self.ai_player))
     }
 
