@@ -19,6 +19,8 @@
 //!   from the battlefield, for the rehearsal to try
 //! - `progress.rs` — how close the deciding seat stands to playing a combo it
 //!   rehearsed and won with, for the search's position score
+//! - `timing.rs` — whether a found line is played now or held back a turn while
+//!   an opponent is likely to answer it
 
 pub mod catalog;
 pub(crate) mod certify;
@@ -28,6 +30,7 @@ pub(crate) mod payoff;
 pub mod plan;
 pub(crate) mod progress;
 pub mod registry;
+pub(crate) mod timing;
 
 pub use catalog::{CatalogCombo, ComboCatalog};
 pub use detection::{ComboDetector, StructuralComboDetector};

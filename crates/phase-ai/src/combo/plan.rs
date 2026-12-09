@@ -180,6 +180,10 @@ pub(crate) struct DeckPlan {
     last_turn: Option<u32>,
     /// Rehearsals run in this game.
     run: usize,
+    /// The turns on which the seat held back a certified line it had found,
+    /// waiting for a turn in which an opponent is less likely to answer it
+    /// ([`super::timing`]).
+    pub(crate) held_back: Vec<u32>,
 }
 
 /// Rehearse `combo` for `player` from `state`. `None` when `state` is not a
@@ -1263,6 +1267,33 @@ impl PursuitView {
             visible: Box::new(engine::ai_support::visible_identity_test(state, player)),
             probe: std::cell::OnceCell::new(),
         })
+    }
+
+    /// The cards of every combo the deciding seat holds together at `state`:
+    /// each card its rehearsed win needs (the combo's own, its payoff, its
+    /// setup) is in reach ([`Reach::missing`] is empty). Empty when none is
+    /// complete, and for a seat with nothing to pursue.
+    pub(crate) fn complete_cards<'a>(&'a self, state: &'a GameState) -> Vec<&'a str> {
+        if self.combos.is_empty() {
+            return Vec::new();
+        }
+        let Some(reach) = Reach::new(state, self.player, None) else {
+            return Vec::new();
+        };
+        let mut cards: Vec<&str> = Vec::new();
+        for combo in &self.combos {
+            if reach
+                .missing(combo)
+                .is_some_and(|missing| missing.is_empty())
+            {
+                for card in combo.cards() {
+                    if !cards.iter().any(|known| known.eq_ignore_ascii_case(card)) {
+                        cards.push(card);
+                    }
+                }
+            }
+        }
+        cards
     }
 
     /// How much `player` wants the card it wants most among those a library
