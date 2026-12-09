@@ -51,11 +51,15 @@ use engine::types::zones::Zone;
 
 use super::plan::{missing, reachable, PursuitView};
 
-/// Eval units of a complete combo the seat has not played yet: about a
-/// mid-game creature and a card (with the learned mid weights a 2/2 is about
-/// 5.6 and a card in hand 2.4). Finding the last card of a three-card line is
-/// worth half of it, and losing an assembled combo costs all of it.
-pub(crate) const ASSEMBLED_COMBO_VALUE: f64 = 32.0;
+/// Eval units of a complete combo the seat has not played yet. On the
+/// planner's scale a 2/2 on the battlefield is about 8 and a land about 7.5,
+/// so an assembled combo is worth about two creatures, and a tutor in hand for
+/// the one card still missing (`2^-0.5`) a little more than one. Chosen by the
+/// whole-game bench (`deck_knowledge_in_whole_games`, seeds 1000-1079, paired
+/// with main): 16 gained 38 games and lost 18; 32 and 48 assembled more often
+/// but lost more of those games and gave back the gain against an opponent
+/// that answers the combo.
+pub(crate) const ASSEMBLED_COMBO_VALUE: f64 = 16.0;
 
 /// The steps a tutor in hand covers for the card it can find: it still has to
 /// be cast.
@@ -72,13 +76,17 @@ pub(crate) struct RootSight {
     unseen: HashSet<ObjectId>,
     /// The seat's tutors in hand, each with the cards it can find.
     tutors: Vec<RootTutor>,
+    /// The turn it decides in, and how many cards it had drawn in it (CR 121.1),
+    /// so a draw later in the line is never taken for a card a tutor found.
+    turn: u32,
+    drawn: u32,
 }
 
 /// A tutor the seat held where it began deciding.
 #[derive(Debug, Clone)]
 struct RootTutor {
     id: ObjectId,
-    /// Lowercased, the missing cards its library search can find (CR 701.23a).
+    /// The missing cards its library search can find (CR 701.23a).
     finds: Vec<String>,
 }
 
@@ -124,24 +132,48 @@ impl RootSight {
                         let finds: Vec<String> = roles
                             .finds(card)
                             .iter()
-                            .map(|name| name.to_lowercase())
+                            .map(|name| name.to_string())
                             .collect();
                         (!finds.is_empty()).then_some(RootTutor { id: card.id, finds })
                     })
                     .collect()
             })
             .unwrap_or_default();
-        Self { unseen, tutors }
+        Self {
+            unseen,
+            tutors,
+            turn: state.turn_number,
+            drawn: state.players[player.0 as usize].cards_drawn_this_turn,
+        }
     }
 
-    /// How many cards the seat could not see at the root are in its reach at
-    /// `state`: cards a line drew or found. Only how many, never which.
-    fn arrivals(&self, state: &GameState, player: PlayerId) -> usize {
-        self.unseen
+    /// How many cards the seat could not see at the root a line has put into
+    /// its reach other than by drawing them (CR 121.1): the cards its searches
+    /// found. Only how many, never which. A draw is no search, so a tutor
+    /// discarded or countered in a line that draws finds nothing. Draws are
+    /// told apart by the cards drawn this turn and, for a line that crossed
+    /// into the next turn, by how many the seat drew in the turn it decided
+    /// in; a line longer than that credits no tutor.
+    fn found(&self, state: &GameState, player: PlayerId) -> usize {
+        let seat = &state.players[player.0 as usize];
+        let earlier_draws = match state.turn_number.checked_sub(self.turn) {
+            Some(0) => 0,
+            Some(1) => seat.cards_drawn_last_turn.saturating_sub(self.drawn) as usize,
+            _ => return 0,
+        };
+        let drawn = state
+            .cards_drawn_this_turn
+            .get(&player)
+            .map_or(&[][..], Vec::as_slice);
+        let arrived = seat
+            .hand
             .iter()
+            .chain(state.battlefield.iter())
+            .filter(|id| self.unseen.contains(id) && !drawn.contains(id))
             .filter_map(|id| state.objects.get(id))
             .filter(|object| reachable(object, player))
-            .count()
+            .count();
+        arrived.saturating_sub(earlier_draws)
     }
 
     /// Where each tutor the seat held at the root is at `state`. A tutor that
@@ -149,26 +181,19 @@ impl RootSight {
     /// player) finds nothing.
     fn tutors_at<'a>(
         &'a self,
-        state: &GameState,
+        state: &'a GameState,
         player: PlayerId,
     ) -> impl Iterator<Item = (&'a RootTutor, TutorAt)> + 'a {
-        let zones: Vec<Option<TutorAt>> = self
-            .tutors
-            .iter()
-            .map(|tutor| {
-                let card = state.objects.get(&tutor.id)?;
-                match card.zone {
-                    Zone::Hand if card.owner == player => Some(TutorAt::Held),
-                    Zone::Stack => Some(TutorAt::Held),
-                    Zone::Graveyard | Zone::Exile => Some(TutorAt::Spent),
-                    _ => None,
-                }
-            })
-            .collect();
-        self.tutors
-            .iter()
-            .zip(zones)
-            .filter_map(|(tutor, at)| at.map(|at| (tutor, at)))
+        self.tutors.iter().filter_map(move |tutor| {
+            let card = state.objects.get(&tutor.id)?;
+            let at = match card.zone {
+                Zone::Hand if card.owner == player => TutorAt::Held,
+                Zone::Stack => TutorAt::Held,
+                Zone::Graveyard | Zone::Exile => TutorAt::Spent,
+                _ => return None,
+            };
+            Some((tutor, at))
+        })
     }
 }
 
@@ -186,28 +211,29 @@ impl PursuitView {
         if combos.is_empty() {
             return 0.0;
         }
-        let arrivals = root.arrivals(state, player);
+        let found = root.found(state, player);
         let tutors: Vec<(&RootTutor, TutorAt)> = root.tutors_at(state, player).collect();
         combos
             .iter()
             .filter_map(|combo| missing(state, player, combo, Some(&root.unseen)))
-            .map(|missing| share(missing, &tutors, arrivals))
+            .map(|missing| share(missing, &tutors, found))
             .fold(0.0, f64::max)
     }
 }
 
 /// A live combo's share of an assembled one, given the cards it is `missing`,
-/// the seat's root tutors and the cards it could not see at the root that are
-/// now in its reach.
-fn share(mut missing: Vec<&str>, tutors: &[(&RootTutor, TutorAt)], arrivals: usize) -> f64 {
-    // A cast tutor found a card only if one the seat could not see came to it.
-    let mut found = 0;
+/// the seat's root tutors and how many cards the seat could not see at the
+/// root its searches have `found` ([`RootSight::found`]).
+fn share(mut missing: Vec<&str>, tutors: &[(&RootTutor, TutorAt)], found: usize) -> f64 {
+    // A cast tutor found a card only if a search brought one the seat could
+    // not see into its reach.
+    let mut credited = 0;
     for (tutor, _) in tutors.iter().filter(|(_, at)| matches!(at, TutorAt::Spent)) {
-        if found == arrivals {
+        if credited == found {
             break;
         }
         if tutor.take_from(&mut missing) {
-            found += 1;
+            credited += 1;
         }
     }
     let mut covered: u32 = 0;
@@ -222,10 +248,11 @@ fn share(mut missing: Vec<&str>, tutors: &[(&RootTutor, TutorAt)], arrivals: usi
 
 #[cfg(test)]
 mod tests {
+    use engine::game::game_object::ObjectIncarnationRefExt;
     use engine::game::scenario::GameScenario;
     use engine::game::scenario_db::GameScenarioDbExt;
     use engine::game::zones::{create_object, move_to_zone};
-    use engine::types::identifiers::CardId;
+    use engine::types::identifiers::{CardId, ObjectIncarnationRef};
 
     use super::*;
     use crate::combo::catalog::CatalogCombo;
@@ -402,9 +429,20 @@ mod tests {
         state.library_of(P0)[0]
     }
 
+    /// `state` after P0 draws its top card (CR 121.1), booked as the engine books a draw.
+    fn drew(state: &GameState) -> GameState {
+        let card = top(state);
+        let mut state = moved(state, card, Zone::Hand);
+        let drawn = ObjectIncarnationRef::from_object(&state.objects[&card]);
+        engine::game::ledger::resolve_and_apply_cards_drawn(&mut state, P0, Some(drawn), false)
+            .expect("the draw is booked");
+        state
+    }
+
     /// A tutor in hand covers the card it finds at half a step; cast, with a card the seat
-    /// could not see now in its hand, it found it; cast and answered, it found nothing. A
-    /// piece lost where it cannot be cast from ends the combo's worth.
+    /// could not see now in its hand, it found it; cast and answered, it found nothing, and a
+    /// card the same line drew is no card it found. A piece lost where it cannot be cast from
+    /// ends the combo's worth.
     #[test]
     fn a_tutor_covers_the_card_it_finds() {
         let (root, [basalt, ballista, tutor]) = tutor_board(["Power Artifact", "Swamp"]);
@@ -418,6 +456,9 @@ mod tests {
         let countered = moved(&root, tutor, Zone::Graveyard);
         assert_eq!(view.progress(&countered, P0), 0.5);
         assert!(1.0 > held && held > 0.5);
+        // Discarded to a looting draw, or countered with a card drawn: the draw found nothing.
+        let looted = moved(&drew(&root), tutor, Zone::Graveyard);
+        assert_eq!(view.progress(&looted, P0), 0.5);
 
         let destroyed = moved(&root, basalt, Zone::Graveyard);
         assert_eq!(view.progress(&destroyed, P0), 0.0);
@@ -429,7 +470,7 @@ mod tests {
     /// the game does. A line that draws the top card scores the same whichever card that is:
     /// the drawn card counts by where it is, never by what it is, so drawing Power Artifact
     /// is no better than drawing a Swamp. A tutor cast in the same line is credited with the
-    /// card it was cast for in both.
+    /// card it was cast for in both, whichever card its search took.
     #[test]
     fn progress_does_not_depend_on_which_hidden_card_a_line_draws() {
         let scores: Vec<[f64; 3]> = [["Power Artifact", "Swamp"], ["Swamp", "Power Artifact"]]
@@ -437,8 +478,10 @@ mod tests {
             .map(|library| {
                 let (root, [_, _, tutor]) = tutor_board(library);
                 let view = view_at(&root, &mana_session(&root));
-                let drew = moved(&root, top(&root), Zone::Hand);
-                let drew_and_tutored = moved(&drew, tutor, Zone::Graveyard);
+                let drew = drew(&root);
+                let found = top(&drew);
+                let drew_and_tutored =
+                    moved(&moved(&drew, tutor, Zone::Graveyard), found, Zone::Hand);
                 [
                     view.progress(&root, P0),
                     view.progress(&drew, P0),
@@ -448,5 +491,16 @@ mod tests {
             .collect();
         assert_eq!(scores[0], scores[1]);
         assert_eq!(scores[0], [(-0.5f64).exp2(), (-0.5f64).exp2(), 1.0]);
+    }
+
+    /// A line that draws the seat's last library cards does not rule the combo out: the
+    /// cards it drew are cards it could not see, and any of them may be the one it is missing.
+    #[test]
+    fn drawing_out_the_library_keeps_the_combo_live() {
+        let (root, _) = tutor_board(["Power Artifact", "Swamp"]);
+        let view = view_at(&root, &mana_session(&root));
+        let empty = drew(&drew(&root));
+        assert!(empty.library_of(P0).is_empty());
+        assert_eq!(view.progress(&empty, P0), (-0.5f64).exp2());
     }
 }
