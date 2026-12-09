@@ -27,6 +27,9 @@
 //!   search arm, which quiescence answers for the deciding seat with its
 //!   pursuit). A tutor discarded, countered or exiled finds nothing, though a
 //!   card came into the seat's hand or onto its battlefield some other way.
+//!   At a position in a later turn, where those moves are gone, a tutor the
+//!   seat held covers its card at half a step wherever it is: casting a tutor
+//!   never scores below holding it.
 //!
 //! A combo `steps` away is worth `2^-steps` of an assembled one; the term is
 //! the best of the seat's combos, not their sum, as two combos one card away
@@ -57,14 +60,18 @@
 //! - A tutor that puts the card on top of the library or into the graveyard
 //!   (Vampiric Tutor, Entomb) covers it at half a step while held and finds
 //!   nothing once cast, since the card never reaches the seat's hand.
-//! - A tutor cast in the turn the seat decided in finds nothing at a position
-//!   in a later turn: the moves that tell what it found end with the turn
-//!   (`zone_changes_this_turn` is cleared as a turn begins).
-//! - A tutor that puts the card onto the battlefield (Green Sun's Zenith),
-//!   countered while a card the seat fetched onto the battlefield in response
-//!   resolved above it, is taken for one that found that card: no record says
-//!   whether a spell left the stack resolved or countered (CR 608.2n,
-//!   CR 701.6a).
+//! - At a position in a later turn the moves that tell what a tutor found are
+//!   gone (`zone_changes_this_turn` is cleared as a turn begins), so a tutor
+//!   the seat held at the root covers its card at half a step wherever it is:
+//!   one that found it, and one discarded or countered alike.
+//! - A tutor countered while some ability of the seat's put a card it could not
+//!   see into the zone the tutor delivers to (a landcycling, an
+//!   enters-the-battlefield trigger, a fetchland, resolving above the tutor
+//!   while it waits to be countered) is taken for one that found that card: no
+//!   record says whether a spell left the stack resolved or countered
+//!   (CR 608.2n, CR 701.6a). The engine's resolved-rules journal
+//!   (`resolved_rules_journal`), which records each move under the cause that
+//!   made it, could close this.
 //! - Inside quiescence, the search's answer to the seat's own library search
 //!   (`PursuitView::wanted`) and the cards it keeps (`PursuitView::roles`) read
 //!   the position as the search's copy of the game shows it, with no blinds:
@@ -115,6 +122,10 @@ pub(crate) struct RootSight {
     /// The turn it decides in: the moves that tell what a tutor cast in the
     /// line found are the turn's own (`zone_changes_this_turn`).
     turn: u32,
+    /// How many moves that turn had made where it decides: a tutor's cast and
+    /// its leaving the stack count only from here on, so one cast, answered
+    /// and returned to the hand before the decision is no find of the line's.
+    moves: usize,
 }
 
 /// A tutor the seat held where it began deciding.
@@ -163,35 +174,35 @@ impl RootSight {
             unseen,
             tutors: root_tutors(view, state),
             turn: state.turn_number,
+            moves: state.zone_changes_this_turn.len(),
         }
     }
 
     /// Whether `tutor`, cast from where the seat held it and gone from the
-    /// stack at `state`, found a card: between its cast (CR 601.2a: moved to
-    /// the stack) and its leaving the stack, the last part of its resolution
-    /// (CR 608.2n), one of the seat's own cards it could not see at the root
+    /// stack at `state`, found a card: between its cast in the line (CR 601.2a:
+    /// moved to the stack) and its leaving the stack, to its owner's graveyard
+    /// as the last part of its resolution (CR 608.2n) or wherever its own text
+    /// puts it (Green Sun's Zenith shuffles itself into the library), one of
+    /// the seat's own cards it could not see at the root
     /// moved out of its library into a zone the tutor puts the card it found,
     /// and is in its reach now. The moves of the tutor's own resolution are
     /// the ones just before it left: another spell leaving the stack after a
     /// move ends them. A draw (CR 121.1) is no search. Only where cards went
     /// is read, never which cards they are.
     fn found_by(&self, tutor: &RootTutor, state: &GameState, player: PlayerId) -> bool {
-        if state.turn_number != self.turn {
-            return false;
-        }
         let changes = &state.zone_changes_this_turn;
-        let Some(left) = changes.iter().rposition(|change| {
+        let Some(left) = (self.moves..changes.len()).rev().find(|&index| {
+            let change = &changes[index];
             change.object_id == tutor.id
                 && change.from_zone == Some(Zone::Stack)
-                && matches!(change.to_zone, Zone::Graveyard | Zone::Exile)
+                && change.to_zone != Zone::Stack
         }) else {
             return false;
         };
-        let Some(cast) = changes
-            .iter()
-            .take(left)
-            .rposition(|change| change.object_id == tutor.id && change.to_zone == Zone::Stack)
-        else {
+        let Some(cast) = (self.moves..left).rev().find(|&index| {
+            let change = &changes[index];
+            change.object_id == tutor.id && change.to_zone == Zone::Stack
+        }) else {
             return false;
         };
         let drawn = state
@@ -217,20 +228,22 @@ impl RootSight {
 
     /// Where each tutor the seat held at the root is at `state`. A tutor that
     /// left the hand any other way (discarded, put into the library, taken by
-    /// another player), or was cast and found nothing, covers nothing.
+    /// another player), or was cast and found nothing, covers nothing. At a
+    /// position in a later turn, where the moves that would tell are gone,
+    /// every one counts as held: casting a tutor never scores below holding it.
     fn tutors_at<'a>(
         &'a self,
         state: &'a GameState,
         player: PlayerId,
     ) -> impl Iterator<Item = (&'a RootTutor, TutorAt)> + 'a {
+        let later_turn = state.turn_number != self.turn;
         self.tutors.iter().filter_map(move |tutor| {
             let card = state.objects.get(&tutor.id)?;
             let at = match card.zone {
                 Zone::Hand if card.owner == player => TutorAt::Held,
                 Zone::Stack => TutorAt::Held,
-                Zone::Graveyard | Zone::Exile if self.found_by(tutor, state, player) => {
-                    TutorAt::Found
-                }
+                _ if later_turn => TutorAt::Held,
+                _ if self.found_by(tutor, state, player) => TutorAt::Found,
                 _ => return None,
             };
             Some((tutor, at))
@@ -681,8 +694,9 @@ mod tests {
     /// reach. A tutor countered while a land was fetched onto the battlefield, a tutor
     /// discarded while another spell put a card into the hand, and a tutor whose resolution
     /// the seat only drew during all found nothing; one that resolved and put a card into the
-    /// hand found it, but not at a position in a later turn, where the moves that say so are
-    /// gone. Each is scored the same whichever card is on top of the library.
+    /// hand found it. At a position in a later turn, where the moves that say so are gone, a
+    /// cast tutor counts as held, never below it. Each is scored the same whichever card is on
+    /// top of the library.
     #[test]
     fn a_cast_tutor_is_credited_only_with_what_its_own_resolution_found() {
         let scores: Vec<[f64; 6]> = [["Power Artifact", "Swamp"], ["Swamp", "Power Artifact"]]
@@ -718,22 +732,34 @@ mod tests {
                     Zone::Hand,
                 );
                 let drawn = moved(&drew(&cast), tutor, Zone::Graveyard);
-                // The engine clears the turn's moves as the next turn begins; the credit does
+                // The engine clears the turn's moves as the next turn begins; the score does
                 // not rest on that, so they are left here.
-                let mut next_turn = tutored.clone();
-                next_turn.turn_number += 1;
+                let next_turn = |state: &GameState| {
+                    let mut state = state.clone();
+                    state.turn_number += 1;
+                    state
+                };
+                assert_eq!(
+                    view.progress(&next_turn(&tutored), P0),
+                    view.progress(&next_turn(&root), P0),
+                    "a tutor cast in an earlier turn of the line scores as one held"
+                );
+                assert_eq!(
+                    view.progress(&next_turn(&discarded), P0),
+                    view.progress(&next_turn(&root), P0)
+                );
                 [
                     view.progress(&tutored, P0),
                     view.progress(&fetched, P0),
                     view.progress(&answered_above, P0),
                     view.progress(&discarded, P0),
                     view.progress(&drawn, P0),
-                    view.progress(&next_turn, P0),
+                    view.progress(&next_turn(&tutored), P0),
                 ]
             })
             .collect();
         assert_eq!(scores[0], scores[1]);
-        assert_eq!(scores[0], [1.0, 0.5, 0.5, 0.5, 0.5, 0.5]);
+        assert_eq!(scores[0], [1.0, 0.5, 0.5, 0.5, 0.5, (-0.5f64).exp2()]);
     }
 
     /// A tutor in hand can find any card of the seat's combos, not only the ones missing where
@@ -755,5 +781,73 @@ mod tests {
         assert_eq!(view.progress(&root, P0), 1.0);
         let bounced = moved(&root, basalt, Zone::Library);
         assert_eq!(view.progress(&bounced, P0), (-HELD_TUTOR_STEP).exp2());
+    }
+
+    /// Green Sun's Zenith ("Search your library for a green creature card with mana value X or
+    /// less, put it onto the battlefield, then shuffle. Shuffle Green Sun's Zenith into its
+    /// owner's library."): its resolution ends with it going from the stack into the library,
+    /// not the graveyard. Cast for Dryad Arbor, a green creature land with mana value 0, it
+    /// found it, whichever card is on top of the library.
+    #[test]
+    fn a_tutor_that_shuffles_itself_away_found_what_it_put_onto_the_battlefield() {
+        let scores: Vec<[f64; 2]> = [["Dryad Arbor", "Swamp"], ["Swamp", "Dryad Arbor"]]
+            .into_iter()
+            .map(|library| {
+                let db = crate::test_support::shared_integration_card_db();
+                let mut scenario = GameScenario::new();
+                scenario.add_real_card(P0, "Basalt Monolith", Zone::Battlefield, db);
+                let zenith = scenario.add_real_card(P0, "Green Sun's Zenith", Zone::Hand, db);
+                for name in library {
+                    scenario.add_real_card(P0, name, Zone::Library, db);
+                }
+                scenario.add_real_card(P1, "Swamp", Zone::Library, db);
+                let mut root = scenario.build().state().clone();
+                crate::test_support::register_deck_lists(&mut root, Some(db));
+                let session = AiSession::from_game(&root)
+                    .with_combos(
+                        P0,
+                        vec![combo("arbor", &["Basalt Monolith", "Dryad Arbor"])],
+                    )
+                    .with_rehearsals(P0, [("arbor".to_string(), wins(&[]))]);
+                let view = view_at(&root, &session);
+                let cast = moved(&root, zenith, Zone::Stack);
+                let fetched = moved(
+                    &moved(&cast, top(&root), Zone::Battlefield),
+                    zenith,
+                    Zone::Library,
+                );
+                [view.progress(&root, P0), view.progress(&fetched, P0)]
+            })
+            .collect();
+        assert_eq!(scores[0], scores[1]);
+        assert_eq!(scores[0], [(-HELD_TUTOR_STEP).exp2(), 1.0]);
+    }
+
+    /// Only the line's own moves count: a tutor that resolved before the seat began deciding,
+    /// whose card went back into the library and which came back to the hand, finds nothing
+    /// when the line discards it and another spell puts that card into the hand.
+    #[test]
+    fn a_tutor_is_credited_only_with_a_find_of_the_line() {
+        let (before, [_, _, tutor]) = tutor_board(["Power Artifact", "Swamp"]);
+        let mut before = before;
+        let impulse = create_object(
+            &mut before,
+            CardId(500),
+            P0,
+            "Impulse".to_string(),
+            Zone::Hand,
+        );
+        let card = top(&before);
+        let earlier = resolved(&before, tutor, card, Zone::Hand);
+        let root = moved(&moved(&earlier, card, Zone::Library), tutor, Zone::Hand);
+        let view = view_at(&root, &mana_session(&root));
+        assert_eq!(view.progress(&root, P0), (-0.5f64).exp2());
+        let discarded = resolved(
+            &moved(&root, tutor, Zone::Graveyard),
+            impulse,
+            card,
+            Zone::Hand,
+        );
+        assert_eq!(view.progress(&discarded, P0), 0.5);
     }
 }

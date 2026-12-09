@@ -1176,8 +1176,14 @@ impl PursuitView {
         state: &'a GameState,
         player: PlayerId,
     ) -> impl Iterator<Item = Vec<&'a str>> + 'a {
-        let reach = Reach::new(state, player, None);
-        self.combos_of(player)
+        let combos = self.combos_of(player);
+        // A seat with nothing to pursue builds nothing.
+        let reach = if combos.is_empty() {
+            None
+        } else {
+            Reach::new(state, player, None)
+        };
+        combos
             .iter()
             .filter_map(move |combo| reach.as_ref()?.missing(combo))
     }
@@ -1209,13 +1215,18 @@ impl PursuitView {
     /// any policy is asked.
     pub(crate) fn holds(&self, state: &GameState, player: PlayerId, name: &str) -> bool {
         let name = name.to_lowercase();
+        let mut holding = self
+            .combos_of(player)
+            .iter()
+            .filter(|combo| combo.held.contains(&name))
+            .peekable();
+        if holding.peek().is_none() {
+            return false;
+        }
         let Some(reach) = Reach::new(state, player, None) else {
             return false;
         };
-        self.combos_of(player)
-            .iter()
-            .filter(|combo| combo.held.contains(&name))
-            .any(|combo| reach.missing(combo).is_some())
+        holding.any(|combo| reach.missing(combo).is_some())
     }
 
     /// What each of the deciding seat's cards is to a combo it is putting
@@ -1228,6 +1239,9 @@ impl PursuitView {
         let mut pieces: Vec<&'a str> = Vec::new();
         let mut payoffs: Vec<&'a str> = Vec::new();
         let mut to_find: Vec<&'a str> = Vec::new();
+        if self.combos.is_empty() {
+            return None;
+        }
         let reach = Reach::new(state, player, None)?;
         for combo in &self.combos {
             let Some(still_missing) = reach.missing(combo) else {
@@ -1455,13 +1469,8 @@ fn searches_own_library(target_player: Option<&TargetFilter>) -> bool {
 ///   Vampiric Tutor). A search that only reveals the card and shuffles it back
 ///   (Grim Reminder), or puts it into a graveyard or exile and no further,
 ///   delivers nothing; nor does a later move or cast of some other card.
-#[cfg(test)]
-fn delivers_found_card(search: &AbilityDefinition) -> bool {
-    !search_deliveries(search).is_empty()
-}
-
 /// The zones a search moves the card it found into out of the library, on the
-/// branches that deliver it ([`delivers_found_card`]): a hand or the
+/// branches that deliver it: a hand or the
 /// battlefield where it is moved there at once, the zone an earlier step parked
 /// it in (Beseech the Mirror's exile), the stack for a card cast straight from
 /// the library, and the library itself for a card put on top of it. Empty when
@@ -2843,11 +2852,9 @@ mod tests {
         let mut exile = move_it("Library", "Exile");
         exile["condition"] = serde_json::json!({"type": "AdditionalCostPaid"});
         exile["else_ability"] = move_it("Library", "Hand");
-        assert!(delivers_found_card(&search_then(exile)));
+        assert!(!search_deliveries(&search_then(exile)).is_empty());
         // Control: without the branch, exiling it delivers nothing.
-        assert!(!delivers_found_card(&search_then(move_it(
-            "Library", "Exile"
-        ))));
+        assert!(search_deliveries(&search_then(move_it("Library", "Exile"))).is_empty());
     }
 
     /// CR 608.2c: a cast "of the card exiled this way" reads the resolution's tracked set as
@@ -2879,18 +2886,9 @@ mod tests {
             moved["sub_ability"] = cast;
             search_then(moved)
         };
-        assert!(!delivers_found_card(&then(
-            move_it("Library", "Graveyard"),
-            cast_from(0)
-        )));
-        assert!(!delivers_found_card(&then(
-            move_it("Library", "Exile"),
-            cast_from(7)
-        )));
-        assert!(delivers_found_card(&then(
-            move_it("Library", "Exile"),
-            cast_from(0)
-        )));
+        assert!(search_deliveries(&then(move_it("Library", "Graveyard"), cast_from(0))).is_empty());
+        assert!(search_deliveries(&then(move_it("Library", "Exile"), cast_from(7))).is_empty());
+        assert!(!search_deliveries(&then(move_it("Library", "Exile"), cast_from(0))).is_empty());
     }
 
     /// CR 401.2 + CR 401.3: a card the seat cannot place anywhere it sees can be in its library
@@ -3148,10 +3146,8 @@ mod tests {
             .expect("a well-formed ability")
         };
         let other_card = serde_json::json!({"type": "Typed", "type_filters": ["Creature"]});
-        assert!(!delivers_found_card(&spell(other_card)));
-        assert!(delivers_found_card(&spell(
-            serde_json::json!({"type": "Any"})
-        )));
+        assert!(search_deliveries(&spell(other_card)).is_empty());
+        assert!(!search_deliveries(&spell(serde_json::json!({"type": "Any"}))).is_empty());
     }
 
     /// The view keeps names, not positions: a state where a piece went to the
