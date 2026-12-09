@@ -194,8 +194,9 @@ Seed for seed against the second row, nine games turned into wins and none the o
 The list is weak against that opponent either way: most games are still lost. The rehearsal
 costs time in every game until a host keeps its results (Yama does, per list).
 
-Not done yet: mulligans, holding a piece back from a discard or a block, protecting the
-turn the combo goes off, and counting progress in the position score. A rehearsal costs up
+Not done yet: mulligans, holding a piece back from a block, and protecting the turn the
+combo goes off. Progress in the position score is counted since 2026-12-09 (below), which
+also keeps a piece through a discard the evaluator picks. A rehearsal costs up
 to three searches. A rehearsal is one position: a card an opponent has in play when it runs
 can decide the answer for the whole game. One the clock cuts short is not kept.
 
@@ -364,6 +365,56 @@ Still missing:
   still to resolve, so its take never leaves an empty stack. Finishing it needs the take's
   own tail certified with the loop (an engine shortcut ending point after the lap), not a
   resolution in the window.
+
+### Progress in the position score (2026-12-09)
+
+The search valued a line by life, board, cards and mana. A line that cast Demonic Tutor for the
+last card of a rehearsed combo and a line that cast a 2/2 differed only by the 2/2's body, and
+losing a piece cost only that card's scalar. Now a seat pursuing a combo it rehearsed and won
+with adds how close it stands (`combo/progress.rs`, `PlannerServices::combo_progress_term`):
+
+- **The curve.** For each pursued combo, the steps still to take: each card not in reach
+  (hand, command zone, the seat's battlefield) is one, a tutor in hand that can find it covers
+  it at half a step, and a tutor cast in the line that found a card covers it. The term is
+  `2^-steps` of `ASSEMBLED_COMBO_VALUE` (16) for the nearest combo, not the sum of them. A combo
+  with a card that can no longer be in the library is worth nothing, so a piece lost with no
+  other copy costs the whole share.
+- **What it reads.** Only what the seat knew where it began deciding (`RootSight`): the search
+  plays on the real game, so a simulated draw takes the real top card (CR 401.2). A card the
+  seat could not see there counts at a leaf by where it is, never by what it is: drawing the
+  missing piece and drawing a land score alike. A tutor is credited with the card it was cast
+  for when a card the seat could not see came into its reach other than by a draw (CR 121.1),
+  whatever the simulated search took. Other seats score no progress.
+- **Simulated tutors.** Quiescence answers the deciding seat's own prompts with its pursuit, so
+  a simulated Demonic Tutor takes the missing piece (it took the scalar-best card before). A
+  leaf where the seat owes its own prompt while a spell is still resolving (the library search
+  of a tutor whose spell has left the stack, CR 608.2c) is resolved before it is scored; before,
+  the deeper rungs valued the tutor as if it had found nothing.
+- **Unchanged for everyone else.** A seat with no catalog, or whose rehearsal showed no win,
+  scores exactly as before: every new path is gated on a pursued win. The combo search
+  (`combo/certify.rs`) does not read the evaluator.
+
+Whole games (`deck_knowledge_in_whole_games`, seeds 1000-1199, paired with main on the same
+seeds):
+
+| Opponent | Knowledge | Wins main → branch | Gained | Lost | Assembled |
+|---|---|---|---|---|---|
+| Fair | Rehearsed | 55 → 64 | 25 | 16 | 78 → 100 |
+| Fair | KnownBeforeGame | 55 → 66 | 27 | 16 | 81 → 104 |
+| Interactive | Rehearsed | 44 → 53 | 18 | 9 | 55 → 69 |
+| Interactive | KnownBeforeGame | 45 → 53 | 18 | 10 | 58 → 73 |
+
+Pooled, 88 games turned into wins and 51 into losses (sign test p = 0.002). The weight was
+chosen on seeds 1000-1079: 8 and 16 gained about the same and cannot be told apart over all
+200 seeds; 32 and 48 assembled more often but lost more of those games, and against the
+interactive opponent gave the gain back. 16 is the smallest of them at which a seat made to
+discard keeps a piece it has no other copy of.
+
+Known gaps: a card the seat saw, shuffled back into its library by a line and drawn again,
+counts as itself (whether the line draws it rests on the shuffle); a tutor that puts the card
+on top of the library or into the graveyard (Vampiric Tutor, Entomb) finds nothing once cast;
+the seat still loses many of the games in which it assembled the combo (lost-assembled rises
+with the assembly count).
 
 ## Design
 

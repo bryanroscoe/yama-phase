@@ -21,8 +21,10 @@
 //! - a tutor in hand that can find one of them covers it at half a step: it
 //!   still has to be cast;
 //! - a tutor cast during the line, with a card the seat could not see before
-//!   now in its reach, has found it: the search takes the card the seat wants
-//!   (`search::deterministic_choice`, the library search arm).
+//!   now in its reach by other means than a draw, has found it: the search
+//!   takes the card the seat wants (`search::deterministic_choice`, the
+//!   library search arm, which quiescence answers for the deciding seat with
+//!   its pursuit).
 //!
 //! A combo `steps` away is worth `2^-steps` of an assembled one; the term is
 //! the best of the seat's combos, not their sum, as two combos one card away
@@ -41,6 +43,16 @@
 //! into its hand is credited with the card the tutor was cast for, whatever the
 //! search's copy of the game shows. Another seat's progress is never scored:
 //! the view answers for the deciding seat alone.
+//!
+//! ## Known gaps
+//!
+//! - A card the seat could see where it began deciding, shuffled back into its
+//!   library by the line and drawn again, counts as itself: whether the line's
+//!   copy of the game draws it again rests on the shuffle. Closing this needs a
+//!   record of the cards a line moved into a library.
+//! - A tutor that puts the card on top of the library or into the graveyard
+//!   (Vampiric Tutor, Entomb) covers it at half a step while held and finds
+//!   nothing once cast, since the card never reaches the seat's hand.
 
 use std::collections::HashSet;
 
@@ -53,12 +65,16 @@ use super::plan::{missing, reachable, PursuitView};
 
 /// Eval units of a complete combo the seat has not played yet. On the
 /// planner's scale a 2/2 on the battlefield is about 8 and a land about 7.5,
-/// so an assembled combo is worth about two creatures, and a tutor in hand for
-/// the one card still missing (`2^-0.5`) a little more than one. Chosen by the
-/// whole-game bench (`deck_knowledge_in_whole_games`, seeds 1000-1079, paired
-/// with main): 16 gained 38 games and lost 18; 32 and 48 assembled more often
-/// but lost more of those games and gave back the gain against an opponent
-/// that answers the combo.
+/// so an assembled combo is worth about two creatures.
+///
+/// Chosen by the whole-game bench (`deck_knowledge_in_whole_games`, paired
+/// with main on the same seeds). On seeds 1000-1079, 8 gained 36 games and
+/// lost 12, 16 gained 38 and lost 18, and 32 and 48 assembled more often but
+/// lost more of those games and gave back the gain against an opponent that
+/// answers the combo. Over seeds 1000-1199, 8 and 16 cannot be told apart
+/// (16 to 8: 22 games gained, 16 lost). 16 is the smallest of them at which a
+/// seat made to discard keeps a combo piece it has no other copy of: at 8 it
+/// discards as a seat without the combo does.
 pub(crate) const ASSEMBLED_COMBO_VALUE: f64 = 16.0;
 
 /// The steps a tutor in hand covers for the card it can find: it still has to
