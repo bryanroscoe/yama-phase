@@ -107,14 +107,11 @@ struct RootTutor {
 }
 
 impl RootTutor {
-    /// Take the first card of `missing` this tutor can find, if any.
-    fn take_from(&self, missing: &mut Vec<&str>) -> bool {
-        let found = missing.iter().position(|card| {
-            self.finds
-                .iter()
-                .any(|found| found.eq_ignore_ascii_case(card))
-        });
-        found.map(|index| missing.remove(index)).is_some()
+    /// Whether this tutor's library search can find `card`.
+    fn finds(&self, card: &str) -> bool {
+        self.finds
+            .iter()
+            .any(|found| found.eq_ignore_ascii_case(card))
     }
 }
 
@@ -240,26 +237,71 @@ impl PursuitView {
 /// A live combo's share of an assembled one, given the cards it is `missing`,
 /// the seat's root tutors and how many cards the seat could not see at the
 /// root its searches have `found` ([`RootSight::found`]).
-fn share(mut missing: Vec<&str>, tutors: &[(&RootTutor, TutorAt)], found: usize) -> f64 {
-    // A cast tutor found a card only if a search brought one the seat could
-    // not see into its reach.
-    let mut credited = 0;
-    for (tutor, _) in tutors.iter().filter(|(_, at)| matches!(at, TutorAt::Spent)) {
-        if credited == found {
-            break;
-        }
-        if tutor.take_from(&mut missing) {
-            credited += 1;
-        }
-    }
-    let mut covered: u32 = 0;
-    for (tutor, _) in tutors.iter().filter(|(_, at)| matches!(at, TutorAt::Held)) {
-        if tutor.take_from(&mut missing) {
-            covered += 1;
-        }
-    }
-    let steps = missing.len() as f64 + HELD_TUTOR_STEP * f64::from(covered);
+///
+/// Each tutor covers at most one card and each card is covered by at most one
+/// tutor, so the cover is a matching of tutors to cards. It is a maximum one,
+/// whatever order the tutors were held in, and takes the cast tutors first: a
+/// card a search found is a whole step, one a tutor in hand can find half of
+/// one. A cast tutor found a card only if a search brought one the seat could
+/// not see into its reach, so no more of them count than `found`.
+fn share(missing: Vec<&str>, tutors: &[(&RootTutor, TutorAt)], found: usize) -> f64 {
+    let mut matching = TutorMatching {
+        missing: &missing,
+        tutors,
+        owner: vec![None; missing.len()],
+    };
+    let spent = (0..tutors.len())
+        .filter(|&tutor| matches!(tutors[tutor].1, TutorAt::Spent))
+        .filter(|&tutor| matching.cover(tutor))
+        .take(found)
+        .count();
+    // `take` stops asking once `found` cast tutors are matched, so no further
+    // cast tutor is matched; every match from here on is a held tutor's.
+    let held = (0..tutors.len())
+        .filter(|&tutor| matches!(tutors[tutor].1, TutorAt::Held))
+        .filter(|&tutor| matching.cover(tutor))
+        .count();
+    let uncovered = missing.len() - spent - held;
+    let steps = uncovered as f64 + HELD_TUTOR_STEP * held as f64;
     (-steps).exp2()
+}
+
+/// A matching of tutors to the missing cards they can find, grown one tutor at
+/// a time by augmenting paths (Kuhn's algorithm): a tutor once matched stays
+/// matched, though the card it covers may change.
+struct TutorMatching<'a, 'm> {
+    missing: &'m [&'m str],
+    tutors: &'a [(&'a RootTutor, TutorAt)],
+    /// The tutor covering each missing card.
+    owner: Vec<Option<usize>>,
+}
+
+impl TutorMatching<'_, '_> {
+    /// Match `tutor`, moving earlier matches to other cards they can find if
+    /// that frees one for it. Whether it is matched.
+    fn cover(&mut self, tutor: usize) -> bool {
+        let mut visited = vec![false; self.missing.len()];
+        self.augment(tutor, &mut visited)
+    }
+
+    fn augment(&mut self, tutor: usize, visited: &mut [bool]) -> bool {
+        let missing = self.missing;
+        for (card, name) in missing.iter().enumerate() {
+            if visited[card] || !self.tutors[tutor].0.finds(name) {
+                continue;
+            }
+            visited[card] = true;
+            let free = match self.owner[card] {
+                None => true,
+                Some(other) => self.augment(other, visited),
+            };
+            if free {
+                self.owner[card] = Some(tutor);
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -518,5 +560,36 @@ mod tests {
         let empty = drew(&drew(&root));
         assert!(empty.library_of(P0).is_empty());
         assert_eq!(view.progress(&empty, P0), (-0.5f64).exp2());
+    }
+
+    /// Two tutors in hand whose searches overlap cover both cards whatever order they were
+    /// held in: Demonic Tutor finds any card, Fabricate only an artifact (Basalt Monolith, not
+    /// the Aura Power Artifact). Each tutor still covers one card at most.
+    #[test]
+    fn tutors_cover_the_missing_cards_whatever_order_they_were_held_in() {
+        let tutor = |id: u64, finds: &[&str]| RootTutor {
+            id: ObjectId(id),
+            finds: finds.iter().map(|card| card.to_string()).collect(),
+        };
+        let demonic = tutor(1, &["Basalt Monolith", "Power Artifact"]);
+        let fabricate = tutor(2, &["Basalt Monolith"]);
+        let missing = || vec!["Basalt Monolith", "Power Artifact"];
+        let both = (-2.0 * HELD_TUTOR_STEP).exp2();
+        for held in [
+            [(&demonic, TutorAt::Held), (&fabricate, TutorAt::Held)],
+            [(&fabricate, TutorAt::Held), (&demonic, TutorAt::Held)],
+        ] {
+            assert_eq!(share(missing(), &held, 0), both);
+        }
+        assert_eq!(
+            share(missing(), &[(&demonic, TutorAt::Held)], 0),
+            (-1.5f64).exp2()
+        );
+        // A cast Demonic Tutor that found a card takes the card only it can find, so
+        // Fabricate in hand still covers Basalt Monolith.
+        let cast = [(&fabricate, TutorAt::Held), (&demonic, TutorAt::Spent)];
+        assert_eq!(share(missing(), &cast, 1), (-HELD_TUTOR_STEP).exp2());
+        // With nothing found, the cast tutor covers nothing.
+        assert_eq!(share(missing(), &cast, 0), (-1.5f64).exp2());
     }
 }
