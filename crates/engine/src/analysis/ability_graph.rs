@@ -705,11 +705,6 @@ fn minted_mana_abilities(effect: &Effect) -> Vec<AbilityDefinition> {
     abilities
 }
 
-/// The central deliverable: project a single [`Effect`] onto its static resource
-/// contribution. Exhaustive **no-wildcard** match over all 207 `Effect` variants
-/// — five priority families modeled (CR 106.1 / 122.1 / 120.1 / 701.26 / 601.2),
-/// every other variant `Projection::Unmodeled` (contributes nothing). PR-4b
-/// reclassifies unmodeled arms without touching this match's exhaustiveness.
 /// CR 120.1 + CR 115.1: whether damage dealt to `target` can be dealt to an opponent. A filter
 /// that names only objects (a creature, "it", the entering creature) or its controller does
 /// not; a player filter, "any target", and a recipient only the game decides (an earlier
@@ -806,6 +801,11 @@ fn players_reach(player_filter: Option<&PlayerFilter>) -> DamageReach {
     }
 }
 
+/// The central deliverable: project a single [`Effect`] onto its static resource
+/// contribution. Exhaustive **no-wildcard** match over all 207 `Effect` variants
+/// — five priority families modeled (CR 106.1 / 122.1 / 120.1 / 701.26 / 601.2),
+/// every other variant `Projection::Unmodeled` (contributes nothing). PR-4b
+/// reclassifies unmodeled arms without touching this match's exhaustiveness.
 fn effect_projection(effect: &Effect) -> Projection {
     let mut b = Proj::default();
     // CR 111.1 + CR 603.6a: a token's entry is an enters-the-battlefield event.
