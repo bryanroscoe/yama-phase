@@ -3616,7 +3616,9 @@ fn a_seat_keeps_its_combo_piece_when_made_to_discard() {
         state.waiting_for
     );
     let kept = |answer: &GameAction| {
-        !selected_names(state, answer).contains(&"Power Artifact".to_string())
+        !selected_names(state, answer)
+            .iter()
+            .any(|name| name == "Power Artifact")
     };
     let pursuing = p0_answer(state, true);
     assert!(kept(&pursuing), "{:?}", selected_names(state, &pursuing));
