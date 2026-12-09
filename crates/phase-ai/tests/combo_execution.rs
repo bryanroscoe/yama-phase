@@ -3562,3 +3562,66 @@ fn a_rehearsal_tries_every_card_in_hand_before_a_payoff() {
         "{outcome:?}"
     );
 }
+
+/// Goal 3, a piece lost costs something: made to discard two of four cards (Mind Rot, "Target
+/// player discards two cards."), a seat pursuing Basalt Monolith + Power Artifact with both in
+/// hand keeps Power Artifact, the only copy in its deck. It may let Basalt Monolith go: its
+/// library still holds another. Without the progress term a piece is worth no more than any
+/// card in hand, and the same seat with no catalog throws Power Artifact away.
+#[test]
+fn a_seat_keeps_its_combo_piece_when_made_to_discard() {
+    let db = integration_card_db();
+    let mut board = Board::with_real_p0_library(
+        &db,
+        &[
+            "Wastes",
+            "Wastes",
+            "Walking Ballista",
+            "Wastes",
+            "Wastes",
+            "Basalt Monolith",
+        ],
+    );
+    board.hand("Power Artifact");
+    board.hand("Basalt Monolith");
+    board.hand("Walking Corpse");
+    board.hand("Gifted Aetherborn");
+    let rot = board
+        .scenario
+        .add_real_card(P1, "Mind Rot", Zone::Hand, &db);
+    for _ in 0..3 {
+        board
+            .scenario
+            .add_real_card(P1, "Swamp", Zone::Battlefield, &db);
+    }
+    board.knows_its_deck();
+    let mut runner = board.runner();
+    {
+        let state = runner.state_mut();
+        state.active_player = P1;
+        state.priority_player = P1;
+        state.waiting_for = WaitingFor::Priority { player: P1 };
+    }
+    drop(runner.cast(rot).target_player(P0).commit());
+    pass_until(&mut runner, |waiting| {
+        waiting.acting_player() == Some(P0) && !matches!(waiting, WaitingFor::Priority { .. })
+    });
+    let state = runner.state();
+    assert!(
+        matches!(
+            state.waiting_for,
+            WaitingFor::DiscardChoice { count: 2, .. }
+        ),
+        "{:?}",
+        state.waiting_for
+    );
+    let kept = |answer: &GameAction| {
+        !selected_names(state, answer)
+            .iter()
+            .any(|name| name == "Power Artifact")
+    };
+    let pursuing = p0_answer(state, true);
+    assert!(kept(&pursuing), "{:?}", selected_names(state, &pursuing));
+    let none = p0_answer(state, false);
+    assert!(!kept(&none), "{:?}", selected_names(state, &none));
+}

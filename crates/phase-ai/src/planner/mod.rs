@@ -1584,7 +1584,26 @@ impl<'a> PlannerServices<'a> {
         let card_adv =
             crate::card_advantage::differential(state, self.ai_player) * weights.card_advantage;
 
-        tactical + synergy + zones + card_adv + self.threat_adjustment(state)
+        tactical
+            + synergy
+            + zones
+            + card_adv
+            + self.threat_adjustment(state)
+            + self.combo_progress_term(state, tactical)
+    }
+
+    /// The deciding seat's progress toward a combo it rehearsed and won with
+    /// ([`crate::combo::progress`]), in eval units, for a position whose
+    /// evaluation so far is `value`. Both leaf paths add it, so they cannot
+    /// drift apart. Zero for a seat that pursues nothing (no catalog, or no
+    /// rehearsed win), and at a won or lost position, whose value it leaves
+    /// alone (`eval::terminal_outcome`).
+    fn combo_progress_term(&self, state: &GameState, value: f64) -> f64 {
+        if self.context.pursuit.is_empty() || crate::eval::terminal_outcome(value).is_some() {
+            return 0.0;
+        }
+        self.context.pursuit.progress(state, self.ai_player)
+            * crate::combo::progress::ASSEMBLED_COMBO_VALUE
     }
 
     /// Adjust evaluation based on opponent threat probabilities.
@@ -1628,7 +1647,9 @@ impl<'a> PlannerServices<'a> {
 
     pub fn evaluate_for_planner(&self, state: &GameState) -> ValueEstimate {
         let weights = self.context.adjusted_weights.for_turn(state.turn_number);
-        evaluate_for_planner(state, self.ai_player, weights)
+        let mut estimate = evaluate_for_planner(state, self.ai_player, weights);
+        estimate.value += self.combo_progress_term(state, estimate.value);
+        estimate
     }
 
     /// Quiescence search: resolve forced actions and mechanical choices until the
@@ -1769,12 +1790,19 @@ impl<'a> PlannerServices<'a> {
                 .waiting_for
                 .acting_player()
                 .unwrap_or(self.ai_player);
-            if let Some(action) = crate::search::deterministic_choice(
+            // The deciding seat's own prompts are answered with what it is
+            // putting together, as its real decision would: a simulated library
+            // search takes the card its combo is missing, a simulated discard
+            // keeps the combo's cards. Every other seat's, and every seat's
+            // without a rehearsed win, as before.
+            let pursuit = Some(&*self.context.pursuit)
+                .filter(|pursuit| acting_player == self.ai_player && !pursuit.is_empty());
+            if let Some(action) = crate::search::deterministic_choice_pursuing(
                 cursor.state(),
                 acting_player,
                 self.config,
                 &actions,
-                None,
+                pursuit,
             ) {
                 match self.quiesce_step(node, &mut cursor, action) {
                     QuiesceStep::Advanced(next) => {
@@ -1803,6 +1831,26 @@ impl<'a> PlannerServices<'a> {
         cursor
     }
 
+    /// Whether a leaf must be quiesced before it is scored: [`needs_quiescence`],
+    /// or, for a seat pursuing a rehearsed combo, a prompt the deciding seat
+    /// owes while a spell or ability is still resolving (CR 608.2c: the
+    /// controller follows its instructions in order, so the resolution is not
+    /// over until the prompt is answered). Its stack entry is gone by then
+    /// (`state.stack` is empty at a library search's `SearchChoice`), though the
+    /// spell itself is put into its owner's graveyard only as the final part of
+    /// its resolution (CR 608.2n), and its remaining instructions are a frame of
+    /// the resolution stack. Scoring such a leaf as it stands would value a
+    /// tutor before it finds anything, which is exactly what the combo progress
+    /// term must see resolved. Seats without a pursued combo keep
+    /// [`needs_quiescence`] alone.
+    fn leaf_needs_quiescence(&self, state: &GameState) -> bool {
+        needs_quiescence(state)
+            || (!self.context.pursuit.is_empty()
+                && !state.resolution_stack.is_empty()
+                && !matches!(state.waiting_for, WaitingFor::Priority { .. })
+                && state.waiting_for.acting_player() == Some(self.ai_player))
+    }
+
     /// Evaluate a leaf state with quiescence: if the stack is non-empty and only
     /// forced passes remain, resolve through them before evaluating.
     /// Once the wall-clock deadline is blown, skip quiescence — the cached
@@ -1821,7 +1869,7 @@ impl<'a> PlannerServices<'a> {
         node: Option<SearchNodeId>,
         state: &GameState,
     ) -> f64 {
-        if !needs_quiescence(state) || self.deadline.expired() {
+        if !self.leaf_needs_quiescence(state) || self.deadline.expired() {
             return self.evaluate_state_cached(state);
         }
         let quiesced = self.quiesce_at(node, state);
@@ -1836,7 +1884,7 @@ impl<'a> PlannerServices<'a> {
     /// [`PlannerServices::quiesced_leaf_eval`] for a position that may be
     /// tracked; `node`, when given, must identify `state`.
     fn quiesced_leaf_eval_at(&mut self, node: Option<SearchNodeId>, state: &GameState) -> f64 {
-        if !needs_quiescence(state) || self.deadline.expired() {
+        if !self.leaf_needs_quiescence(state) || self.deadline.expired() {
             let value = self.evaluate_for_planner(state);
             return self.reduce_utility(state, &value);
         }
@@ -7894,6 +7942,251 @@ pub(crate) mod tests {
         assert!(
             first == services.quiesce(&stacked),
             "equals untracked quiescence"
+        );
+    }
+}
+
+/// The deck plan's term in the leaf value ([`PlannerServices::combo_progress_term`]) and the
+/// quiescence that answers the deciding seat's simulated prompts with what it pursues.
+#[cfg(test)]
+mod combo_progress_tests {
+    use std::sync::Arc;
+
+    use engine::game::scenario::GameScenario;
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::actions::GameAction;
+    use engine::types::game_state::{GameState, WaitingFor};
+    use engine::types::phase::Phase;
+    use engine::types::player::PlayerId;
+    use engine::types::zones::Zone;
+
+    use super::PlannerServices;
+    use crate::combo::{CatalogCombo, Rehearsal};
+    use crate::config::{create_config_for_players, AiDifficulty, Platform};
+    use crate::policies::registry::PolicyRegistry;
+    use crate::search::build_ai_context_with_session;
+    use crate::session::AiSession;
+
+    const P0: PlayerId = PlayerId(0);
+    const P1: PlayerId = PlayerId(1);
+
+    /// P0 in its main phase with Basalt Monolith (tapped) on the battlefield, Walking Ballista,
+    /// Demonic Tutor ("Search your library for a card, put that card into your hand, then
+    /// shuffle.") and `alternative` in hand, and two Swamps. Its library holds Power Artifact
+    /// under four Wastes and over a Shivan Dragon, the card the scalar order takes first.
+    fn board(alternative: &str) -> GameState {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let basalt = scenario.add_real_card(P0, "Basalt Monolith", Zone::Battlefield, db);
+        scenario.add_real_card(P0, "Walking Ballista", Zone::Hand, db);
+        scenario.add_real_card(P0, "Demonic Tutor", Zone::Hand, db);
+        scenario.add_real_card(P0, alternative, Zone::Hand, db);
+        for _ in 0..2 {
+            scenario.add_real_card(P0, "Swamp", Zone::Battlefield, db);
+        }
+        for name in [
+            "Wastes",
+            "Wastes",
+            "Power Artifact",
+            "Wastes",
+            "Wastes",
+            "Shivan Dragon",
+        ] {
+            scenario.add_real_card(P0, name, Zone::Library, db);
+        }
+        for _ in 0..10 {
+            scenario.add_real_card(P1, "Wastes", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        state.objects.get_mut(&basalt).unwrap().tapped = true;
+        state
+    }
+
+    fn session(state: &GameState, rehearsal: Option<Rehearsal>) -> AiSession {
+        let session = AiSession::from_game(state);
+        let Some(rehearsal) = rehearsal else {
+            return session;
+        };
+        let combo = CatalogCombo {
+            id: "mana".to_string(),
+            cards: vec!["Basalt Monolith".to_string(), "Power Artifact".to_string()],
+        };
+        session
+            .with_combos(P0, vec![combo])
+            .with_rehearsals(P0, [("mana".to_string(), rehearsal)])
+    }
+
+    fn wins() -> Rehearsal {
+        Rehearsal::Wins {
+            with: vec!["Walking Ballista".to_string()],
+            cast: vec!["Power Artifact".to_string()],
+            setup: Vec::new(),
+            makes: Vec::new(),
+        }
+    }
+
+    fn cast(state: &GameState, name: &str) -> GameAction {
+        let decision = engine::ai_support::AiDecisionContract::issue(state, P0);
+        decision
+            .candidates
+            .iter()
+            .map(|candidate| candidate.action.clone())
+            .find(|action| {
+                matches!(action, GameAction::CastSpell { object_id, .. }
+                    if state.objects[object_id].name == name)
+            })
+            .unwrap_or_else(|| panic!("{name} can be cast"))
+    }
+
+    fn hand(state: &GameState) -> Vec<String> {
+        let mut names: Vec<String> = state.players[P0.0 as usize]
+            .hand
+            .iter()
+            .map(|id| state.objects[id].name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The same board just after P0's Demonic Tutor has left the stack: P0 owes the library
+    /// search (`SearchChoice`) and the stack is empty.
+    fn at_search(state: &GameState) -> GameState {
+        let mut at = state.clone();
+        engine::game::engine::apply_as_current(&mut at, cast(state, "Demonic Tutor")).unwrap();
+        for _ in 0..8 {
+            if matches!(at.waiting_for, WaitingFor::SearchChoice { .. }) {
+                break;
+            }
+            engine::game::engine::apply_as_current(&mut at, GameAction::PassPriority)
+                .expect("the tutor resolves once both players pass");
+        }
+        assert!(
+            matches!(at.waiting_for, WaitingFor::SearchChoice { player: P0, .. }),
+            "{:?}",
+            at.waiting_for
+        );
+        assert!(at.stack.is_empty());
+        at
+    }
+
+    fn services<'a>(
+        state: &GameState,
+        rehearsal: Option<Rehearsal>,
+        config: &'a crate::config::AiConfig,
+        policies: &'a PolicyRegistry,
+    ) -> PlannerServices<'a> {
+        let context =
+            build_ai_context_with_session(state, P0, config, Arc::new(session(state, rehearsal)));
+        PlannerServices::new(P0, config, policies, context)
+    }
+
+    fn config() -> crate::config::AiConfig {
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(7)
+    }
+
+    fn best(state: &GameState, rehearsal: Option<Rehearsal>) -> String {
+        let session = Arc::new(session(state, rehearsal));
+        let scored = crate::search::score_candidates_with_session(state, P0, &config(), &session);
+        let (action, _) = scored
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("P0 has candidates");
+        match action {
+            GameAction::CastSpell { object_id, .. } => state.objects[&object_id].name.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// Goal 3 as a decision: one card short of a rehearsed win, with a tutor that finds it and
+    /// nothing else worth doing (Barony Vampire costs more than the two Swamps make), the seat
+    /// tutors. Without the progress term the tutor line scores below passing; without the leaf
+    /// quiescence the deeper rungs score it before the search has found anything.
+    #[test]
+    fn a_seat_one_card_short_tutors_for_it() {
+        let state = board("Barony Vampire");
+        assert_eq!(best(&state, Some(wins())), "Demonic Tutor");
+    }
+
+    /// A simulated library search by the seat pursuing a win takes the card the win is missing;
+    /// a seat with no catalog keeps main's choice, which is not that card.
+    #[test]
+    fn a_simulated_tutor_takes_the_missing_piece() {
+        let (config, policies) = (config(), PolicyRegistry::default());
+        let state = board("Barony Vampire");
+        let mut after = state.clone();
+        engine::game::engine::apply_as_current(&mut after, cast(&state, "Demonic Tutor")).unwrap();
+
+        let mut pursuing = services(&state, Some(wins()), &config, &policies);
+        let quiesced = pursuing.quiesce(&after);
+        assert!(
+            hand(&quiesced).iter().any(|name| name == "Power Artifact"),
+            "{:?}",
+            hand(&quiesced)
+        );
+        assert_eq!(pursuing.context.pursuit.progress(&quiesced, P0), 1.0);
+
+        let mut plain = services(&state, None, &config, &policies);
+        let quiesced = plain.quiesce(&after);
+        assert!(
+            !hand(&quiesced).iter().any(|name| name == "Power Artifact"),
+            "{:?}",
+            hand(&quiesced)
+        );
+    }
+
+    /// A leaf where the pursuing seat owes its own search mid-resolution is resolved before it
+    /// is scored; for a seat without a pursued win the same leaf is scored as on main.
+    #[test]
+    fn a_leaf_at_the_seats_own_search_is_resolved_only_for_a_pursuing_seat() {
+        let (config, policies) = (config(), PolicyRegistry::default());
+        let state = board("Barony Vampire");
+        let at = at_search(&state);
+
+        let mut pursuing = services(&state, Some(wins()), &config, &policies);
+        assert!(pursuing.leaf_needs_quiescence(&at));
+        let resolved = pursuing.quiesce(&at);
+        assert_eq!(
+            pursuing.evaluate_state_quiesced(&at),
+            pursuing.evaluate_state(&resolved)
+        );
+        assert!(pursuing.evaluate_state_quiesced(&at) > pursuing.evaluate_state(&at));
+
+        for rehearsal in [None, Some(Rehearsal::NoWin)] {
+            let mut plain = services(&state, rehearsal, &config, &policies);
+            assert!(!plain.leaf_needs_quiescence(&at));
+            assert_eq!(
+                plain.evaluate_state_quiesced(&at),
+                plain.evaluate_state(&at)
+            );
+        }
+    }
+
+    /// The term is the pursued win's share of `ASSEMBLED_COMBO_VALUE` and nothing else: zero for
+    /// a seat with no catalog or no rehearsed win, zero at a decided position, and at the root
+    /// exactly the share a held tutor for the one missing card earns.
+    #[test]
+    fn the_term_scores_only_a_pursued_win_in_an_undecided_position() {
+        let (config, policies) = (config(), PolicyRegistry::default());
+        let state = board("Barony Vampire");
+        let at = at_search(&state);
+        for rehearsal in [None, Some(Rehearsal::NoWin)] {
+            let plain = services(&state, rehearsal, &config, &policies);
+            for position in [&state, &at] {
+                assert_eq!(plain.combo_progress_term(position, 0.0), 0.0);
+            }
+        }
+        let pursuing = services(&state, Some(wins()), &config, &policies);
+        let held = crate::combo::progress::ASSEMBLED_COMBO_VALUE * 2f64.powf(-0.5);
+        assert!((pursuing.combo_progress_term(&state, 0.0) - held).abs() < 1e-9);
+        assert_eq!(
+            pursuing.combo_progress_term(&state, crate::eval::WIN_SCORE),
+            0.0
+        );
+        assert_eq!(
+            pursuing.combo_progress_term(&state, crate::eval::LOSS_SCORE),
+            0.0
         );
     }
 }

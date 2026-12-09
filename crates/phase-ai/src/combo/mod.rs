@@ -17,6 +17,8 @@
 //!   win with, and the cards it then looks for
 //! - `payoff.rs` — which of a deck's permanents may spend what a combo makes
 //!   from the battlefield, for the rehearsal to try
+//! - `progress.rs` — how close the deciding seat stands to playing a combo it
+//!   rehearsed and won with, for the search's position score
 
 pub mod catalog;
 pub(crate) mod certify;
@@ -24,6 +26,7 @@ pub mod detection;
 pub mod line;
 pub(crate) mod payoff;
 pub mod plan;
+pub(crate) mod progress;
 pub mod registry;
 
 pub use catalog::{CatalogCombo, ComboCatalog};
