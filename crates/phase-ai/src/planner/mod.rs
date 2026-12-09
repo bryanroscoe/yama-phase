@@ -8119,7 +8119,7 @@ mod combo_progress_tests {
         let mut pursuing = services(&state, Some(wins()), &config, &policies);
         let quiesced = pursuing.quiesce(&after);
         assert!(
-            hand(&quiesced).contains(&"Power Artifact".to_string()),
+            hand(&quiesced).iter().any(|name| name == "Power Artifact"),
             "{:?}",
             hand(&quiesced)
         );
@@ -8128,7 +8128,7 @@ mod combo_progress_tests {
         let mut plain = services(&state, None, &config, &policies);
         let quiesced = plain.quiesce(&after);
         assert!(
-            !hand(&quiesced).contains(&"Power Artifact".to_string()),
+            !hand(&quiesced).iter().any(|name| name == "Power Artifact"),
             "{:?}",
             hand(&quiesced)
         );
