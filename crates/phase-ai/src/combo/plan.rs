@@ -1084,6 +1084,17 @@ pub(super) struct PursuedCombo {
     held: Vec<String>,
 }
 
+impl PursuedCombo {
+    /// The combo's cards, its `with` and its `setup`: every card its win needs.
+    pub(super) fn cards(&self) -> impl Iterator<Item = &str> {
+        self.pieces
+            .iter()
+            .chain(&self.with)
+            .chain(&self.setup)
+            .map(String::as_str)
+    }
+}
+
 impl PursuitView {
     /// `player`'s rehearsed wins, read from `session` once.
     pub(crate) fn of(session: &AiSession, player: PlayerId) -> Self {
@@ -1159,15 +1170,16 @@ impl PursuitView {
     }
 
     /// For every combo `player` is putting together or holds together at
-    /// `state`, the cards it still has to find ([`missing`]).
+    /// `state`, the cards it still has to find ([`Reach::missing`]).
     fn live<'a>(
         &'a self,
         state: &'a GameState,
         player: PlayerId,
     ) -> impl Iterator<Item = Vec<&'a str>> + 'a {
+        let reach = Reach::new(state, player, None);
         self.combos_of(player)
             .iter()
-            .filter_map(move |combo| missing(state, player, combo, None))
+            .filter_map(move |combo| reach.as_ref()?.missing(combo))
     }
 
     /// How much `player` wants each card it does not have yet, by lowercased
@@ -1197,10 +1209,13 @@ impl PursuitView {
     /// any policy is asked.
     pub(crate) fn holds(&self, state: &GameState, player: PlayerId, name: &str) -> bool {
         let name = name.to_lowercase();
+        let Some(reach) = Reach::new(state, player, None) else {
+            return false;
+        };
         self.combos_of(player)
             .iter()
             .filter(|combo| combo.held.contains(&name))
-            .any(|combo| missing(state, player, combo, None).is_some())
+            .any(|combo| reach.missing(combo).is_some())
     }
 
     /// What each of the deciding seat's cards is to a combo it is putting
@@ -1213,8 +1228,9 @@ impl PursuitView {
         let mut pieces: Vec<&'a str> = Vec::new();
         let mut payoffs: Vec<&'a str> = Vec::new();
         let mut to_find: Vec<&'a str> = Vec::new();
+        let reach = Reach::new(state, player, None)?;
         for combo in &self.combos {
-            let Some(still_missing) = missing(state, player, combo, None) else {
+            let Some(still_missing) = reach.missing(combo) else {
                 continue;
             };
             pieces.extend(combo.pieces.iter().map(String::as_str));
@@ -1368,27 +1384,53 @@ impl ComboRoles<'_> {
 /// puts it into a graveyard (CR 404.1: Entomb) delivers nothing a combo can be
 /// cast from.
 pub(crate) fn library_search_filters(card: &GameObject) -> Vec<&TargetFilter> {
-    let mut filters = Vec::new();
+    own_library_searches(card)
+        .map(|(filter, _)| filter)
+        .collect()
+}
+
+/// The zones `card`'s tutoring searches ([`library_search_filters`]) move the
+/// card they found into out of the library ([`search_deliveries`]), one of
+/// each.
+pub(super) fn library_search_deliveries(card: &GameObject) -> Vec<Zone> {
+    let mut zones: Vec<Zone> = Vec::new();
+    for zone in own_library_searches(card).flat_map(|(_, zones)| zones) {
+        if !zones.contains(&zone) {
+            zones.push(zone);
+        }
+    }
+    zones
+}
+
+/// Each search of its caster's own library `card` makes when it resolves as a
+/// spell that delivers what it found ([`library_search_filters`]), with the
+/// zones it moves that card into out of the library.
+fn own_library_searches(card: &GameObject) -> impl Iterator<Item = (&TargetFilter, Vec<Zone>)> {
     let mut pending: Vec<&AbilityDefinition> = card
         .abilities
         .iter()
         .filter(|ability| ability.kind == AbilityKind::Spell)
         .collect();
-    while let Some(ability) = pending.pop() {
-        if let Effect::SearchLibrary {
-            filter,
-            target_player,
-            ..
-        } = &*ability.effect
-        {
-            if searches_own_library(target_player.as_ref()) && delivers_found_card(ability) {
-                filters.push(filter);
+    std::iter::from_fn(move || {
+        while let Some(ability) = pending.pop() {
+            pending.extend(ability.sub_ability.as_deref());
+            pending.extend(ability.else_ability.as_deref());
+            if let Effect::SearchLibrary {
+                filter,
+                target_player,
+                ..
+            } = &*ability.effect
+            {
+                if searches_own_library(target_player.as_ref()) {
+                    let zones = search_deliveries(ability);
+                    if !zones.is_empty() {
+                        return Some((filter, zones));
+                    }
+                }
             }
         }
-        pending.extend(ability.sub_ability.as_deref());
-        pending.extend(ability.else_ability.as_deref());
-    }
-    filters
+        None
+    })
 }
 
 /// Whether a search's player binding is its caster's own library: no binding,
@@ -1413,22 +1455,38 @@ fn searches_own_library(target_player: Option<&TargetFilter>) -> bool {
 ///   Vampiric Tutor). A search that only reveals the card and shuffles it back
 ///   (Grim Reminder), or puts it into a graveyard or exile and no further,
 ///   delivers nothing; nor does a later move or cast of some other card.
+#[cfg(test)]
 fn delivers_found_card(search: &AbilityDefinition) -> bool {
+    !search_deliveries(search).is_empty()
+}
+
+/// The zones a search moves the card it found into out of the library, on the
+/// branches that deliver it ([`delivers_found_card`]): a hand or the
+/// battlefield where it is moved there at once, the zone an earlier step parked
+/// it in (Beseech the Mirror's exile), the stack for a card cast straight from
+/// the library, and the library itself for a card put on top of it. Empty when
+/// the search delivers nothing.
+fn search_deliveries(search: &AbilityDefinition) -> Vec<Zone> {
     if let Effect::SearchLibrary {
         split: Some(split), ..
     } = &*search.effect
     {
-        return usable_zone(split.primary_destination) || usable_zone(split.rest_destination);
+        return [split.primary_destination, split.rest_destination]
+            .into_iter()
+            .filter(|zone| usable_zone(*zone))
+            .collect();
     }
     let found = FoundCard {
         zone: Zone::Library,
+        left_library_to: Zone::Library,
         bound: true,
         tracked: None,
     };
-    search
-        .sub_ability
-        .as_deref()
-        .is_some_and(|next| follows_to_use(next, found))
+    let mut zones = Vec::new();
+    if let Some(next) = search.sub_ability.as_deref() {
+        follows_to_use(next, found, &mut zones);
+    }
+    zones
 }
 
 /// A zone a card can be played or used from once it is there: a hand, or the
@@ -1443,6 +1501,9 @@ fn usable_zone(zone: Zone) -> bool {
 struct FoundCard {
     /// The zone it is in.
     zone: Zone,
+    /// The zone it was first moved into out of the library; the library while
+    /// it has not left.
+    left_library_to: Zone,
     /// Whether "it" in the next instruction is still the found card: no
     /// instruction since chose objects of its own.
     bound: bool,
@@ -1488,20 +1549,32 @@ impl FoundCard {
     fn moved(self, effect: &Effect, destination: Zone) -> Self {
         Self {
             zone: destination,
+            left_library_to: self.delivered_to(destination),
             tracked: Some(engine::ai_support::this_way_cause(effect)),
             ..self
         }
     }
+
+    /// The zone the card went into out of the library, once a move takes it
+    /// from where it is to `destination`.
+    fn delivered_to(self, destination: Zone) -> Zone {
+        if self.zone == Zone::Library {
+            destination
+        } else {
+            self.left_library_to
+        }
+    }
 }
 
-/// Whether `ability`, or an instruction after it on any branch, delivers the
-/// found card ([`delivers_found_card`]), the card standing as `found` says when
-/// `ability` starts. `ability`'s continuation follows it with the card as
-/// `ability` left it; the branch an "if you don't" or "otherwise" takes runs
-/// instead of `ability`, so it starts with the card as `ability` found it.
-fn follows_to_use(ability: &AbilityDefinition, found: FoundCard) -> bool {
+/// The zones `ability`, or an instruction after it on any branch, delivers the
+/// found card from ([`search_deliveries`]), the card standing as `found` says
+/// when `ability` starts, added to `zones`. `ability`'s continuation follows it
+/// with the card as `ability` left it; the branch an "if you don't" or
+/// "otherwise" takes runs instead of `ability`, so it starts with the card as
+/// `ability` found it.
+fn follows_to_use(ability: &AbilityDefinition, found: FoundCard, zones: &mut Vec<Zone>) {
     let from_where_it_is = |origin: &Option<Zone>| origin.is_none_or(|zone| zone == found.zone);
-    let mut after = found;
+    let mut after = Some(found);
     match &*ability.effect {
         Effect::ChangeZone {
             origin,
@@ -1510,9 +1583,11 @@ fn follows_to_use(ability: &AbilityDefinition, found: FoundCard) -> bool {
             ..
         } if found.named_by(target) && from_where_it_is(origin) => {
             if usable_zone(*destination) {
-                return true;
+                zones.push(found.delivered_to(*destination));
+                after = None;
+            } else {
+                after = Some(found.moved(&ability.effect, *destination));
             }
-            after = found.moved(&ability.effect, *destination);
         }
         Effect::ChangeZoneAll {
             origin,
@@ -1521,47 +1596,56 @@ fn follows_to_use(ability: &AbilityDefinition, found: FoundCard) -> bool {
             ..
         } if found.in_set(target) && from_where_it_is(origin) => {
             if usable_zone(*destination) {
-                return true;
+                zones.push(found.delivered_to(*destination));
+                after = None;
+            } else {
+                after = Some(found.moved(&ability.effect, *destination));
             }
-            after = found.moved(&ability.effect, *destination);
         }
         Effect::CastFromZone { target, .. } if found.named_by(target) || found.in_set(target) => {
-            return true;
+            zones.push(found.delivered_to(Zone::Stack));
+            after = None;
         }
         Effect::PutAtLibraryPosition {
             target,
             position: LibraryPosition::Top,
             ..
-        } if found.named_by(target) && found.zone == Zone::Library => return true,
+        } if found.named_by(target) && found.zone == Zone::Library => {
+            zones.push(Zone::Library);
+            after = None;
+        }
         // A later search binds what follows it to the cards it finds
         // ([`library_search_filters`] asks about those). Only the branch that
         // skips it, where it is done "instead" on a condition, goes on with
         // this card (Increasing Ambition).
         Effect::SearchLibrary { .. } => {
-            return ability.condition.is_some()
-                && ability
-                    .else_ability
-                    .as_deref()
-                    .is_some_and(|skipped| follows_to_use(skipped, found));
+            if ability.condition.is_some() {
+                if let Some(skipped) = ability.else_ability.as_deref() {
+                    follows_to_use(skipped, found, zones);
+                }
+            }
+            return;
         }
         _ => {}
     }
-    // An instruction that chooses objects of its own rebinds "it".
-    let chooses_own = engine::types::ability::extract_target_filter_from_effect(&ability.effect)
+    if let Some(mut after) = after {
+        // An instruction that chooses objects of its own rebinds "it".
+        let chooses_own = engine::types::ability::extract_target_filter_from_effect(
+            &ability.effect,
+        )
         .is_some_and(|target| {
             !target.is_context_ref() && !found.named_by(target) && !found.in_set(target)
         });
-    if chooses_own {
-        after.bound = false;
+        if chooses_own {
+            after.bound = false;
+        }
+        if let Some(next) = ability.sub_ability.as_deref() {
+            follows_to_use(next, after, zones);
+        }
     }
-    ability
-        .sub_ability
-        .as_deref()
-        .is_some_and(|next| follows_to_use(next, after))
-        || ability
-            .else_ability
-            .as_deref()
-            .is_some_and(|otherwise| follows_to_use(otherwise, found))
+    if let Some(otherwise) = ability.else_ability.as_deref() {
+        follows_to_use(otherwise, found, zones);
+    }
 }
 
 /// The printed definitions of some of `player`'s deck-list cards, each staged
@@ -1571,7 +1655,7 @@ fn follows_to_use(ability: &AbilityDefinition, found: FoundCard) -> bool {
 /// object: a live copy may be hidden, or its characteristics changed by an
 /// effect (Song of the Dryads), and either would make the answer depend on
 /// something the seat does not know.
-struct DeckProbe {
+pub(super) struct DeckProbe {
     state: GameState,
     /// By lowercased name, the staged card.
     cards: Vec<(String, ObjectId)>,
@@ -1579,7 +1663,7 @@ struct DeckProbe {
 
 impl DeckProbe {
     /// `None` when `player` has no registered deck list.
-    fn new<'n>(
+    pub(super) fn new<'n>(
         state: &GameState,
         player: PlayerId,
         names: impl Iterator<Item = &'n str>,
@@ -1607,7 +1691,7 @@ impl DeckProbe {
 
     /// Whether a search by `source` with one of `filters` could find the
     /// deck-list card named `name`.
-    fn finds(&self, source: ObjectId, filters: &[&TargetFilter], name: &str) -> bool {
+    pub(super) fn finds(&self, source: ObjectId, filters: &[&TargetFilter], name: &str) -> bool {
         let Some((_, card)) = self
             .cards
             .iter()
@@ -1627,43 +1711,75 @@ fn deck_entries(pool: &PlayerDeckPool) -> impl Iterator<Item = &DeckEntry> {
         .chain(pool.current_commander.iter())
 }
 
-/// The cards of `combo`, its `with` and its `setup` that `player` does not
-/// have in reach at `state`, if every one of them may still be in the library to be found
-/// ([`LibraryAccount`]); empty once every card is in reach. `None` when the
-/// combo is not pursued: the seat has no registered deck list (CR 401.1), so it
-/// cannot infer what is left to find, or a card it is missing cannot be in its
-/// library (it sees every copy elsewhere, and one in the graveyard or exile
-/// cannot be cast from there).
-///
-/// `unseen`, when given, names the cards the seat could not see when it began
-/// deciding ([`RootSight`]): at a position a search reached from there, each of
-/// them counts by where it is, never by what it is, though the search's copy of
-/// the game shows it.
-pub(super) fn missing<'a>(
-    state: &GameState,
+/// What `player` holds at one position, for asking which cards each of its
+/// combos is missing there ([`Self::missing`]): the names of the cards in its
+/// reach and what may still be in its library ([`LibraryAccount`]). Neither
+/// depends on the combo, so both are built once for every combo asked about,
+/// the account only when a combo is missing a card.
+pub(super) struct Reach<'s> {
+    state: &'s GameState,
     player: PlayerId,
-    combo: &'a PursuedCombo,
-    unseen: Option<&HashSet<ObjectId>>,
-) -> Option<Vec<&'a str>> {
-    state.deck_pool_of(player)?;
-    let reach = in_reach(state, player, unseen);
-    let missing: Vec<&str> = combo
-        .pieces
-        .iter()
-        .chain(&combo.with)
-        .chain(&combo.setup)
-        .map(String::as_str)
-        .filter(|card| !reach.iter().any(|name| name.eq_ignore_ascii_case(card)))
-        .collect();
-    if missing.is_empty() {
-        return Some(missing);
+    /// The cards the seat could not see where it began deciding
+    /// ([`RootSight`]), when the position is one a search reached from there.
+    unseen: Option<&'s HashSet<ObjectId>>,
+    names: Vec<&'s str>,
+    account: std::cell::OnceCell<Option<LibraryAccount<'s>>>,
+}
+
+impl<'s> Reach<'s> {
+    /// `player` at `state`. `None` when it has no registered deck list
+    /// (CR 401.1), so it cannot infer what is left to find and pursues nothing.
+    ///
+    /// `unseen`, when given, names the cards the seat could not see when it
+    /// began deciding ([`RootSight`]): at a position a search reached from
+    /// there, each of them counts by where it is, never by what it is, though
+    /// the search's copy of the game shows it.
+    pub(super) fn new(
+        state: &'s GameState,
+        player: PlayerId,
+        unseen: Option<&'s HashSet<ObjectId>>,
+    ) -> Option<Self> {
+        state.deck_pool_of(player)?;
+        Some(Self {
+            state,
+            player,
+            unseen,
+            names: in_reach(state, player, unseen),
+            account: std::cell::OnceCell::new(),
+        })
     }
-    let sight = Sight {
-        blind: unseen,
-        ..Sight::new(state, player)
-    };
-    let account = LibraryAccount::new(state, player, &sight)?;
-    account.may_hold_all(&missing).then_some(missing)
+
+    /// The cards of `combo`, its `with` and its `setup` that the seat does not
+    /// have in reach, if every one of them may still be in the library to be
+    /// found ([`LibraryAccount`]); empty once every card is in reach. `None`
+    /// when the combo is not pursued: a card it is missing cannot be in its
+    /// library (it sees every copy elsewhere, and one in the graveyard or exile
+    /// cannot be cast from there).
+    pub(super) fn missing<'c>(&self, combo: &'c PursuedCombo) -> Option<Vec<&'c str>> {
+        let missing: Vec<&str> = combo
+            .cards()
+            .filter(|card| {
+                !self
+                    .names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(card))
+            })
+            .collect();
+        if missing.is_empty() {
+            return Some(missing);
+        }
+        let account = self
+            .account
+            .get_or_init(|| {
+                let sight = Sight {
+                    blind: self.unseen,
+                    ..Sight::new(self.state, self.player)
+                };
+                LibraryAccount::new(self.state, self.player, &sight)
+            })
+            .as_ref()?;
+        account.may_hold_all(&missing).then_some(missing)
+    }
 }
 
 /// What `player` sees of cards' identities, by
@@ -1675,7 +1791,7 @@ pub(crate) struct Sight<'a> {
     player: PlayerId,
     test: std::cell::OnceCell<Box<dyn Fn(ObjectId) -> bool>>,
     /// Cards the seat is not to see however `state` shows them: the ones it
-    /// could not see where it began deciding ([`missing`]).
+    /// could not see where it began deciding ([`Reach`]).
     blind: Option<&'a HashSet<ObjectId>>,
 }
 
@@ -1944,7 +2060,7 @@ fn search_finds(
 
 /// The names of the cards `player` can play with now: on the battlefield under
 /// its control, or in its hand or the command zone. A card of `unseen`
-/// ([`missing`]) is no card of any name.
+/// ([`Reach`]) is no card of any name.
 fn in_reach<'s>(
     state: &'s GameState,
     player: PlayerId,

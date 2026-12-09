@@ -1835,12 +1835,14 @@ impl<'a> PlannerServices<'a> {
     /// or, for a seat pursuing a rehearsed combo, a prompt the deciding seat
     /// owes while a spell or ability is still resolving (CR 608.2c: the
     /// controller follows its instructions in order, so the resolution is not
-    /// over until the prompt is answered). A spell has left the stack by then
-    /// (`state.stack` is empty at a library search's `SearchChoice`), but its
-    /// remaining instructions are a frame of the resolution stack. Scoring such
-    /// a leaf as it stands would value a tutor before it finds anything, which
-    /// is exactly what the combo progress term must see resolved. Seats without
-    /// a pursued combo keep [`needs_quiescence`] alone.
+    /// over until the prompt is answered). Its stack entry is gone by then
+    /// (`state.stack` is empty at a library search's `SearchChoice`), though the
+    /// spell itself is put into its owner's graveyard only as the final part of
+    /// its resolution (CR 608.2n), and its remaining instructions are a frame of
+    /// the resolution stack. Scoring such a leaf as it stands would value a
+    /// tutor before it finds anything, which is exactly what the combo progress
+    /// term must see resolved. Seats without a pursued combo keep
+    /// [`needs_quiescence`] alone.
     fn leaf_needs_quiescence(&self, state: &GameState) -> bool {
         needs_quiescence(state)
             || (!self.context.pursuit.is_empty()
