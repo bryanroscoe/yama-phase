@@ -44,6 +44,8 @@ mod driver;
 mod solver;
 mod sources;
 
+pub(crate) use sources::mana_capacity;
+
 #[cfg(test)]
 mod tests;
 

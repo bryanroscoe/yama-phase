@@ -29,18 +29,30 @@
 //! deck list, its library order and the random stream are never read: two games
 //! that differ only in what an opponent holds decide alike.
 //!
+//! The prior is split among the opponents still in the game: it stands for how
+//! often a table holds an answer, so a pod of four, with three times the hands
+//! to draw one from, is not taken to hold three times the answers before any
+//! of them shows one. Two-player games read the whole prior.
+//!
 //! An opponent with no card in hand or no untapped mana is no risk. A free
-//! counterspell (an alternative cost) is outside the model.
+//! counterspell (an alternative cost, CR 118.9) is outside the model: the
+//! engine has no production check of whether an alternative cost is payable,
+//! so neither the opponents' free answers nor the seat's own free protection
+//! are counted.
 //!
 //! ## Cover
 //!
-//! [`covered`]: the seat holds protection
-//! ([`crate::policies::combo_protection::is_protection`]) it can still pay for
-//! at each spell the line exposes, read on the line's own states: the line is
-//! replayed on a copy, and after each exposed cast (CR 117.3c: the caster
-//! receives priority with the spell on the stack) the protection's cost is
-//! checked against what the line left the seat. A line the seat can protect is
-//! played now.
+//! [`covered`]: the seat holds protection that answers what the line fears,
+//! which it can still pay for. A spell of the line is covered only by a
+//! counterspell ([`crate::policies::combo_protection::is_counter_protection`]):
+//! a spell that protects permanents does nothing for a spell on the stack. The
+//! line is replayed on a copy, and after each exposed cast (CR 117.3c: the
+//! caster receives priority with the spell on the stack) the counterspell's
+//! cost is checked against what the line left the seat. A line that exposes
+//! only permanents is covered by a spell that protects them
+//! ([`crate::policies::combo_protection::is_permanent_protection`]) payable
+//! now, or by a counterspell while every answer the seat has seen can be
+//! countered. A line the seat can protect is played now.
 //!
 //! ## Waiting
 //!
@@ -53,6 +65,9 @@
 //! payoff stays held (`policies/combo_hold.rs`) and protection stays in hand
 //! (`policies/combo_protection.rs`). A bad estimate costs one turn, never the
 //! line.
+//!
+//! The check shares the search's deadline: once it has passed, the line is
+//! played, as it was before this check existed.
 
 use engine::ai_support::visible_identity_test;
 use engine::analysis::loop_check::ShortcutResponse;
@@ -69,11 +84,12 @@ use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
+use engine::util::Deadline;
 
 use crate::ability_chain::collect_chain_effects;
 use crate::features::control::is_counterspell_parts;
 use crate::policies::chalice_avoidance::spell_can_be_countered;
-use crate::policies::combo_protection::is_protection;
+use crate::policies::combo_protection::{is_counter_protection, is_permanent_protection};
 use crate::policies::context::collect_resolved_abilities;
 use crate::policies::effect_classify::extract_target_filter;
 use crate::policies::stack_awareness::{removal_step, RemovalStep};
@@ -101,6 +117,11 @@ pub(crate) const PRIOR_CARDS: f64 = 10.0;
 /// The seat's own turns a game in which it may hold a found line back.
 pub(crate) const MAX_HELD_TURNS: usize = 1;
 
+/// The prompts [`answer_for_opponents`] answers for the opponents before one
+/// step of the line, at most: a pass from each opponent at each priority, with
+/// room for shortcut offers. A replay that needs more ends there.
+const MAX_ANSWERS_PER_STEP: usize = 32;
+
 /// Whether to play a found line now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GoOff {
@@ -127,7 +148,12 @@ impl Exposure {
     /// replay of the line on a copy of `state`: a spell's targets are announced
     /// as it is cast (CR 601.2c), and the only legal target is taken without a
     /// prompt, so the steps alone do not name them.
-    pub(crate) fn of(state: &GameState, player: PlayerId, steps: &[LineStep]) -> Self {
+    pub(crate) fn of(
+        state: &GameState,
+        player: PlayerId,
+        steps: &[LineStep],
+        deadline: Deadline,
+    ) -> Self {
         let mut exposure = Exposure::default();
         // Read on the line's own states: a permanent the line itself puts onto
         // the battlefield is exposed once it is there.
@@ -136,37 +162,45 @@ impl Exposure {
                 object.zone == Zone::Battlefield && object.controller == player
             })
         };
-        replay(state, player, steps, |sim, step, moment| match moment {
-            Moment::Before => match step.action() {
-                GameAction::CastSpell { object_id, .. }
-                    if spell_can_be_countered(sim, *object_id) =>
-                {
-                    push_new(&mut exposure.spells, *object_id);
-                }
-                GameAction::ActivateAbility { source_id, .. } if own_permanent(sim, *source_id) => {
-                    push_new(&mut exposure.permanents, *source_id);
-                }
-                _ => {}
-            },
-            Moment::After => {
-                let targets = sim
-                    .stack
-                    .iter()
-                    .filter(|entry| entry.controller == player)
-                    .filter_map(|entry| entry.ability())
-                    .flat_map(collect_resolved_abilities)
-                    .flat_map(|node| node.targets.iter())
-                    .filter_map(|target| match target {
-                        TargetRef::Object(id) => Some(*id),
-                        TargetRef::Player(_) => None,
-                    });
-                for id in targets {
-                    if own_permanent(sim, id) {
-                        push_new(&mut exposure.permanents, id);
+        replay(
+            state,
+            player,
+            steps,
+            deadline,
+            |sim, step, moment| match moment {
+                Moment::Before => match step.action() {
+                    GameAction::CastSpell { object_id, .. }
+                        if spell_can_be_countered(sim, *object_id) =>
+                    {
+                        push_new(&mut exposure.spells, *object_id);
+                    }
+                    GameAction::ActivateAbility { source_id, .. }
+                        if own_permanent(sim, *source_id) =>
+                    {
+                        push_new(&mut exposure.permanents, *source_id);
+                    }
+                    _ => {}
+                },
+                Moment::After => {
+                    let targets = sim
+                        .stack
+                        .iter()
+                        .filter(|entry| entry.controller == player)
+                        .filter_map(|entry| entry.ability())
+                        .flat_map(collect_resolved_abilities)
+                        .flat_map(|node| node.targets.iter())
+                        .filter_map(|target| match target {
+                            TargetRef::Object(id) => Some(*id),
+                            TargetRef::Player(_) => None,
+                        });
+                    for id in targets {
+                        if own_permanent(sim, id) {
+                            push_new(&mut exposure.permanents, id);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
         exposure
     }
 
@@ -193,17 +227,18 @@ enum Moment {
 /// showing `visit` each step before and after it. A line records only the
 /// seat's own actions: as the search assumes, each opponent passes priority
 /// (CR 117.3d) and accepts the seat's shortcut (CR 732.2c). Returns whether
-/// every step was played; a step the reducer refuses, or a prompt the line
-/// cannot answer, ends the replay.
+/// every step was played; a step the reducer refuses, a prompt the line cannot
+/// answer, or `deadline` passing ends the replay.
 fn replay(
     state: &GameState,
     player: PlayerId,
     steps: &[LineStep],
+    deadline: Deadline,
     mut visit: impl FnMut(&GameState, &LineStep, Moment),
 ) -> bool {
     let mut sim = state.clone();
     for step in steps {
-        if !answer_for_opponents(&mut sim, player) {
+        if deadline.expired() || !answer_for_opponents(&mut sim, player) {
             return false;
         }
         visit(&sim, step, Moment::Before);
@@ -217,9 +252,9 @@ fn replay(
 
 /// Answer, as the line assumes, every prompt at `sim` that waits on another
 /// player than `player`, until one waits on `player`. Returns false at a prompt
-/// the line cannot answer.
+/// the line cannot answer, and after [`MAX_ANSWERS_PER_STEP`] answers.
 fn answer_for_opponents(sim: &mut GameState, player: PlayerId) -> bool {
-    loop {
+    for _ in 0..MAX_ANSWERS_PER_STEP {
         let action = match &sim.waiting_for {
             WaitingFor::Priority { player: waiting } if *waiting != player => {
                 GameAction::PassPriority
@@ -235,22 +270,32 @@ fn answer_for_opponents(sim: &mut GameState, player: PlayerId) -> bool {
             return false;
         }
     }
+    false
 }
 
 /// Whether `player` plays `steps`, a certified line found at `state`, now or
 /// holds it back this turn ([`GoOff`]). Records a turn held back in the seat's
-/// deck plan.
+/// deck plan. Once `deadline`, the search's, has passed, the line is played.
 pub(crate) fn go_off(
     state: &GameState,
     player: PlayerId,
     steps: &[LineStep],
     session: &AiSession,
+    deadline: Deadline,
 ) -> GoOff {
-    let exposure = Exposure::of(state, player, steps);
-    if exposure.is_empty() || answer_risk(state, player, &exposure) < WAIT_RISK {
+    if deadline.expired() {
         return GoOff::Now;
     }
-    if under_pressure(state, player) || covered(state, player, steps, &exposure) {
+    let exposure = Exposure::of(state, player, steps, deadline);
+    if deadline.expired()
+        || exposure.is_empty()
+        || answer_risk(state, player, &exposure) < WAIT_RISK
+        || under_pressure(state, player)
+    {
+        return GoOff::Now;
+    }
+    // A replay the deadline cut short says nothing of cover: the line is played.
+    if covered(state, player, steps, &exposure, deadline) || deadline.expired() {
         return GoOff::Now;
     }
     let Ok(mut plans) = session.combo_plans.write() else {
@@ -273,19 +318,26 @@ pub(crate) fn go_off(
 /// (see the module docs).
 pub(crate) fn answer_risk(state: &GameState, player: PlayerId, exposure: &Exposure) -> f64 {
     let visible = visible_identity_test(state, player);
-    let none_answers: f64 = players::opponents(state, player)
+    let opponents: Vec<PlayerId> = players::opponents(state, player)
         .into_iter()
         .filter(|&opponent| !state.players[opponent.0 as usize].is_eliminated)
-        .map(|opponent| 1.0 - opponent_risk(state, opponent, exposure, &visible))
+        .collect();
+    // The table's prior, split among those still in the game (module docs).
+    let prior_answers = PRIOR_ANSWERS / opponents.len().max(1) as f64;
+    let none_answers: f64 = opponents
+        .into_iter()
+        .map(|opponent| 1.0 - opponent_risk(state, opponent, exposure, prior_answers, &visible))
         .product();
     1.0 - none_answers
 }
 
-/// The chance that `opponent` holds an answer to `exposure` it can cast now.
+/// The chance that `opponent` holds an answer to `exposure` it can cast now,
+/// with `prior_answers` answers in [`PRIOR_CARDS`] as its prior.
 fn opponent_risk(
     state: &GameState,
     opponent: PlayerId,
     exposure: &Exposure,
+    prior_answers: f64,
     visible: &dyn Fn(ObjectId) -> bool,
 ) -> f64 {
     // CR 402.3: the seat may count the cards in another player's hand.
@@ -312,7 +364,7 @@ fn opponent_risk(
             answers += 1;
         }
     }
-    let rate = (answers as f64 + PRIOR_ANSWERS) / (seen as f64 + PRIOR_CARDS);
+    let rate = (answers as f64 + prior_answers) / (seen as f64 + PRIOR_CARDS);
     1.0 - (1.0 - rate.clamp(0.0, 1.0)).powi(hand as i32)
 }
 
@@ -362,28 +414,31 @@ pub(crate) fn under_pressure(state: &GameState, player: PlayerId) -> bool {
     power >= state.players[player.0 as usize].life
 }
 
-/// Whether `player` can protect every spell `steps` exposes: at each, after the
-/// cast, it holds protection whose cost it can still pay (CR 117.3c, CR 601.2h).
-/// With no spell exposed, protection payable now covers the exposed permanents.
-/// The line is replayed on a copy of `state`; a step the reducer refuses leaves
-/// the line uncovered.
+/// Whether `player` can protect what `steps` exposes. Each spell the line
+/// casts needs a counterspell (CR 701.6a) the seat can still pay for after the
+/// cast (CR 117.3c, CR 601.2h): protection for permanents does not stop a
+/// counterspell. A line that exposes only permanents needs, payable now, a
+/// spell that protects them, or a counterspell while every answer the seat has
+/// seen ([`seen_answers_counterable`]) is a spell it can counter. The line is
+/// replayed on a copy of `state`; a step the reducer refuses, or `deadline`
+/// passing, leaves the line uncovered.
 pub(crate) fn covered(
     state: &GameState,
     player: PlayerId,
     steps: &[LineStep],
     exposure: &Exposure,
+    deadline: Deadline,
 ) -> bool {
-    let protection: Vec<ObjectId> = state.players[player.0 as usize]
-        .hand
-        .iter()
-        .copied()
-        .filter(|id| state.objects.get(id).is_some_and(is_protection))
-        .collect();
-    if protection.is_empty() {
-        return false;
-    }
-    let payable = |state: &GameState, except: Option<ObjectId>| {
-        protection.iter().any(|&card| {
+    let hand = &state.players[player.0 as usize].hand;
+    let held = |test: fn(&GameObject) -> bool| -> Vec<ObjectId> {
+        hand.iter()
+            .copied()
+            .filter(|id| state.objects.get(id).is_some_and(test))
+            .collect()
+    };
+    let counters = held(is_counter_protection);
+    let payable = |cards: &[ObjectId], state: &GameState, except: Option<ObjectId>| {
+        cards.iter().any(|&card| {
             Some(card) != except
                 && state.objects.get(&card).is_some_and(|object| {
                     object.zone == Zone::Hand
@@ -392,15 +447,137 @@ pub(crate) fn covered(
         })
     };
     if exposure.spells.is_empty() {
-        return payable(state, None);
+        return payable(&held(is_permanent_protection), state, None)
+            || (payable(&counters, state, None)
+                && seen_answers_counterable(state, player, exposure));
+    }
+    if counters.is_empty() {
+        return false;
     }
     let mut paid_up = true;
-    let played = replay(state, player, steps, |sim, step, moment| {
+    let played = replay(state, player, steps, deadline, |sim, step, moment| {
         if moment == Moment::After {
             if let Some(spell) = step.cast().filter(|spell| exposure.spells.contains(spell)) {
-                paid_up &= payable(sim, Some(spell));
+                paid_up &= payable(&counters, sim, Some(spell));
             }
         }
     });
     played && paid_up
+}
+
+/// Whether every answer to `exposure` that `player` has seen an opponent hold
+/// (as [`opponent_risk`] reads them) is a spell `player` can counter: none of
+/// them can't be countered (CR 101.2). The unseen ones are, by the
+/// deck-agnostic prior, spells too.
+fn seen_answers_counterable(state: &GameState, player: PlayerId, exposure: &Exposure) -> bool {
+    let visible = visible_identity_test(state, player);
+    let opponents = players::opponents(state, player);
+    state.objects.values().all(|object| {
+        !opponents.contains(&object.owner)
+            || object.zone == Zone::Library
+            || !object.is_represented_by_a_card()
+            || !visible(object.id)
+            || !answers_exposure(state, object, exposure)
+            || spell_can_be_countered(state, object.id)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::game::scenario::{GameScenario, P0};
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::game_state::LoopDetectionMode;
+    use engine::types::phase::Phase;
+
+    use super::*;
+    use crate::combo::certify::{find_winning_line, SearchOutcome};
+    use crate::test_support::shared_integration_card_db;
+
+    /// A game of `shown.len() + 1` seats, P0 in its first main phase with
+    /// Basalt Monolith on the battlefield, Power Artifact and Walking Ballista
+    /// in hand and two Islands. Each opponent has two Islands open, three cards
+    /// in hand (Hill Giants, hidden) and its entry of `shown` in its graveyard,
+    /// public. Returns the state and Power Artifact.
+    fn table(shown: &[&[&str]]) -> (GameState, ObjectId) {
+        let db = shared_integration_card_db();
+        let mut scenario = GameScenario::new_n_player(shown.len() as u8 + 1, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_real_card(P0, "Basalt Monolith", Zone::Battlefield, db);
+        let artifact = scenario.add_real_card(P0, "Power Artifact", Zone::Hand, db);
+        scenario.add_real_card(P0, "Walking Ballista", Zone::Hand, db);
+        for _ in 0..2 {
+            scenario.add_real_card(P0, "Island", Zone::Battlefield, db);
+        }
+        for (seat, graveyard) in shown.iter().enumerate() {
+            let opponent = PlayerId(seat as u8 + 1);
+            for _ in 0..2 {
+                scenario.add_real_card(opponent, "Island", Zone::Battlefield, db);
+            }
+            for _ in 0..3 {
+                scenario.add_real_card(opponent, "Hill Giant", Zone::Hand, db);
+            }
+            for card in *graveyard {
+                scenario.add_real_card(opponent, card, Zone::Graveyard, db);
+            }
+        }
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        state.loop_detection = LoopDetectionMode::Interactive;
+        (runner.state().clone(), artifact)
+    }
+
+    const NO_ANSWERS: &[&str] = &["Hill Giant", "Hill Giant", "Hill Giant"];
+    const ANSWERS: &[&str] = &["Counterspell", "Counterspell", "Counterspell"];
+
+    /// The chance that some opponent counters Power Artifact, at `shown`.
+    fn counter_risk(shown: &[&[&str]]) -> f64 {
+        let (state, artifact) = table(shown);
+        let exposure = Exposure {
+            spells: vec![artifact],
+            permanents: Vec::new(),
+        };
+        answer_risk(&state, P0, &exposure)
+    }
+
+    /// The deck-agnostic prior is the table's, split among the opponents: three
+    /// opponents who have each shown three cards, none an answer, are no more
+    /// likely to answer than [`WAIT_RISK`]. Read whole for each of them, the
+    /// prior alone would hold the line. One of them showing three Counterspells
+    /// holds it.
+    #[test]
+    fn a_pod_of_four_splits_the_prior_among_the_opponents() {
+        let quiet = counter_risk(&[NO_ANSWERS, NO_ANSWERS, NO_ANSWERS]);
+        assert!(quiet < WAIT_RISK, "risk {quiet}");
+        let one_shows = counter_risk(&[ANSWERS, NO_ANSWERS, NO_ANSWERS]);
+        assert!(one_shows >= WAIT_RISK, "risk {one_shows}");
+    }
+
+    /// Two players read the whole prior: one opponent with three cards in hand,
+    /// and five cards seen, none an answer (two Islands open and three Hill
+    /// Giants in its graveyard).
+    #[test]
+    fn a_two_player_game_reads_the_whole_prior() {
+        let rate = PRIOR_ANSWERS / (5.0 + PRIOR_CARDS);
+        let expected = 1.0 - (1.0 - rate).powi(3);
+        assert!((counter_risk(&[NO_ANSWERS]) - expected).abs() < 1e-9);
+    }
+
+    /// The search's deadline bounds the check: once it has passed, the line is
+    /// played as it was before the check. With time left, the same line is
+    /// held back across from an opponent who has shown three Counterspells.
+    #[test]
+    fn a_passed_deadline_plays_the_line() {
+        let (state, _) = table(&[ANSWERS]);
+        let pieces = ["Basalt Monolith".to_string(), "Power Artifact".to_string()];
+        let SearchOutcome::Found(steps) = find_winning_line(&state, P0, &pieces, Deadline::none())
+        else {
+            panic!("fixture premise: the line is found");
+        };
+        let decide = |deadline| go_off(&state, P0, &steps, &AiSession::from_game(&state), deadline);
+        assert_eq!(decide(Deadline::none()), GoOff::Wait);
+        assert_eq!(decide(Deadline::after(0)), GoOff::Now);
+    }
 }

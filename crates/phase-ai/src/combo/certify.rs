@@ -317,6 +317,12 @@ pub(crate) struct SearchMemo {
     /// Whether a line found here was dropped because the game left it. The
     /// same position may then be searched once more.
     dropped: bool,
+    /// Whether the line found here was held back ([`super::timing::go_off`]).
+    /// What decided that (the opponents' open mana, hands and the cards they
+    /// have shown) is not part of the position, so the same position is
+    /// searched again: an opponent tapping out later in the phase lets the
+    /// line go. [`MAX_SEARCHES_PER_TURN`] still bounds the searches.
+    held: bool,
 }
 
 impl SearchMemo {
@@ -331,7 +337,11 @@ impl SearchMemo {
         if !self.exhaustive && at.own_turns < self.own_turns.saturating_add(RETRY_AFTER_TURNS) {
             return true;
         }
-        !self.dropped && self.turn == at.turn && self.phase == at.phase && self.means == at.means
+        !self.dropped
+            && !self.held
+            && self.turn == at.turn
+            && self.phase == at.phase
+            && self.means == at.means
     }
 }
 
@@ -438,6 +448,14 @@ pub(crate) fn next_line_action(
         }
     };
     let outcome = find_winning_line(state, ai_player, &pieces, deadline);
+    // A new line only: one being played is never held back mid-way.
+    let held = match &outcome {
+        SearchOutcome::Found(steps) => {
+            super::timing::go_off(state, ai_player, steps, session, deadline)
+                == super::timing::GoOff::Wait
+        }
+        SearchOutcome::NoLine | SearchOutcome::OutOfBudget => false,
+    };
     session.combo_searched.write().ok()?.insert(
         ai_player,
         SearchMemo {
@@ -451,13 +469,13 @@ pub(crate) fn next_line_action(
                 .map_or(1, |memo| memo.searches.saturating_add(1)),
             exhaustive: !matches!(outcome, SearchOutcome::OutOfBudget),
             dropped: false,
+            held,
         },
     );
     let SearchOutcome::Found(steps) = outcome else {
         return None;
     };
-    // A new line only: one being played is never held back mid-way.
-    if super::timing::go_off(state, ai_player, &steps, session) == super::timing::GoOff::Wait {
+    if held {
         return None;
     }
     let mut line = PlannedLine::new(steps);
