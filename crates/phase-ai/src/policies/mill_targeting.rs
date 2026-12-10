@@ -12,6 +12,7 @@
 //! It also vetoes casting a pure-mill Storm spell (CR 702.40a) for a trivial
 //! mill outside a mill or graveyard plan; see [`storm_mill_verdict`].
 
+use engine::game::casting::spell_objects_available_to_cast;
 use engine::game::game_object::GameObject;
 use engine::game::players;
 use engine::types::ability::{AbilityKind, Effect, QuantityExpr, TargetFilter, TargetRef};
@@ -20,11 +21,14 @@ use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
+use engine::types::mana::ManaCost;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 
 use super::context::PolicyContext;
-use super::recursion_awareness::{same_turn_graveyard_enabler, static_graveyard_access};
+use super::recursion_awareness::{
+    effective_spell_mana_value, same_turn_graveyard_enabler, static_graveyard_access,
+};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use crate::ability_chain::collect_chain_effects;
 use crate::features::lifegain::filter_is_opponent_scoped;
@@ -232,7 +236,13 @@ fn storm_mill_verdict(ctx: &PolicyContext<'_>, object_id: ObjectId) -> PolicyVer
         return neutral("storm_mill_meaningful");
     }
     let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player)
-        .saturating_sub(object.mana_cost.mana_value());
+        .saturating_sub(effective_spell_mana_value(ctx.state, ctx.ai_player, object));
+    let storm_follow_up_in_reach = |card: &GameObject| {
+        card.id != object_id
+            && card.has_keyword(&Keyword::Storm)
+            && matches!(card.mana_cost, ManaCost::Cost { .. })
+            && effective_spell_mana_value(ctx.state, ctx.ai_player, card) <= reach
+    };
     let hand = ctx
         .state
         .players
@@ -242,12 +252,19 @@ fn storm_mill_verdict(ctx: &PolicyContext<'_>, object_id: ObjectId) -> PolicyVer
         .flatten()
         .filter_map(|id| ctx.state.objects.get(id));
     for card in hand {
-        if card.has_keyword(&Keyword::Storm) && card.mana_cost.mana_value() <= reach {
+        if storm_follow_up_in_reach(card) {
             return neutral("storm_mill_storm_follow_up");
         }
         if same_turn_graveyard_enabler(card).is_some() {
             return neutral("storm_mill_graveyard_payoff");
         }
+    }
+    if spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+        .into_iter()
+        .filter_map(|id| ctx.state.objects.get(&id))
+        .any(storm_follow_up_in_reach)
+    {
+        return neutral("storm_mill_storm_follow_up");
     }
     for permanent in ctx
         .state
@@ -583,9 +600,15 @@ mod storm_mill_tests {
     use crate::context::AiContext;
     use engine::ai_support::{ActionMetadata, AiDecisionContext, CandidateAction, TacticalClass};
     use engine::game::scenario::{GameScenario, P0, P1};
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::ability::{
+        CardPlayMode, CastingPermission, Duration, PlayFromExileProvenance,
+    };
     use engine::types::game_state::{CastPaymentMode, SpellCastRecord, WaitingFor};
     use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
     use engine::types::phase::Phase;
+    use engine::types::statics::CastFrequency;
+    use engine::types::zones::{EtbTapState, Zone};
 
     // Storm itself comes from the card's keyword list (as MTGJSON supplies
     // it), added by the builder below; the Oracle text carries the effect.
@@ -859,5 +882,115 @@ mod storm_mill_tests {
         let (state, spell) =
             storm_board_with_own_library(BRAIN_FREEZE_ORACLE, 40, 8, 0, Support::None);
         assert!(scored(&state, spell), "a real self-mill keeps the cast");
+    }
+
+    #[test]
+    fn storm_follow_up_prices_both_spells_with_effective_casting_costs() {
+        let db = crate::test_support::shared_integration_card_db();
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        let scored = |state: &GameState, spell: ObjectId| {
+            crate::search::score_candidates(state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                        && score.is_finite()
+                })
+        };
+
+        // 1. Exact Codex scenario: Goblin Electromancer reduces Brain Freeze
+        //    ({1}{U} -> {U}) and Grapeshot ({1}{R} -> {R}) with Island + Mountain.
+        let electromancer_storm_board = |with_electromancer: bool, add_mountain: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            if add_mountain {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            if with_electromancer {
+                scenario.add_creature_from_oracle(
+                    P0,
+                    "Goblin Electromancer",
+                    2,
+                    2,
+                    "Instant and sorcery spells you cast cost {1} less to cast.",
+                );
+            }
+            let brain_freeze = scenario.add_real_card(P0, "Brain Freeze", Zone::Hand, db);
+            scenario.add_real_card(P0, "Grapeshot", Zone::Hand, db);
+            for index in 0..40 {
+                scenario.add_card_to_library_top(P1, &format!("Opp Card {index}"));
+            }
+            for index in 0..OWN_LIBRARY {
+                scenario.add_card_to_library_top(P0, &format!("Own Card {index}"));
+            }
+            (scenario.build().state().clone(), brain_freeze)
+        };
+
+        let (state, brain_freeze) = electromancer_storm_board(true, true);
+        assert_eq!(
+            kind(&verdict(&state, brain_freeze)),
+            "storm_mill_storm_follow_up"
+        );
+        assert!(scored(&state, brain_freeze));
+
+        // 2. Negative controls: without Electromancer (printed 2+2 > 2), or
+        //    with Electromancer and only 1 Island (reach 0 < 1).
+        let (state, brain_freeze) = electromancer_storm_board(false, true);
+        assert_eq!(kind(&verdict(&state, brain_freeze)), "storm_mill_trivial");
+
+        let (state, brain_freeze) = electromancer_storm_board(true, false);
+        assert_eq!(kind(&verdict(&state, brain_freeze)), "storm_mill_trivial");
+
+        // 3. Off-hand PlayFromExile storm follow-up with Electromancer reduction.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Blue);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_creature_from_oracle(
+            P0,
+            "Goblin Electromancer",
+            2,
+            2,
+            "Instant and sorcery spells you cast cost {1} less to cast.",
+        );
+        let brain_freeze = scenario.add_real_card(P0, "Brain Freeze", Zone::Hand, db);
+        let exiled_grapeshot = scenario.add_real_card(P0, "Grapeshot", Zone::Exile, db);
+        for index in 0..40 {
+            scenario.add_card_to_library_top(P1, &format!("Opp Card {index}"));
+        }
+        for index in 0..OWN_LIBRARY {
+            scenario.add_card_to_library_top(P0, &format!("Own Card {index}"));
+        }
+        let mut state = scenario.build().state().clone();
+        state
+            .objects
+            .get_mut(&exiled_grapeshot)
+            .expect("exiled grapeshot")
+            .casting_permissions
+            .push(CastingPermission::PlayFromExile {
+                provenance: PlayFromExileProvenance::Impulse,
+                mode: CardPlayMode::Play,
+                duration: Duration::Permanent,
+                granted_to: P0,
+                frequency: CastFrequency::Unlimited,
+                source_id: None,
+                invalidation: None,
+                exiled_by_ability_controller: None,
+                mana_spend_permission: None,
+                card_filter: None,
+                single_use_group: None,
+                single_use: false,
+                cast_cost_modifier: None,
+                alt_ability_cost: None,
+                without_paying_mana_cost: false,
+                land_enter_tapped: EtbTapState::Unspecified,
+            });
+        assert_eq!(
+            kind(&verdict(&state, brain_freeze)),
+            "storm_mill_storm_follow_up"
+        );
     }
 }

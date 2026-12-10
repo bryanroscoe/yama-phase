@@ -25,6 +25,7 @@ use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
 use crate::ability_chain::collect_chain_effects;
+use crate::cast_facts::cast_facts_for_object;
 use crate::features::lifegain::filter_is_opponent_scoped;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::own_cast_payoff_on_battlefield;
@@ -363,7 +364,7 @@ fn graveyard_enabler_verdict(
     // (`mana_capacity`, every source's real yield) runs only then.
     let fuel = if enabler.counts_later_arrivals {
         let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player)
-            .saturating_sub(effective_hand_mana_value(ctx.state, ctx.ai_player, object));
+            .saturating_sub(effective_spell_mana_value(ctx.state, ctx.ai_player, object));
         graveyard_fuel_in_reach(ctx, object_id, reach)
     } else {
         GraveyardFuel::default()
@@ -433,31 +434,66 @@ fn describes_a_card_population(filter: &TargetFilter) -> bool {
     }
 }
 
-/// Whether `ability`'s instructions put cards into its controller's graveyard:
-/// a discard (a wheel, a looter) or a mill into the graveyard, either not aimed
-/// only at opponents (CR 701.9a, CR 701.17a).
-fn effects_fill_own_graveyard(ability: &AbilityDefinition) -> bool {
+/// Walks `ability`'s unconditional chain (`node.condition.is_none()`) to see
+/// whether it puts cards into its controller's own graveyard: returns
+/// `Some(false)` when milling, digging unkept cards into the graveyard, or
+/// drawing before discarding (self-contained fuel), `Some(true)` when a bare
+/// self-discard needs at least one spare card in hand, and `None` otherwise
+/// (CR 701.9a, CR 701.17a, CR 701.20e).
+fn unconditional_graveyard_fill_needs_spare_hand(ability: &AbilityDefinition) -> Option<bool> {
     let reaches_self = |target: &TargetFilter| {
         !matches!(target, TargetFilter::Opponent) && !filter_is_opponent_scoped(Some(target))
     };
-    collect_chain_effects(ability)
-        .into_iter()
-        .any(|effect| match effect {
-            Effect::Discard { target, .. } | Effect::DiscardCard { target, .. } => {
-                reaches_self(target)
+    let mut seen_draw = false;
+    let mut needs_hand = None;
+    let mut cursor = Some(ability);
+    while let Some(node) = cursor {
+        if node.condition.is_none() {
+            match &*node.effect {
+                Effect::Draw { target, .. } if reaches_self(target) => {
+                    seen_draw = true;
+                }
+                Effect::Mill {
+                    destination: Zone::Graveyard,
+                    target,
+                    ..
+                } if reaches_self(target) => return Some(false),
+                Effect::Dig {
+                    player,
+                    rest_destination: Some(Zone::Graveyard),
+                    rest_remainder,
+                    ..
+                } if reaches_self(player) && rest_remainder.is_route() => return Some(false),
+                Effect::Discard { target, .. } | Effect::DiscardCard { target, .. }
+                    if reaches_self(target) =>
+                {
+                    if seen_draw {
+                        return Some(false);
+                    }
+                    needs_hand = Some(true);
+                }
+                _ => {}
             }
-            Effect::Mill {
-                destination: Zone::Graveyard,
-                target,
-                ..
-            } => reaches_self(target),
-            _ => false,
-        })
+        }
+        cursor = node.sub_ability.as_deref();
+    }
+    needs_hand
 }
 
-/// CR 601.2f: effective mana value of casting `card` from hand, applying
-/// active cost reductions (`display_spell_cost`) when available.
-fn effective_hand_mana_value(state: &GameState, player: PlayerId, card: &GameObject) -> u32 {
+/// Whether `ability`'s unconditional instructions put cards into its
+/// controller's graveyard when `spare_hand_cards` other cards remain in hand.
+fn effects_fill_own_graveyard(ability: &AbilityDefinition, spare_hand_cards: usize) -> bool {
+    unconditional_graveyard_fill_needs_spare_hand(ability)
+        .is_some_and(|needs_hand| !needs_hand || spare_hand_cards > 0)
+}
+
+/// CR 601.2f: effective mana value of casting `card`, applying active cost
+/// reductions (`display_spell_cost`) when available.
+pub(super) fn effective_spell_mana_value(
+    state: &GameState,
+    player: PlayerId,
+    card: &GameObject,
+) -> u32 {
     display_spell_cost(state, player, card.id)
         .as_ref()
         .unwrap_or(&card.mana_cost)
@@ -606,6 +642,29 @@ fn ability_has_legal_targets(
             .iter()
             .all(|slot| slot.optional || !slot.legal_targets.is_empty())
     })
+}
+
+/// CR 603.2 + CR 603.3d + CR 603.4: whether putting `card` onto the
+/// battlefield triggers an immediate unconditional self-ETB ability with legal
+/// targets whose unconditional effects fill its controller's graveyard.
+fn has_legal_etb_graveyard_filler(
+    ctx: &PolicyContext<'_>,
+    card: &GameObject,
+    spare_hand_cards: usize,
+) -> bool {
+    cast_facts_for_object(card)
+        .immediate_etb_triggers
+        .into_iter()
+        .any(|trigger| {
+            if trigger.condition.is_some() {
+                return false;
+            }
+            let Some(exec) = trigger.execute.as_deref() else {
+                return false;
+            };
+            ability_has_legal_targets(ctx.state, ctx.ai_player, card.id, exec)
+                && effects_fill_own_graveyard(exec, spare_hand_cards)
+        })
 }
 
 /// Unrestricted mana produced by casting instant/sorcery `card` from hand
@@ -858,7 +917,7 @@ fn eligible_hand_sacrifice_permanents(
             continue;
         }
         if matches_target_filter(ctx.state, card.id, &card_filter, &filter_context) {
-            let cast_mv = effective_hand_mana_value(ctx.state, ctx.ai_player, card);
+            let cast_mv = effective_spell_mana_value(ctx.state, ctx.ai_player, card);
             candidates.push((cast_mv, false, card.id));
         }
     }
@@ -1580,19 +1639,7 @@ fn graveyard_fuel_in_reach_inner(
                 continue;
             };
             let returned_mana = ability_mana_yield(ctx.state, ctx.ai_player, card.id, ability);
-            let fills_without_spare_hand =
-                collect_chain_effects(ability).into_iter().any(|effect| {
-                    matches!(
-                        effect,
-                        Effect::Mill {
-                            destination: Zone::Graveyard,
-                            ..
-                        } | Effect::Draw { .. }
-                    )
-                });
-            if effects_fill_own_graveyard(ability)
-                && (fills_without_spare_hand || other_cards_in_hand > 1)
-            {
+            if effects_fill_own_graveyard(ability, other_cards_in_hand.saturating_sub(1)) {
                 hand_fillers.push((hcost.mana, hcost.life));
             }
             if hcost.discards_self {
@@ -1628,12 +1675,13 @@ fn graveyard_fuel_in_reach_inner(
             || card.card_types.core_types.contains(&CoreType::Sorcery);
         if is_instant_or_sorcery {
             if matches!(card.mana_cost, ManaCost::Cost { .. }) {
-                let mv = effective_hand_mana_value(ctx.state, ctx.ai_player, card);
+                let mv = effective_spell_mana_value(ctx.state, ctx.ai_player, card);
+                let hand_after_cast = other_cards_in_hand.saturating_sub(1);
                 if card
                     .abilities
                     .iter()
                     .filter(|ability| ability.kind == AbilityKind::Spell)
-                    .any(effects_fill_own_graveyard)
+                    .any(|ability| effects_fill_own_graveyard(ability, hand_after_cast))
                 {
                     hand_fillers.push((mv, 0));
                 } else {
@@ -1659,6 +1707,9 @@ fn graveyard_fuel_in_reach_inner(
         if card.card_types.core_types.contains(&CoreType::Land) {
             if player.lands_played_this_turn != 0 {
                 continue;
+            }
+            if has_legal_etb_graveyard_filler(ctx, card, other_cards_in_hand.saturating_sub(1)) {
+                hand_fillers.push((0, 0));
             }
             // CR 702.29b + CR 113.6m: battlefield-activated self-sacrifices only.
             for ability in card.abilities.iter().filter(|ability| {
@@ -1709,7 +1760,16 @@ fn graveyard_fuel_in_reach_inner(
         if !matches!(card.mana_cost, ManaCost::Cost { .. }) {
             continue;
         }
-        let card_mv = effective_hand_mana_value(ctx.state, ctx.ai_player, card);
+        let card_mv = effective_spell_mana_value(ctx.state, ctx.ai_player, card);
+        let hand_after_cast = other_cards_in_hand.saturating_sub(1);
+        if !matches!(
+            card.additional_cost,
+            Some(AdditionalCost::Required(_) | AdditionalCost::Choice(_))
+        ) && card.casting_restrictions.is_empty()
+            && has_legal_etb_graveyard_filler(ctx, card, hand_after_cast)
+        {
+            hand_fillers.push((card_mv, 0));
+        }
         for ability in card.abilities.iter().filter(|ability| {
             ability.kind == AbilityKind::Activated
                 && ability
@@ -1730,13 +1790,12 @@ fn graveyard_fuel_in_reach_inner(
                 .and_then(activation_mana_value)
                 .unwrap_or(0);
             let total_mana = card_mv.saturating_add(act_mana);
-            let hand_after_cast = other_cards_in_hand.saturating_sub(1);
             let Some(life_cost) = ability.cost.as_ref().map_or(Some(0), fixed_life_cost) else {
                 continue;
             };
             if categories.contains(&CostCategory::Mills)
                 || (categories.contains(&CostCategory::Discards) && hand_after_cast > 0)
-                || effects_fill_own_graveyard(ability)
+                || effects_fill_own_graveyard(ability, hand_after_cast)
             {
                 hand_fillers.push((total_mana, life_cost));
             }
@@ -1830,7 +1889,7 @@ fn graveyard_fuel_in_reach_inner(
             }
             let is_bf_filler = categories.contains(&CostCategory::Mills)
                 || (categories.contains(&CostCategory::Discards) && other_cards_in_hand > 0)
-                || effects_fill_own_graveyard(ability);
+                || effects_fill_own_graveyard(ability, other_cards_in_hand);
             if is_bf_filler {
                 if let Some(life_cost) = ability.cost.as_ref().map_or(Some(0), fixed_life_cost) {
                     if mana <= remaining_reach && life_cost_affordable(life_cost, remaining_life) {
@@ -3997,5 +4056,145 @@ mod tests {
         );
         assert_eq!(spell_mana_yield(&state, P0, &state.objects[&rebuke]), 3);
         assert!(spell_exiles_self_on_resolution(&state.objects[&refrain]));
+    }
+
+    #[test]
+    fn castable_etb_triggers_count_as_graveyard_fillers() {
+        let db = crate::test_support::shared_integration_card_db();
+        let black = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Black],
+            generic: 0,
+        };
+        let breach_cost = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 1,
+        };
+        let add_breach = |scenario: &mut GameScenario| {
+            scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                .with_mana_cost(breach_cost())
+                .id()
+        };
+
+        // 1. Exact Codex scenario: 2 Swamps + 2 Mountains, Breach +
+        //    Stitcher's Supplier in hand, Lightning Bolt + 2 lands in GY.
+        let supplier_board = |swamps: usize, mountains: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let breach = add_breach(&mut scenario);
+            scenario
+                .add_creature_to_hand_from_oracle(
+                    P0,
+                    "Stitcher's Supplier",
+                    1,
+                    1,
+                    "When this creature enters or dies, mill three cards.",
+                )
+                .with_mana_cost(black());
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            scenario.add_land_to_graveyard(P0, "Spent Swamp");
+            (scenario.build().state().clone(), breach)
+        };
+        let (state, breach) = supplier_board(2, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+        assert!(scored_cast(&state, breach));
+
+        // 2. Negative control: 2 Mountains leaves reach 0 (< Supplier's 1).
+        let (state, breach) = supplier_board(0, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 3. Real fixture ETB fillers (Mire Triton, Satyr Wayfinder, Seasoned
+        //    Pyromancer, and conditional Corpse Appraiser fail-closed guard).
+        let fixture_etb_board =
+            |lands: usize, card_name: &str, extra_hand_mountain: bool, gy_lands: usize| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                for _ in 0..lands {
+                    scenario.add_basic_land(P0, ManaColor::Red);
+                }
+                let breach = add_breach(&mut scenario);
+                scenario.add_real_card(P0, card_name, Zone::Hand, db);
+                if extra_hand_mountain {
+                    scenario.add_real_card(P0, "Mountain", Zone::Hand, db);
+                }
+                scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+                for _ in 0..gy_lands {
+                    scenario.add_land_to_graveyard(P0, "Spent Mountain");
+                }
+                (scenario.build().state().clone(), breach)
+            };
+
+        let (state, breach) = fixture_etb_board(4, "Mire Triton", false, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+        let (state, breach) = fixture_etb_board(3, "Mire Triton", false, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        let (state, breach) = fixture_etb_board(4, "Satyr Wayfinder", false, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+
+        let (state, breach) = fixture_etb_board(5, "Seasoned Pyromancer", true, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+        let (state, breach) = fixture_etb_board(5, "Seasoned Pyromancer", false, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        let (state, breach) = fixture_etb_board(5, "Corpse Appraiser", false, 0);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 4. Phase 1 Lotus Petal refunds mana to reach Stitcher's Supplier.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Lotus Petal", PETAL_ORACLE)
+            .with_mana_cost(ManaCost::zero());
+        scenario
+            .add_creature_to_hand_from_oracle(
+                P0,
+                "Stitcher's Supplier",
+                1,
+                1,
+                "When this creature enters or dies, mill three cards.",
+            )
+            .with_mana_cost(black());
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
     }
 }
