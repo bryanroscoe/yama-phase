@@ -1,0 +1,586 @@
+//! Turn-one artifact mana in an opening hand with one land.
+//!
+//! CR 103.5: a hand with one land is usually a mulligan, but one that also
+//! holds artifact mana it can put on the battlefield and tap on its first turn
+//! (a zero-cost rock, or a one-cost rock the land pays for) has the mana of a
+//! two-land hand. [`one_land_fast_mana`] proves that from the cards' parsed
+//! abilities, never from their names, and fails closed on anything it cannot
+//! prove from the hand alone:
+//!
+//! - the rock's mana ability (CR 605.1a) may cost only tapping or sacrificing
+//!   the rock itself: a cost that discards the hand (Lion's Eye Diamond) or
+//!   spends anything else does not count;
+//! - an activation restriction (CR 602.5) must hold on the turn-one board, the
+//!   land and the artifacts the hand can put there (Mox Opal's metalcraft holds
+//!   only with three artifacts);
+//! - a rock that enters only by discarding a card (Mox Diamond) needs a spare
+//!   card of that kind that is not the hand's one land, since spending the
+//!   land would leave the hand no better off;
+//! - a rock whose colors come from a card it exiles from the hand (Chrome
+//!   Mox) needs a colored nonland card to exile, and its colors are that
+//!   card's;
+//! - a rock whose colors depend on other permanents (Mox Amber) or on
+//!   anything else the hand cannot show is not counted.
+//!
+//! The hand must also hold a spell, other than those rocks and what they
+//! spend, that the land and the rocks can cast early.
+
+use engine::game::filter::{matches_target_filter, FilterContext};
+use engine::game::game_object::GameObject;
+use engine::game::restrictions::check_activation_restrictions;
+use engine::types::ability::{
+    AbilityCost, AbilityDefinition, AbilityKind, Effect, ManaProduction, ReplacementMode,
+    TargetFilter,
+};
+use engine::types::card_type::CoreType;
+use engine::types::game_state::{GameState, WaitingFor};
+use engine::types::identifiers::ObjectId;
+use engine::types::mana::ManaType;
+use engine::types::phase::Phase;
+use engine::types::player::PlayerId;
+use engine::types::replacements::ReplacementEvent;
+use engine::types::triggers::TriggerMode;
+use engine::types::zones::Zone;
+
+use super::keepables_by_land_count::{
+    land_produced_color_types, spell_colors_available, spell_face_is_early_castable,
+};
+use super::{has_spell_face, is_land_source, modal_back_face};
+
+/// The mana a one-land opening hand has on its first turn with its artifact
+/// mana sources ([`one_land_fast_mana`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OneLandMana {
+    /// The land and each artifact mana source the hand can tap on its first
+    /// turn.
+    pub(super) sources: i64,
+    /// Every color those sources can make.
+    pub(super) colors: Vec<ManaType>,
+    /// Some source can make two or more colors.
+    pub(super) two_or_more_color_source: bool,
+    /// Of the hand's cards, the artifact mana sources.
+    pub(super) rocks: Vec<ObjectId>,
+}
+
+/// For an opening `hand` with exactly one land: its mana on its first turn,
+/// counting the artifact mana sources it can put on the battlefield and tap
+/// that turn (see the module docs), when it has at least one and also holds a
+/// spell those sources can cast early. `None` otherwise.
+pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option<OneLandMana> {
+    let cards: Vec<&GameObject> = hand.iter().filter_map(|id| state.objects.get(id)).collect();
+    let player = cards.first()?.controller;
+    let mut lands = cards.iter().copied().filter(|card| is_land_source(card));
+    let land = lands.next()?;
+    if lands.next().is_some() {
+        return None;
+    }
+    let land_colors = land_produced_color_types(land);
+
+    let mut entering: Vec<&GameObject> = Vec::new();
+    let mut spent: Vec<ObjectId> = vec![land.id];
+    let artifacts: Vec<&GameObject> = cards
+        .iter()
+        .copied()
+        .filter(|card| {
+            card.card_types.core_types.contains(&CoreType::Artifact) && !is_land_source(card)
+        })
+        .collect();
+    // CR 202.3: what the hand casts on its first turn. Every zero-cost
+    // artifact that can enter; then one one-cost artifact the land pays for,
+    // a mana source first.
+    for artifact in artifacts
+        .iter()
+        .filter(|card| card.mana_cost.mana_value() == 0)
+    {
+        if let Some(fodder) = entry_fodder(artifact, &cards, &spent, state) {
+            entering.push(artifact);
+            spent.extend(fodder);
+        }
+    }
+    let one_cost = |card: &&&GameObject| {
+        card.mana_cost.mana_value() == 1
+            && spell_colors_available(&card.mana_cost, &land_colors, land_colors.len() >= 2)
+            && entry_fodder(card, &cards, &spent, state) == Some(None)
+    };
+    if let Some(artifact) = artifacts
+        .iter()
+        .filter(one_cost)
+        .find(|card| mana_ability(card).is_some())
+        .or_else(|| artifacts.iter().find(one_cost))
+    {
+        entering.push(artifact);
+    }
+    spent.extend(entering.iter().map(|card| card.id));
+
+    let board = turn_one_board(state, player, land.id, &entering);
+    let mut tally = Tally {
+        colors: land_colors.clone(),
+        two_or_more_color_source: land_colors.len() >= 2,
+        counted: Vec::new(),
+        exiled: Vec::new(),
+    };
+    let mut exiling: Vec<(ObjectId, TargetFilter)> = Vec::new();
+    for artifact in &entering {
+        match usable_production(artifact, &board, player) {
+            Some(Production::Known(made)) => tally.add(artifact.id, &made),
+            Some(Production::ExiledCardColors(filter)) => exiling.push((artifact.id, filter)),
+            None => {}
+        }
+    }
+    let hand = OpeningHand {
+        state,
+        cards: &cards,
+        land: land.id,
+        spent: &spent,
+    };
+    hand.with_exiles(&exiling, tally)
+}
+
+/// The sources counted so far while [`one_land_fast_mana`] tries which card
+/// each exiling rock takes.
+#[derive(Clone)]
+struct Tally {
+    colors: Vec<ManaType>,
+    two_or_more_color_source: bool,
+    /// The rocks counted.
+    counted: Vec<ObjectId>,
+    /// The cards the counted rocks exile as they enter.
+    exiled: Vec<ObjectId>,
+}
+
+impl Tally {
+    fn add(&mut self, rock: ObjectId, made: &[ManaType]) {
+        self.two_or_more_color_source |= made.len() >= 2;
+        for color in made {
+            if !self.colors.contains(color) {
+                self.colors.push(*color);
+            }
+        }
+        self.counted.push(rock);
+    }
+}
+
+/// The one-land hand [`one_land_fast_mana`] reads.
+struct OpeningHand<'a> {
+    state: &'a GameState,
+    cards: &'a [&'a GameObject],
+    land: ObjectId,
+    /// The land, the artifacts that enter, and what their entry spends.
+    spent: &'a [ObjectId],
+}
+
+impl OpeningHand<'_> {
+    /// The hand's first-turn mana once each rock of `exiling` exiles a card
+    /// of its filter from the hand as it enters (a colored card nothing else
+    /// spends, its colors the rock's), or is left uncounted. The first
+    /// assignment that leaves the hand an early castable spell answers.
+    fn with_exiles(
+        &self,
+        exiling: &[(ObjectId, TargetFilter)],
+        tally: Tally,
+    ) -> Option<OneLandMana> {
+        let Some(((rock, filter), rest)) = exiling.split_first() else {
+            return self.finish(tally);
+        };
+        let context = FilterContext::from_source(self.state, *rock);
+        for card in self.cards.iter().filter(|card| {
+            !self.spent.contains(&card.id)
+                && !tally.exiled.contains(&card.id)
+                && !card.color.is_empty()
+                && matches_target_filter(self.state, card.id, filter, &context)
+        }) {
+            let mut with = tally.clone();
+            with.exiled.push(card.id);
+            let made: Vec<ManaType> = card.color.iter().copied().map(ManaType::from).collect();
+            with.add(*rock, &made);
+            if let Some(mana) = self.with_exiles(rest, with) {
+                return Some(mana);
+            }
+        }
+        self.with_exiles(rest, tally)
+    }
+
+    /// The hand's first-turn mana with `tally`'s rocks, when it counts one and
+    /// leaves the hand a spell, other than the rocks and the cards they exile,
+    /// that the land and the rocks can cast early.
+    fn finish(&self, tally: Tally) -> Option<OneLandMana> {
+        if tally.counted.is_empty() {
+            return None;
+        }
+        let sources = 1 + tally.counted.len() as i64;
+        let castable = self.cards.iter().any(|card| {
+            !tally.counted.contains(&card.id)
+                && !tally.exiled.contains(&card.id)
+                && card.id != self.land
+                && has_spell_face(card)
+                && (spell_face_is_early_castable(
+                    &card.card_types.core_types,
+                    &card.mana_cost,
+                    sources,
+                    &tally.colors,
+                    tally.two_or_more_color_source,
+                ) || modal_back_face(card).is_some_and(|face| {
+                    spell_face_is_early_castable(
+                        &face.card_types.core_types,
+                        &face.mana_cost,
+                        sources,
+                        &tally.colors,
+                        tally.two_or_more_color_source,
+                    )
+                }))
+        });
+        castable.then_some(OneLandMana {
+            sources,
+            colors: tally.colors,
+            two_or_more_color_source: tally.two_or_more_color_source,
+            rocks: tally.counted,
+        })
+    }
+}
+
+/// What a rock's mana ability makes, as far as the hand can show it.
+enum Production {
+    /// These colors (none for colorless mana).
+    Known(Vec<ManaType>),
+    /// The colors of the card it exiles from the hand as it enters, which
+    /// must match this filter.
+    ExiledCardColors(TargetFilter),
+}
+
+/// Whether `artifact` can enter the battlefield from the hand, and what it
+/// spends to: `Some(None)` when it enters freely, `Some(Some(card))` when its
+/// own replacement has it enter only by discarding a card instead (CR 614.1a) and
+/// `card` is a spare one (not already `spent`, which holds the hand's one
+/// land from the start), `None` when it cannot or the hand cannot show it
+/// can.
+fn entry_fodder(
+    artifact: &GameObject,
+    cards: &[&GameObject],
+    spent: &[ObjectId],
+    state: &GameState,
+) -> Option<Option<ObjectId>> {
+    let mut fodder = None;
+    for replacement in artifact.replacement_definitions.as_slice() {
+        let own_entry = replacement.event == ReplacementEvent::Moved
+            && replacement.destination_zone == Some(Zone::Battlefield)
+            && replacement.valid_card == Some(TargetFilter::SelfRef);
+        if !own_entry {
+            continue;
+        }
+        let ReplacementMode::MayCost {
+            cost: AbilityCost::Discard { filter, .. },
+            ..
+        } = &replacement.mode
+        else {
+            return None;
+        };
+        let context = FilterContext::from_source(state, artifact.id);
+        let card = cards.iter().find(|card| {
+            card.id != artifact.id
+                && !spent.contains(&card.id)
+                && filter
+                    .as_ref()
+                    .is_none_or(|filter| matches_target_filter(state, card.id, filter, &context))
+        })?;
+        fodder = Some(card.id);
+    }
+    Some(fodder)
+}
+
+/// The first activated mana ability of `card` (CR 605.1a) whose cost is only
+/// tapping and sacrificing the card itself.
+fn mana_ability(card: &GameObject) -> Option<(usize, &AbilityDefinition)> {
+    card.abilities.iter().enumerate().find(|(_, ability)| {
+        ability.kind == AbilityKind::Activated
+            && engine::game::mana_abilities::is_mana_ability(ability)
+            && ability.cost.as_ref().is_some_and(costs_only_itself)
+    })
+}
+
+/// Whether paying `cost` spends nothing but the source: tapping it, or
+/// sacrificing it.
+fn costs_only_itself(cost: &AbilityCost) -> bool {
+    match cost {
+        AbilityCost::Tap => true,
+        AbilityCost::Sacrifice(sacrifice) => sacrifice.target == TargetFilter::SelfRef,
+        AbilityCost::Composite { costs } => costs.iter().all(costs_only_itself),
+        _ => false,
+    }
+}
+
+/// What `artifact`'s mana ability makes on the turn-one `board`, if it can be
+/// activated there (CR 602.5) at no cost but the artifact itself.
+fn usable_production(
+    artifact: &GameObject,
+    board: &GameState,
+    player: PlayerId,
+) -> Option<Production> {
+    let (index, ability) = mana_ability(artifact)?;
+    if !ability.activation_restrictions.is_empty()
+        && check_activation_restrictions(
+            board,
+            player,
+            artifact.id,
+            index,
+            &ability.activation_restrictions,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    let Effect::Mana { produced, .. } = &*ability.effect else {
+        return None;
+    };
+    match produced {
+        ManaProduction::Fixed { .. }
+        | ManaProduction::Colorless { .. }
+        | ManaProduction::Mixed { .. }
+        | ManaProduction::AnyOneColor { .. }
+        | ManaProduction::AnyCombination { .. }
+        | ManaProduction::ChoiceAmongCombinations { .. } => {
+            let mut colors = Vec::new();
+            crate::mana_colors::collect_mana_production_colors(&mut colors, produced);
+            Some(Production::Known(colors))
+        }
+        ManaProduction::ChoiceAmongExiledColors { .. } => {
+            exiles_from_hand_on_entry(artifact).map(Production::ExiledCardColors)
+        }
+        ManaProduction::ChosenColor { .. }
+        | ManaProduction::NotedType { .. }
+        | ManaProduction::OpponentLandColors { .. }
+        | ManaProduction::AnyTypeProduceableBy { .. }
+        | ManaProduction::AnyInCommandersColorIdentity { .. }
+        | ManaProduction::DistinctColorsAmongPermanents { .. }
+        | ManaProduction::AnyOneColorAmongPermanents { .. }
+        | ManaProduction::AnyCombinationOfObjectColors { .. }
+        | ManaProduction::TriggerEventManaType => None,
+    }
+}
+
+/// The filter of the card `artifact`'s own enters trigger exiles from its
+/// controller's hand (CR 603.6a), for a rock whose mana takes that card's
+/// colors.
+fn exiles_from_hand_on_entry(artifact: &GameObject) -> Option<TargetFilter> {
+    artifact
+        .trigger_definitions
+        .as_slice()
+        .iter()
+        .map(|entry| &entry.definition)
+        .filter(|trigger| {
+            trigger.mode == TriggerMode::ChangesZone
+                && trigger.destination == Some(Zone::Battlefield)
+                && trigger.valid_card == Some(TargetFilter::SelfRef)
+        })
+        .find_map(
+            |trigger| match trigger.execute.as_deref().map(|ability| &*ability.effect) {
+                Some(Effect::ChangeZone {
+                    origin: Some(Zone::Hand),
+                    destination: Zone::Exile,
+                    target,
+                    ..
+                }) => Some(target.clone()),
+                _ => None,
+            },
+        )
+}
+
+/// `player`'s first main phase with `land` and `artifacts` on the
+/// battlefield, untapped: where the rocks' activation restrictions are asked.
+fn turn_one_board(
+    state: &GameState,
+    player: PlayerId,
+    land: ObjectId,
+    artifacts: &[&GameObject],
+) -> GameState {
+    let mut board = state.clone();
+    for id in std::iter::once(land).chain(artifacts.iter().map(|card| card.id)) {
+        board.players[player.0 as usize]
+            .hand
+            .retain(|card| *card != id);
+        board.battlefield.push_back(id);
+        if let Some(object) = board.objects.get_mut(&id) {
+            object.zone = Zone::Battlefield;
+            object.controller = player;
+            object.tapped = false;
+        }
+    }
+    board.turn_number = 1;
+    board.phase = Phase::PreCombatMain;
+    board.active_player = player;
+    board.priority_player = player;
+    board.waiting_for = WaitingFor::Priority { player };
+    board
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::game::bracket_estimate::effective_tier;
+    use engine::game::bracket_estimate::CommanderBracketTier;
+    use engine::game::scenario::{GameScenario, P0};
+    use engine::game::scenario_db::GameScenarioDbExt;
+
+    use super::*;
+    use crate::features::DeckFeatures;
+    use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::{
+        BracketKeepablesMulligan, KeepablesByLandCount, MulliganInputs, MulliganPolicy,
+        MulliganScore, TurnOrder,
+    };
+
+    /// P0's opening hand of the real cards `names`.
+    fn hand_of(names: &[&str]) -> (GameState, Vec<ObjectId>) {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        let hand: Vec<ObjectId> = names
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Hand, db))
+            .collect();
+        (scenario.build().state().clone(), hand)
+    }
+
+    fn name_of(state: &GameState, id: ObjectId) -> &str {
+        &state.objects[&id].name
+    }
+
+    fn rocks(names: &[&str]) -> Option<Vec<String>> {
+        let (state, hand) = hand_of(names);
+        one_land_fast_mana(&hand, &state).map(|mana| {
+            mana.rocks
+                .iter()
+                .map(|id| name_of(&state, *id).to_string())
+                .collect()
+        })
+    }
+
+    /// What KeepablesByLandCount and BracketKeepables (at cEDH) say of the
+    /// seven-card hand `names`.
+    fn verdicts(names: &[&str]) -> (MulliganScore, MulliganScore) {
+        let (state, hand) = hand_of(names);
+        let features = DeckFeatures {
+            effective_bracket_tier: effective_tier(Some(CommanderBracketTier::Cedh), None),
+            ..DeckFeatures::default()
+        };
+        let plan = PlanSnapshot::default();
+        let inputs = MulliganInputs::new(&hand, &state, &features, &plan, TurnOrder::OnPlay, 0);
+        (
+            KeepablesByLandCount.evaluate(&inputs),
+            BracketKeepablesMulligan::new().evaluate(&inputs),
+        )
+    }
+
+    fn forced_for_lands(score: &MulliganScore) -> bool {
+        matches!(
+            score,
+            MulliganScore::ForceMulligan { reason }
+                if reason.kind == "hand_too_few_lands"
+                    || reason.kind == "bracket_keepables_too_few_lands"
+        )
+    }
+
+    const SPELLS: [&str; 4] = ["Lightning Bolt", "Shock", "Brainstorm", "Ponder"];
+
+    fn with_spells<'a>(cards: &[&'a str]) -> Vec<&'a str> {
+        let mut hand = cards.to_vec();
+        hand.extend(SPELLS.iter().take(7 - cards.len().min(7)));
+        hand
+    }
+
+    #[test]
+    fn a_tapping_or_self_sacrificing_rock_counts_as_a_second_source() {
+        for rock in ["Sol Ring", "Mana Crypt", "Lotus Petal"] {
+            let hand = with_spells(&["Mountain", rock, "Island"]);
+            // Two lands: not a one-land hand.
+            assert_eq!(rocks(&hand), None, "{rock} with two lands");
+            let hand = with_spells(&["Mountain", rock, "Counterspell"]);
+            assert_eq!(rocks(&hand), Some(vec![rock.to_string()]), "{rock}");
+            let (keepables, bracket) = verdicts(&hand);
+            assert!(
+                matches!(&keepables, MulliganScore::Score { reason, .. }
+                    if reason.kind == "hand_one_land_with_fast_mana"),
+                "{rock}: {keepables:?}"
+            );
+            assert!(!forced_for_lands(&bracket), "{rock}: {bracket:?}");
+        }
+    }
+
+    #[test]
+    fn a_rock_without_a_second_land_or_another_spell_is_still_a_mulligan() {
+        // No land at all.
+        let hand = with_spells(&["Sol Ring", "Mana Crypt", "Lotus Petal"]);
+        assert_eq!(rocks(&hand), None);
+        let (keepables, bracket) = verdicts(&hand);
+        assert!(forced_for_lands(&keepables), "{keepables:?}");
+        assert!(forced_for_lands(&bracket), "{bracket:?}");
+
+        // A land and a rock, but nothing else the two can cast early.
+        let hand = [
+            "Island",
+            "Sol Ring",
+            "Grizzly Bears",
+            "Grizzly Bears",
+            "Grizzly Bears",
+            "Llanowar Elves",
+            "Llanowar Elves",
+        ];
+        assert_eq!(rocks(&hand), None);
+        let (keepables, _) = verdicts(&hand);
+        assert!(forced_for_lands(&keepables), "{keepables:?}");
+    }
+
+    #[test]
+    fn a_rock_the_hand_cannot_tap_on_its_first_turn_is_not_counted() {
+        for rock in [
+            // Metalcraft with one artifact.
+            "Mox Opal",
+            // Its mana ability discards the hand.
+            "Lion's Eye Diamond",
+            // Its colors come from a legendary permanent the hand cannot show.
+            "Mox Amber",
+            // It enters only by discarding the hand's one land.
+            "Mox Diamond",
+            // Two mana: the one land cannot cast it on the first turn.
+            "Arcane Signet",
+        ] {
+            let hand = with_spells(&["Mountain", rock, "Counterspell"]);
+            assert_eq!(rocks(&hand), None, "{rock}");
+            let (keepables, bracket) = verdicts(&hand);
+            assert!(forced_for_lands(&keepables), "{rock}: {keepables:?}");
+            assert!(forced_for_lands(&bracket), "{rock}: {bracket:?}");
+        }
+    }
+
+    #[test]
+    fn metalcraft_holds_once_the_hand_puts_three_artifacts_on_the_battlefield() {
+        let hand = with_spells(&["Island", "Mox Opal", "Memnite", "Ornithopter"]);
+        assert_eq!(rocks(&hand), Some(vec!["Mox Opal".to_string()]));
+    }
+
+    #[test]
+    fn an_exiling_rock_makes_the_colors_of_a_spare_colored_card() {
+        // Chrome Mox exiles Counterspell for blue; Lightning Bolt is the
+        // spell the Island and the Mox cast.
+        let hand = with_spells(&["Island", "Chrome Mox", "Counterspell"]);
+        let (state, ids) = hand_of(&hand);
+        let mana = one_land_fast_mana(&ids, &state).expect("Chrome Mox counts");
+        assert_eq!(mana.sources, 2);
+        assert_eq!(
+            mana.rocks
+                .iter()
+                .map(|id| name_of(&state, *id))
+                .collect::<Vec<_>>(),
+            ["Chrome Mox"]
+        );
+
+        // Nothing colored to exile but the hand's only early spell.
+        let hand = [
+            "Island",
+            "Chrome Mox",
+            "Ponder",
+            "Wurmcoil Engine",
+            "Wurmcoil Engine",
+            "Blightsteel Colossus",
+            "Myr Battlesphere",
+        ];
+        assert_eq!(rocks(&hand), None);
+    }
+}

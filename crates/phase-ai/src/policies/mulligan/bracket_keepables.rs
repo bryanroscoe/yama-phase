@@ -19,6 +19,7 @@ use crate::features::control::is_counterspell_parts;
 use crate::features::mana_ramp::{is_mana_dork_parts, is_ritual_parts};
 use crate::policies::registry::{PolicyId, PolicyReason};
 
+use super::fast_mana::one_land_fast_mana;
 use super::{is_land_only_source, is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 /// Land-count bounds this policy enforces at a given bracket tier. `None` = the policy
@@ -80,7 +81,14 @@ impl MulliganPolicy for BracketKeepablesMulligan {
 
         // Below `bounds.min_lands`: can't cast spells or accelerate. CR 103.5 — even
         // cEDH hands must develop a mana base; the Cedh row is calibrated to 37 lands.
-        if land_count < bounds.min_lands {
+        // A one-land hand with artifact mana it can tap on its first turn
+        // has the mana of the lands it is short (`fast_mana`).
+        let mana_sources = if land_count == 1 {
+            one_land_fast_mana(hand, state).map_or(land_count, |mana| mana.sources as u32)
+        } else {
+            land_count
+        };
+        if mana_sources < bounds.min_lands {
             return MulliganScore::ForceMulligan {
                 reason: PolicyReason::new("bracket_keepables_too_few_lands")
                     .with_fact("lands", land_count as i64),
@@ -750,5 +758,25 @@ mod tests {
                 "expected zero-delta Score for non-cEDH deck at high mulligan count, got {score:?}"
             ),
         }
+    }
+
+    #[test]
+    fn the_staple_check_counts_rocks_that_tap_or_sacrifice_themselves_as_fast_mana() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        let ids: Vec<_> = ["Lotus Petal", "Sol Ring", "Lightning Bolt"]
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Hand, db))
+            .collect();
+        let runner = scenario.build();
+        let fast: Vec<bool> = ids
+            .iter()
+            .map(|id| is_fast_mana_object(&runner.state().objects[id]))
+            .collect();
+        // Lotus Petal's cost is {T} and sacrificing it; Sol Ring's is {T}.
+        assert_eq!(fast, [true, true, false]);
     }
 }

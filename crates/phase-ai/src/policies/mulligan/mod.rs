@@ -37,6 +37,7 @@ pub mod aristocrats_keepables;
 pub mod bracket_keepables;
 pub mod card_floor;
 pub mod combo_access;
+mod fast_mana;
 pub mod fixed_deck_keepables;
 pub mod keepables_by_land_count;
 pub mod landfall_keepables;

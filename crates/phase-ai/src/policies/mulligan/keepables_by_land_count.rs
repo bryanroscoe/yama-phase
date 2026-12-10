@@ -21,6 +21,7 @@ use engine::types::mana::{ManaCost, ManaCostShard, ManaType};
 
 use crate::policies::registry::{PolicyId, PolicyReason};
 
+use super::fast_mana::one_land_fast_mana;
 use super::{
     has_spell_face, is_land_source, modal_back_face, MulliganInputs, MulliganPolicy, MulliganScore,
 };
@@ -95,8 +96,20 @@ impl MulliganPolicy for KeepablesByLandCount {
             }
         }
 
+        // CR 103.5: a full-size hand with one land that also holds artifact
+        // mana it can tap on its first turn has a two-land hand's mana
+        // (`fast_mana`): its land check and its castability read that mana.
+        let fast_mana = (hand_size >= 6 && land_count == 1)
+            .then(|| one_land_fast_mana(hand, state))
+            .flatten();
+        if let Some(mana) = &fast_mana {
+            available_colors.clone_from(&mana.colors);
+            has_two_or_more_color_source = mana.two_or_more_color_source;
+        }
+        let mana_sources = fast_mana.as_ref().map_or(land_count, |mana| mana.sources);
+
         let land_ok = if hand_size >= 6 {
-            land_count >= 2 && land_only_count <= 5
+            mana_sources >= 2 && land_only_count <= 5
         } else {
             land_count >= 1 && spell_count >= 1
         };
@@ -126,14 +139,14 @@ impl MulliganPolicy for KeepablesByLandCount {
                 spell_face_is_early_castable(
                     &obj.card_types.core_types,
                     &obj.mana_cost,
-                    land_count,
+                    mana_sources,
                     &available_colors,
                     has_two_or_more_color_source,
                 ) || modal_back_face(obj).is_some_and(|face| {
                     spell_face_is_early_castable(
                         &face.card_types.core_types,
                         &face.mana_cost,
-                        land_count,
+                        mana_sources,
                         &available_colors,
                         has_two_or_more_color_source,
                     )
@@ -150,6 +163,15 @@ impl MulliganPolicy for KeepablesByLandCount {
             };
         }
 
+        if let Some(mana) = &fast_mana {
+            return MulliganScore::Score {
+                delta: 3.0,
+                reason: PolicyReason::new("hand_one_land_with_fast_mana")
+                    .with_fact("hand_size", hand_size as i64)
+                    .with_fact("artifact_mana_sources", mana.rocks.len() as i64)
+                    .with_fact("castable_early", castable_early as i64),
+            };
+        }
         MulliganScore::Score {
             delta: 3.0,
             reason: PolicyReason::new("hand_has_land_range")
@@ -163,7 +185,7 @@ impl MulliganPolicy for KeepablesByLandCount {
 /// Check whether the colors required by a spell's mana cost can be produced
 /// by the available mana types (from lands in hand). Not a rule-bearing
 /// function — a castability heuristic used only by this policy.
-fn spell_colors_available(
+pub(super) fn spell_colors_available(
     cost: &ManaCost,
     available: &[ManaType],
     has_two_or_more_color_source: bool,
@@ -236,7 +258,9 @@ fn spell_colors_available(
     true
 }
 
-fn land_produced_color_types(obj: &engine::game::game_object::GameObject) -> Vec<ManaType> {
+pub(super) fn land_produced_color_types(
+    obj: &engine::game::game_object::GameObject,
+) -> Vec<ManaType> {
     let mut colors = Vec::new();
     if obj.card_types.core_types.contains(&CoreType::Land) {
         colors.extend(crate::mana_colors::land_produced_color_types(
@@ -259,7 +283,7 @@ fn land_produced_color_types(obj: &engine::game::game_object::GameObject) -> Vec
     colors
 }
 
-fn spell_face_is_early_castable(
+pub(super) fn spell_face_is_early_castable(
     core_types: &[CoreType],
     mana_cost: &ManaCost,
     land_count: i64,
