@@ -589,22 +589,30 @@ The keep decision (CR 103.5) now reads the seat's rehearsed combos.
   tap on its first turn, plus another spell those sources can cast early. Read from the
   parsed cards, failing closed:
   - the mana ability may cost only tapping or sacrificing the rock (CR 605.1a; Lion's Eye
-    Diamond is out) and must have no spend restrictions (Jeweled Lotus is out);
+    Diamond is out; an artifact creature without haste cannot tap on turn one, CR 302.6) and
+    must have no spend restrictions (CR 106.6; Jeweled Lotus is out);
   - activation restrictions are asked on the turn-one board (CR 602.1b; Mox Opal counts
     with three artifacts, not one), and the ability must make mana there: a fixed positive
     amount or a count that resolves above zero (Everflowing Chalice cast from the hand has
     no charge counters);
   - the rock must have a mana cost with no {X} (CR 118.6, CR 202.3e: Lotus Bloom, Sol
     Talisman and Astral Cornucopia are not counted);
-  - the land face (including modal DFC land back faces, CR 712.12) must have an unrestricted
-    mana ability it can pay and activate on the turn-one board (Dark Depths, Maze of Ith,
-    Temple of the False God, Cabal Coffers, and an empty-board Gaea's Cradle leave the hand
-    unread; Wastes, Ancient Tomb, and Mana Confluence count);
+  - the land face (including modal DFC land back faces via `swap_object_faces`, CR 712.12)
+    must remain on the battlefield (Lotus Vale and Lake of the Dead sacrifice permanents on
+    turn one that the hand lacks) and must have an unrestricted (CR 106.6),
+    non-summoning-sick (CR 302.6 — Dryad Arbor), conservatively payable (CR 119.4 `< life`),
+    positive-yielding mana ability on the turn-one board via the engine's
+    `activatable_land_mana_options` (Dark Depths, Maze of Ith, Temple of the False God,
+    Cabal Coffers, an empty-board Gaea's Cradle, and lands whose dynamic type set is empty
+    like Reflecting Pool, Exotic Orchard, or Meteor Crater leave the hand unread per
+    CR 106.5 and CR 106.7; Wastes, Ancient Tomb, and Mana Confluence count);
   - a land whose enters-tapped replacement applies on turn one (CR 614.12 — Remote Isle,
-    Hagra Mauling // Hagra Broodpit, a checkland with no other lands, or a Battlebond land
-    with one opponent) pays for no one-cost rock, whereas a shock land (Watery Grave), a
-    bolt-land back face (Shatterskull Smashing // Shatterskull, the Hammer Pass), a fast
-    land with zero other lands (Blackcleave Cliffs), or a four-player Battlebond land does;
+    Hagra Mauling // Hagra Broodpit, a checkland with no other lands, a Battlebond land with
+    one opponent, or a reveal land like Port Town without a matching card in hand per
+    CR 701.20a) pays for no one-cost rock, whereas an optional tap replacement (Echoing Deeps),
+    a shock land (Watery Grave) or bolt-land back face (Shatterskull Smashing //
+    Shatterskull, the Hammer Pass) with enough life (`< life`, CR 119.4), a fast land with
+    zero other lands (Blackcleave Cliffs), or a four-player Battlebond land does;
   - a rock that enters by discarding a card instead needs a spare card its discard filter
     accepts, other than the hand's one land (Mox Diamond does not count beside the only
     land), and the card it discards is not the hand's spell;
@@ -636,12 +644,14 @@ land checks decide every mulligan, and what the rehearsal changes is which cards
 bottom. Neither list holds fast mana, and the no-access markdown (Optimized and cEDH tables
 only) turns no keep into a mulligan here; the tests hold both.
 
-Whole games (`deck_knowledge_in_whole_games`, 40 games per arm and opponent) are the same
-row for row at the base and with this change: KnownBeforeGame wins 11 of 40 against the fair
-deck and 8 of 40 against the interactive one, as before. Paired-seed `cargo ai-gate` (all
-30 games identical, same winner and turn count against base) and `cargo ai-perf-gate` (0 FAIL /
-45 PASS) were verified at `25ce72828b` (both with the combo mulligans alone and with fast
-mana; no baseline was refreshed).
+Whole games (`deck_knowledge_in_whole_games`, 40 games per arm and opponent) were measured
+row for row at the base and `25ce72828b`: KnownBeforeGame wins 11 of 40 against the fair
+deck and 8 of 40 against the interactive one, as before. Neither benchmark list holds fast
+mana, reveal lands, or creature/dynamic lands; paired-seed `cargo ai-gate` (30/30 games
+identical against base) and `cargo ai-perf-gate` (0 FAIL / 45 PASS, no baseline refreshed)
+passed locally at `25ce72828b`, and subsequent fail-closed `fast_mana.rs` tightenings are
+re-verified on every PR commit by the `AI gate/Paired-seed AI gate` and
+`AI gate/Decision-cost perf gate` CI workflows (no baseline refreshed).
 
 Still missing: the plan's mana-progression read of a hand (whether its lands and rocks cast
 the combo on curve), a protection count for the combo turn, and hands that need a second

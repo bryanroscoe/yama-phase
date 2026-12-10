@@ -9,8 +9,9 @@
 //!
 //! - the rock's mana ability (CR 605.1a) may cost only tapping or sacrificing
 //!   the rock itself (a cost that discards the hand like Lion's Eye Diamond or
-//!   spends anything else does not count) and must have no spend restrictions
-//!   (Jeweled Lotus is only for casting a commander);
+//!   spends anything else does not count; an artifact creature without haste
+//!   cannot tap on turn one, CR 302.6) and must have no spend restrictions
+//!   (CR 106.6 — Jeweled Lotus is only for casting a commander);
 //! - an activation restriction (CR 602.1b) must hold on the turn-one board,
 //!   the land and the artifacts the hand can put there (Mox Opal's metalcraft
 //!   holds only with three artifacts);
@@ -21,13 +22,20 @@
 //!   {X} in it (CR 107.3): a card with no mana cost (Lotus Bloom) is not cast
 //!   from the hand, and one whose X is 0 in the hand (CR 202.3e, Astral
 //!   Cornucopia) enters with nothing to make mana with;
-//! - the land face (including modal DFC land back faces, CR 712.12) must have a
-//!   mana ability it can pay and activate on the turn-one board with no spend
-//!   restrictions (Dark Depths, Maze of Ith, Temple of the False God, Cabal
-//!   Coffers, and an empty-board Gaea's Cradle leave the hand unread), and a
-//!   land whose enters-tapped replacement applies on turn one (CR 614.12 —
-//!   Remote Isle, Hagra Mauling // Hagra Broodpit, or a checkland with no
-//!   other lands, unlike fast lands or shock lands) pays for no one-cost rock;
+//! - the land face (including modal DFC land back faces, CR 712.12) must enter
+//!   the battlefield (Lotus Vale and Lake of the Dead sacrifice permanents on
+//!   turn one that the hand lacks) and have an unrestricted (CR 106.6),
+//!   non-summoning-sick (CR 302.6 — Dryad Arbor), positive-yielding mana ability
+//!   it can pay and activate on the turn-one board (Dark Depths, Maze of Ith,
+//!   Temple of the False God, Cabal Coffers, an empty-board Gaea's Cradle, and
+//!   lands whose dynamic type set is empty like Reflecting Pool, Exotic
+//!   Orchard, or Meteor Crater leave the hand unread, CR 106.5, CR 106.7); and
+//!   a land whose enters-tapped replacement applies on turn one (CR 614.12 —
+//!   Remote Isle, Hagra Mauling // Hagra Broodpit, a checkland with no other
+//!   lands, or a reveal land like Port Town with nothing matching in hand per
+//!   CR 701.20a, unlike fast lands, optional tap replacements like Echoing
+//!   Deeps, or shock/bolt lands when the player's life exceeds the payment per
+//!   CR 119.4) pays for no one-cost rock;
 //! - a rock that enters only by discarding a card instead (Mox Diamond) needs
 //!   a spare card its discard filter accepts, other than the hand's one land,
 //!   since spending the land would leave the hand no better off;
@@ -40,18 +48,18 @@
 //! The hand must also hold a spell, other than those rocks and the cards they
 //! discard or exile, that the land and the rocks can cast early.
 
-use std::sync::Arc;
-
+use engine::game::combat::has_summoning_sickness;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::game::mana_abilities::is_mana_ability;
-use engine::game::mana_payment::land_subtype_to_mana_type;
+use engine::game::mana_sources::activatable_land_mana_options;
+use engine::game::printed_cards::swap_object_faces;
 use engine::game::quantity::resolve_quantity;
 use engine::game::replacement::{find_applicable_replacements, replacement_registry};
 use engine::game::restrictions::check_activation_restrictions;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, Effect, ManaProduction, QuantityExpr,
-    ReplacementMode, TargetFilter,
+    ReplacementMode, TapStateChange, TargetFilter,
 };
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, WaitingFor};
@@ -66,7 +74,7 @@ use engine::types::zones::Zone;
 
 use super::keepables_by_land_count::{spell_colors_available, spell_face_is_early_castable};
 use super::{has_spell_face, is_land_source, modal_back_face};
-use crate::policies::land_sequencing::is_etb_self_tap_replacement;
+use crate::ability_chain::collect_chain_effects;
 
 /// The mana a one-land opening hand has on its first turn with its artifact
 /// mana sources ([`one_land_fast_mana`]).
@@ -96,9 +104,14 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         return None;
     }
     let pre_land_board = turn_one_pre_land_board(state, player, land.id);
-    // CR 614.12 + CR 712.12: evaluate whether the land face enters tapped on
-    // turn one (using its modal back face if the front face is a spell).
-    let land_enters_untapped = land_enters_untapped_turn_one(&pre_land_board, land.id);
+    // CR 614.12 + CR 712.12: evaluate whether the land face enters tapped or
+    // cannot enter the battlefield on turn one (using its modal back face if
+    // the front face is a spell).
+    let land_enters_untapped = match land_entry_state(&pre_land_board, land.id, &cards, player) {
+        LandEntry::Untapped => true,
+        LandEntry::Tapped => false,
+        LandEntry::Blocked => return None,
+    };
 
     let mut entering: Vec<&GameObject> = Vec::new();
     let mut spent: Vec<ObjectId> = vec![land.id];
@@ -136,20 +149,26 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
             && spell_colors_available(&card.mana_cost, &land_colors, land_colors.len() >= 2)
             && entry_fodder(card, &cards, &spent, state) == Some(None)
     };
-    if let Some(artifact) = artifacts
-        .iter()
-        .filter(one_cost)
-        .find(|card| mana_ability(card).is_some())
-        .or_else(|| artifacts.iter().find(one_cost))
-    {
+    let mut board_override = None;
+    if let Some((artifact, candidate_board)) = artifacts.iter().filter(one_cost).find_map(|card| {
+        let mut with_card = entering.clone();
+        with_card.push(card);
+        let candidate_board = turn_one_board(state, player, land.id, &with_card);
+        usable_production(card, &candidate_board, player)
+            .is_some()
+            .then_some((*card, candidate_board))
+    }) {
+        entering.push(artifact);
+        board_override = Some(candidate_board);
+    } else if let Some(artifact) = artifacts.iter().find(one_cost) {
         entering.push(artifact);
     }
     spent.extend(entering.iter().map(|card| card.id));
 
-    let board = if entering.len() == pre_one_cost_count {
-        pre_one_cost_board
-    } else {
-        turn_one_board(state, player, land.id, &entering)
+    let board = match board_override {
+        Some(board) => board,
+        None if entering.len() == pre_one_cost_count => pre_one_cost_board,
+        None => turn_one_board(state, player, land.id, &entering),
     };
     let mut tally = Tally {
         colors: land_colors.clone(),
@@ -341,42 +360,42 @@ fn has_payable_cost(card: &GameObject) -> bool {
     }
 }
 
-/// The first activated mana ability of `card` (CR 605.1a) whose cost is only
-/// tapping and sacrificing the card itself.
-fn mana_ability(card: &GameObject) -> Option<(usize, &AbilityDefinition)> {
-    card.abilities.iter().enumerate().find(|(_, ability)| {
-        ability.kind == AbilityKind::Activated
-            && is_mana_ability(ability)
-            && ability.cost.as_ref().is_some_and(costs_only_itself)
-    })
-}
-
-/// Whether paying `cost` spends nothing but the source: tapping it, or
-/// sacrificing it.
-fn costs_only_itself(cost: &AbilityCost) -> bool {
+/// Whether paying `cost` spends nothing but the source: tapping it (when not
+/// summoning-sick, CR 302.6), or sacrificing it.
+fn costs_only_itself(cost: &AbilityCost, summoning_sick: bool) -> bool {
     match cost {
-        AbilityCost::Tap => true,
+        AbilityCost::Tap => !summoning_sick,
         AbilityCost::Sacrifice(sacrifice) => sacrifice.target == TargetFilter::SelfRef,
-        AbilityCost::Composite { costs } => costs.iter().all(costs_only_itself),
+        AbilityCost::Composite { costs } => {
+            costs.iter().all(|c| costs_only_itself(c, summoning_sick))
+        }
         _ => false,
     }
 }
 
 /// What `artifact`'s mana abilities make on the turn-one `board` that can be
-/// activated there (CR 602.1b), cost nothing beyond the artifact itself,
-/// carry no spend restrictions, and make positive mana there.
+/// activated there (CR 602.1b), cost nothing beyond the artifact itself
+/// (CR 302.6), carry no spend restrictions (CR 106.6), and make positive mana
+/// there.
 fn usable_production(
     artifact: &GameObject,
     board: &GameState,
     player: PlayerId,
 ) -> Option<Production> {
+    let summoning_sick = board
+        .objects
+        .get(&artifact.id)
+        .is_some_and(has_summoning_sickness);
     let mut known_colors = Vec::new();
     let mut has_known = false;
     let mut exile_filter = None;
     for (index, ability) in artifact.abilities.iter().enumerate() {
         if ability.kind != AbilityKind::Activated
             || !is_mana_ability(ability)
-            || !ability.cost.as_ref().is_some_and(costs_only_itself)
+            || !ability
+                .cost
+                .as_ref()
+                .is_some_and(|cost| costs_only_itself(cost, summoning_sick))
         {
             continue;
         }
@@ -442,16 +461,11 @@ fn prepare_land_face(object: &mut GameObject) {
     if object.card_types.core_types.contains(&CoreType::Land) {
         return;
     }
-    let Some(face) = modal_back_face(object).cloned() else {
-        return;
-    };
-    if !face.card_types.core_types.contains(&CoreType::Land) {
-        return;
+    if modal_back_face(object)
+        .is_some_and(|face| face.card_types.core_types.contains(&CoreType::Land))
+    {
+        swap_object_faces(object);
     }
-    object.card_types = face.card_types.clone();
-    object.base_card_types = face.card_types;
-    object.abilities = Arc::new(face.abilities);
-    object.replacement_definitions = face.replacement_definitions;
 }
 
 /// Turn-one pre-entry state with `land`'s land face still in hand, for asking
@@ -470,29 +484,221 @@ fn turn_one_pre_land_board(state: &GameState, player: PlayerId, land: ObjectId) 
     board
 }
 
-/// CR 614.12: `true` iff no applicable self-ETB tap replacement on `land` fires
-/// when entering the battlefield on turn one (optional pay-life shocklands
-/// remain eligible).
-fn land_enters_untapped_turn_one(pre_land_board: &GameState, land: ObjectId) -> bool {
-    let Some(obj) = pre_land_board.objects.get(&land) else {
-        return false;
-    };
-    let event = ProposedEvent::zone_change(land, Zone::Hand, Zone::Battlefield, None);
-    !find_applicable_replacements(pre_land_board, &event, replacement_registry())
-        .into_iter()
-        .any(|rid| {
-            rid.source == land
-                && usize::try_from(rid.index).ok().is_some_and(|i| {
-                    obj.replacement_definitions
-                        .as_slice()
-                        .get(i)
-                        .is_some_and(is_etb_self_tap_replacement)
-                })
-        })
+/// Outcome of a one-land hand's turn-one land drop under its applicable
+/// enters-the-battlefield replacements (CR 614.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LandEntry {
+    Untapped,
+    Tapped,
+    Blocked,
 }
 
-/// Costs a lone turn-one land can pay without external mana (CR 605.1a):
-/// tapping, sacrificing itself, and paying fixed life less than current life.
+fn combine_land_entry(current: LandEntry, next: LandEntry) -> LandEntry {
+    match (current, next) {
+        (LandEntry::Blocked, _) | (_, LandEntry::Blocked) => LandEntry::Blocked,
+        (LandEntry::Tapped, _) | (_, LandEntry::Tapped) => LandEntry::Tapped,
+        (LandEntry::Untapped, LandEntry::Untapped) => LandEntry::Untapped,
+    }
+}
+
+fn better_land_entry(a: LandEntry, b: LandEntry) -> LandEntry {
+    match (a, b) {
+        (LandEntry::Untapped, _) | (_, LandEntry::Untapped) => LandEntry::Untapped,
+        (LandEntry::Tapped, _) | (_, LandEntry::Tapped) => LandEntry::Tapped,
+        (LandEntry::Blocked, LandEntry::Blocked) => LandEntry::Blocked,
+    }
+}
+
+fn chain_taps_self(ability: &AbilityDefinition) -> bool {
+    collect_chain_effects(ability).into_iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::SetTapState {
+                target: TargetFilter::SelfRef,
+                state: TapStateChange::Tap,
+                ..
+            }
+        )
+    })
+}
+
+fn chain_blocks_battlefield_entry(ability: &AbilityDefinition) -> bool {
+    collect_chain_effects(ability).into_iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::ChangeZone {
+                target: TargetFilter::SelfRef,
+                destination,
+                ..
+            } if *destination != Zone::Battlefield
+        )
+    })
+}
+
+/// CR 701.20a/b: revealing a card from hand neither removes it from hand nor
+/// allows revealing the entering card itself.
+fn hand_can_reveal(
+    pre_land_board: &GameState,
+    land: ObjectId,
+    cards: &[&GameObject],
+    filter: &TargetFilter,
+    context: &FilterContext,
+) -> bool {
+    cards.iter().any(|card| {
+        card.id != land && matches_target_filter(pre_land_board, card.id, filter, context)
+    })
+}
+
+fn entry_branch_outcome(
+    branch: Option<&AbilityDefinition>,
+    pre_land_board: &GameState,
+    land: ObjectId,
+    cards: &[&GameObject],
+    context: &FilterContext,
+) -> LandEntry {
+    let Some(ability) = branch else {
+        return LandEntry::Untapped;
+    };
+    let mut tapped = false;
+    for effect in collect_chain_effects(ability) {
+        match effect {
+            Effect::ChangeZone {
+                target: TargetFilter::SelfRef,
+                destination,
+                ..
+            } if *destination != Zone::Battlefield => return LandEntry::Blocked,
+            Effect::SetTapState {
+                target: TargetFilter::SelfRef,
+                state: TapStateChange::Tap,
+                ..
+            } => tapped = true,
+            Effect::RevealFromHand {
+                filter,
+                on_decline: Some(decline),
+            } if !hand_can_reveal(pre_land_board, land, cards, filter, context) => {
+                if chain_blocks_battlefield_entry(decline) {
+                    return LandEntry::Blocked;
+                }
+                if chain_taps_self(decline) {
+                    tapped = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if tapped {
+        LandEntry::Tapped
+    } else {
+        LandEntry::Untapped
+    }
+}
+
+/// Fixed non-negative life total required to satisfy `cost` on entry, failing
+/// closed (`None`) on any other cost leg (e.g., sacrifice, discard, or behold).
+fn fixed_life_entry_cost(cost: &AbilityCost) -> Option<i32> {
+    match cost {
+        AbilityCost::PayLife {
+            amount: QuantityExpr::Fixed { value },
+        } if *value >= 0 => Some(*value),
+        AbilityCost::Composite { costs } => costs
+            .iter()
+            .try_fold(0i32, |sum, c| sum.checked_add(fixed_life_entry_cost(c)?)),
+        _ => None,
+    }
+}
+
+/// CR 614.12: classify how `land` enters the battlefield on turn one under all
+/// applicable self-ETB replacements (`Mandatory`, reveal-or-tap `RevealFromHand`,
+/// `MayCost` shock/bolt/sacrifice replacements, and `Optional` tap choices).
+fn land_entry_state(
+    pre_land_board: &GameState,
+    land: ObjectId,
+    cards: &[&GameObject],
+    player: PlayerId,
+) -> LandEntry {
+    let Some(obj) = pre_land_board.objects.get(&land) else {
+        return LandEntry::Blocked;
+    };
+    let mut remaining_life = pre_land_board
+        .players
+        .get(player.0 as usize)
+        .map_or(0, |p| p.life);
+    let context = FilterContext::from_source(pre_land_board, land);
+    let event = ProposedEvent::zone_change(land, Zone::Hand, Zone::Battlefield, None);
+    let mut overall = LandEntry::Untapped;
+    for rid in find_applicable_replacements(pre_land_board, &event, replacement_registry()) {
+        if rid.source != land {
+            continue;
+        }
+        let Some(replacement) = obj.replacement_definitions.get_by_rid(rid) else {
+            continue;
+        };
+        let own_entry = matches!(
+            replacement.event,
+            ReplacementEvent::ChangeZone | ReplacementEvent::Moved
+        ) && replacement.valid_card == Some(TargetFilter::SelfRef)
+            && replacement.destination_zone == Some(Zone::Battlefield);
+        if !own_entry {
+            continue;
+        }
+        let outcome = match &replacement.mode {
+            ReplacementMode::Mandatory => entry_branch_outcome(
+                replacement.execute.as_deref(),
+                pre_land_board,
+                land,
+                cards,
+                &context,
+            ),
+            // CR 119.4 allows paying life equal to current life total; `<` is
+            // deliberately conservative so shock/bolt lands never leave the seat
+            // at 0 life.
+            ReplacementMode::MayCost { cost, decline } => {
+                if let Some(life_cost) = fixed_life_entry_cost(cost) {
+                    if life_cost < remaining_life {
+                        remaining_life -= life_cost;
+                        entry_branch_outcome(
+                            replacement.execute.as_deref(),
+                            pre_land_board,
+                            land,
+                            cards,
+                            &context,
+                        )
+                    } else {
+                        entry_branch_outcome(
+                            decline.as_deref(),
+                            pre_land_board,
+                            land,
+                            cards,
+                            &context,
+                        )
+                    }
+                } else {
+                    entry_branch_outcome(decline.as_deref(), pre_land_board, land, cards, &context)
+                }
+            }
+            ReplacementMode::Optional { decline } => better_land_entry(
+                entry_branch_outcome(
+                    replacement.execute.as_deref(),
+                    pre_land_board,
+                    land,
+                    cards,
+                    &context,
+                ),
+                entry_branch_outcome(decline.as_deref(), pre_land_board, land, cards, &context),
+            ),
+        };
+        overall = combine_land_entry(overall, outcome);
+        if overall == LandEntry::Blocked {
+            return LandEntry::Blocked;
+        }
+    }
+    overall
+}
+
+/// Costs a lone turn-one land can pay without external mana: tapping,
+/// sacrificing itself, and paying fixed life strictly less than current life
+/// (CR 119.4 allows paying life equal to current total, so `< life` is
+/// deliberately conservative).
 fn land_costs_usable_turn_one(cost: &AbilityCost, life: i32) -> bool {
     match cost {
         AbilityCost::Tap => true,
@@ -507,9 +713,13 @@ fn land_costs_usable_turn_one(cost: &AbilityCost, life: i32) -> bool {
     }
 }
 
-/// The colored mana types `land_id` can produce on turn-one `board` with
-/// payable, unrestricted, active mana abilities (or intrinsic basic-land
-/// subtypes per CR 305.6), returning `None` if it cannot produce any mana.
+/// The colored mana types `land_id` can produce on turn-one `board` via the
+/// engine's authoritative [`activatable_land_mana_options`] (enforcing
+/// CR 302.6 summoning sickness on land creatures, CR 602.1b activation
+/// restrictions, CR 106.5/106.7 dynamic option resolution, and CR 305.6 basic
+/// land subtypes), filtered to unrestricted (CR 106.6), conservatively payable
+/// (CR 119.4), positive-yielding mana abilities; returns `None` if it cannot
+/// produce any mana.
 fn land_usable_mana(
     board: &GameState,
     player: PlayerId,
@@ -519,67 +729,65 @@ fn land_usable_mana(
     let life = board.players.get(player.0 as usize).map_or(0, |p| p.life);
     let mut makes_any = false;
     let mut colors = Vec::new();
-    for subtype in &land.card_types.subtypes {
-        if let Some(mt) = land_subtype_to_mana_type(subtype) {
-            makes_any = true;
-            if !colors.contains(&mt) {
+    for option in activatable_land_mana_options(board, land_id, player) {
+        if !option.restrictions.is_empty() {
+            continue;
+        }
+        if let Some(index) = option.ability_index {
+            let ability = land.abilities.get(index)?;
+            if !ability
+                .cost
+                .as_ref()
+                .is_some_and(|cost| land_costs_usable_turn_one(cost, life))
+            {
+                continue;
+            }
+            let Effect::Mana {
+                produced,
+                restrictions,
+                ..
+            } = &*ability.effect
+            else {
+                continue;
+            };
+            if !restrictions.is_empty() || !counts_positive(produced, board, player, land_id) {
+                continue;
+            }
+            if matches!(
+                produced,
+                ManaProduction::ChosenColor {
+                    fixed_alternative: None,
+                    ..
+                }
+            ) && land.chosen_color().is_none()
+            {
+                continue;
+            }
+        }
+        makes_any = true;
+        let produced_types = option
+            .atomic_combination
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&option.mana_type));
+        for &mt in produced_types {
+            if mt != ManaType::Colorless && !colors.contains(&mt) {
                 colors.push(mt);
             }
         }
     }
-    for (index, ability) in land.abilities.iter().enumerate() {
-        if ability.kind != AbilityKind::Activated || !is_mana_ability(ability) {
-            continue;
-        }
-        if !ability
-            .cost
-            .as_ref()
-            .is_some_and(|cost| land_costs_usable_turn_one(cost, life))
-        {
-            continue;
-        }
-        if !ability.activation_restrictions.is_empty()
-            && check_activation_restrictions(
-                board,
-                player,
-                land_id,
-                index,
-                &ability.activation_restrictions,
-            )
-            .is_err()
-        {
-            continue;
-        }
-        let Effect::Mana {
-            produced,
-            restrictions,
-            ..
-        } = &*ability.effect
-        else {
-            continue;
-        };
-        if !restrictions.is_empty() || !makes_mana(produced, board, player, land_id) {
-            continue;
-        }
-        makes_any = true;
-        crate::mana_colors::collect_mana_production_colors(&mut colors, produced);
-    }
     makes_any.then_some(colors)
 }
 
-/// Whether `produced` makes at least one mana on the turn-one `board`: a
-/// fixed amount above zero, or a count that resolves above zero there with
-/// `source` as the ability's source (an Everflowing Chalice cast from the hand
-/// has no charge counters). A production with no count makes mana when it
-/// names some.
-fn makes_mana(
+/// Whether every mana count in `produced` is a fixed positive integer or
+/// resolves above zero on `board` with `source` as the ability's source (an
+/// Everflowing Chalice cast from hand has no charge counters; Gaea's Cradle with
+/// no creatures resolves to 0).
+fn counts_positive(
     produced: &ManaProduction,
     board: &GameState,
     player: PlayerId,
     source: ObjectId,
 ) -> bool {
-    // Every count the production reads (`for_each_quantity_expr`) must be
-    // above zero.
     let mut counts_positive = true;
     produced.for_each_quantity_expr(&mut |count| {
         counts_positive &= match count {
@@ -588,28 +796,41 @@ fn makes_mana(
         };
     });
     counts_positive
+}
+
+/// Whether `produced` makes at least one mana of a card-local or
+/// hand-determinable kind on the turn-one `board`.
+fn makes_mana(
+    produced: &ManaProduction,
+    board: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> bool {
+    counts_positive(produced, board, player, source)
         && match produced {
             ManaProduction::Fixed { colors, .. } => !colors.is_empty(),
+            ManaProduction::Colorless { .. } => true,
             ManaProduction::Mixed {
                 colorless_count,
                 colors,
             } => *colorless_count > 0 || !colors.is_empty(),
+            ManaProduction::AnyOneColor { color_options, .. }
+            | ManaProduction::AnyCombination { color_options, .. } => !color_options.is_empty(),
             ManaProduction::ChoiceAmongCombinations { options } => {
                 options.iter().any(|option| !option.is_empty())
             }
-            ManaProduction::Colorless { .. }
-            | ManaProduction::AnyOneColor { .. }
-            | ManaProduction::AnyCombination { .. }
-            | ManaProduction::ChosenColor { .. }
-            | ManaProduction::NotedType { .. }
+            ManaProduction::ChosenColor {
+                fixed_alternative, ..
+            } => fixed_alternative.is_some(),
+            ManaProduction::ChoiceAmongExiledColors { .. } => true,
+            ManaProduction::NotedType { .. }
             | ManaProduction::OpponentLandColors { .. }
             | ManaProduction::AnyCombinationOfObjectColors { .. }
             | ManaProduction::AnyTypeProduceableBy { .. }
             | ManaProduction::AnyInCommandersColorIdentity { .. }
             | ManaProduction::AnyOneColorAmongPermanents { .. }
-            | ManaProduction::ChoiceAmongExiledColors { .. }
             | ManaProduction::DistinctColorsAmongPermanents { .. }
-            | ManaProduction::TriggerEventManaType => true,
+            | ManaProduction::TriggerEventManaType => false,
         }
 }
 
@@ -661,6 +882,10 @@ fn turn_one_board(
             object.zone = Zone::Battlefield;
             object.controller = player;
             object.tapped = false;
+            // CR 302.6: permanents put onto the battlefield this turn have not
+            // been controlled since the turn began.
+            object.entered_battlefield_turn = Some(1);
+            object.summoning_sick = true;
         }
     }
     board.turn_number = 1;
@@ -849,7 +1074,11 @@ mod tests {
         // with two.
         let (state, ids) = hand_of(&["Island", "Everflowing Chalice"]);
         let chalice = &state.objects[&ids[1]];
-        let (_, ability) = mana_ability(chalice).expect("{T}: add {C} per charge counter");
+        let ability = chalice
+            .abilities
+            .iter()
+            .find(|ability| ability.kind == AbilityKind::Activated && is_mana_ability(ability))
+            .expect("{T}: add {C} per charge counter");
         let Effect::Mana { produced, .. } = &*ability.effect else {
             panic!("a mana ability makes mana");
         };
@@ -877,6 +1106,9 @@ mod tests {
         // cast Myr Retriever.
         let hand = with_big_colorless(&["Wastes", "Sol Ring", "Myr Retriever"]);
         assert_eq!(rocks(&hand), Some(vec!["Sol Ring".to_string()]));
+        let (keepables, bracket) = verdicts(&hand);
+        assert!(!forced_for_lands(&keepables), "Wastes: {keepables:?}");
+        assert!(!forced_for_lands(&bracket), "Wastes: {bracket:?}");
         // CR 614.12: Remote Isle enters tapped, so it pays for no Sol Ring
         // on its first turn; a zero-cost Mana Crypt still counts.
         let hand = with_spells(&["Remote Isle", "Sol Ring", "Counterspell"]);
@@ -980,8 +1212,19 @@ mod tests {
                 assert!(forced_for_lands(&bracket), "{land} + {rock}: {bracket:?}");
             }
         }
-        let hand = with_big_colorless(&["Gaea's Cradle", "Sol Ring", "Myr Retriever"]);
-        assert_eq!(rocks(&hand), None);
+        for rock in ["Sol Ring", "Mana Crypt"] {
+            let hand = with_big_colorless(&["Gaea's Cradle", rock, "Myr Retriever"]);
+            assert_eq!(rocks(&hand), None, "Gaea's Cradle + {rock}");
+            let (keepables, bracket) = verdicts(&hand);
+            assert!(
+                forced_for_lands(&keepables),
+                "Gaea's Cradle + {rock}: {keepables:?}"
+            );
+            assert!(
+                forced_for_lands(&bracket),
+                "Gaea's Cradle + {rock}: {bracket:?}"
+            );
+        }
 
         // Ancient Tomb ({T}: Add {C}{C}) and Mana Confluence ({T}, Pay 1 life)
         // produce usable mana on turn one.
@@ -1053,5 +1296,104 @@ mod tests {
             Some(vec!["Sol Ring".to_string()]),
             "4-player Bountiful Promenade enters untapped"
         );
+    }
+
+    #[test]
+    fn dynamic_lands_without_turn_one_mana_types_do_not_count() {
+        // CR 106.5 + CR 106.7: Reflecting Pool, Exotic Orchard, and Meteor
+        // Crater have no mana type any land/permanent on a turn-one board can
+        // produce.
+        for land in ["Reflecting Pool", "Exotic Orchard", "Meteor Crater"] {
+            for rock in ["Sol Ring", "Mana Crypt"] {
+                let hand = with_big_colorless(&[land, rock, "Myr Retriever"]);
+                assert_eq!(rocks(&hand), None, "{land} + {rock}");
+                let (keepables, bracket) = verdicts(&hand);
+                assert!(
+                    forced_for_lands(&keepables),
+                    "{land} + {rock}: {keepables:?}"
+                );
+                assert!(forced_for_lands(&bracket), "{land} + {rock}: {bracket:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn summoning_sick_land_creature_does_not_count_on_turn_one() {
+        // CR 302.6: Dryad Arbor is a creature land and has summoning sickness
+        // the turn it enters, so it cannot tap for mana on turn one.
+        for rock in ["Sol Ring", "Mana Crypt"] {
+            let hand = with_big_colorless(&["Dryad Arbor", rock, "Myr Retriever"]);
+            assert_eq!(rocks(&hand), None, "Dryad Arbor + {rock}");
+            let (keepables, bracket) = verdicts(&hand);
+            assert!(
+                forced_for_lands(&keepables),
+                "Dryad Arbor + {rock}: {keepables:?}"
+            );
+            assert!(
+                forced_for_lands(&bracket),
+                "Dryad Arbor + {rock}: {bracket:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reveal_lands_enter_tapped_without_a_matching_card_in_hand() {
+        // CR 614.12 + CR 701.20a: Port Town enters tapped in a one-land hand
+        // that cannot reveal another Plains or Island, so Mana Crypt still
+        // counts while Sol Ring cannot be cast turn one.
+        let crypt_hand = with_spells(&["Port Town", "Mana Crypt", "Counterspell"]);
+        assert_eq!(
+            rocks(&crypt_hand),
+            Some(vec!["Mana Crypt".to_string()]),
+            "reach guard: Port Town still produces mana on turn one for Counterspell"
+        );
+
+        let sol_hand = with_spells(&["Port Town", "Sol Ring", "Counterspell"]);
+        assert_eq!(rocks(&sol_hand), None);
+        let (keepables, bracket) = verdicts(&sol_hand);
+        assert!(forced_for_lands(&keepables), "{keepables:?}");
+        assert!(forced_for_lands(&bracket), "{bracket:?}");
+    }
+
+    #[test]
+    fn lands_whose_entry_replacement_blocks_turn_one_entry_fail_and_optional_tap_remains_untapped()
+    {
+        // Sacrifice-to-enter lands (Lotus Vale, Lake of the Dead) cannot
+        // remain on the battlefield turn one when dropped as a lone land.
+        for land in ["Lotus Vale", "Lake of the Dead"] {
+            for rock in ["Sol Ring", "Mana Crypt"] {
+                let hand = with_big_colorless(&[land, rock, "Myr Retriever"]);
+                assert_eq!(rocks(&hand), None, "{land} + {rock}");
+                let (keepables, bracket) = verdicts(&hand);
+                assert!(
+                    forced_for_lands(&keepables),
+                    "{land} + {rock}: {keepables:?}"
+                );
+                assert!(forced_for_lands(&bracket), "{land} + {rock}: {bracket:?}");
+            }
+        }
+
+        // Echoing Deeps has an optional "enter tapped as a copy" replacement:
+        // declining keeps it untapped on turn one so it casts Sol Ring.
+        let echoing_hand = with_big_colorless(&["Echoing Deeps", "Sol Ring", "Myr Retriever"]);
+        assert_eq!(rocks(&echoing_hand), Some(vec!["Sol Ring".to_string()]));
+
+        // CR 119.4 conservative check: at 2 life, paying 2 life for Watery
+        // Grave is declined, so it enters tapped (no Sol Ring, Mana Crypt still
+        // counts).
+        let (mut crypt_state, crypt_ids) = hand_of(&with_spells(&[
+            "Watery Grave",
+            "Mana Crypt",
+            "Counterspell",
+        ]));
+        crypt_state.players[P0.0 as usize].life = 2;
+        assert_eq!(
+            one_land_fast_mana(&crypt_ids, &crypt_state).map(|mana| mana.sources),
+            Some(2)
+        );
+        let (mut sol_state, sol_ids) =
+            hand_of(&with_spells(&["Watery Grave", "Sol Ring", "Counterspell"]));
+        sol_state.players[P0.0 as usize].life = 2;
+        assert_eq!(one_land_fast_mana(&sol_ids, &sol_state), None);
     }
 }
