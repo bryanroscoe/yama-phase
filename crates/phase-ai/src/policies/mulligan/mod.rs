@@ -27,6 +27,7 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::{card::LayoutKind, card_type::CoreType};
 
+use crate::combo::plan::HandAccess;
 use crate::features::DeckFeatures;
 use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
@@ -35,6 +36,7 @@ pub mod aggro_keepables;
 pub mod aristocrats_keepables;
 pub mod bracket_keepables;
 pub mod card_floor;
+pub mod combo_access;
 pub mod fixed_deck_keepables;
 pub mod keepables_by_land_count;
 pub mod landfall_keepables;
@@ -48,6 +50,7 @@ pub use aggro_keepables::AggroKeepablesMulligan;
 pub use aristocrats_keepables::AristocratsKeepablesMulligan;
 pub use bracket_keepables::BracketKeepablesMulligan;
 pub use card_floor::MulliganCardFloor;
+pub use combo_access::ComboAccessMulligan;
 pub use fixed_deck_keepables::FixedDeckKeepMulligan;
 pub use keepables_by_land_count::KeepablesByLandCount;
 pub use landfall_keepables::LandfallKeepablesMulligan;
@@ -250,6 +253,11 @@ pub struct MulliganInputs<'a> {
     pub plan: &'a PlanSnapshot,
     pub turn_order: TurnOrder,
     pub mulligans_taken: u8,
+    /// What the hand offers toward the seat's rehearsed combos
+    /// ([`crate::combo::plan::PursuitView::hand_access`]); empty when the
+    /// session knows none (no rehearsals, no catalog, or a decision made
+    /// without a session).
+    pub(crate) combo: &'a HandAccess,
 }
 
 impl<'a> MulliganInputs<'a> {
@@ -268,7 +276,14 @@ impl<'a> MulliganInputs<'a> {
             plan,
             turn_order,
             mulligans_taken,
+            combo: &HandAccess::NONE,
         }
+    }
+
+    /// These inputs with `combo` as what the hand offers toward the seat's
+    /// rehearsed combos.
+    pub(crate) fn with_combo(self, combo: &'a HandAccess) -> Self {
+        Self { combo, ..self }
     }
 }
 
@@ -304,6 +319,7 @@ impl Default for MulliganRegistry {
                 Box::new(TokensWideKeepablesMulligan),
                 Box::new(PlusOneCountersMulligan),
                 Box::new(SpellslingerKeepablesMulligan),
+                Box::new(ComboAccessMulligan),
                 Box::new(BracketKeepablesMulligan::new()),
                 Box::new(FixedDeckKeepMulligan),
             ],

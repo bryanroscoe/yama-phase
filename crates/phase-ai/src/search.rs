@@ -4889,15 +4889,21 @@ fn deterministic_choice_in(
                     .copied()
                     .collect();
                 let turn_order = crate::policies::mulligan::turn_order_for(state, player);
+                // CR 103.5: what the hand offers toward the seat's rehearsed
+                // combos reads only its own hand and deck list.
+                let combo = pursuit.unwrap_or(&ctx.pursuit).hand_access(state, &hand);
                 let decision = crate::policies::mulligan::MulliganRegistry::default()
-                    .evaluate_hand(&crate::policies::mulligan::MulliganInputs::new(
-                        &hand,
-                        state,
-                        features,
-                        plan,
-                        turn_order,
-                        mulligan_count,
-                    ));
+                    .evaluate_hand(
+                        &crate::policies::mulligan::MulliganInputs::new(
+                            &hand,
+                            state,
+                            features,
+                            plan,
+                            turn_order,
+                            mulligan_count,
+                        )
+                        .with_combo(&combo),
+                    );
                 // CR 103.5b + Serum Powder Oracle text: if the AI would mulligan
                 // and it has a Serum Powder in hand, prefer the Powder — it's a
                 // strictly better action than a mulligan (no mulligan count
@@ -4959,8 +4965,37 @@ fn deterministic_choice_in(
             .get(&ai_player)
             .unwrap_or(&default_features);
         let plan = ctx.session.plan.get(&ai_player).unwrap_or(&default_plan);
-        let to_bottom =
-            plan_aware_bottom_cards(state, ai_player, count, features, plan, None, None);
+        // CR 103.5: as for the cards bottomed after a mulligan, what the
+        // player keeps reads only its own hand.
+        let roles = pursuit.unwrap_or(&ctx.pursuit).roles(state);
+        let to_bottom = plan_aware_bottom_cards(
+            state,
+            ai_player,
+            count,
+            features,
+            plan,
+            None,
+            roles.as_ref(),
+        );
+        let to_bottom = match roles.as_ref() {
+            Some(roles) => {
+                // The shared pool holds every pending player's selections:
+                // answer from `ai_player`'s own, sized for its entry.
+                let hand = &state.players[ai_player.0 as usize].hand;
+                let own: Vec<GameAction> = actions
+                    .iter()
+                    .filter(|action| {
+                        matches!(action, GameAction::SelectCards { cards }
+                            if cards.len() == count && cards.iter().all(|card| hand.contains(card)))
+                    })
+                    .cloned()
+                    .collect();
+                issued_selection_nearest(&own, to_bottom, |cards| {
+                    std::cmp::Reverse(combo_roles_in(roles, cards))
+                })
+            }
+            None => to_bottom,
+        };
         return Some(GameAction::SelectCards { cards: to_bottom });
     }
 

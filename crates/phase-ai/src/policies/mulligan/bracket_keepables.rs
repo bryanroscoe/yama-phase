@@ -64,6 +64,7 @@ impl MulliganPolicy for BracketKeepablesMulligan {
             hand,
             state,
             features,
+            combo,
             ..
         } = *inputs;
         // Internal gate: tiers without bounds see a zero-delta Score (cheap no-op).
@@ -101,13 +102,30 @@ impl MulliganPolicy for BracketKeepablesMulligan {
         // staple is also present. Real cEDH mulligan policy: "keep hands
         // that can win." This is the cheapest expression of that idea
         // available without modeling pseudo-state mana progression.
-        let combo_lines = self.combo_registry.lines_with_pieces_in_hand(hand, state);
-        if !combo_lines.is_empty() {
-            return MulliganScore::Score {
-                delta: 5.0,
-                reason: PolicyReason::new("bracket_keepables_combo_in_hand")
-                    .with_fact("combo_lines", combo_lines.len() as i64),
-            };
+        //
+        // One authority for "the combo is in hand": when the seat has a live
+        // catalogued combo, the catalog answers (`ComboAccessMulligan` scores
+        // the hand by it) and the hand-written registry is not asked, so the
+        // two never add up for the same hand. A hand the catalog calls
+        // complete still skips the staple checks below.
+        match combo.best() {
+            Some(best) if best.short == 0 => {
+                return MulliganScore::Score {
+                    delta: 0.0,
+                    reason: PolicyReason::new("bracket_keepables_combo_in_hand_by_catalog"),
+                };
+            }
+            Some(_) => {}
+            None => {
+                let combo_lines = self.combo_registry.lines_with_pieces_in_hand(hand, state);
+                if !combo_lines.is_empty() {
+                    return MulliganScore::Score {
+                        delta: 5.0,
+                        reason: PolicyReason::new("bracket_keepables_combo_in_hand")
+                            .with_fact("combo_lines", combo_lines.len() as i64),
+                    };
+                }
+            }
         }
 
         let has_fast_mana = hand_has_any(hand, state, is_fast_mana_object);
