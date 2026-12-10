@@ -10,32 +10,43 @@
 //! - the rock's mana ability (CR 605.1a) may cost only tapping or sacrificing
 //!   the rock itself: a cost that discards the hand (Lion's Eye Diamond) or
 //!   spends anything else does not count;
-//! - an activation restriction (CR 602.5) must hold on the turn-one board, the
-//!   land and the artifacts the hand can put there (Mox Opal's metalcraft holds
-//!   only with three artifacts);
-//! - a rock that enters only by discarding a card (Mox Diamond) needs a spare
-//!   card of that kind that is not the hand's one land, since spending the
-//!   land would leave the hand no better off;
+//! - an activation restriction (CR 602.1b) must hold on the turn-one board,
+//!   the land and the artifacts the hand can put there (Mox Opal's metalcraft
+//!   holds only with three artifacts);
+//! - the ability must make mana there: a fixed positive amount, or a count
+//!   that resolves above zero on that board (Everflowing Chalice cast from
+//!   the hand has no charge counters and makes nothing);
+//! - the rock must be cast for a payable cost (CR 118.6, CR 202.1b) with no
+//!   {X} in it (CR 107.3): a card with no mana cost (Lotus Bloom) is not cast
+//!   from the hand, and one whose X is 0 in the hand (CR 202.3e, Astral
+//!   Cornucopia) enters with nothing to make mana with;
+//! - the land must have a mana ability (Dark Depths pays for nothing), and a
+//!   land that enters tapped (CR 614.12) pays for no one-cost rock that turn;
+//! - a rock that enters only by discarding a card instead (Mox Diamond) needs
+//!   a spare card its discard filter accepts, other than the hand's one land,
+//!   since spending the land would leave the hand no better off;
 //! - a rock whose colors come from a card it exiles from the hand (Chrome
 //!   Mox) needs a colored nonland card to exile, and its colors are that
 //!   card's;
 //! - a rock whose colors depend on other permanents (Mox Amber) or on
 //!   anything else the hand cannot show is not counted.
 //!
-//! The hand must also hold a spell, other than those rocks and what they
-//! spend, that the land and the rocks can cast early.
+//! The hand must also hold a spell, other than those rocks and the cards they
+//! discard or exile, that the land and the rocks can cast early.
 
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
+use engine::game::mana_abilities::is_mana_ability;
+use engine::game::quantity::resolve_quantity;
 use engine::game::restrictions::check_activation_restrictions;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, Effect, ManaProduction, ReplacementMode,
-    TargetFilter,
+    AbilityCost, AbilityDefinition, AbilityKind, Effect, ManaProduction, QuantityExpr,
+    ReplacementMode, TargetFilter,
 };
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
-use engine::types::mana::ManaType;
+use engine::types::mana::{ManaCost, ManaCostShard, ManaType};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::replacements::ReplacementEvent;
@@ -46,6 +57,7 @@ use super::keepables_by_land_count::{
     land_produced_color_types, spell_colors_available, spell_face_is_early_castable,
 };
 use super::{has_spell_face, is_land_source, modal_back_face};
+use crate::policies::land_sequencing::is_etb_self_tap_replacement;
 
 /// The mana a one-land opening hand has on its first turn with its artifact
 /// mana sources ([`one_land_fast_mana`]).
@@ -75,9 +87,15 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         return None;
     }
     let land_colors = land_produced_color_types(land);
+    // The count below takes the land as one source: a land with no mana
+    // ability (Dark Depths) pays for nothing, so the hand is not read.
+    if land_colors.is_empty() && !land.abilities.iter().any(is_mana_ability) {
+        return None;
+    }
 
     let mut entering: Vec<&GameObject> = Vec::new();
     let mut spent: Vec<ObjectId> = vec![land.id];
+    let mut discarded: Vec<ObjectId> = Vec::new();
     let artifacts: Vec<&GameObject> = cards
         .iter()
         .copied()
@@ -87,18 +105,30 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         .collect();
     // CR 202.3: what the hand casts on its first turn. Every zero-cost
     // artifact that can enter; then one one-cost artifact the land pays for,
-    // a mana source first.
+    // a mana source first. CR 118.6 + CR 202.1b: a card with no mana cost
+    // (Lotus Bloom, Sol Talisman) has an unpayable cost, not a cost of {0},
+    // so it is not cast from the hand.
     for artifact in artifacts
         .iter()
-        .filter(|card| card.mana_cost.mana_value() == 0)
+        .filter(|card| has_payable_cost(card) && card.mana_cost.mana_value() == 0)
     {
         if let Some(fodder) = entry_fodder(artifact, &cards, &spent, state) {
             entering.push(artifact);
             spent.extend(fodder);
+            discarded.extend(fodder);
         }
     }
+    // CR 614.12: a land whose own replacement taps it as it enters cannot pay
+    // for anything on the turn it is played.
+    let land_enters_untapped = !land
+        .replacement_definitions
+        .as_slice()
+        .iter()
+        .any(is_etb_self_tap_replacement);
     let one_cost = |card: &&&GameObject| {
-        card.mana_cost.mana_value() == 1
+        land_enters_untapped
+            && has_payable_cost(card)
+            && card.mana_cost.mana_value() == 1
             && spell_colors_available(&card.mana_cost, &land_colors, land_colors.len() >= 2)
             && entry_fodder(card, &cards, &spent, state) == Some(None)
     };
@@ -132,6 +162,7 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         cards: &cards,
         land: land.id,
         spent: &spent,
+        discarded: &discarded,
     };
     hand.with_exiles(&exiling, tally)
 }
@@ -167,6 +198,8 @@ struct OpeningHand<'a> {
     land: ObjectId,
     /// The land, the artifacts that enter, and what their entry spends.
     spent: &'a [ObjectId],
+    /// The cards the entering artifacts discard to enter (CR 614.1a).
+    discarded: &'a [ObjectId],
 }
 
 impl OpeningHand<'_> {
@@ -211,6 +244,7 @@ impl OpeningHand<'_> {
         let castable = self.cards.iter().any(|card| {
             !tally.counted.contains(&card.id)
                 && !tally.exiled.contains(&card.id)
+                && !self.discarded.contains(&card.id)
                 && card.id != self.land
                 && has_spell_face(card)
                 && (spell_face_is_early_castable(
@@ -287,12 +321,22 @@ fn entry_fodder(
     Some(fodder)
 }
 
+/// Whether `card` is cast from the hand for a fixed mana cost: it has one
+/// (CR 118.6 + CR 202.1b: no mana cost is an unpayable one) and it holds no
+/// {X} (CR 107.3; in the hand X is 0, CR 202.3e).
+fn has_payable_cost(card: &GameObject) -> bool {
+    match &card.mana_cost {
+        ManaCost::Cost { shards, .. } => !shards.contains(&ManaCostShard::X),
+        _ => false,
+    }
+}
+
 /// The first activated mana ability of `card` (CR 605.1a) whose cost is only
 /// tapping and sacrificing the card itself.
 fn mana_ability(card: &GameObject) -> Option<(usize, &AbilityDefinition)> {
     card.abilities.iter().enumerate().find(|(_, ability)| {
         ability.kind == AbilityKind::Activated
-            && engine::game::mana_abilities::is_mana_ability(ability)
+            && is_mana_ability(ability)
             && ability.cost.as_ref().is_some_and(costs_only_itself)
     })
 }
@@ -309,7 +353,8 @@ fn costs_only_itself(cost: &AbilityCost) -> bool {
 }
 
 /// What `artifact`'s mana ability makes on the turn-one `board`, if it can be
-/// activated there (CR 602.5) at no cost but the artifact itself.
+/// activated there (CR 602.1b), at no cost but the artifact itself, and makes
+/// mana there.
 fn usable_production(
     artifact: &GameObject,
     board: &GameState,
@@ -331,6 +376,9 @@ fn usable_production(
     let Effect::Mana { produced, .. } = &*ability.effect else {
         return None;
     };
+    if !makes_mana(produced, board, player, artifact.id) {
+        return None;
+    }
     match produced {
         ManaProduction::Fixed { .. }
         | ManaProduction::Colorless { .. }
@@ -355,6 +403,52 @@ fn usable_production(
         | ManaProduction::AnyCombinationOfObjectColors { .. }
         | ManaProduction::TriggerEventManaType => None,
     }
+}
+
+/// Whether `produced` makes at least one mana on the turn-one `board`: a
+/// fixed amount above zero, or a count that resolves above zero there with
+/// `source` as the ability's source (an Everflowing Chalice cast from the hand
+/// has no charge counters). A production with no count makes mana when it
+/// names some.
+fn makes_mana(
+    produced: &ManaProduction,
+    board: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> bool {
+    // Every count the production reads (`for_each_quantity_expr`) must be
+    // above zero.
+    let mut counts_positive = true;
+    produced.for_each_quantity_expr(&mut |count| {
+        counts_positive &= match count {
+            QuantityExpr::Fixed { value } => *value > 0,
+            _ => resolve_quantity(board, count, player, source) > 0,
+        };
+    });
+    counts_positive
+        && match produced {
+            ManaProduction::Fixed { colors, .. } => !colors.is_empty(),
+            ManaProduction::Mixed {
+                colorless_count,
+                colors,
+            } => *colorless_count > 0 || !colors.is_empty(),
+            ManaProduction::ChoiceAmongCombinations { options } => {
+                options.iter().any(|option| !option.is_empty())
+            }
+            ManaProduction::Colorless { .. }
+            | ManaProduction::AnyOneColor { .. }
+            | ManaProduction::AnyCombination { .. }
+            | ManaProduction::ChosenColor { .. }
+            | ManaProduction::NotedType { .. }
+            | ManaProduction::OpponentLandColors { .. }
+            | ManaProduction::AnyCombinationOfObjectColors { .. }
+            | ManaProduction::AnyTypeProduceableBy { .. }
+            | ManaProduction::AnyInCommandersColorIdentity { .. }
+            | ManaProduction::AnyOneColorAmongPermanents { .. }
+            | ManaProduction::ChoiceAmongExiledColors { .. }
+            | ManaProduction::DistinctColorsAmongPermanents { .. }
+            | ManaProduction::TriggerEventManaType => true,
+        }
 }
 
 /// The filter of the card `artifact`'s own enters trigger exiles from its
@@ -418,6 +512,7 @@ mod tests {
     use engine::game::bracket_estimate::CommanderBracketTier;
     use engine::game::scenario::{GameScenario, P0};
     use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::counter::parse_counter_type;
 
     use super::*;
     use crate::features::DeckFeatures;
@@ -547,6 +642,114 @@ mod tests {
             assert!(forced_for_lands(&keepables), "{rock}: {keepables:?}");
             assert!(forced_for_lands(&bracket), "{rock}: {bracket:?}");
         }
+    }
+
+    /// A hand of `cards` with colorless spells it cannot cast early filling
+    /// it to seven.
+    fn with_big_colorless(cards: &[&'static str]) -> Vec<&'static str> {
+        let mut hand = cards.to_vec();
+        hand.extend(
+            [
+                "Wurmcoil Engine",
+                "Blightsteel Colossus",
+                "Myr Battlesphere",
+                "Wurmcoil Engine",
+            ]
+            .iter()
+            .take(7 - cards.len()),
+        );
+        hand
+    }
+
+    #[test]
+    fn a_rock_without_a_fixed_cost_is_not_cast_from_the_hand() {
+        // CR 118.6: Lotus Bloom and Sol Talisman have no mana cost.
+        // CR 202.3e: Astral Cornucopia's X is 0 in the hand, so it would
+        // enter with no charge counters.
+        for rock in ["Lotus Bloom", "Sol Talisman", "Astral Cornucopia"] {
+            let hand = with_spells(&["Island", rock, "Counterspell"]);
+            assert_eq!(rocks(&hand), None, "{rock}");
+        }
+    }
+
+    #[test]
+    fn a_rock_whose_mana_counts_its_counters_makes_none_from_the_hand() {
+        // Everflowing Chalice cast for {0} has no charge counters: its
+        // ability adds {C} for each, which is none. (Its own "enters with"
+        // replacement already keeps it out of the hand's read.)
+        let hand = with_spells(&["Island", "Everflowing Chalice", "Counterspell"]);
+        assert_eq!(rocks(&hand), None);
+
+        // The count is read on the board: none with no charge counters, two
+        // with two.
+        let (state, ids) = hand_of(&["Island", "Everflowing Chalice"]);
+        let chalice = &state.objects[&ids[1]];
+        let (_, ability) = mana_ability(chalice).expect("{T}: add {C} per charge counter");
+        let Effect::Mana { produced, .. } = &*ability.effect else {
+            panic!("a mana ability makes mana");
+        };
+        let board = turn_one_board(&state, P0, ids[0], &[chalice]);
+        assert!(!makes_mana(produced, &board, P0, chalice.id));
+        let mut charged = board.clone();
+        charged
+            .objects
+            .get_mut(&chalice.id)
+            .expect("on the board")
+            .counters
+            .insert(parse_counter_type("charge"), 2);
+        assert!(makes_mana(produced, &charged, P0, chalice.id));
+    }
+
+    #[test]
+    fn the_land_must_make_mana_and_enter_untapped_to_pay_for_a_rock() {
+        // Dark Depths has no mana ability: it pays for no Sol Ring and is no
+        // source beside a Mana Crypt.
+        for rock in ["Sol Ring", "Mana Crypt"] {
+            let hand = with_big_colorless(&["Dark Depths", rock, "Myr Retriever"]);
+            assert_eq!(rocks(&hand), None, "{rock}");
+        }
+        // Wastes makes colorless mana and pays for Sol Ring; with it, the two
+        // cast Myr Retriever.
+        let hand = with_big_colorless(&["Wastes", "Sol Ring", "Myr Retriever"]);
+        assert_eq!(rocks(&hand), Some(vec!["Sol Ring".to_string()]));
+        // CR 614.12: Remote Isle enters tapped, so it pays for no Sol Ring
+        // on its first turn; a zero-cost Mana Crypt still counts.
+        let hand = with_spells(&["Remote Isle", "Sol Ring", "Counterspell"]);
+        assert_eq!(rocks(&hand), None);
+        let hand = with_spells(&["Remote Isle", "Mana Crypt", "Counterspell"]);
+        assert_eq!(rocks(&hand), Some(vec!["Mana Crypt".to_string()]));
+        // Watery Grave enters untapped when its controller pays 2 life.
+        let hand = with_spells(&["Watery Grave", "Sol Ring", "Counterspell"]);
+        assert_eq!(rocks(&hand), Some(vec!["Sol Ring".to_string()]));
+    }
+
+    #[test]
+    fn a_card_a_rock_discards_to_enter_is_not_the_spell_the_hand_casts() {
+        // Island, Mana Crypt and Counterspell: Counterspell is the hand's
+        // only spell the two cast early, so a rock that discarded it to
+        // enter leaves no spell.
+        let hand = with_big_colorless(&["Island", "Mana Crypt", "Counterspell"]);
+        let (state, ids) = hand_of(&hand);
+        let cards: Vec<&GameObject> = ids.iter().map(|id| &state.objects[id]).collect();
+        let [land, crypt, counterspell] = [ids[0], ids[1], ids[2]];
+        let tally = || Tally {
+            colors: vec![ManaType::Blue],
+            two_or_more_color_source: false,
+            counted: vec![crypt],
+            exiled: Vec::new(),
+        };
+        let opening = |discarded: &[ObjectId]| {
+            OpeningHand {
+                state: &state,
+                cards: &cards,
+                land,
+                spent: &[land, crypt],
+                discarded,
+            }
+            .finish(tally())
+        };
+        assert!(opening(&[]).is_some());
+        assert_eq!(opening(&[counterspell]), None);
     }
 
     #[test]

@@ -574,9 +574,12 @@ The keep decision (CR 103.5) now reads the seat's rehearsed combos.
   is still mulliganed by the land checks. The plan's −2 for no access was too small to
   turn down a sound cEDH hand (+3 for its lands and +1 for its staples), so a free mulligan
   takes −5; a costly first mulligan keeps the plan's −2.
-- **One authority for "the combo is in hand".** With a live catalogued combo,
-  `BracketKeepablesMulligan` no longer adds the hand-written registry's +5; a hand the
-  catalog calls complete still skips the staple checks, as before.
+- **One authority per combo.** `BracketKeepablesMulligan` no longer adds the hand-written
+  registry's +5 for a line whose cards a live catalogued combo also holds: the catalog
+  scores that combo. A registry line no live combo covers (Thassa's Oracle + Demonic
+  Consultation in hand while the live combo is another) still counts, so the no-access
+  markdown does not mulligan a win in hand. A hand the catalog calls complete still skips
+  the staple checks, as before.
 - **Bottoming.** The bottoming before the mulligan decision (Tiny Leaders, TL:R 906.6) reads
   the seat's combo roles, as the bottoming after a mulligan already did, and answers from
   the seat's own issued selections.
@@ -584,13 +587,26 @@ The keep decision (CR 103.5) now reads the seat's rehearsed combos.
   (six- and seven-card hands) and `BracketKeepablesMulligan` at cEDH no longer force a
   mulligan on a one-land hand that holds artifact mana it can put on the battlefield and
   tap on its first turn, plus another spell those sources can cast early. Read from the
-  parsed cards, failing closed: the mana ability may cost only tapping or sacrificing the
-  rock (CR 605.1a; Lion's Eye Diamond is out); activation restrictions are asked on the
-  turn-one board (CR 602.5; Mox Opal counts with three artifacts, not one); a rock that
-  enters by discarding a card needs a spare nonland card (Mox Diamond does not count beside
-  the only land); Chrome Mox takes the colors of a colored card nothing else spends; colors
-  read from other permanents or the commander (Mox Amber, Arcane Signet, which also costs
-  two) are not counted. Zero-land hands are unchanged.
+  parsed cards, failing closed:
+  - the mana ability may cost only tapping or sacrificing the rock (CR 605.1a; Lion's Eye
+    Diamond is out);
+  - activation restrictions are asked on the turn-one board (CR 602.1b; Mox Opal counts
+    with three artifacts, not one), and the ability must make mana there: a fixed positive
+    amount or a count that resolves above zero (Everflowing Chalice cast from the hand has
+    no charge counters);
+  - the rock must have a mana cost with no {X} (CR 118.6, CR 202.3e: Lotus Bloom, Sol
+    Talisman and Astral Cornucopia are not counted);
+  - the land must have a mana ability (Dark Depths leaves the hand unread), and a land that
+    enters tapped (CR 614.12, Remote Isle) pays for no one-cost rock; a shock land, which
+    may enter untapped, does;
+  - a rock that enters by discarding a card instead needs a spare card its discard filter
+    accepts, other than the hand's one land (Mox Diamond does not count beside the only
+    land), and the card it discards is not the hand's spell;
+  - Chrome Mox takes the colors of a colored card nothing else spends;
+  - colors read from other permanents or the commander (Mox Amber, Arcane Signet, which
+    also costs two) are not counted.
+
+  Zero-land hands are unchanged.
 
 Measured 2026-12-10 on branch `ai/goal-1-combo-mulligans-20261210` (release build).
 `combo_mulligan_hands` (ignored; `MULLIGAN_HANDS`, `MULLIGAN_THREADS`) deals

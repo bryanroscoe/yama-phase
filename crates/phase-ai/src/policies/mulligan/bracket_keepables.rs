@@ -14,7 +14,7 @@ use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 
 use crate::ability_chain::collect_chain_effects;
-use crate::combo::ComboRegistry;
+use crate::combo::{CardPredicate, ComboLine, ComboPiece, ComboRegistry};
 use crate::features::control::is_counterspell_parts;
 use crate::features::mana_ramp::{is_mana_dork_parts, is_ritual_parts};
 use crate::policies::registry::{PolicyId, PolicyReason};
@@ -111,29 +111,35 @@ impl MulliganPolicy for BracketKeepablesMulligan {
         // that can win." This is the cheapest expression of that idea
         // available without modeling pseudo-state mana progression.
         //
-        // One authority for "the combo is in hand": when the seat has a live
-        // catalogued combo, the catalog answers (`ComboAccessMulligan` scores
-        // the hand by it) and the hand-written registry is not asked, so the
-        // two never add up for the same hand. A hand the catalog calls
-        // complete still skips the staple checks below.
-        match combo.best() {
-            Some(best) if best.short == 0 => {
-                return MulliganScore::Score {
-                    delta: 0.0,
-                    reason: PolicyReason::new("bracket_keepables_combo_in_hand_by_catalog"),
-                };
-            }
-            Some(_) => {}
-            None => {
-                let combo_lines = self.combo_registry.lines_with_pieces_in_hand(hand, state);
-                if !combo_lines.is_empty() {
-                    return MulliganScore::Score {
-                        delta: 5.0,
-                        reason: PolicyReason::new("bracket_keepables_combo_in_hand")
-                            .with_fact("combo_lines", combo_lines.len() as i64),
-                    };
-                }
-            }
+        // One authority per combo: a registry line whose cards a live
+        // catalogued combo also holds is the catalog's to score
+        // (`ComboAccessMulligan`), so the two never add up for the same
+        // combo; a registry line no live combo covers still counts. A hand
+        // the catalog calls complete skips the staple checks below.
+        if combo.best().is_some_and(|best| best.short == 0) {
+            return MulliganScore::Score {
+                delta: 0.0,
+                reason: PolicyReason::new("bracket_keepables_combo_in_hand_by_catalog"),
+            };
+        }
+        let registry_lines = self.combo_registry.lines();
+        let combo_lines: Vec<_> = self
+            .combo_registry
+            .lines_with_pieces_in_hand(hand, state)
+            .into_iter()
+            .filter(|id| {
+                registry_lines
+                    .iter()
+                    .find(|line| line.id == *id)
+                    .is_none_or(|line| !combo.covers(&line_cards(line)))
+            })
+            .collect();
+        if !combo_lines.is_empty() {
+            return MulliganScore::Score {
+                delta: 5.0,
+                reason: PolicyReason::new("bracket_keepables_combo_in_hand")
+                    .with_fact("combo_lines", combo_lines.len() as i64),
+            };
         }
 
         let has_fast_mana = hand_has_any(hand, state, is_fast_mana_object);
@@ -175,6 +181,21 @@ where
 {
     hand.iter()
         .any(|&id| state.objects.get(&id).is_some_and(&pred))
+}
+
+/// The cards a registry line names, in every zone it needs them.
+fn line_cards(line: &ComboLine) -> Vec<&str> {
+    line.pieces
+        .iter()
+        .map(|piece| match piece {
+            ComboPiece::InHand(predicate)
+            | ComboPiece::OnBattlefield(predicate)
+            | ComboPiece::InGraveyard(predicate)
+            | ComboPiece::InLibrary(predicate) => match predicate {
+                CardPredicate::NameEquals(name) => *name,
+            },
+        })
+        .collect()
 }
 
 fn is_fast_mana_object(obj: &engine::game::GameObject) -> bool {

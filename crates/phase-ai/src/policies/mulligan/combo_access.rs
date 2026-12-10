@@ -439,4 +439,108 @@ mod tests {
         );
         assert_eq!(combo_deltas(&registry_only), 5.0);
     }
+
+    #[test]
+    fn a_registry_combo_no_live_combo_covers_still_counts_beside_a_catalogued_one() {
+        // A complete Thassa's Oracle + Demonic Consultation in hand while the
+        // seat's live catalogued combo is a different one, with none of its
+        // cards in hand: the registry still credits the win in hand, so the
+        // catalog's no-access markdown does not mulligan it.
+        let (state, hand) = opening_hand(
+            4,
+            true,
+            &[
+                "Thassa's Oracle",
+                "Demonic Consultation",
+                "Counterspell",
+                "Brainstorm",
+                "Island",
+                "Island",
+                "Swamp",
+            ],
+            &[
+                "Basalt Monolith",
+                "Power Artifact",
+                "Walking Ballista",
+                "Island",
+            ],
+        );
+        let combo = access(&state, &hand, &MANA_COMBO, mana_combo_wins());
+        assert!(combo.has_no_access());
+
+        let decision = decide(
+            &state,
+            &hand,
+            &features_at(CommanderBracketTier::Cedh),
+            0,
+            &combo,
+        );
+        assert_eq!(
+            score_of(&decision, PolicyId::BracketKeepablesMulligan),
+            (5.0, "bracket_keepables_combo_in_hand")
+        );
+        assert_eq!(
+            score_of(&decision, PolicyId::ComboAccessMulligan),
+            (-NO_ACCESS_FREE, "combo_access_none_in_hand")
+        );
+        assert!(decision.keep, "{decision:?}");
+    }
+
+    #[test]
+    fn a_registry_combo_a_live_combo_covers_is_scored_by_the_catalog_alone() {
+        // The live catalogued combo holds Thassa's Oracle and Demonic
+        // Consultation and one card more, still in the library: the hand is
+        // one card short of it, and the registry's line of the two cards is
+        // the catalog's to score, not a second +5.
+        let (state, hand) = opening_hand(
+            2,
+            false,
+            &[
+                "Thassa's Oracle",
+                "Demonic Consultation",
+                "Counterspell",
+                "Brainstorm",
+                "Island",
+                "Island",
+                "Swamp",
+            ],
+            &["Walking Ballista", "Island", "Swamp"],
+        );
+        let wins = Rehearsal::Wins {
+            with: vec!["Walking Ballista".to_string()],
+            cast: vec![
+                "Thassa's Oracle".to_string(),
+                "Demonic Consultation".to_string(),
+            ],
+            setup: Vec::new(),
+            makes: Vec::new(),
+        };
+        let combo = access(
+            &state,
+            &hand,
+            &[
+                "Thassa's Oracle",
+                "Demonic Consultation",
+                "Walking Ballista",
+            ],
+            wins,
+        );
+        assert_eq!(combo.best().map(|best| best.short), Some(1));
+
+        let decision = decide(
+            &state,
+            &hand,
+            &features_at(CommanderBracketTier::Cedh),
+            0,
+            &combo,
+        );
+        assert_ne!(
+            score_of(&decision, PolicyId::BracketKeepablesMulligan).1,
+            "bracket_keepables_combo_in_hand"
+        );
+        assert_eq!(
+            score_of(&decision, PolicyId::ComboAccessMulligan),
+            (ONE_AWAY, "combo_access_one_away")
+        );
+    }
 }

@@ -301,7 +301,7 @@ fn conditionally_enters_tapped(face: &LandFace<'_>) -> bool {
 
 /// CR 614.12: a self-replacement of this permanent's own battlefield entry that
 /// taps it. Mirrors `cast_facts::qualifies_immediate_replacement`'s ETB shape.
-fn is_etb_self_tap_replacement(replacement: &ReplacementDefinition) -> bool {
+pub(crate) fn is_etb_self_tap_replacement(replacement: &ReplacementDefinition) -> bool {
     matches!(
         replacement.event,
         ReplacementEvent::ChangeZone | ReplacementEvent::Moved

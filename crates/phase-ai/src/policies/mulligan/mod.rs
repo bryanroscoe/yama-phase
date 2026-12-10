@@ -277,7 +277,7 @@ impl<'a> MulliganInputs<'a> {
             plan,
             turn_order,
             mulligans_taken,
-            combo: &HandAccess::NONE,
+            combo: HandAccess::none(),
         }
     }
 

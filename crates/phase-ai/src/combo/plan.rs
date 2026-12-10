@@ -1399,6 +1399,9 @@ impl PursuitView {
                 })
                 .collect();
             let tutored = max_matching(&tutors, short.len());
+            access
+                .live
+                .push(cards.iter().map(|card| card.to_string()).collect());
             let entry = ComboAccess {
                 short: (short.len() - tutored) as u8,
                 size: cards.len() as u8,
@@ -1437,7 +1440,7 @@ impl PursuitView {
 
 /// What an opening hand offers toward the deciding seat's live combos
 /// ([`PursuitView::hand_access`]). Default: the seat pursues no live combo.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct HandAccess {
     /// The live combo the hand is closest to: the smallest
     /// [`ComboAccess::short`], ties to the most of its cards in reach.
@@ -1445,6 +1448,8 @@ pub(crate) struct HandAccess {
     /// Whether the hand has a card of some live combo, or a tutor that can
     /// find one of its missing cards.
     any: bool,
+    /// The cards of each live combo, its `with` payoff included.
+    live: Vec<Vec<String>>,
 }
 
 impl HandAccess {
@@ -1452,7 +1457,25 @@ impl HandAccess {
     pub(crate) const NONE: Self = Self {
         best: None,
         any: false,
+        live: Vec::new(),
     };
+
+    /// [`Self::NONE`], for a borrow that outlives any one caller.
+    pub(crate) fn none() -> &'static Self {
+        static NONE: HandAccess = HandAccess::NONE;
+        &NONE
+    }
+
+    /// Whether some live combo holds every card of `cards`: the catalog then
+    /// speaks for a combo of those cards, and no other list of combos need.
+    pub(crate) fn covers(&self, cards: &[&str]) -> bool {
+        !cards.is_empty()
+            && self.live.iter().any(|combo| {
+                cards
+                    .iter()
+                    .all(|card| combo.iter().any(|known| known.eq_ignore_ascii_case(card)))
+            })
+    }
 
     /// The live combo the hand is closest to; `None` when the seat pursues no
     /// live combo.
