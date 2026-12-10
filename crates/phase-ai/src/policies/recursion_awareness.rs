@@ -1,9 +1,12 @@
+use std::cmp::Reverse;
+
 use engine::game::casting::display_spell_cost;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
+use engine::game::quantity::resolve_quantity;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
-    CostCategory, CostObjectCount, Duration, Effect, FilterProp, QuantityExpr,
+    CostCategory, CostObjectCount, Duration, Effect, FilterProp, ManaProduction, QuantityExpr,
     SacrificeRequirement, StaticDefinition, TargetFilter, TargetRef, TypedFilter,
 };
 use engine::types::actions::GameAction;
@@ -358,6 +361,7 @@ fn graveyard_enabler_verdict(
     let (arrivals, fuel) = if enabler.counts_later_arrivals {
         let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player)
             .saturating_sub(effective_hand_mana_value(ctx.state, ctx.ai_player, object));
+        let fuel = graveyard_fuel_in_reach(ctx, object_id, reach);
         let cast_arrivals = player
             .hand
             .iter()
@@ -367,13 +371,11 @@ fn graveyard_enabler_verdict(
                 (card.card_types.core_types.contains(&CoreType::Instant)
                     || card.card_types.core_types.contains(&CoreType::Sorcery))
                     && matches!(card.mana_cost, ManaCost::Cost { .. })
-                    && effective_hand_mana_value(ctx.state, ctx.ai_player, card) <= reach
+                    && effective_hand_mana_value(ctx.state, ctx.ai_player, card)
+                        <= fuel.unlocked_reach
             })
             .count() as u32;
-        (
-            cast_arrivals,
-            graveyard_fuel_in_reach(ctx, object_id, reach),
-        )
+        (cast_arrivals, fuel)
     } else {
         (0, GraveyardFuel::default())
     };
@@ -515,21 +517,96 @@ fn without_zone_prop(filter: &TargetFilter, zone: Zone) -> TargetFilter {
     }
 }
 
+fn resolve_mana_count(
+    state: &GameState,
+    expr: &QuantityExpr,
+    player: PlayerId,
+    source: ObjectId,
+) -> u32 {
+    match expr {
+        QuantityExpr::Fixed { value } => (*value).max(0) as u32,
+        other => resolve_quantity(state, other, player, source).max(0) as u32,
+    }
+}
+
+/// Mana produced by activating `ability` without spend restrictions (CR 106.1,
+/// CR 106.6, CR 605.1a).
+fn ability_mana_yield(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    ability: &AbilityDefinition,
+) -> u32 {
+    collect_chain_effects(ability)
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Mana {
+                produced,
+                restrictions,
+                ..
+            } if restrictions.is_empty() => Some(produced),
+            _ => None,
+        })
+        .map(|produced| match produced {
+            ManaProduction::Fixed { colors, .. } => colors.len() as u32,
+            ManaProduction::Colorless { count } => resolve_mana_count(state, count, player, source),
+            ManaProduction::Mixed {
+                colorless_count,
+                colors,
+            } => colorless_count.saturating_add(colors.len() as u32),
+            ManaProduction::AnyOneColor {
+                count,
+                color_options,
+                ..
+            }
+            | ManaProduction::AnyCombination {
+                count,
+                color_options,
+            } => {
+                if color_options.is_empty() {
+                    0
+                } else {
+                    resolve_mana_count(state, count, player, source)
+                }
+            }
+            ManaProduction::ChoiceAmongCombinations { options } => options
+                .iter()
+                .map(|combo| combo.len() as u32)
+                .max()
+                .unwrap_or(0),
+            ManaProduction::ChosenColor { count, .. }
+            | ManaProduction::NotedType { count }
+            | ManaProduction::OpponentLandColors { count }
+            | ManaProduction::AnyCombinationOfObjectColors { count, .. }
+            | ManaProduction::AnyTypeProduceableBy { count, .. }
+            | ManaProduction::AnyInCommandersColorIdentity { count, .. }
+            | ManaProduction::AnyOneColorAmongPermanents { count, .. } => {
+                resolve_mana_count(state, count, player, source)
+            }
+            ManaProduction::ChoiceAmongExiledColors { .. }
+            | ManaProduction::DistinctColorsAmongPermanents { .. }
+            | ManaProduction::TriggerEventManaType => 0,
+        })
+        .fold(0u32, u32::saturating_add)
+}
+
 /// Cards the AI can still put into its own graveyard this turn, beyond the
 /// instants and sorceries it casts: `unbounded` when a castable spell or a
 /// reachable activation discards or mills (a hand or a library is more than
 /// any escape count asks for), otherwise distinct non-token owned permanents
-/// sacrificed as reachable activation costs.
+/// sacrificed as reachable activation costs, plus `unlocked_reach` after
+/// net-positive mana sacrifices refund mana.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct GraveyardFuel {
     unbounded: bool,
     sacrificed_cards: Vec<ObjectId>,
+    unlocked_reach: u32,
 }
 
 /// Upper bound on how many times `ability` can be activated this turn with
-/// `reach` mana left, returning `None` when activations are bounded only by
-/// the permanents available to sacrifice (e.g., free repeatable sacrifice
-/// outlets).
+/// `reach` mana left and `returned_mana` produced per activation, returning
+/// `None` when activations are bounded only by the permanents available to
+/// sacrifice (e.g., free or self-funding repeatable sacrifice outlets).
 fn max_sacrifice_activations(
     ability: &AbilityDefinition,
     cost: &AbilityCost,
@@ -537,6 +614,7 @@ fn max_sacrifice_activations(
     mana: u32,
     reach: u32,
     life: i32,
+    returned_mana: u32,
 ) -> Option<usize> {
     let mut limit: Option<usize> = None;
     let cap = |limit: &mut Option<usize>, n: usize| {
@@ -575,8 +653,14 @@ fn max_sacrifice_activations(
         },
         _ => {}
     });
-    if let Some(mana_cap) = reach.checked_div(mana) {
-        cap(&mut limit, mana_cap as usize);
+    if mana > 0 {
+        if mana > reach {
+            cap(&mut limit, 0);
+        } else if returned_mana < mana {
+            let net = mana - returned_mana;
+            let mana_cap = 1 + (reach - mana) / net;
+            cap(&mut limit, mana_cap as usize);
+        }
     }
     for restriction in &ability.activation_restrictions {
         match restriction {
@@ -640,6 +724,7 @@ struct HandSacrificeBudget<'a> {
     remaining_reach: &'a mut u32,
     land_drop_available: &'a mut bool,
     activation_mana: u32,
+    returned_mana: u32,
 }
 
 /// Scans `budget.hand` for permanent cards matching `filter` that could enter
@@ -689,14 +774,19 @@ fn eligible_hand_sacrifice_permanents(
     candidates
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_affordable_hand_fodder(
     hand_candidates: &[(u32, bool, ObjectId)],
     max_take: usize,
     mut avail: u32,
     mut land_avail: bool,
     activation_mana: u32,
+    returned_mana: u32,
+    per_activation: usize,
+    prior_bf_count: usize,
 ) -> (Vec<ObjectId>, u32, bool) {
     let mut taken = Vec::new();
+    let step_size = per_activation.max(1);
     for &(cast_mv, is_land, id) in hand_candidates {
         if taken.len() >= max_take {
             break;
@@ -704,9 +794,18 @@ fn plan_affordable_hand_fodder(
         if is_land && !land_avail {
             continue;
         }
-        let step_cost = cast_mv.saturating_add(activation_mana);
+        let completes_activation = (prior_bf_count + taken.len() + 1).is_multiple_of(step_size);
+        let act_cost = if completes_activation {
+            activation_mana
+        } else {
+            0
+        };
+        let step_cost = cast_mv.saturating_add(act_cost);
         if step_cost <= avail {
             avail = avail.saturating_sub(step_cost);
+            if completes_activation {
+                avail = avail.saturating_add(returned_mana);
+            }
             if is_land {
                 land_avail = false;
             }
@@ -716,16 +815,44 @@ fn plan_affordable_hand_fodder(
     (taken, avail, land_avail)
 }
 
+fn bf_refunded_reach(
+    bf_total: usize,
+    per_activation: usize,
+    max_activations: Option<usize>,
+    budget: &HandSacrificeBudget<'_>,
+) -> u32 {
+    if bf_total < per_activation
+        || budget.returned_mana <= budget.activation_mana
+        || budget.activation_mana > *budget.remaining_reach
+    {
+        return *budget.remaining_reach;
+    }
+    let bf_acts = (bf_total / per_activation).min(max_activations.unwrap_or(usize::MAX));
+    let net_per_act = budget.returned_mana - budget.activation_mana;
+    budget
+        .remaining_reach
+        .saturating_add(net_per_act.saturating_mul(bf_acts as u32))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn count_affordable_hand_fodder(
     hand_candidates: &[(u32, bool, ObjectId)],
-    budget: &HandSacrificeBudget<'_>,
+    avail: u32,
+    land_avail: bool,
+    activation_mana: u32,
+    returned_mana: u32,
+    per_activation: usize,
+    prior_bf_count: usize,
 ) -> usize {
     let (taken, _, _) = plan_affordable_hand_fodder(
         hand_candidates,
         usize::MAX,
-        *budget.remaining_reach,
-        *budget.land_drop_available,
-        budget.activation_mana,
+        avail,
+        land_avail,
+        activation_mana,
+        returned_mana,
+        per_activation,
+        prior_bf_count,
     );
     taken.len()
 }
@@ -734,6 +861,8 @@ fn take_affordable_hand_fodder(
     hand_candidates: &[(u32, bool, ObjectId)],
     max_take: usize,
     budget: &mut HandSacrificeBudget<'_>,
+    per_activation: usize,
+    prior_bf_count: usize,
 ) -> Vec<ObjectId> {
     let (taken, next_reach, next_land) = plan_affordable_hand_fodder(
         hand_candidates,
@@ -741,6 +870,9 @@ fn take_affordable_hand_fodder(
         *budget.remaining_reach,
         *budget.land_drop_available,
         budget.activation_mana,
+        budget.returned_mana,
+        per_activation,
+        prior_bf_count,
     );
     *budget.remaining_reach = next_reach;
     *budget.land_drop_available = next_land;
@@ -781,32 +913,72 @@ fn collect_sacrifice_yields(
                     yielded,
                     hand_budget,
                 );
-                let affordable_hand_count =
-                    count_affordable_hand_fodder(&hand_candidates, hand_budget);
-                let total_matching = bf_total + affordable_hand_count;
                 match &sacrifice.requirement {
                     SacrificeRequirement::ObjectCount {
                         bounds: CostObjectCount::Exactly { count },
                     } => {
                         let per_activation = (*count).max(1) as usize;
+                        let prior_bf_remainder = bf_total % per_activation;
+                        let preview_reach = bf_refunded_reach(
+                            bf_total,
+                            per_activation,
+                            max_activations,
+                            hand_budget,
+                        );
+                        let affordable_hand_count = count_affordable_hand_fodder(
+                            &hand_candidates,
+                            preview_reach,
+                            *hand_budget.land_drop_available,
+                            hand_budget.activation_mana,
+                            hand_budget.returned_mana,
+                            per_activation,
+                            prior_bf_remainder,
+                        );
+                        let total_matching = bf_total + affordable_hand_count;
                         let possible = total_matching / per_activation;
                         let activations = max_activations.map_or(possible, |cap| cap.min(possible));
                         let total_needed = activations.saturating_mul(per_activation);
                         let bf_take = total_needed.min(bf_non_token_owned.len());
                         let hand_needed = total_needed.saturating_sub(bf_take);
-                        let taken_hand =
-                            take_affordable_hand_fodder(&hand_candidates, hand_needed, hand_budget);
+                        *hand_budget.remaining_reach = bf_refunded_reach(
+                            bf_total,
+                            per_activation,
+                            Some(activations),
+                            hand_budget,
+                        );
+                        let taken_hand = take_affordable_hand_fodder(
+                            &hand_candidates,
+                            hand_needed,
+                            hand_budget,
+                            per_activation,
+                            prior_bf_remainder,
+                        );
                         yielded.extend(bf_non_token_owned.into_iter().take(bf_take));
                         yielded.extend(taken_hand);
                     }
                     SacrificeRequirement::ObjectCount {
                         bounds: CostObjectCount::AtLeast { count },
                     } => {
+                        let preview_reach =
+                            bf_refunded_reach(bf_total, 1, max_activations, hand_budget);
+                        let affordable_hand_count = count_affordable_hand_fodder(
+                            &hand_candidates,
+                            preview_reach,
+                            *hand_budget.land_drop_available,
+                            hand_budget.activation_mana,
+                            hand_budget.returned_mana,
+                            1,
+                            0,
+                        );
+                        let total_matching = bf_total + affordable_hand_count;
                         if total_matching >= (*count as usize) {
+                            *hand_budget.remaining_reach = preview_reach;
                             let taken_hand = take_affordable_hand_fodder(
                                 &hand_candidates,
                                 usize::MAX,
                                 hand_budget,
+                                1,
+                                0,
                             );
                             yielded.extend(bf_non_token_owned);
                             yielded.extend(taken_hand);
@@ -815,11 +987,26 @@ fn collect_sacrifice_yields(
                     SacrificeRequirement::Variable
                     | SacrificeRequirement::All
                     | SacrificeRequirement::Aggregate { .. } => {
+                        let preview_reach =
+                            bf_refunded_reach(bf_total, 1, max_activations, hand_budget);
+                        let affordable_hand_count = count_affordable_hand_fodder(
+                            &hand_candidates,
+                            preview_reach,
+                            *hand_budget.land_drop_available,
+                            hand_budget.activation_mana,
+                            hand_budget.returned_mana,
+                            1,
+                            0,
+                        );
+                        let total_matching = bf_total + affordable_hand_count;
                         if total_matching > 0 {
+                            *hand_budget.remaining_reach = preview_reach;
                             let taken_hand = take_affordable_hand_fodder(
                                 &hand_candidates,
                                 usize::MAX,
                                 hand_budget,
+                                1,
+                                0,
                             );
                             yielded.extend(bf_non_token_owned);
                             yielded.extend(taken_hand);
@@ -850,8 +1037,24 @@ fn collect_sacrifice_yields(
                                 yielded,
                                 hand_budget,
                             );
+                            let per_act = match &sacrifice.requirement {
+                                SacrificeRequirement::ObjectCount {
+                                    bounds: CostObjectCount::Exactly { count },
+                                } => (*count).max(1) as usize,
+                                _ => 1,
+                            };
+                            let preview_reach =
+                                bf_refunded_reach(bf_total, per_act, max_activations, hand_budget);
                             let total_matching = bf_total
-                                + count_affordable_hand_fodder(&hand_candidates, hand_budget);
+                                + count_affordable_hand_fodder(
+                                    &hand_candidates,
+                                    preview_reach,
+                                    *hand_budget.land_drop_available,
+                                    hand_budget.activation_mana,
+                                    hand_budget.returned_mana,
+                                    per_act,
+                                    bf_total % per_act,
+                                );
                             match &sacrifice.requirement {
                                 SacrificeRequirement::ObjectCount {
                                     bounds: CostObjectCount::Exactly { count },
@@ -976,45 +1179,86 @@ fn cost_can_sacrifice_self(
     found
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HandSelfSacrifice {
+    total_mana: u32,
+    returned_mana: u32,
+    card_id: ObjectId,
+    is_land: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_phase1_hand(
+    nonland_phase1: &[HandSelfSacrifice],
+    land_phase1: &[HandSelfSacrifice],
+    remaining_reach: &mut u32,
+    land_drop_available: &mut bool,
+    fuel: &mut GraveyardFuel,
+) {
+    let run_nonlands = |remaining_reach: &mut u32, fuel: &mut GraveyardFuel| {
+        for &opt in nonland_phase1 {
+            if !fuel.sacrificed_cards.contains(&opt.card_id) && opt.total_mana <= *remaining_reach {
+                *remaining_reach = remaining_reach
+                    .saturating_sub(opt.total_mana)
+                    .saturating_add(opt.returned_mana);
+                fuel.sacrificed_cards.push(opt.card_id);
+            }
+        }
+    };
+    run_nonlands(remaining_reach, fuel);
+    if *land_drop_available {
+        if let Some(&best_land) = land_phase1
+            .iter()
+            .filter(|opt| {
+                !fuel.sacrificed_cards.contains(&opt.card_id) && opt.total_mana <= *remaining_reach
+            })
+            .max_by_key(|opt| {
+                (
+                    opt.returned_mana.saturating_sub(opt.total_mana),
+                    Reverse(opt.total_mana),
+                )
+            })
+        {
+            *land_drop_available = false;
+            *remaining_reach = remaining_reach
+                .saturating_sub(best_land.total_mana)
+                .saturating_add(best_land.returned_mana);
+            fuel.sacrificed_cards.push(best_land.card_id);
+            if best_land.returned_mana > best_land.total_mana {
+                run_nonlands(remaining_reach, fuel);
+            }
+        }
+    }
+}
+
 /// For an enabler that also reaches cards arriving later this turn (Breach),
 /// the [`GraveyardFuel`] in reach with `reach` mana left: castable instants
 /// and sorceries in hand that discard or mill, castable self-sacrificing
 /// permanents (and one unplayed land drop) in hand, and the activated
 /// abilities of the AI's permanents whose mana cost fits (CR 602.2) and whose
-/// tap cost the permanent can pay. Costs are read through the cost-category
-/// authority; a discard cost needs another card in hand to discard. Hand first,
-/// then one walk over the AI's battlefield.
+/// tap cost the permanent can pay, scheduling net-positive mana sacrifices
+/// before net-negative lines so returned mana refunds later casts and
+/// activations. Hand first, then one walk over the AI's battlefield.
 fn graveyard_fuel_in_reach(
     ctx: &PolicyContext<'_>,
     enabler_id: ObjectId,
     reach: u32,
 ) -> GraveyardFuel {
-    let mut fuel = GraveyardFuel::default();
+    let mut fuel = GraveyardFuel {
+        unbounded: false,
+        sacrificed_cards: Vec::new(),
+        unlocked_reach: reach,
+    };
     let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
         return fuel;
     };
     let other_cards_in_hand = player.hand.iter().filter(|&&id| id != enabler_id).count();
-    fuel.unbounded = player
-        .hand
-        .iter()
-        .filter(|&&id| id != enabler_id)
-        .filter_map(|id| ctx.state.objects.get(id))
-        .any(|card| {
-            (card.card_types.core_types.contains(&CoreType::Instant)
-                || card.card_types.core_types.contains(&CoreType::Sorcery))
-                && matches!(card.mana_cost, ManaCost::Cost { .. })
-                && effective_hand_mana_value(ctx.state, ctx.ai_player, card) <= reach
-                && card
-                    .abilities
-                    .iter()
-                    .filter(|ability| ability.kind == AbilityKind::Spell)
-                    .any(effects_fill_own_graveyard)
-        });
-    if fuel.unbounded {
-        return fuel;
-    }
-    let mut hand_self_sacrificers: Vec<(u32, ObjectId)> = Vec::new();
-    let mut hand_sac_land: Option<(u32, ObjectId)> = None;
+    let mut hand_fillers: Vec<u32> = Vec::new();
+    let mut nonland_phase1: Vec<HandSelfSacrifice> = Vec::new();
+    let mut nonland_phase2: Vec<HandSelfSacrifice> = Vec::new();
+    let mut land_phase1: Vec<HandSelfSacrifice> = Vec::new();
+    let mut land_phase2: Vec<HandSelfSacrifice> = Vec::new();
+
     for card in player
         .hand
         .iter()
@@ -1024,6 +1268,15 @@ fn graveyard_fuel_in_reach(
         let is_instant_or_sorcery = card.card_types.core_types.contains(&CoreType::Instant)
             || card.card_types.core_types.contains(&CoreType::Sorcery);
         if is_instant_or_sorcery {
+            if matches!(card.mana_cost, ManaCost::Cost { .. })
+                && card
+                    .abilities
+                    .iter()
+                    .filter(|ability| ability.kind == AbilityKind::Spell)
+                    .any(effects_fill_own_graveyard)
+            {
+                hand_fillers.push(effective_hand_mana_value(ctx.state, ctx.ai_player, card));
+            }
             continue;
         }
         if card.card_types.core_types.contains(&CoreType::Land) {
@@ -1041,9 +1294,6 @@ fn graveyard_fuel_in_reach(
                     .as_ref()
                     .and_then(activation_mana_value)
                     .unwrap_or(0);
-                if act_mana > reach {
-                    continue;
-                }
                 if categories.contains(&CostCategory::SacrificesPermanent)
                     && ability.cost.as_ref().is_some_and(|cost| {
                         cost_can_sacrifice_self(ctx.state, card, cost, ctx.ai_player)
@@ -1051,14 +1301,26 @@ fn graveyard_fuel_in_reach(
                                 ability,
                                 cost,
                                 &categories,
-                                act_mana,
-                                reach,
+                                0,
+                                0,
                                 player.life,
+                                0,
                             ) != Some(0)
                     })
-                    && hand_sac_land.is_none_or(|(best_mana, _)| act_mana < best_mana)
                 {
-                    hand_sac_land = Some((act_mana, card.id));
+                    let returned_mana =
+                        ability_mana_yield(ctx.state, ctx.ai_player, card.id, ability);
+                    let entry = HandSelfSacrifice {
+                        total_mana: act_mana,
+                        returned_mana,
+                        card_id: card.id,
+                        is_land: true,
+                    };
+                    if returned_mana >= act_mana {
+                        land_phase1.push(entry);
+                    } else {
+                        land_phase2.push(entry);
+                    }
                 }
             }
             continue;
@@ -1068,7 +1330,6 @@ fn graveyard_fuel_in_reach(
             continue;
         }
         let card_mv = effective_hand_mana_value(ctx.state, ctx.ai_player, card);
-        let mut cheapest_self_sac: Option<u32> = None;
         for ability in card
             .abilities
             .iter()
@@ -1088,16 +1349,12 @@ fn graveyard_fuel_in_reach(
                 .and_then(activation_mana_value)
                 .unwrap_or(0);
             let total_mana = card_mv.saturating_add(act_mana);
-            if total_mana > reach {
-                continue;
-            }
             let hand_after_cast = other_cards_in_hand.saturating_sub(1);
             if categories.contains(&CostCategory::Mills)
                 || (categories.contains(&CostCategory::Discards) && hand_after_cast > 0)
                 || effects_fill_own_graveyard(ability)
             {
-                fuel.unbounded = true;
-                return fuel;
+                hand_fillers.push(total_mana);
             }
             if categories.contains(&CostCategory::SacrificesPermanent)
                 && ability.cost.as_ref().is_some_and(|cost| {
@@ -1106,40 +1363,56 @@ fn graveyard_fuel_in_reach(
                             ability,
                             cost,
                             &categories,
-                            act_mana,
-                            reach.saturating_sub(card_mv),
+                            0,
+                            0,
                             player.life,
+                            0,
                         ) != Some(0)
                 })
             {
-                cheapest_self_sac =
-                    Some(cheapest_self_sac.map_or(total_mana, |cur| cur.min(total_mana)));
+                let returned_mana = ability_mana_yield(ctx.state, ctx.ai_player, card.id, ability);
+                let entry = HandSelfSacrifice {
+                    total_mana,
+                    returned_mana,
+                    card_id: card.id,
+                    is_land: false,
+                };
+                if returned_mana >= total_mana {
+                    nonland_phase1.push(entry);
+                } else {
+                    nonland_phase2.push(entry);
+                }
             }
         }
-        if let Some(total_mana) = cheapest_self_sac {
-            hand_self_sacrificers.push((total_mana, card.id));
-        }
     }
-    hand_self_sacrificers.sort_by_key(|&(total_mana, _)| total_mana);
+
+    nonland_phase1.sort_by_key(|opt| {
+        (
+            opt.total_mana,
+            Reverse(opt.returned_mana.saturating_sub(opt.total_mana)),
+            opt.card_id,
+        )
+    });
     let mut remaining_reach = reach;
     let mut land_drop_available = player.lands_played_this_turn == 0;
-    for (total_mana, card_id) in hand_self_sacrificers {
-        if total_mana <= remaining_reach {
-            remaining_reach = remaining_reach.saturating_sub(total_mana);
-            if !fuel.sacrificed_cards.contains(&card_id) {
-                fuel.sacrificed_cards.push(card_id);
-            }
-        }
+    apply_phase1_hand(
+        &nonland_phase1,
+        &land_phase1,
+        &mut remaining_reach,
+        &mut land_drop_available,
+        &mut fuel,
+    );
+    if hand_fillers.iter().any(|&cost| cost <= remaining_reach) {
+        fuel.unbounded = true;
+        fuel.unlocked_reach = remaining_reach.max(reach);
+        return fuel;
     }
-    if let Some((act_mana, land_id)) = hand_sac_land {
-        if act_mana <= remaining_reach && land_drop_available {
-            remaining_reach = remaining_reach.saturating_sub(act_mana);
-            land_drop_available = false;
-            if !fuel.sacrificed_cards.contains(&land_id) {
-                fuel.sacrificed_cards.push(land_id);
-            }
-        }
-    }
+
+    let mut bf_fillers: Vec<u32> = Vec::new();
+    let mut bf_mana_outlets: Vec<(&GameObject, &AbilityDefinition, Vec<CostCategory>, u32, u32)> =
+        Vec::new();
+    let mut bf_other_outlets: Vec<(&GameObject, &AbilityDefinition, Vec<CostCategory>, u32)> =
+        Vec::new();
     for object in ctx
         .state
         .battlefield
@@ -1158,45 +1431,145 @@ fn graveyard_fuel_in_reach(
                 .as_ref()
                 .and_then(activation_mana_value)
                 .unwrap_or(0);
-            if mana > reach || (categories.contains(&CostCategory::TapsSelf) && object.tapped) {
+            if categories.contains(&CostCategory::TapsSelf) && object.tapped {
                 continue;
             }
             if categories.contains(&CostCategory::Mills)
                 || (categories.contains(&CostCategory::Discards) && other_cards_in_hand > 0)
                 || effects_fill_own_graveyard(ability)
             {
-                fuel.unbounded = true;
-                return fuel;
+                if mana <= remaining_reach {
+                    fuel.unbounded = true;
+                    fuel.unlocked_reach = remaining_reach.max(reach);
+                    return fuel;
+                }
+                bf_fillers.push(mana);
             }
-            if categories.contains(&CostCategory::SacrificesPermanent) {
-                if let Some(cost) = ability.cost.as_ref() {
-                    let max_activations = max_sacrifice_activations(
-                        ability,
-                        cost,
-                        &categories,
-                        mana,
-                        reach,
-                        player.life,
-                    );
-                    let mut hand_budget = HandSacrificeBudget {
-                        enabler_id,
-                        hand: &player.hand,
-                        remaining_reach: &mut remaining_reach,
-                        land_drop_available: &mut land_drop_available,
-                        activation_mana: mana,
-                    };
-                    let candidates = sacrifice_cost_yield_candidates(
-                        ctx,
-                        object,
-                        cost,
-                        max_activations,
-                        &fuel.sacrificed_cards,
-                        &mut hand_budget,
-                    );
-                    fuel.sacrificed_cards.extend(candidates);
+            if categories.contains(&CostCategory::SacrificesPermanent) && ability.cost.is_some() {
+                let returned_mana =
+                    ability_mana_yield(ctx.state, ctx.ai_player, object.id, ability);
+                if returned_mana > 0 {
+                    bf_mana_outlets.push((object, ability, categories, mana, returned_mana));
+                } else {
+                    bf_other_outlets.push((object, ability, categories, mana));
                 }
             }
         }
+    }
+
+    bf_mana_outlets.sort_by_key(|&(_, _, _, mana, returned_mana)| (mana, Reverse(returned_mana)));
+    for (object, ability, categories, mana, returned_mana) in bf_mana_outlets {
+        let Some(cost) = ability.cost.as_ref() else {
+            continue;
+        };
+        if mana > remaining_reach {
+            continue;
+        }
+        let reach_before = remaining_reach;
+        let max_activations = max_sacrifice_activations(
+            ability,
+            cost,
+            &categories,
+            mana,
+            remaining_reach,
+            player.life,
+            returned_mana,
+        );
+        let mut hand_budget = HandSacrificeBudget {
+            enabler_id,
+            hand: &player.hand,
+            remaining_reach: &mut remaining_reach,
+            land_drop_available: &mut land_drop_available,
+            activation_mana: mana,
+            returned_mana,
+        };
+        let candidates = sacrifice_cost_yield_candidates(
+            ctx,
+            object,
+            cost,
+            max_activations,
+            &fuel.sacrificed_cards,
+            &mut hand_budget,
+        );
+        fuel.sacrificed_cards.extend(candidates);
+        if remaining_reach > reach_before {
+            apply_phase1_hand(
+                &nonland_phase1,
+                &land_phase1,
+                &mut remaining_reach,
+                &mut land_drop_available,
+                &mut fuel,
+            );
+            if hand_fillers.iter().any(|&c| c <= remaining_reach)
+                || bf_fillers.iter().any(|&c| c <= remaining_reach)
+            {
+                fuel.unbounded = true;
+                fuel.unlocked_reach = remaining_reach.max(reach);
+                return fuel;
+            }
+        }
+    }
+
+    fuel.unlocked_reach = remaining_reach.max(reach);
+
+    let mut phase2 = nonland_phase2;
+    phase2.extend(land_phase2);
+    phase2.sort_by_key(|opt| {
+        (
+            opt.total_mana.saturating_sub(opt.returned_mana),
+            Reverse(opt.returned_mana),
+            opt.is_land,
+            opt.card_id,
+        )
+    });
+    for opt in phase2 {
+        if opt.is_land && !land_drop_available {
+            continue;
+        }
+        if !fuel.sacrificed_cards.contains(&opt.card_id) && opt.total_mana <= remaining_reach {
+            remaining_reach = remaining_reach
+                .saturating_sub(opt.total_mana)
+                .saturating_add(opt.returned_mana);
+            if opt.is_land {
+                land_drop_available = false;
+            }
+            fuel.sacrificed_cards.push(opt.card_id);
+        }
+    }
+
+    for (object, ability, categories, mana) in bf_other_outlets {
+        let Some(cost) = ability.cost.as_ref() else {
+            continue;
+        };
+        if mana > remaining_reach {
+            continue;
+        }
+        let max_activations = max_sacrifice_activations(
+            ability,
+            cost,
+            &categories,
+            mana,
+            remaining_reach,
+            player.life,
+            0,
+        );
+        let mut hand_budget = HandSacrificeBudget {
+            enabler_id,
+            hand: &player.hand,
+            remaining_reach: &mut remaining_reach,
+            land_drop_available: &mut land_drop_available,
+            activation_mana: mana,
+            returned_mana: 0,
+        };
+        let candidates = sacrifice_cost_yield_candidates(
+            ctx,
+            object,
+            cost,
+            max_activations,
+            &fuel.sacrificed_cards,
+            &mut hand_budget,
+        );
+        fuel.sacrificed_cards.extend(candidates);
     }
     fuel
 }
@@ -2549,6 +2922,237 @@ mod tests {
             "Sacrifice a creature: Scry 1.",
             &[(ManaCost::NoCost, 1)],
         );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+    }
+
+    #[test]
+    fn mana_returning_sacrifice_fuel_refunds_reach() {
+        let one_r = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 0,
+        };
+        let one_rg = || ManaCost::Cost {
+            shards: vec![ManaCostShard::RedGreen],
+            generic: 0,
+        };
+        let breach_cost = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 1,
+        };
+        let add_breach = |scenario: &mut GameScenario| {
+            scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                .with_mana_cost(breach_cost())
+                .id()
+        };
+
+        // 1. Exact Codex scenario: 3 Mountains, Underworld Breach + two Wild
+        //    Cantors ({R/G}, "Sacrifice ~: Add one mana of any color."),
+        //    Lightning Bolt + 1 land in graveyard.
+        let wild_cantor_scenario = |mountains: usize, gy_lands: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let breach = add_breach(&mut scenario);
+            for _ in 0..2 {
+                scenario
+                    .add_creature_to_hand_from_oracle(
+                        P0,
+                        "Wild Cantor",
+                        1,
+                        1,
+                        "Sacrifice this creature: Add one mana of any color.",
+                    )
+                    .with_mana_cost(one_rg());
+            }
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            for _ in 0..gy_lands {
+                scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            }
+            (scenario.build().state().clone(), breach)
+        };
+        let (state, breach) = wild_cantor_scenario(3, 1);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(scored_cast(&state, breach));
+
+        // 2. Negative controls: bounded count (0 extra lands -> 3 total GY cards
+        //    not > 3) and zero remaining mana (2 Mountains -> cannot cast first Cantor).
+        let (state, breach) = wild_cantor_scenario(3, 0);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, breach) = wild_cantor_scenario(2, 1);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 3. Ordering: Wild Cantor refunds {1} to cast a non-mana {R} self-sacrificer,
+        //    whereas two non-mana {R} self-sacrificers with 3 Mountains stay short.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..3 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        scenario
+            .add_artifact_to_hand_from_oracle(
+                P0,
+                "Seal of Fire",
+                "Sacrifice this artifact: This artifact deals 2 damage to any target.",
+            )
+            .with_mana_cost(one_r());
+        scenario
+            .add_creature_to_hand_from_oracle(
+                P0,
+                "Wild Cantor",
+                1,
+                1,
+                "Sacrifice this creature: Add one mana of any color.",
+            )
+            .with_mana_cost(one_rg());
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..3 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        for _ in 0..2 {
+            scenario
+                .add_artifact_to_hand_from_oracle(
+                    P0,
+                    "Seal of Fire",
+                    "Sacrifice this artifact: This artifact deals 2 damage to any target.",
+                )
+                .with_mana_cost(one_r());
+        }
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 4. Lotus Petal ({0}, +1 mana) with 2 Mountains (reach = 0) unlocks a
+        //    {R} instant arrival or a {R} discard sorcery filler.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Lotus Petal", PETAL_ORACLE)
+            .with_mana_cost(ManaCost::zero());
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Shock", true, "Shock deals 2 damage to any target.")
+            .with_mana_cost(one_r());
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Lotus Petal", PETAL_ORACLE)
+            .with_mana_cost(ManaCost::zero());
+        scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Faithless Looting",
+                false,
+                "Draw two cards, then discard two cards.",
+            )
+            .with_mana_cost(one_r());
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+
+        // 5. Mana-producing battlefield outlet (Phyrexian Altar): 2 Mountains +
+        //    Altar gives reach 1 after Breach, so two {1} vanilla creatures
+        //    chain cleanly into the graveyard.
+        let one_generic = || ManaCost::Cost {
+            shards: Vec::new(),
+            generic: 1,
+        };
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        scenario.add_artifact_from_oracle(
+            P0,
+            "Phyrexian Altar",
+            "Sacrifice a creature: Add one mana of any color.",
+        );
+        let breach = add_breach(&mut scenario);
+        for _ in 0..2 {
+            scenario
+                .add_creature_to_hand(P0, "Fodder Creature", 0, 2)
+                .with_mana_cost(one_generic());
+        }
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+
+        // 6. CR 106.6: commander-restricted mana (Jeweled Lotus) does NOT
+        //    refund non-commander casts in hand.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        scenario
+            .add_artifact_to_hand_from_oracle(
+                P0,
+                "Jeweled Lotus",
+                "{T}, Sacrifice this artifact: Add three mana of any one color. Spend this mana only to cast your commander.",
+            )
+            .with_mana_cost(ManaCost::zero());
+        scenario
+            .add_artifact_to_hand_from_oracle(
+                P0,
+                "Seal of Fire",
+                "Sacrifice this artifact: This artifact deals 2 damage to any target.",
+            )
+            .with_mana_cost(one_r());
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        let state = scenario.build().state().clone();
         assert_eq!(
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_unusable"
