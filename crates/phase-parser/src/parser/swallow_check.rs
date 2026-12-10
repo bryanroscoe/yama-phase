@@ -4162,7 +4162,9 @@ fn def_tree_co_scoped_parent_target_iteration_count(
             .as_ref()
             .is_some_and(|spec| spec.max.is_none())
         && def.target_constraints.contains(
-            &crate::types::game_state_kinds::TargetSelectionConstraint::DifferentObjectControllers,
+            &crate::types::game_state_kinds::TargetSelectionConstraint::ObjectControllers {
+                relation: crate::types::ability::SharedQualityRelation::DoesNotShare,
+            },
         )
     {
         return 1 + iteration_count_below(def, pop, def.sub_ability.as_deref());

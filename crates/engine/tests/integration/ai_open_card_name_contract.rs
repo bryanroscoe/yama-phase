@@ -35,7 +35,7 @@ fn consultation_at_its_name_prompt() -> Option<GameRunner> {
         vec![ManaUnit::new(ManaType::Black, ObjectId(0), false, vec![])],
     );
     let mut runner = scenario.build();
-    runner.state_mut().all_card_names = db.shared_card_names();
+    runner.state_mut().all_card_names = db.card_names();
     let outcome = runner.cast(consultation).resolve();
     assert!(
         matches!(

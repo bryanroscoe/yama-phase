@@ -11856,7 +11856,8 @@ mod tests {
             amount,
             QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::BatchSource
+                    scope: ObjectScope::BatchSource,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 }
             }
         );

@@ -43,7 +43,7 @@ fn a_reveal_until_the_name_finds_a_split_card_by_its_second_name() {
         .get_face_by_name("Trouble")
         .expect("Trouble, Toil // Trouble's right half");
     let state = runner.state_mut();
-    state.all_card_names = db.shared_card_names();
+    state.all_card_names = db.card_names();
     // Toil // Trouble ("Toil {2}{B}: Target player draws two cards and loses 2 life. / Trouble
     // {2}{R}: Trouble deals damage to target player equal to the number of cards in that
     // player's hand."): the right half is the split card's second face.
@@ -117,7 +117,7 @@ fn a_search_for_the_name_finds_a_split_card_by_its_second_name() {
         .get_face_by_name("Trouble")
         .expect("Trouble, Toil // Trouble's right half");
     let state = runner.state_mut();
-    state.all_card_names = db.shared_card_names();
+    state.all_card_names = db.card_names();
     state.objects.get_mut(&toil).expect("Toil").back_face = Some(BackFaceData {
         name: trouble.name.clone(),
         layout_kind: Some(LayoutKind::Split),

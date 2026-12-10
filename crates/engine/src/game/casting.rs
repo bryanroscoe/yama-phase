@@ -25186,6 +25186,7 @@ fn transient_preserves_cast_offer_targets(
             | AddAllCreatureTypes
             | AddAllBasicLandTypes
             | AddAllLandTypes
+            | AddAllNonbasicLandTypes
             | AddChosenSubtype { .. }
             | AddChosenColor { .. }
             | RemoveChosenKeyword

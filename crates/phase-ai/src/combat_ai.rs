@@ -2895,7 +2895,7 @@ pub fn choose_blockers_with_profile(
         let attacker = match state.objects.get(&attacker_id) {
             Some(a) => a,
             None => continue,
-        }
+        };
         if required_blockers(&attacker_id) > 1 {
             continue;
         }

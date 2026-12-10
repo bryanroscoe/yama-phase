@@ -1966,6 +1966,7 @@ mod tests {
                 description: Some("When this Vehicle enters, you get {E}{E}{E}{E}.".to_string()),
                 source_name: "Filigree Racer".to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },

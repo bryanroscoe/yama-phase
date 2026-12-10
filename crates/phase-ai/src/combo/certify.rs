@@ -2861,7 +2861,7 @@ mod tests {
         state.active_player = P0;
         state.priority_player = P0;
         state.loop_detection = LoopDetectionMode::Interactive;
-        state.all_card_names = db.shared_card_names();
+        state.all_card_names = db.card_names();
         runner.state().clone()
     }
 

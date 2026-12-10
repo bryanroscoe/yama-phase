@@ -172,7 +172,7 @@ impl<'a> Board<'a> {
         state.priority_player = P0;
         // CR 201.4: the open card-name domain, seeded from the card database as every live
         // host seeds it (Yama's `play`, `server-core`, `engine-wasm`).
-        state.all_card_names = self.db.shared_card_names();
+        state.all_card_names = self.db.card_names();
         for (attachment, host) in self.attachments {
             engine::game::effects::attach::attach_to(state, attachment, host);
         }
@@ -3471,7 +3471,7 @@ fn a_seat_wins_with_thassas_oracle_and_demonic_consultation() {
 #[test]
 fn the_oracle_line_names_the_absent_card_whatever_sorts_first() {
     let db = integration_card_db();
-    let reference = db.shared_card_names();
+    let reference = db.card_names();
     let owned_first: Vec<&str> = reference.iter().take(6).map(String::as_str).collect();
     // Below the six cards Consultation exiles first, with three Wastes under them: naming
     // any owned card finds it and leaves more cards than the Oracle's devotion of two.
