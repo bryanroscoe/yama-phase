@@ -18,14 +18,10 @@
 //! additive score, exactly as the archetype keepables do when not applicable.
 
 use engine::types::format::OpeningHandEquivalence;
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
 
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{MulliganPolicy, MulliganScore, TurnOrder};
+use super::{MulliganInputs, MulliganPolicy, MulliganScore};
 
 pub struct FixedDeckKeepMulligan;
 
@@ -34,15 +30,8 @@ impl MulliganPolicy for FixedDeckKeepMulligan {
         PolicyId::FixedDeckKeepMulligan
     }
 
-    fn evaluate(
-        &self,
-        _hand: &[ObjectId],
-        state: &GameState,
-        _features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: the keep decision depends only on the format
-        _turn_order: TurnOrder, // input-unused: an equivalent-hands format has one hand's worth of information
-        _mulligans_taken: u8,   // input-unused: equivalent hands are always kept
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs { state, .. } = *inputs;
         match state.format_config.format.opening_hand_equivalence() {
             OpeningHandEquivalence::Equivalent => MulliganScore::ForceKeep {
                 reason: PolicyReason::new("fixed_deck_force_keep")
@@ -60,6 +49,9 @@ impl MulliganPolicy for FixedDeckKeepMulligan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::DeckFeatures;
+    use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::types::format::{FormatConfig, GameFormat, OpeningHandEquivalence};
     use engine::types::game_state::GameState;
     use strum::IntoEnumIterator;
@@ -67,14 +59,14 @@ mod tests {
     fn evaluate_for(config: FormatConfig) -> MulliganScore {
         let mut state = GameState::new_two_player(0);
         state.format_config = config;
-        FixedDeckKeepMulligan.evaluate(
+        FixedDeckKeepMulligan.evaluate(&MulliganInputs::new(
             &[],
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        )
+        ))
     }
 
     /// Dandan supplies its deck but the 80-card pile is varied, so a mulligan
@@ -120,14 +112,14 @@ mod tests {
     fn fixed_deck_format_force_keeps() {
         let mut state = GameState::new_two_player(0);
         state.format_config = FormatConfig::momir();
-        let score = FixedDeckKeepMulligan.evaluate(
+        let score = FixedDeckKeepMulligan.evaluate(&MulliganInputs::new(
             &[],
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(
             matches!(score, MulliganScore::ForceKeep { .. }),
             "Momir (equivalent opening hands) must ForceKeep, got {score:?}"
@@ -139,14 +131,14 @@ mod tests {
     #[test]
     fn non_fixed_deck_format_abstains() {
         let state = GameState::new_two_player(0);
-        let score = FixedDeckKeepMulligan.evaluate(
+        let score = FixedDeckKeepMulligan.evaluate(&MulliganInputs::new(
             &[],
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, .. } => assert_eq!(delta, 0.0),
             other => panic!("expected neutral Score for non-fixed-deck format, got {other:?}"),

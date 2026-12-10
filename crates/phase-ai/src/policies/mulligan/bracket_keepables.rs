@@ -17,11 +17,9 @@ use crate::ability_chain::collect_chain_effects;
 use crate::combo::ComboRegistry;
 use crate::features::control::is_counterspell_parts;
 use crate::features::mana_ramp::{is_mana_dork_parts, is_ritual_parts};
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{is_land_only_source, is_land_source, MulliganPolicy, MulliganScore, TurnOrder};
+use super::{is_land_only_source, is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 /// Land-count bounds this policy enforces at a given bracket tier. `None` = the policy
 /// does not apply at this tier — the early return the trait shape forces.
@@ -61,15 +59,13 @@ impl MulliganPolicy for BracketKeepablesMulligan {
         PolicyId::BracketKeepablesMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: cEDH structure checks do not use curve plan
-        _turn_order: TurnOrder, // input-unused: cEDH structure checks do not use play/draw
-        _mulligans_taken: u8, // input-unused: depth is bounded by `card_floor::MulliganCardFloor`; this policy judges composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            ..
+        } = *inputs;
         // Internal gate: tiers without bounds see a zero-delta Score (cheap no-op).
         let Some(bounds) = land_bounds_for(features.effective_bracket_tier.tier()) else {
             return MulliganScore::Score {
@@ -217,7 +213,9 @@ mod tests {
     use strum::IntoEnumIterator;
 
     use super::*;
+    use crate::features::DeckFeatures;
     use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::bracket_estimate::effective_tier;
 
     fn make_state() -> GameState {
@@ -345,14 +343,14 @@ mod tests {
     #[test]
     fn not_applicable_when_not_cedh() {
         let policy = BracketKeepablesMulligan::new();
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &[],
             &make_state(),
             &features_cedh(false),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, .. } => assert_eq!(delta, 0.0),
             _ => panic!("expected zero-delta Score, got {score:?}"),
@@ -362,14 +360,14 @@ mod tests {
     #[test]
     fn empty_hand_is_cedh_force_mulligan_too_few_lands() {
         let policy = BracketKeepablesMulligan::new();
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &[],
             &make_state(),
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(
             matches!(score, MulliganScore::ForceMulligan { .. }),
             "empty cEDH hand must be a ForceMulligan (< 2 lands), got {score:?}"
@@ -403,14 +401,14 @@ mod tests {
             vec![CoreType::Creature],
         ));
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::ForceMulligan { reason } => {
@@ -458,14 +456,14 @@ mod tests {
             ));
         }
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::Score { delta, reason } => {
@@ -502,14 +500,14 @@ mod tests {
         push_ability(&mut state, tutor, tutor_ability());
         hand.push(tutor);
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         assert!(
             matches!(score, MulliganScore::Score { delta, .. } if (delta - 1.0).abs() < f64::EPSILON),
@@ -536,14 +534,14 @@ mod tests {
         push_ability(&mut state, counter, counterspell_ability());
         hand.push(counter);
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         assert!(
             matches!(score, MulliganScore::Score { delta, .. } if (delta - 1.0).abs() < f64::EPSILON),
@@ -579,14 +577,14 @@ mod tests {
             ));
         }
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::ForceMulligan { reason } => {
@@ -621,14 +619,14 @@ mod tests {
         push_ability(&mut state, counter, counterspell_ability());
         hand.push(counter);
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(matches!(
             score,
             MulliganScore::Score { reason, .. } if reason.kind == "bracket_keepables_baseline_keep"
@@ -667,14 +665,14 @@ mod tests {
             vec![CoreType::Instant],
         ));
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::Score { delta, reason } => {
@@ -717,14 +715,14 @@ mod tests {
         let mut state = GameState::new_two_player(42);
         let hand = make_bad_cedh_hand(&mut state);
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(false),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             5,
-        );
+        ));
 
         match score {
             MulliganScore::Score { delta, .. } => {

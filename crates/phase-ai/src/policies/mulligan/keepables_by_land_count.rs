@@ -17,16 +17,12 @@
 //! - Full-size hand that passes all checks → `Score { +3.0 }`.
 
 use engine::types::card_type::CoreType;
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaCost, ManaCostShard, ManaType};
 
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
 use super::{
-    has_spell_face, is_land_source, modal_back_face, MulliganPolicy, MulliganScore, TurnOrder,
+    has_spell_face, is_land_source, modal_back_face, MulliganInputs, MulliganPolicy, MulliganScore,
 };
 
 pub struct KeepablesByLandCount;
@@ -36,15 +32,13 @@ impl MulliganPolicy for KeepablesByLandCount {
         PolicyId::KeepablesByLandCount
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        _features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: land-count policy uses mulligan count directly
-        _turn_order: TurnOrder, // input-unused: land-count policy uses mulligan count directly
-        mulligans_taken: u8,
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            mulligans_taken,
+            ..
+        } = *inputs;
         let hand_size = hand.len();
         // After 2+ mulligans, be much more lenient — keep any hand with at
         // least 1 land + 1 spell.
@@ -281,12 +275,16 @@ fn spell_face_is_early_castable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::DeckFeatures;
+    use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::printed_cards::snapshot_object_face;
     use engine::game::zones::create_object;
     use engine::types::card::LayoutKind;
     use engine::types::card_type::{CardType, CoreType};
     use engine::types::game_state::GameState;
     use engine::types::identifiers::CardId;
+    use engine::types::identifiers::ObjectId;
     use engine::types::mana::{ManaCost, ManaCostShard};
     use engine::types::player::PlayerId;
     use engine::types::zones::Zone;
@@ -383,14 +381,14 @@ mod tests {
             spell_cheap("Bolt 4", ManaCostShard::Red),
         ]);
         let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
-        let score = KeepablesByLandCount.evaluate(
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features(),
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0);
@@ -424,14 +422,14 @@ mod tests {
         );
         let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
 
-        let score = KeepablesByLandCount.evaluate(
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features(),
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::Score { reason, .. } => {
@@ -468,14 +466,14 @@ mod tests {
         }
         let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
 
-        let score = KeepablesByLandCount.evaluate(
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features(),
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         assert!(matches!(
             score,
@@ -507,14 +505,14 @@ mod tests {
         );
         let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
 
-        let score = KeepablesByLandCount.evaluate(
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features(),
             &plan(),
             TurnOrder::OnPlay,
             2,
-        );
+        ));
 
         assert!(matches!(
             score,
@@ -534,14 +532,14 @@ mod tests {
             spell_cheap("Bolt 7", ManaCostShard::Red),
         ]);
         let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
-        let score = KeepablesByLandCount.evaluate(
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features(),
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(matches!(score, MulliganScore::ForceMulligan { .. }));
     }
 
@@ -557,14 +555,14 @@ mod tests {
             land("Mountain 7", "Mountain"),
         ]);
         let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
-        let score = KeepablesByLandCount.evaluate(
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features(),
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(matches!(score, MulliganScore::ForceMulligan { .. }));
     }
 
@@ -581,14 +579,14 @@ mod tests {
             spell_cheap("Bolt 4", ManaCostShard::Red),
         ]);
         let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
-        let score = KeepablesByLandCount.evaluate(
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features(),
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::ForceMulligan { reason } => {
                 assert_eq!(reason.kind, "hand_no_early_castable");
@@ -609,14 +607,14 @@ mod tests {
             spell_cheap("Bolt 4", ManaCostShard::Red),
         ]);
         let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
-        let score = KeepablesByLandCount.evaluate(
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features(),
             &plan(),
             TurnOrder::OnPlay,
             2,
-        );
+        ));
         // mulligans_taken == 2 → the lenient branch, which accepts any hand
         // carrying at least one land and one spell regardless of size.
         match score {

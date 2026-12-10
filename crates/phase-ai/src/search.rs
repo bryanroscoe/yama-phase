@@ -4890,7 +4890,14 @@ fn deterministic_choice_in(
                     .collect();
                 let turn_order = crate::policies::mulligan::turn_order_for(state, player);
                 let decision = crate::policies::mulligan::MulliganRegistry::default()
-                    .evaluate_hand(&hand, state, features, plan, turn_order, mulligan_count);
+                    .evaluate_hand(&crate::policies::mulligan::MulliganInputs::new(
+                        &hand,
+                        state,
+                        features,
+                        plan,
+                        turn_order,
+                        mulligan_count,
+                    ));
                 // CR 103.5b + Serum Powder Oracle text: if the AI would mulligan
                 // and it has a Serum Powder in hand, prefer the Powder — it's a
                 // strictly better action than a mulligan (no mulligan count

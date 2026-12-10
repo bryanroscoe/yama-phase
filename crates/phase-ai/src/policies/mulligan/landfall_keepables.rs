@@ -8,14 +8,9 @@
 //! Opts out for decks where `features.landfall.commitment <= 0.3` — the
 //! baseline `KeepablesByLandCount` policy is the sole voice for those decks.
 
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
-
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{is_land_source, MulliganPolicy, MulliganScore, TurnOrder};
+use super::{is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 /// Commitment threshold below which this policy opts out. Matches the
 /// plan-mandated 0.3 boundary — fewer than ~1 payoff in the deck does not
@@ -29,15 +24,13 @@ impl MulliganPolicy for LandfallKeepablesMulligan {
         PolicyId::LandfallKeepablesMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: landfall opener scoring is card-composition only
-        _turn_order: TurnOrder, // input-unused: landfall opener scoring is card-composition only
-        _mulligans_taken: u8, // input-unused: landfall opener scoring is card-composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            ..
+        } = *inputs;
         let commitment = features.landfall.commitment;
         if commitment <= COMMITMENT_THRESHOLD {
             return MulliganScore::Score {
@@ -106,10 +99,13 @@ impl MulliganPolicy for LandfallKeepablesMulligan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::zones::create_object;
     use engine::types::card_type::{CardType, CoreType};
     use engine::types::game_state::GameState;
     use engine::types::identifiers::CardId;
+    use engine::types::identifiers::ObjectId;
     use engine::types::mana::ManaCost;
     use engine::types::player::PlayerId;
     use engine::types::zones::Zone;
@@ -194,14 +190,14 @@ mod tests {
     fn opts_out_when_commitment_low() {
         let features = features_with_commitment(0.1, vec!["Omnath"]);
         let (state, hand) = make_hand(3, &[], 4);
-        let score = LandfallKeepablesMulligan.evaluate(
+        let score = LandfallKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -216,14 +212,14 @@ mod tests {
         let features = features_with_commitment(0.9, vec!["Omnath"]);
         // 3 lands + 1 payoff + 3 filler = 7 cards
         let (state, hand) = make_hand(3, &["Omnath"], 3);
-        let score = LandfallKeepablesMulligan.evaluate(
+        let score = LandfallKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0);
@@ -238,14 +234,14 @@ mod tests {
         let features = features_with_commitment(0.9, vec!["Omnath"]);
         // 1 land + 1 payoff + 5 filler.
         let (state, hand) = make_hand(1, &["Omnath"], 5);
-        let score = LandfallKeepablesMulligan.evaluate(
+        let score = LandfallKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0);
@@ -259,14 +255,14 @@ mod tests {
     fn lands_no_payoffs_penalty() {
         let features = features_with_commitment(0.9, vec!["Omnath"]);
         let (state, hand) = make_hand(3, &[], 4);
-        let score = LandfallKeepablesMulligan.evaluate(
+        let score = LandfallKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta < 0.0);
@@ -281,14 +277,14 @@ mod tests {
         let features = features_with_commitment(0.9, vec!["Omnath"]);
         // 0 lands, 0 payoffs, 7 filler.
         let (state, hand) = make_hand(0, &[], 7);
-        let score = LandfallKeepablesMulligan.evaluate(
+        let score = LandfallKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
