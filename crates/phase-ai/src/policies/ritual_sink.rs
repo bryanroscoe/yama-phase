@@ -87,7 +87,7 @@ use engine::game::mana_abilities::is_mana_ability;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
-    Duration, Effect, ManaProduction, TargetFilter,
+    Duration, Effect, ManaProduction, QuantityExpr, TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -178,8 +178,11 @@ impl TacticalPolicy for RitualSinkPolicy {
         //     adds plus what was already floating, so a follow-up's coloured
         //     pips must come out of that (CR 106.4 + CR 601.2h): Cabal Ritual's
         //     {B}{B}{B} does not cast a {U} spell. With a source to spare the
-        //     check stays count-only, the stand-down direction.
-        let colors = (available <= ritual_cost).then(|| {
+        //     check stays count-only, the stand-down direction. So does it when
+        //     a source makes more than one mana or an unknown amount
+        //     (`available_mana` counts it as one): Dimir Aqueduct pays the
+        //     ritual's {B} and still leaves {U}.
+        let colors = (available <= ritual_cost && !controls_multi_mana_source(ctx)).then(|| {
             let mut supply = output;
             supply.add_pool(ctx.state, ctx.ai_player);
             supply
@@ -307,6 +310,70 @@ fn fixed_mana_output(abilities: &[AbilityDefinition]) -> Option<ManaSupply> {
         }
     }
     Some(supply)
+}
+
+/// How much mana one resolution of `produced` adds, when that is fixed in the
+/// AST; `None` when it depends on the game (an X, a count of
+/// permanents, an exiled card's colours).
+fn fixed_production_amount(produced: &ManaProduction) -> Option<u32> {
+    let fixed = |count: &QuantityExpr| match count {
+        QuantityExpr::Fixed { value } => u32::try_from(*value).ok(),
+        _ => None,
+    };
+    match produced {
+        ManaProduction::Fixed { colors, .. } => u32::try_from(colors.len()).ok(),
+        ManaProduction::Mixed {
+            colorless_count,
+            colors,
+        } => colorless_count.checked_add(u32::try_from(colors.len()).ok()?),
+        ManaProduction::Colorless { count }
+        | ManaProduction::AnyOneColor { count, .. }
+        | ManaProduction::AnyCombination { count, .. }
+        | ManaProduction::ChosenColor { count, .. }
+        | ManaProduction::NotedType { count }
+        | ManaProduction::OpponentLandColors { count }
+        | ManaProduction::AnyCombinationOfObjectColors { count, .. }
+        | ManaProduction::AnyTypeProduceableBy { count, .. }
+        | ManaProduction::AnyInCommandersColorIdentity { count, .. }
+        | ManaProduction::AnyOneColorAmongPermanents { count, .. } => fixed(count),
+        ManaProduction::ChoiceAmongCombinations { options } => {
+            let first = options.first()?.len();
+            options
+                .iter()
+                .all(|option| option.len() == first)
+                .then(|| u32::try_from(first).ok())
+                .flatten()
+        }
+        ManaProduction::ChoiceAmongExiledColors { .. }
+        | ManaProduction::DistinctColorsAmongPermanents { .. }
+        | ManaProduction::TriggerEventManaType => None,
+    }
+}
+
+/// Whether one of the AI's untapped permanents has a mana ability (CR 605.1a)
+/// that adds more than one mana, or an amount the AST doesn't fix (Sol Ring,
+/// Dimir Aqueduct, Ancient Tomb, a Cradle). `available_mana` counts each
+/// source as one, so with such a source the colour check can't tell what is
+/// left after paying for the ritual.
+fn controls_multi_mana_source(ctx: &PolicyContext<'_>) -> bool {
+    ctx.state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|object| object.controller == ctx.ai_player && !object.tapped)
+        .flat_map(|object| object.abilities.iter())
+        .filter(|ability| ability.kind == AbilityKind::Activated && is_mana_ability(ability))
+        .any(|ability| {
+            let mut total = Some(0u32);
+            for effect in collect_chain_effects(ability) {
+                if let Effect::Mana { produced, .. } = effect {
+                    total = total
+                        .zip(fixed_production_amount(produced))
+                        .and_then(|(sum, amount)| sum.checked_add(amount));
+                }
+            }
+            total.is_none_or(|amount| amount > 1)
+        })
 }
 
 /// One "until end of turn, [permanents] gain '[cost]: Add [mana].'" grant:
@@ -1309,6 +1376,38 @@ mod tests {
         assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
     }
 
+    /// Dark Ritual paid from one source, with Divination ({2}{U}) to follow.
+    /// `aqueduct` makes that source Dimir Aqueduct ("{T}: Add {U}{B}."),
+    /// otherwise a Swamp.
+    fn dark_ritual_board(aqueduct: bool) -> (GameState, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        if aqueduct {
+            scenario.add_land_from_oracle(P0, "Dimir Aqueduct", "{T}: Add {U}{B}.");
+        } else {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+            .with_mana_cost(cost(2, vec![ManaCostShard::Blue]));
+        (scenario.build().state().clone(), ritual)
+    }
+
+    /// A source making two mana is counted as one, so after paying the ritual
+    /// it still has mana (here the {U}) the colour check can't see: the check
+    /// stands down to the count. A single-mana Swamp keeps it.
+    #[test]
+    fn multi_mana_source_stands_the_colour_check_down() {
+        let (state, ritual) = dark_ritual_board(false);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+        let (state, ritual) = dark_ritual_board(true);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+    }
+
     /// Hall's condition, not a greedy pass: two pips that both accept only
     /// blue need two blue, whatever the hybrid order.
     #[test]
@@ -1394,5 +1493,15 @@ mod tests {
         assert!(!casts(&state, ritual), "the off-colour ritual is vetoed");
         let (state, ritual) = cabal_board(2, cost(0, vec![ManaCostShard::Black; 2]));
         assert!(casts(&state, ritual), "the on-colour ritual is kept");
+        let (state, ritual) = dark_ritual_board(true);
+        assert!(
+            casts(&state, ritual),
+            "Dark Ritual off Dimir Aqueduct into Divination is kept"
+        );
+        let (state, ritual) = dark_ritual_board(false);
+        assert!(
+            !casts(&state, ritual),
+            "Dark Ritual off a Swamp into Divination is vetoed"
+        );
     }
 }

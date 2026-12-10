@@ -4,7 +4,9 @@ use engine::game::combat::{
     attacker_blockability_in_maximum_free_declaration, attacker_declaration_pending_for,
     defending_player_for_attacker, is_on_attacking_team, MaximumBlockDeclarationBlockability,
 };
+use engine::game::commander::commander_tax;
 use engine::game::game_object::GameObject;
+use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
@@ -251,18 +253,37 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     let reach =
         available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
     let player = ctx.state.players.get(ctx.ai_player.0 as usize)?;
+    let follow_up = |card: &GameObject, price: u32| {
+        !card.card_types.core_types.contains(&CoreType::Land)
+            && !is_cast_prohibition_only(card)
+            && price <= reach
+            && (main_phase
+                || card.card_types.core_types.contains(&CoreType::Instant)
+                || has_flash(card))
+    };
     let hand_follow_up = player.hand.iter().any(|&id| {
         id != *object_id
-            && ctx.state.objects.get(&id).is_some_and(|card| {
-                !card.card_types.core_types.contains(&CoreType::Land)
-                    && !is_cast_prohibition_only(card)
-                    && card.mana_cost.mana_value() <= reach
-                    && (main_phase
-                        || card.card_types.core_types.contains(&CoreType::Instant)
-                        || card.has_keyword(&Keyword::Flash))
-            })
+            && ctx
+                .state
+                .objects
+                .get(&id)
+                .is_some_and(|card| follow_up(card, card.mana_cost.mana_value()))
     });
-    if hand_follow_up {
+    // CR 903.8: a commander in the command zone is cast from there for its
+    // mana cost plus {2} per earlier cast from there, and is not in the hand.
+    let commander_follow_up = ctx.state.command_zone.iter().any(|&id| {
+        ctx.state.objects.get(&id).is_some_and(|card| {
+            card.owner == ctx.ai_player
+                && card.is_commander
+                && follow_up(
+                    card,
+                    card.mana_cost
+                        .mana_value()
+                        .saturating_add(commander_tax(ctx.state, id)),
+                )
+        })
+    });
+    if hand_follow_up || commander_follow_up {
         return neutral("cast_prohibition_follow_up");
     }
     let before_combat = matches!(
@@ -4482,6 +4503,58 @@ mod cast_prohibition_tests {
         assert_eq!(
             kind(&verdict(&state, spell)),
             "cast_prohibition_covers_attack"
+        );
+    }
+
+    /// A two-mana commander the AI owns in the command zone, cast `casts`
+    /// times from there before.
+    fn add_commander(state: &mut GameState, casts: u32) -> ObjectId {
+        let id = engine::game::zones::create_object(
+            state,
+            engine::types::identifiers::CardId(state.next_object_id),
+            P0,
+            "Commander".to_string(),
+            engine::types::zones::Zone::Command,
+        );
+        let object = state.objects.get_mut(&id).unwrap();
+        object.card_types.core_types.push(CoreType::Creature);
+        object.mana_cost = ManaCost::Cost {
+            shards: Vec::new(),
+            generic: 2,
+        };
+        object.is_commander = true;
+        if casts > 0 {
+            state.commander_cast_count.insert(id, casts);
+        }
+        id
+    }
+
+    /// CR 903.8: a commander the AI can cast from the command zone after the
+    /// prohibition is a follow-up; one priced out by its tax is not.
+    #[test]
+    fn affordable_commander_is_a_follow_up() {
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 3, false, false);
+        add_commander(&mut state, 0);
+        assert_eq!(kind(&verdict(&state, spell)), "cast_prohibition_follow_up");
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == spell
+                ) && score.is_finite()),
+            "Silence before the commander stays in the scored pool"
+        );
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 3, false, false);
+        add_commander(&mut state, 1);
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_empty_turn",
+            "{{2}} of tax puts the commander out of reach"
         );
     }
 

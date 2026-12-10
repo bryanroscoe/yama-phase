@@ -14,7 +14,7 @@
 
 use engine::game::game_object::GameObject;
 use engine::game::players;
-use engine::types::ability::{AbilityKind, Effect, QuantityExpr, TargetRef};
+use engine::types::ability::{AbilityKind, Effect, QuantityExpr, TargetFilter, TargetRef};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
@@ -27,8 +27,10 @@ use super::context::PolicyContext;
 use super::recursion_awareness::{same_turn_graveyard_enabler, static_graveyard_access};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use crate::ability_chain::collect_chain_effects;
+use crate::features::lifegain::filter_is_opponent_scoped;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
+use crate::zone_eval::available_mana;
 
 /// Bonus for targeting opponents likely to have desired card types.
 const TARGET_BONUS: f64 = 0.3;
@@ -118,14 +120,23 @@ impl TacticalPolicy for MillTargetingPolicy {
 /// is disruption at best, never the win this card class exists for.
 const TRIVIAL_MILL_LIBRARY_FRACTION: u32 = 4;
 
+/// One copy of a pure-mill Storm spell: how many cards it mills, and whether
+/// it may be aimed at the AI itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StormMill {
+    per_copy: u32,
+    can_target_self: bool,
+}
+
 /// The fixed cards one copy of a pure-mill Storm spell mills (Brain Freeze:
 /// "Target player mills three cards." + storm), or `None` for anything else.
 ///
 /// Card-local: an instant or sorcery with storm (CR 702.40a) whose every
 /// unconditional spell instruction is a fixed-count mill into the graveyard
 /// (CR 701.17a). Any other instruction — a draw, damage, a retrieval of the
-/// milled cards — or a variable count leaves the card outside the class.
-fn pure_storm_mill_count(object: &GameObject) -> Option<u32> {
+/// milled cards — or a variable count leaves the card outside the class. A
+/// mill not aimed only at opponents can mill the AI too.
+fn pure_storm_mill_count(object: &GameObject) -> Option<StormMill> {
     let core = &object.card_types.core_types;
     if !(core.contains(&CoreType::Instant) || core.contains(&CoreType::Sorcery))
         || !object.has_keyword(&Keyword::Storm)
@@ -133,6 +144,7 @@ fn pure_storm_mill_count(object: &GameObject) -> Option<u32> {
         return None;
     }
     let mut per_copy = 0u32;
+    let mut can_target_self = false;
     for ability in object
         .abilities
         .iter()
@@ -142,25 +154,34 @@ fn pure_storm_mill_count(object: &GameObject) -> Option<u32> {
             let Effect::Mill {
                 count: QuantityExpr::Fixed { value },
                 destination: Zone::Graveyard,
+                target,
                 ..
             } = effect
             else {
                 return None;
             };
             per_copy = per_copy.saturating_add(u32::try_from(*value).ok()?);
+            can_target_self |= !matches!(target, TargetFilter::Opponent)
+                && !filter_is_opponent_scoped(Some(target));
         }
     }
-    (per_copy > 0).then_some(per_copy)
+    (per_copy > 0).then_some(StormMill {
+        per_copy,
+        can_target_self,
+    })
 }
 
 /// A pure-mill Storm spell (see [`pure_storm_mill_count`]) cast for a trivial
-/// mill is a waste of the card, and of the storm count a storm win needs.
-/// Rejected when all hold:
+/// mill spends the card for a few milled cards; held until more spells have
+/// been cast, its copies can mill a whole library. Rejected when all hold:
 ///
 /// * the deck is not a mill deck (`features.mill.commitment` below its floor);
 /// * the original and its copies (CR 702.40a: one per other spell cast before
-///   it this turn) mill at most a quarter of the smallest living opponent's
-///   library, so no opponent comes near decking (CR 704.5b);
+///   it this turn) mill at most a quarter of the smallest library it can
+///   reach — every living opponent's, and the AI's own when the mill may
+///   target the AI — so nobody comes near decking (CR 704.5b) and no real
+///   self-mill happens;
+/// * no other castable storm spell is in hand (this cast raises its count);
 /// * nothing the AI has turns its own milled cards into value: no permanent
 ///   granting graveyard casting on its battlefield, no same-turn graveyard
 ///   enabler in hand, no reanimator commitment, and no cast payoff on its
@@ -172,7 +193,11 @@ fn storm_mill_verdict(ctx: &PolicyContext<'_>, object_id: ObjectId) -> PolicyVer
     let Some(object) = ctx.state.objects.get(&object_id) else {
         return neutral("storm_mill_na");
     };
-    let Some(per_copy) = pure_storm_mill_count(object) else {
+    let Some(StormMill {
+        per_copy,
+        can_target_self,
+    }) = pure_storm_mill_count(object)
+    else {
         return neutral("storm_mill_na");
     };
     let features = ctx.context.session.features.get(&ctx.ai_player);
@@ -198,7 +223,8 @@ fn storm_mill_verdict(ctx: &PolicyContext<'_>, object_id: ObjectId) -> PolicyVer
                 .get(opponent.0 as usize)
                 .is_some_and(|player| !player.is_eliminated)
         })
-        .map(|opponent| ctx.state.library_of(opponent).len() as u32)
+        .chain(can_target_self.then_some(ctx.ai_player))
+        .map(|player| ctx.state.library_of(player).len() as u32)
         .min()
     else {
         return neutral("storm_mill_na");
@@ -206,20 +232,23 @@ fn storm_mill_verdict(ctx: &PolicyContext<'_>, object_id: ObjectId) -> PolicyVer
     if total.saturating_mul(TRIVIAL_MILL_LIBRARY_FRACTION) > smallest_library {
         return neutral("storm_mill_meaningful");
     }
-    let hand_enabler = ctx
+    let reach =
+        available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
+    let hand = ctx
         .state
         .players
         .get(ctx.ai_player.0 as usize)
-        .is_some_and(|player| {
-            player.hand.iter().any(|id| {
-                ctx.state
-                    .objects
-                    .get(id)
-                    .is_some_and(|card| same_turn_graveyard_enabler(card).is_some())
-            })
-        });
-    if hand_enabler {
-        return neutral("storm_mill_graveyard_payoff");
+        .map(|player| player.hand.iter().filter(|&&id| id != object_id))
+        .into_iter()
+        .flatten()
+        .filter_map(|id| ctx.state.objects.get(id));
+    for card in hand {
+        if card.has_keyword(&Keyword::Storm) && card.mana_cost.mana_value() <= reach {
+            return neutral("storm_mill_storm_follow_up");
+        }
+        if same_turn_graveyard_enabler(card).is_some() {
+            return neutral("storm_mill_graveyard_payoff");
+        }
     }
     for permanent in ctx
         .state
@@ -563,6 +592,7 @@ mod storm_mill_tests {
     // it), added by the builder below; the Oracle text carries the effect.
     const BRAIN_FREEZE_ORACLE: &str = "Target player mills three cards.";
     const STORM_DRAIN_ORACLE: &str = "Target player mills three cards. You draw a card.";
+    const OPPONENT_MILL_ORACLE: &str = "Target opponent mills three cards.";
     const BREACH_ORACLE: &str = "Each nonland card in your graveyard has escape. The escape cost is equal to the card's mana cost plus exile three other cards from your graveyard.\nAt the beginning of the end step, sacrifice this enchantment.";
     const GUTTERSNIPE_ORACLE: &str =
         "Whenever you cast an instant or sorcery spell, this creature deals 2 damage to each opponent.";
@@ -572,13 +602,32 @@ mod storm_mill_tests {
         None,
         BreachInHand,
         CastPayoff,
+        /// Another storm spell in hand, castable (with a third Island) or not.
+        StormInHand {
+            affordable: bool,
+        },
     }
 
+    /// The AI's own library in most boards: a Commander-sized deck after a
+    /// few turns, so a trivial mill aimed at the AI is trivial too.
+    const OWN_LIBRARY: usize = 85;
+
     /// The AI's main phase with two Islands, `oracle` in hand, `library` cards
-    /// in the opponent's library and `prior_spells` already cast this turn.
+    /// in the opponent's library, [`OWN_LIBRARY`] in the AI's, and
+    /// `prior_spells` already cast this turn.
     fn storm_board(
         oracle: &str,
         library: usize,
+        prior_spells: usize,
+        support: Support,
+    ) -> (GameState, ObjectId) {
+        storm_board_with_own_library(oracle, library, OWN_LIBRARY, prior_spells, support)
+    }
+
+    fn storm_board_with_own_library(
+        oracle: &str,
+        library: usize,
+        own_library: usize,
         prior_spells: usize,
         support: Support,
     ) -> (GameState, ObjectId) {
@@ -586,6 +635,9 @@ mod storm_mill_tests {
         scenario.at_phase(Phase::PreCombatMain);
         for _ in 0..2 {
             scenario.add_basic_land(P0, ManaColor::Blue);
+        }
+        for index in 0..own_library {
+            scenario.add_card_to_library_top(P0, &format!("Own Card {index}"));
         }
         let id = scenario
             .add_spell_to_hand_from_oracle(P0, "Storm Mill", true, oracle)
@@ -609,6 +661,23 @@ mod storm_mill_tests {
             }
             Support::CastPayoff => {
                 scenario.add_creature_from_oracle(P0, "Guttersnipe", 2, 2, GUTTERSNIPE_ORACLE);
+            }
+            Support::StormInHand { affordable } => {
+                if affordable {
+                    scenario.add_basic_land(P0, ManaColor::Blue);
+                }
+                scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Storm Finisher",
+                        true,
+                        "Storm Finisher deals 1 damage to any target.",
+                    )
+                    .with_mana_cost(ManaCost::Cost {
+                        shards: Vec::new(),
+                        generic: 1,
+                    })
+                    .with_keyword(Keyword::Storm);
             }
         }
         let mut state = scenario.build().state().clone();
@@ -660,7 +729,21 @@ mod storm_mill_tests {
     #[test]
     fn pure_storm_mill_is_recognised_from_its_parsed_text() {
         let (state, spell) = storm_board(BRAIN_FREEZE_ORACLE, 0, 0, Support::None);
-        assert_eq!(pure_storm_mill_count(&state.objects[&spell]), Some(3));
+        assert_eq!(
+            pure_storm_mill_count(&state.objects[&spell]),
+            Some(StormMill {
+                per_copy: 3,
+                can_target_self: true
+            })
+        );
+        let (state, spell) = storm_board(OPPONENT_MILL_ORACLE, 0, 0, Support::None);
+        assert_eq!(
+            pure_storm_mill_count(&state.objects[&spell]),
+            Some(StormMill {
+                per_copy: 3,
+                can_target_self: false
+            })
+        );
         let (state, spell) = storm_board(STORM_DRAIN_ORACLE, 0, 0, Support::None);
         assert_eq!(pure_storm_mill_count(&state.objects[&spell]), None);
         let (mut state, spell) = storm_board(BRAIN_FREEZE_ORACLE, 0, 0, Support::None);
@@ -714,6 +797,39 @@ mod storm_mill_tests {
         assert_eq!(kind(&verdict(&state, spell)), "storm_mill_cast_payoff");
     }
 
+    /// S4: a mill that may target the AI counts the AI's own library, so a
+    /// real self-mill (three of eight cards) is kept; aimed only at opponents
+    /// it is still trivial.
+    #[test]
+    fn self_mill_against_a_short_own_library_is_kept() {
+        let (state, spell) =
+            storm_board_with_own_library(BRAIN_FREEZE_ORACLE, 40, 8, 0, Support::None);
+        assert_eq!(kind(&verdict(&state, spell)), "storm_mill_meaningful");
+        let (state, spell) =
+            storm_board_with_own_library(OPPONENT_MILL_ORACLE, 40, 8, 0, Support::None);
+        assert_eq!(kind(&verdict(&state, spell)), "storm_mill_trivial");
+    }
+
+    /// S4: another castable storm spell in hand gets a copy from this cast,
+    /// so the cast is part of a chain; one the AI can't pay for is not.
+    #[test]
+    fn castable_storm_spell_in_hand_stands_down() {
+        let (state, spell) = storm_board(
+            BRAIN_FREEZE_ORACLE,
+            40,
+            0,
+            Support::StormInHand { affordable: true },
+        );
+        assert_eq!(kind(&verdict(&state, spell)), "storm_mill_storm_follow_up");
+        let (state, spell) = storm_board(
+            BRAIN_FREEZE_ORACLE,
+            40,
+            0,
+            Support::StormInHand { affordable: false },
+        );
+        assert_eq!(kind(&verdict(&state, spell)), "storm_mill_trivial");
+    }
+
     #[test]
     fn trivial_storm_mill_is_dropped_from_the_scored_pool() {
         let config = crate::config::create_config(
@@ -741,5 +857,8 @@ mod storm_mill_tests {
         assert!(!scored(&state, spell), "the trivial storm mill is vetoed");
         let (state, spell) = storm_board(BRAIN_FREEZE_ORACLE, 8, 0, Support::None);
         assert!(scored(&state, spell), "a meaningful mill keeps the cast");
+        let (state, spell) =
+            storm_board_with_own_library(BRAIN_FREEZE_ORACLE, 40, 8, 0, Support::None);
+        assert!(scored(&state, spell), "a real self-mill keeps the cast");
     }
 }

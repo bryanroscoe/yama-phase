@@ -1,8 +1,8 @@
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::types::ability::{
-    AbilityCost, AbilityKind, ContinuousModification, Duration, Effect, StaticDefinition,
-    TargetFilter, TargetRef,
+    AbilityCost, AbilityDefinition, AbilityKind, ContinuousModification, Duration, Effect,
+    StaticDefinition, TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -15,6 +15,7 @@ use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
 use crate::ability_chain::collect_chain_effects;
+use crate::features::lifegain::filter_is_opponent_scoped;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::own_cast_payoff_on_battlefield;
 use crate::zone_eval::available_mana;
@@ -335,11 +336,22 @@ fn graveyard_enabler_verdict(
     let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
         return neutral("graveyard_enabler_na");
     };
+    // A grant bound to the spell's own target (Recoup: "Target sorcery card in
+    // your graveyard gains flashback") reads `ParentTarget`, which names no
+    // card before the target is chosen; the engine only offers the cast with a
+    // legal target, so the grant always has a card to reach (CR 601.2c).
+    if enabler
+        .grants
+        .iter()
+        .any(|grant| !describes_a_card_population(grant.affected()))
+    {
+        return neutral("graveyard_enabler_targeted");
+    }
     let filter_context = FilterContext::from_source(ctx.state, object_id);
     let graveyard_size = player.graveyard.len() as u32;
+    let reach =
+        available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
     let arrivals = if enabler.counts_later_arrivals {
-        let reach =
-            available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
         player
             .hand
             .iter()
@@ -355,11 +367,7 @@ fn graveyard_enabler_verdict(
         0
     };
     let usable = enabler.grants.iter().any(|grant| {
-        let affected = match grant {
-            GraveyardAccess::Escape { affected, .. } | GraveyardAccess::Cast { affected } => {
-                *affected
-            }
-        };
+        let affected = grant.affected();
         let matching = player
             .graveyard
             .iter()
@@ -376,6 +384,9 @@ fn graveyard_enabler_verdict(
     if usable {
         return neutral("graveyard_enabler_usable");
     }
+    if enabler.counts_later_arrivals && graveyard_filler_in_reach(ctx, object_id, reach) {
+        return neutral("graveyard_enabler_filler");
+    }
     if own_cast_payoff_on_battlefield(ctx.state, ctx.ai_player) {
         return neutral("graveyard_enabler_cast_payoff");
     }
@@ -383,6 +394,122 @@ fn graveyard_enabler_verdict(
         PolicyReason::new("graveyard_enabler_unusable")
             .with_fact("graveyard", graveyard_size as i64),
     )
+}
+
+impl<'a> GraveyardAccess<'a> {
+    fn affected(&self) -> &'a TargetFilter {
+        match self {
+            GraveyardAccess::Escape { affected, .. } | GraveyardAccess::Cast { affected } => {
+                affected
+            }
+        }
+    }
+}
+
+/// Whether `filter` describes cards by their characteristics, so it can be
+/// counted over the graveyard now. A filter bound to a chosen or remembered
+/// object (`ParentTarget`, `SpecificObject`, a tracked set) names no card
+/// until the ability is put on the stack and resolved.
+fn describes_a_card_population(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(_) => true,
+        TargetFilter::Not { filter } => describes_a_card_population(filter),
+        TargetFilter::Or { filters } | TargetFilter::And { filters } => {
+            filters.iter().all(describes_a_card_population)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `ability` puts cards into its controller's graveyard as a cost or
+/// an effect: a discard cost (Lion's Eye Diamond's "Discard your hand"), a
+/// discard (a wheel, a looter) or a mill into the graveyard that isn't aimed
+/// only at opponents (CR 701.9a, CR 701.17a).
+fn fills_own_graveyard(ability: &AbilityDefinition) -> bool {
+    let mut discard_cost = false;
+    if let Some(cost) = &ability.cost {
+        cost.for_each_cost_node(&mut |node| {
+            discard_cost |= matches!(node, AbilityCost::Discard { .. });
+        });
+    }
+    discard_cost
+        || collect_chain_effects(ability).into_iter().any(|effect| {
+            matches!(effect, Effect::Discard { .. } | Effect::DiscardCard { .. })
+                || matches!(
+                    effect,
+                    Effect::Mill {
+                        destination: Zone::Graveyard,
+                        target,
+                        ..
+                    } if !matches!(target, TargetFilter::Opponent)
+                    && !filter_is_opponent_scoped(Some(target))
+                )
+        })
+}
+
+/// For an enabler that also reaches cards arriving later this turn (Breach),
+/// whether the AI can fill its graveyard this turn with `reach` mana left: a
+/// castable instant or sorcery in hand that discards or mills, or an untapped
+/// permanent's ability that does (CR 602.2: its mana cost fits). A discard
+/// needs another card in hand to put there. Hand first, then one walk over the
+/// AI's battlefield.
+fn graveyard_filler_in_reach(
+    ctx: &PolicyContext<'_>,
+    enabler_id: engine::types::identifiers::ObjectId,
+    reach: u32,
+) -> bool {
+    let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
+        return false;
+    };
+    let other_cards_in_hand = player.hand.iter().filter(|&&id| id != enabler_id).count();
+    let hand_filler = player
+        .hand
+        .iter()
+        .filter(|&&id| id != enabler_id)
+        .filter_map(|id| ctx.state.objects.get(id))
+        .any(|card| {
+            (card.card_types.core_types.contains(&CoreType::Instant)
+                || card.card_types.core_types.contains(&CoreType::Sorcery))
+                && card.mana_cost.mana_value() <= reach
+                && card
+                    .abilities
+                    .iter()
+                    .filter(|ability| ability.kind == AbilityKind::Spell)
+                    .any(fills_own_graveyard)
+        });
+    if hand_filler {
+        return true;
+    }
+    ctx.state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|object| object.controller == ctx.ai_player)
+        .any(|object| {
+            object
+                .abilities
+                .iter()
+                .filter(|ability| ability.kind == AbilityKind::Activated)
+                .any(|ability| {
+                    let mut mana = 0u32;
+                    let mut discard_cost = false;
+                    let mut tap_cost = false;
+                    if let Some(cost) = &ability.cost {
+                        cost.for_each_cost_node(&mut |node| match node {
+                            AbilityCost::Mana { cost } => {
+                                mana = mana.saturating_add(cost.mana_value())
+                            }
+                            AbilityCost::Discard { .. } => discard_cost = true,
+                            AbilityCost::Tap => tap_cost = true,
+                            _ => {}
+                        });
+                    }
+                    mana <= reach
+                        && !(tap_cost && object.tapped)
+                        && (!discard_cost || other_cards_in_hand > 0)
+                        && fills_own_graveyard(ability)
+                })
+        })
 }
 
 /// Check if a creature has triggers that fire when it leaves the battlefield
@@ -713,6 +840,139 @@ mod tests {
         match verdict {
             PolicyVerdict::Reject { reason } | PolicyVerdict::Score { reason, .. } => reason.kind,
         }
+    }
+
+    const RECOUP_ORACLE: &str = "Target sorcery card in your graveyard gains flashback until end of turn. The flashback cost is equal to its mana cost.";
+    const DIAMOND_ORACLE: &str = "Discard your hand, Sacrifice this artifact: Add three mana of any one color. Activate only as an instant.";
+
+    /// Recoup with one sorcery in the AI's graveyard and two Mountains.
+    fn recoup_board() -> (GameState, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let id = scenario
+            .add_spell_to_hand_from_oracle(P0, "Recoup", false, RECOUP_ORACLE)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 1,
+            })
+            .id();
+        scenario
+            .add_spell_to_graveyard(P0, "Spent Sorcery", false)
+            .with_mana_cost(ManaCost::Cost {
+                shards: Vec::new(),
+                generic: 1,
+            });
+        (scenario.build().state().clone(), id)
+    }
+
+    /// Underworld Breach into an empty graveyard with three Mountains, a
+    /// Lion's Eye Diamond shape on the battlefield when `diamond`, and a
+    /// creature card in hand when `hand_card`.
+    fn breach_filler_board(diamond: bool, hand_card: bool) -> (GameState, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        for _ in 0..3 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let id = scenario
+            .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 1,
+            })
+            .id();
+        if diamond {
+            scenario.add_artifact_from_oracle(P0, "Lion's Eye Diamond", DIAMOND_ORACLE);
+        }
+        if hand_card {
+            scenario.add_creature_to_hand(P0, "Hand Bear", 2, 2);
+        }
+        (scenario.build().state().clone(), id)
+    }
+
+    /// B1: a grant bound to the spell's own target names no graveyard card
+    /// before the cast, so it is never judged unusable; the engine offers the
+    /// cast only with a legal target.
+    #[test]
+    fn targeted_graveyard_grant_is_left_to_its_target() {
+        let (state, recoup) = recoup_board();
+        let parsed = same_turn_graveyard_enabler(&state.objects[&recoup])
+            .expect("reach guard: Recoup is a same-turn graveyard enabler");
+        assert!(
+            parsed
+                .grants
+                .iter()
+                .any(|grant| !describes_a_card_population(grant.affected())),
+            "reach guard: Recoup's grant is bound to its target: {parsed:?}"
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, recoup)),
+            "graveyard_enabler_targeted"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            engine::ai_support::candidate_actions(&state)
+                .iter()
+                .any(|candidate| matches!(
+                    candidate.action,
+                    GameAction::CastSpell { object_id, .. } if object_id == recoup
+                )),
+            "reach guard: the engine issues the Recoup cast"
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == recoup
+                ) && score.is_finite()),
+            "the Recoup cast stays in the scored pool"
+        );
+    }
+
+    /// S3: a permanent that discards the hand as a cost fills the graveyard
+    /// after Breach resolves, so Breach first is the line; with no card to
+    /// discard, or no filler, the empty-graveyard Breach is still rejected.
+    #[test]
+    fn graveyard_filler_in_reach_keeps_the_breach() {
+        let (state, breach) = breach_filler_board(true, true);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+        let (state, breach) = breach_filler_board(true, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "a discard cost with an empty hand fills nothing"
+        );
+        let (state, breach) = breach_filler_board(false, true);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        let scored = |state: &GameState, spell: ObjectId| {
+            crate::search::score_candidates(state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                        && score.is_finite()
+                })
+        };
+        let (state, breach) = breach_filler_board(true, true);
+        assert!(scored(&state, breach), "Breach before the Diamond is kept");
+        let (state, breach) = breach_filler_board(false, true);
+        assert!(!scored(&state, breach), "a blank Breach is still vetoed");
     }
 
     /// Reach guard: each parsed card is recognised card-locally, with the

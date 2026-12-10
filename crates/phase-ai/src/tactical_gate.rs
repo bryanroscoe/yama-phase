@@ -1844,11 +1844,16 @@ fn is_pure_counter_payload(effects: &[&Effect]) -> bool {
 /// Refuse's Treasures, Arcane Denial's draws, Mana Drain's mana, a cantrip).
 ///
 /// CR 701.6a: countering the AI's own spell puts it into its owner's graveyard,
-/// so the AI loses both cards; a rider is paid out whether the countered spell
-/// was the AI's or not and does not buy that loss back. The shape is narrowed
-/// so the root itself always counters what it targets: it has no condition, is
-/// not optional and does not make its target optional. Any `Counter` in the
-/// chain with a destination redirect (Remand, Memory Lapse:
+/// so the AI loses both cards. This is a tactical heuristic, not a rules
+/// proof: a rider addressed to "its controller" (the Bird, the Treasures, the
+/// draws) does go to the AI when the countered spell is its own, and a combo
+/// can use exactly that — but a certified combo line is admitted before this
+/// gate runs (`root_action_is_admitted`), so in ordinary play the rider is
+/// treated as not buying back the two lost cards. The shape is narrowed so the
+/// root itself always counters what it targets: it has no condition, is not
+/// optional, does not make its target optional and offers no "unless pays"
+/// (Condescend: with X = 0 the AI keeps its spell and takes the rider). Any
+/// `Counter` in the chain with a destination redirect (Remand, Memory Lapse:
 /// `countered_spell_zone: Some(_)`) keeps the countered card and leaves the
 /// whole chain outside the proof.
 fn is_counter_rooted_definition(definition: &AbilityDefinition) -> bool {
@@ -1859,6 +1864,7 @@ fn is_counter_rooted_definition(definition: &AbilityDefinition) -> bool {
             ..
         }
     ) && definition.condition.is_none()
+        && definition.unless_pay.is_none()
         && !definition.optional
         && !definition.optional_targeting
         && definition.optional_for.is_none()
@@ -1877,6 +1883,7 @@ fn is_counter_rooted_resolved(ability: &ResolvedAbility) -> bool {
             ..
         }
     ) && ability.condition.is_none()
+        && ability.unless_pay.is_none()
         && !ability.optional
         && !ability.optional_targeting
         && ability.optional_for.is_none()
@@ -13314,11 +13321,17 @@ mod tests {
     const ARCANE_DENIAL_ORACLE: &str = "Counter target spell. Its controller may draw up to two cards at the beginning of the next turn's upkeep.\nYou draw a card at the beginning of the next turn's upkeep.";
     const MANA_DRAIN_ORACLE: &str = "Counter target spell. At the beginning of your next main phase, add an amount of {C} equal to that spell's mana value.";
 
-    const RIDER_COUNTERS: [(&str, &str); 4] = [
+    const RIDER_COUNTERS: [(&str, &str); 5] = [
         ("Swan Song", SWAN_SONG_ORACLE),
         ("An Offer You Can't Refuse", OFFER_ORACLE),
         ("Arcane Denial", ARCANE_DENIAL_ORACLE),
         ("Mana Drain", MANA_DRAIN_ORACLE),
+        // The plain cantrip counter that
+        // `useful_self_counter_casts_remain_in_the_engine_issued_pool` used to keep.
+        (
+            "Cantrip Counter Probe",
+            "Counter target noncreature spell. Draw a card.",
+        ),
     ];
 
     /// `name` in P0's hand with {U} floating and `stack` pushed bottom to top
@@ -13474,6 +13487,33 @@ mod tests {
             !gated.contains(&choose(spells[1])),
             "the AI's own spell is pruned"
         );
+    }
+
+    /// Boundary: an "unless pays" counter is not a self-counter.
+    #[test]
+    fn counter_with_an_unless_pay_is_outside_the_proof() {
+        // Condescend: "unless its controller pays {X}" lets the AI keep its own
+        // spell (X = 0) and still scry, so the cast is not a self-counter.
+        let (mut runner, counter, _) = rider_counter_board(
+            "Unless Pay Probe",
+            "Counter target spell unless its controller pays {X}. Scry 2.",
+            &[(P0, CoreType::Instant)],
+        );
+        let definitions =
+            modal_spell_mode_ability_refs(&runner.state().objects[&counter]).collect::<Vec<_>>();
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| definition.unless_pay.is_some()),
+            "reach guard: the parsed counter carries its unless-pay: {definitions:#?}"
+        );
+        assert!(
+            !definitions
+                .iter()
+                .any(|definition| is_counter_rooted_definition(definition)),
+            "an unless-pay counter is not counter-rooted"
+        );
+        assert_ne!(gate_cast(runner.state_mut(), counter), GateDecision::Reject);
     }
 
     /// Boundary: a modal counter with a non-counter mode is decided at its mode
