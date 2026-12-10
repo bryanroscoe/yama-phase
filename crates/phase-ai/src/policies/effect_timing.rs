@@ -254,16 +254,29 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     );
     // Every source's real yield (Ancient Tomb's {C}{C}), not one per source;
     // the sweep runs only for a class member on the AI's idle own turn.
-    let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player)
-        .saturating_sub(object.mana_cost.mana_value());
+    let self_cost = display_spell_cost(ctx.state, ctx.ai_player, *object_id)
+        .map_or_else(|| object.mana_cost.mana_value(), |cost| cost.mana_value());
+    let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player).saturating_sub(self_cost);
     let player = ctx.state.players.get(ctx.ai_player.0 as usize)?;
-    let follow_up = |card: &GameObject, price: u32| {
+    let follow_up_card = |card: &GameObject| {
         !card.card_types.core_types.contains(&CoreType::Land)
             && !is_cast_prohibition_only(card)
-            && price <= reach
             && (main_phase
                 || card.card_types.core_types.contains(&CoreType::Instant)
                 || has_flash(card))
+    };
+    let follow_up_fits = |card: &GameObject, printed_price: u32| {
+        if !follow_up_card(card) {
+            return false;
+        }
+        if printed_price <= reach {
+            return true;
+        }
+        // CR 601.2f: consult the engine's cost-modification authority
+        // (e.g., Goblin Electromancer, Ragemonger, Affinity) when the
+        // printed mana value alone exceeds `reach`.
+        display_spell_cost(ctx.state, ctx.ai_player, card.id)
+            .is_some_and(|effective| effective.mana_value() <= reach)
     };
     let hand_follow_up = player.hand.iter().any(|&id| {
         id != *object_id
@@ -271,7 +284,7 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
                 .state
                 .objects
                 .get(&id)
-                .is_some_and(|card| follow_up(card, card.mana_cost.mana_value()))
+                .is_some_and(|card| follow_up_fits(card, card.mana_cost.mana_value()))
     });
     // CR 903.8: a commander in the command zone is cast from there for its
     // mana cost plus {2} per earlier cast from there, and is not in the hand.
@@ -279,7 +292,7 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         ctx.state.objects.get(&id).is_some_and(|card| {
             card.owner == ctx.ai_player
                 && card.is_commander
-                && follow_up(
+                && follow_up_fits(
                     card,
                     card.mana_cost
                         .mana_value()
@@ -309,7 +322,7 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
                 .as_ref()
                 .unwrap_or(&card.mana_cost)
                 .mana_value();
-            follow_up(card, price)
+            follow_up_card(card) && price <= reach
         });
     if other_zone_follow_up {
         return neutral("cast_prohibition_follow_up");
@@ -4860,6 +4873,135 @@ mod cast_prohibition_tests {
             kind(&verdict(&state, silence)),
             "cast_prohibition_empty_turn",
             "0 mana left after Silence leaves exiled Bolt unaffordable"
+        );
+    }
+
+    /// CR 601.2f: hand and command-zone follow-ups are priced using their
+    /// effective casting cost (`display_spell_cost`), so cost reductions like
+    /// Goblin Electromancer or Ragemonger keep Silence when printed mana value
+    /// alone exceeded `reach`.
+    #[test]
+    fn cast_prohibition_prices_follow_ups_with_cost_reductions() {
+        use engine::types::mana::ManaCostShard;
+
+        const ELECTROMANCER_ORACLE: &str =
+            "Instant and sorcery spells you cast cost {1} less to cast.";
+        const RAGEMONGER_ORACLE: &str =
+            "Minotaur spells you cast cost {B}{R} less to cast. This effect reduces only the amount of colored mana you pay.";
+
+        let electromancer_board = |sorcery_follow_up: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            scenario.add_basic_land(P0, ManaColor::Red);
+            scenario.add_creature_from_oracle(
+                P0,
+                "Goblin Electromancer",
+                2,
+                2,
+                ELECTROMANCER_ORACLE,
+            );
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            let follow_up_cost = ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 2,
+            };
+            let follow_up = if sorcery_follow_up {
+                scenario
+                    .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+                    .with_mana_cost(follow_up_cost)
+                    .id()
+            } else {
+                scenario
+                    .add_creature_to_hand(P0, "Cloud Elemental", 2, 3)
+                    .with_mana_cost(follow_up_cost)
+                    .id()
+            };
+            (scenario.build().state().clone(), silence, follow_up)
+        };
+
+        // 1. Electromancer reduces Divination from 3 to 2, matching reach 2 after Silence.
+        let (state, silence, divination) = electromancer_board(true);
+        assert_eq!(
+            display_spell_cost(&state, P0, divination).map(|cost| cost.mana_value()),
+            Some(2),
+            "reach guard: Goblin Electromancer reduces Divination to mana value 2"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Silence before reduced Divination stays in the scored pool"
+        );
+
+        // 2. Negative control: creature spell is not reduced by Electromancer.
+        let (state, silence, creature) = electromancer_board(false);
+        assert_eq!(
+            display_spell_cost(&state, P0, creature).map(|cost| cost.mana_value()),
+            Some(3),
+            "reach guard: creature keeps mana value 3"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "unreduced 3-drop stays out of reach 2 after Silence"
+        );
+
+        // 3. Command-zone commander with colored cost reduction (Ragemonger).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        scenario.add_basic_land(P0, ManaColor::White);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario
+            .add_creature_from_oracle(P0, "Ragemonger", 2, 3, RAGEMONGER_ORACLE)
+            .with_subtypes(vec!["Minotaur", "Shaman"]);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.format_config.command_zone = true;
+        let cmd_card_id = engine::types::identifiers::CardId(state.next_object_id);
+        let cmd_id = engine::game::zones::create_object(
+            &mut state,
+            cmd_card_id,
+            P0,
+            "Minotaur Commander".to_string(),
+            Zone::Command,
+        );
+        let cmd_obj = state.objects.get_mut(&cmd_id).unwrap();
+        cmd_obj.card_types.core_types.push(CoreType::Creature);
+        cmd_obj.card_types.subtypes.push("Minotaur".to_string());
+        cmd_obj.base_card_types = cmd_obj.card_types.clone();
+        cmd_obj.mana_cost = ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 2,
+        };
+        cmd_obj.is_commander = true;
+        assert_eq!(
+            display_spell_cost(&state, P0, cmd_id).map(|cost| cost.mana_value()),
+            Some(2),
+            "reach guard: Ragemonger reduces Minotaur commander from 3 to 2"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
         );
     }
 }
