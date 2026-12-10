@@ -66,7 +66,10 @@ use super::ability_utils::{
 };
 use super::casting_costs::{self, check_additional_cost_or_pay};
 use super::effects::change_targets::aura_enchant_filter;
-use super::engine::{EngineError, PriorityAnnouncementFacadeAccess, PriorityPrincipal};
+use super::engine::{
+    apply_for_seat_with_mode, EngineError, PriorityAnnouncementFacadeAccess, PriorityPrincipal,
+    PublicFinalizeMode,
+};
 use super::filter::object_has_no_abilities;
 use super::functioning_abilities::{active_static_definitions, static_kind_present};
 use super::game_object::{GameObject, ObjectIncarnationRefExt, PreparedState, PrototypeFormState};
@@ -28532,8 +28535,10 @@ fn exact_cast_payment_mana_successors(
                 state.pending_cast = Some(pending_cast.clone());
             }
         }
-        WaitingFor::Priority { .. } => {}
-        _ => return exact_mana_ability_successors(state, player, selection),
+        WaitingFor::ManaPayment { .. } => {
+            return exact_mana_ability_successors(state, player, selection);
+        }
+        _ => {}
     }
     state.waiting_for = WaitingFor::ManaPayment {
         player,
@@ -28553,59 +28558,23 @@ fn exact_mana_ability_successors(
     player: PlayerId,
     selection: &ManaSourceSelection,
 ) -> Vec<GameState> {
-    // CR 601.2g + CR 605.3a-b: this is a speculative mana window, often
-    // inside an announcement (or its face election), not another public action.
-    // Reuse the mana reducers, as mana_ability_window_life_witness does. Opening
-    // apply_for_simulation here incorrectly consumes the enclosing action's
-    // trigger carrier and rejects legal routes at non-Priority cast prompts.
-    let mut events = Vec::new();
-    let result = match super::mana_sources::priority_mana_route(&state, selection) {
-        Some(super::mana_sources::PriorityManaRoute::LandTap) => {
-            super::engine::handle_tap_land_for_mana(
-                &mut state,
-                player,
-                selection,
-                ManaAbilityResume::Priority,
-                &mut events,
-            )
-        }
+    let action = match super::mana_sources::priority_mana_route(&state, selection) {
+        Some(super::mana_sources::PriorityManaRoute::LandTap) => GameAction::TapLandForMana {
+            selection: selection.clone(),
+        },
         Some(super::mana_sources::PriorityManaRoute::NonlandActivation) => {
-            super::mana_sources::activate_mana_source_selection(
-                &mut state,
-                player,
-                selection,
-                &mut events,
-                ManaAbilityResume::Priority,
-            )
+            GameAction::ActivateManaSource {
+                selection: selection.clone(),
+            }
         }
         None => return Vec::new(),
     };
-    let Ok(waiting) = result else {
+    // The witness clone opens its own action boundary; a spell carrier still on it belongs
+    // to the outer action that called this witness.
+    state.in_flight_spell_trigger_carrier = None;
+    if apply_for_seat_with_mode(&mut state, player, action, PublicFinalizeMode::RulesOnly).is_err()
+    {
         return Vec::new();
-    };
-    state.waiting_for = waiting;
-    if selection.ability_index.is_none() {
-        // CR 305.6 + CR 605.4a: the subtype-only tap produces directly, without
-        // an indexed ability's completed-frame cursor. Like the manual payment
-        // tap, this seam owns its completed frame: collect delayed mana bonuses
-        // before testing the route, using the consumed-occurrence-aware authority.
-        // Preserve a returned prompt; the bounded walker below fails closed on
-        // choices it cannot model. Indexed and color-choice reducers already
-        // collect their own frames and must not receive a second bonus scan.
-        if let Some(pause) = super::mana_abilities::collect_completed_mana_frame_events(
-            &mut state,
-            Vec::new(),
-            &mut events,
-            0,
-            crate::types::game_state::ManaTriggerFixedPointResume::Root {
-                player,
-                resume: Box::new(ManaAbilityResume::Priority),
-            },
-        ) {
-            state.waiting_for = pause;
-        }
-    } else {
-        super::triggers::resolve_tap_mana_triggers_inline(&mut state, &mut events, 0);
     }
     settle_exact_mana_ability_prompts(state, player, 3)
 }
@@ -28696,43 +28665,9 @@ fn settle_exact_mana_ability_prompts(
         .into_iter()
         .filter_map(|action| {
             let mut next = state.clone();
-            let mut events = Vec::new();
-            let result = match (state.waiting_for.clone(), action) {
-                (
-                    WaitingFor::PayManaAbilityMana {
-                        options,
-                        pending_mana_ability,
-                        ..
-                    },
-                    GameAction::PayManaAbilityMana { payment },
-                ) => super::mana_abilities::handle_pay_mana_ability_mana(
-                    &mut next,
-                    &options,
-                    &pending_mana_ability,
-                    &payment,
-                    &mut events,
-                ),
-                (
-                    WaitingFor::ChooseManaColor {
-                        choice,
-                        context: ManaChoiceContext::ManaAbility(pending),
-                        ..
-                    },
-                    GameAction::ChooseManaColor { choice: chosen, .. },
-                ) => super::mana_abilities::handle_choose_mana_color(
-                    &mut next,
-                    &pending,
-                    &choice,
-                    chosen,
-                    &mut events,
-                ),
-                _ => return None,
-            };
-            result.ok().map(|waiting| {
-                next.waiting_for = waiting;
-                super::triggers::resolve_tap_mana_triggers_inline(&mut next, &mut events, 0);
-                settle_exact_mana_ability_prompts(next, player, remaining_steps - 1)
-            })
+            apply_for_seat_with_mode(&mut next, player, action, PublicFinalizeMode::RulesOnly)
+                .ok()
+                .map(|_| settle_exact_mana_ability_prompts(next, player, remaining_steps - 1))
         })
         .flatten()
         .collect()

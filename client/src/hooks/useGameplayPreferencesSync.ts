@@ -89,21 +89,23 @@ function initializeServerPreferences(adapter: EngineAdapter, generation: number,
   // Cache before hydrating: store subscriptions may request another drain.
   // Neither attachment nor StrictMode remounts are player preference changes.
   // Each accepted reconnect replaces the host object and must hydrate again.
+  const effectiveMode: PriorityPassingMode = initial.full_control
+    ? "FullControl"
+    : initial.priority_passing_mode;
   lastSent = {
     adapter,
     generation,
     claim,
     rewind,
     stops: initial.phase_stops.slice(),
-    mode: initial.full_control ? "FullControl" : initial.priority_passing_mode,
+    mode: effectiveMode,
     unCardActions: initial.un_card_actions_enabled ?? false,
   };
   usePreferencesStore.setState({
     phaseStops: initial.phase_stops.slice(),
-    priorityPassingMode: initial.priority_passing_mode,
+    priorityPassingMode: effectiveMode,
     unCardActionsEnabled: initial.un_card_actions_enabled ?? false,
   });
-  useUiStore.setState({ fullControl: initial.full_control });
 }
 
 async function drainGameplayPreferenceSync(): Promise<void> {

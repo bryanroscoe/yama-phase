@@ -53,11 +53,10 @@ describe("useGameplayPreferencesSync", () => {
     });
     expect(useGameStore.getState().gameSessionGeneration).toBe(generation);
     expect(usePreferencesStore.getState().phaseStops).toEqual([{ phase: "Draw", scope: "OwnTurn" }]);
-    expect(usePreferencesStore.getState().priorityPassingMode).toBe("SkipLowUseWindows");
-    expect(useUiStore.getState().fullControl).toBe(true);
+    expect(usePreferencesStore.getState().priorityPassingMode).toBe("FullControl");
     expect(dispatchActionForGameSession).not.toHaveBeenCalled();
 
-    act(() => useUiStore.getState().toggleFullControl());
+    act(() => usePreferencesStore.getState().setPriorityPassingMode("SkipLowUseWindows"));
     await waitFor(() => expect(dispatchActionForGameSession).toHaveBeenCalledTimes(1));
     expect(dispatchActionForGameSession).toHaveBeenLastCalledWith(
       { type: "SetPriorityPassingMode", data: { mode: "SkipLowUseWindows" } }, serverAdapter, generation,
@@ -87,8 +86,7 @@ describe("useGameplayPreferencesSync", () => {
     });
     await act(async () => { finish(); });
     expect(usePreferencesStore.getState().phaseStops).toEqual([{ phase: "Upkeep", scope: "OwnTurn" }]);
-    expect(usePreferencesStore.getState().priorityPassingMode).toBe("Standard");
-    expect(useUiStore.getState().fullControl).toBe(true);
+    expect(usePreferencesStore.getState().priorityPassingMode).toBe("FullControl");
     expect(dispatchActionForGameSession).toHaveBeenCalledTimes(1);
   });
 
@@ -130,7 +128,7 @@ describe("useGameplayPreferencesSync", () => {
     const hook = renderHook(() => useGameplayPreferencesSync());
 
     expect(usePreferencesStore.getState().phaseStops).toEqual([{ phase: "Upkeep", scope: "OpponentsTurns" }]);
-    expect(useUiStore.getState().fullControl).toBe(true);
+    expect(usePreferencesStore.getState().priorityPassingMode).toBe("FullControl");
     expect(dispatchActionForGameSession).not.toHaveBeenCalled();
     hook.unmount();
     renderHook(() => useGameplayPreferencesSync());
@@ -145,14 +143,14 @@ describe("useGameplayPreferencesSync", () => {
     expect(dispatchActionForGameSession).toHaveBeenLastCalledWith(
       { type: "SetPhaseStops", data: { stops: [] } }, serverAdapter, expect.any(Number),
     );
-    act(() => useUiStore.getState().toggleFullControl());
+    act(() => usePreferencesStore.getState().setPriorityPassingMode("Standard"));
     await waitFor(() => expect(dispatchActionForGameSession).toHaveBeenCalledTimes(2));
     expect(dispatchActionForGameSession).toHaveBeenLastCalledWith(
       { type: "SetPriorityPassingMode", data: { mode: "Standard" } }, serverAdapter, expect.any(Number),
     );
     // A genuinely new attachment adopts the host again, even on the same adapter.
     act(() => useGameStore.setState({ gameSessionGeneration: nextGameSessionGeneration() }));
-    expect(useUiStore.getState().fullControl).toBe(true);
+    expect(usePreferencesStore.getState().priorityPassingMode).toBe("FullControl");
     expect(usePreferencesStore.getState().phaseStops).toEqual([{ phase: "Upkeep", scope: "OpponentsTurns" }]);
     expect(dispatchActionForGameSession).toHaveBeenCalledTimes(2);
   });
@@ -161,11 +159,9 @@ describe("useGameplayPreferencesSync", () => {
     const serverAdapter = {
       initialGameplayPreferences: { phase_stops: [], priority_passing_mode: "Standard", full_control: false },
     } as unknown as EngineAdapter;
-    useUiStore.setState({ fullControl: true });
-    usePreferencesStore.getState().setPriorityPassingMode("SkipLowUseWindows");
+    usePreferencesStore.getState().setPriorityPassingMode("FullControl");
     useGameStore.setState({ adapter: serverAdapter, gameState, engineCommitEpoch: 1 });
     renderHook(() => useGameplayPreferencesSync());
-    expect(useUiStore.getState().fullControl).toBe(false);
     expect(usePreferencesStore.getState().priorityPassingMode).toBe("Standard");
     expect(dispatchActionForGameSession).not.toHaveBeenCalled();
 
@@ -210,7 +206,7 @@ describe("useGameplayPreferencesSync", () => {
     useGameStore.setState({ adapter: spectatorAdapter, gameState, engineCommitEpoch: 1 });
     renderHook(() => useGameplayPreferencesSync());
     expect(dispatchActionForGameSession).not.toHaveBeenCalled();
-    act(() => useUiStore.getState().toggleFullControl());
+    act(() => usePreferencesStore.getState().setPriorityPassingMode("FullControl"));
     expect(dispatchActionForGameSession).not.toHaveBeenCalled();
   });
 

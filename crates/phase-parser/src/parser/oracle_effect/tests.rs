@@ -119557,8 +119557,10 @@ fn quantity_target_and_prevention_share_only_an_anaphoric_subject() {
 enum DamageBinding {
     /// `DealDamage`: (recipient, damage source).
     Single(TargetFilter, Option<DamageSource>),
-    /// Any group damage effect. None of the self-damage cards may lower to one:
-    /// a shared recipient cannot say "each creature damages itself".
+    /// Per-source self-damage (`EachSourceDealsDamage { recipient: Itself, .. }`, fork `1b3f158bfc` / `#11972`).
+    GroupSelf,
+    /// Any other group damage effect. None of the single-target cards may lower to one:
+    /// a shared recipient cannot say "each creature damages itself" unless it is `Itself`.
     Group,
 }
 
@@ -119572,6 +119574,10 @@ fn damage_bindings(def: &AbilityDefinition) -> Vec<DamageBinding> {
                 damage_source,
                 ..
             } => found.push(DamageBinding::Single(target.clone(), *damage_source)),
+            Effect::EachSourceDealsDamage {
+                recipient: crate::types::ability::EachDamageRecipient::Itself,
+                ..
+            } => found.push(DamageBinding::GroupSelf),
             Effect::DamageAll { .. }
             | Effect::DamageEachPlayer { .. }
             | Effect::EachDealsDamageEqualToPower { .. }
@@ -119641,10 +119647,11 @@ fn source_subject_itself_binds_the_source_on_printed_cards() {
     }
 }
 
-/// CR 608.2c + CR 120.1: under a chosen or group subject "itself" is NOT the
-/// ability's source, so the clause keeps `ParentTarget` + `DamageSource::Target`.
-/// The group cards (Solar Blaze class) must not become an
-/// `EachSourceDealsDamage` with one shared recipient. Printed text throughout.
+/// CR 608.2c + CR 120.1: under a chosen subject "itself" is NOT the ability's
+/// source, so the single-target clause keeps `ParentTarget` + `DamageSource::Target`.
+/// The "each creature deals damage to itself" group cards (`Solar Blaze`,
+/// `Wave of Reckoning`) lower to `EachSourceDealsDamage { recipient: Itself, .. }`
+/// in this fork (`1b3f158bfc` / upstream `#11972`), distinct from `Group`.
 #[test]
 fn non_source_subject_itself_keeps_target_binding_on_printed_cards() {
     let subject_bound =
@@ -119665,16 +119672,6 @@ fn non_source_subject_itself_keeps_target_binding_on_printed_cards() {
             "Instant",
             "Target creature deals damage to itself equal to its power. If that creature has flying, it deals twice that much damage to itself instead.",
         ),
-        (
-            "Solar Blaze",
-            "Sorcery",
-            "Each creature deals damage to itself equal to its power.",
-        ),
-        (
-            "Wave of Reckoning",
-            "Sorcery",
-            "Each creature deals damage to itself equal to its power.",
-        ),
     ] {
         let bindings = printed_damage_bindings(&parse_printed(name, &[types], &[], text));
         assert!(
@@ -119682,11 +119679,27 @@ fn non_source_subject_itself_keeps_target_binding_on_printed_cards() {
             "{name}: expected only subject-bound damage, got {bindings:?}"
         );
     }
+    for (name, text) in [
+        (
+            "Solar Blaze",
+            "Each creature deals damage to itself equal to its power.",
+        ),
+        (
+            "Wave of Reckoning",
+            "Each creature deals damage to itself equal to its power.",
+        ),
+    ] {
+        let bindings = printed_damage_bindings(&parse_printed(name, &["Sorcery"], &[], text));
+        assert_eq!(
+            bindings,
+            vec![DamageBinding::GroupSelf],
+            "{name}: expected per-source self-damage group, got {bindings:?}"
+        );
+    }
 }
 
 /// CR 714.2b: the group form printed as a Saga chapter ability. The whole card
-/// is parsed as a Saga so chapter III is the production trigger definition, and
-/// it stays on the same fail-closed shape as the two sorceries.
+/// is parsed as a Saga so chapter III is the production trigger definition.
 #[test]
 fn akroan_war_chapter_three_keeps_target_binding() {
     let parsed = parse_printed(
@@ -119713,13 +119726,7 @@ fn akroan_war_chapter_three_keeps_target_binding() {
         .execute
         .as_deref()
         .expect("chapter III has an effect");
-    assert_eq!(
-        damage_bindings(execute),
-        vec![DamageBinding::Single(
-            TargetFilter::ParentTarget,
-            Some(DamageSource::Target)
-        )],
-    );
+    assert_eq!(damage_bindings(execute), vec![DamageBinding::GroupSelf]);
 }
 
 #[test]
