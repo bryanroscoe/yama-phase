@@ -2187,6 +2187,25 @@ fn protection_for_permanents_does_not_cover_a_counterspell() {
     assert_eq!(answer, None);
 }
 
+/// Essence Scatter ("Counter target creature spell.") cannot counter the opponent's Counterspell
+/// (CR 115.1a: a spell targets only what its "target [something]" names), so four Islands and Essence
+/// Scatter are no cover: the seat still waits.
+#[test]
+fn a_creature_counter_does_not_cover_a_counterspell() {
+    let db = integration_card_db();
+    let answer = timing_answer(
+        &db,
+        LIKELY_ANSWER,
+        &["Island"; 4],
+        &["Essence Scatter"],
+        OPPONENT_LIFE,
+        5,
+        None,
+    )
+    .0;
+    assert_eq!(answer, None);
+}
+
 /// Whether the seat waits reads only what it may know of the opponent: its open mana, hand
 /// size and the cards it has shown. Across from an opponent who has shown nothing, the seat goes
 /// off; three Counterspells in its hand (CR 402.3) in place of Islands, or ten more cards in its
