@@ -1,13 +1,23 @@
+use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
-use engine::types::ability::{Effect, TargetRef};
+use engine::types::ability::{
+    AbilityCost, AbilityKind, ContinuousModification, Duration, Effect, StaticDefinition,
+    TargetFilter, TargetRef,
+};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
+use engine::types::keywords::{EscapeCost, FlashbackCost, Keyword};
+use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::statics::StaticMode;
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
+use crate::ability_chain::collect_chain_effects;
 use crate::features::DeckFeatures;
+use crate::tactical_gate::own_cast_payoff_on_battlefield;
+use crate::zone_eval::available_mana;
 
 use super::activation::turn_only;
 use super::context::PolicyContext;
@@ -94,7 +104,7 @@ impl TacticalPolicy for RecursionAwarenessPolicy {
     }
 
     fn decision_kinds(&self) -> &'static [DecisionKind] {
-        &[DecisionKind::SelectTarget]
+        &[DecisionKind::SelectTarget, DecisionKind::CastSpell]
     }
 
     fn activation(
@@ -107,11 +117,268 @@ impl TacticalPolicy for RecursionAwarenessPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action {
+            return graveyard_enabler_verdict(ctx, *object_id);
+        }
         PolicyVerdict::Score {
             delta: self.score(ctx),
             reason: PolicyReason::new("recursion_awareness_score"),
         }
     }
+}
+
+/// What a graveyard-casting grant lets its controller cast.
+#[derive(Debug, Clone, Copy)]
+enum GraveyardAccess<'a> {
+    /// CR 702.138a: escape — a card matching `affected` is cast by paying its
+    /// cost, which exiles `exile` OTHER cards from the graveyard.
+    Escape {
+        affected: &'a TargetFilter,
+        exile: u32,
+    },
+    /// CR 702.34a flashback, or a permission to cast or play cards from the
+    /// graveyard: one matching card is enough.
+    Cast { affected: &'a TargetFilter },
+}
+
+/// A spell whose whole point is casting from the graveyard this turn.
+#[derive(Debug)]
+struct SameTurnGraveyardEnabler<'a> {
+    grants: Vec<GraveyardAccess<'a>>,
+    /// Whether a card that reaches the graveyard after the cast is covered:
+    /// true for a permanent's static (CR 611.3a: it applies to whatever
+    /// matches while it is on the battlefield) and for a granted permission,
+    /// false for keywords a resolving spell gives the cards already there
+    /// (CR 611.2c) and for a spell that also exiles cards that would reach
+    /// the graveyard this turn (Yawgmoth's Will).
+    counts_later_arrivals: bool,
+}
+
+/// The access a static definition grants to graveyard cards, if that is all
+/// it does.
+fn static_graveyard_access(definition: &StaticDefinition) -> Option<Vec<GraveyardAccess<'_>>> {
+    if let StaticMode::GraveyardCastPermission { .. } = definition.mode {
+        return Some(vec![GraveyardAccess::Cast {
+            affected: definition.affected.as_ref()?,
+        }]);
+    }
+    let affected = definition.affected.as_ref()?;
+    let mut access = Vec::new();
+    for modification in &definition.modifications {
+        match modification {
+            ContinuousModification::AddKeyword {
+                keyword: Keyword::Escape(cost),
+            } => access.push(GraveyardAccess::Escape {
+                affected,
+                exile: escape_exile_count(cost),
+            }),
+            ContinuousModification::AddKeyword {
+                keyword: Keyword::Flashback(FlashbackCost::Mana(_) | FlashbackCost::NonMana(_)),
+            } => access.push(GraveyardAccess::Cast { affected }),
+            ContinuousModification::GrantStaticAbility { definition } => {
+                access.extend(static_graveyard_access(definition)?);
+            }
+            _ => return None,
+        }
+    }
+    (!access.is_empty()).then_some(access)
+}
+
+/// CR 702.138a: the number of other graveyard cards an escape cost exiles.
+fn escape_exile_count(cost: &EscapeCost) -> u32 {
+    let EscapeCost::NonMana(cost) = cost else {
+        return 0;
+    };
+    let mut exile = 0u32;
+    cost.for_each_cost_node(&mut |node| {
+        if let AbilityCost::Exile {
+            count,
+            zone: Some(Zone::Graveyard),
+            ..
+        } = node
+        {
+            exile = exile.saturating_add(*count);
+        }
+    });
+    exile
+}
+
+/// Whether a permanent sacrifices itself at the beginning of the end step
+/// (Underworld Breach), so what it grants is gone by the next turn.
+fn sacrifices_itself_at_end_step(object: &GameObject) -> bool {
+    object
+        .trigger_definitions
+        .iter_unchecked()
+        .map(|entry| &entry.definition)
+        .any(|trigger| {
+            trigger.mode == TriggerMode::Phase
+                && trigger.phase == Some(Phase::End)
+                && trigger.execute.as_deref().is_some_and(|execute| {
+                    matches!(
+                        &*execute.effect,
+                        Effect::Sacrifice {
+                            target: TargetFilter::SelfRef,
+                            ..
+                        }
+                    )
+                })
+        })
+}
+
+/// Card-local class check for a same-turn graveyard-casting enabler, or
+/// `None`:
+///
+/// * a permanent spell whose statics only grant graveyard casting and which
+///   sacrifices itself at the end step (Underworld Breach); or
+/// * an instant or sorcery whose spell instructions are only until-end-of-turn
+///   grants of graveyard casting (CR 514.2 + CR 611.2a: Past in Flames,
+///   Yawgmoth's Will), optionally beside a replacement that exiles cards that
+///   would reach the graveyard this turn.
+fn same_turn_graveyard_enabler(object: &GameObject) -> Option<SameTurnGraveyardEnabler<'_>> {
+    let core = &object.card_types.core_types;
+    if core.contains(&CoreType::Instant) || core.contains(&CoreType::Sorcery) {
+        let mut grants = Vec::new();
+        let mut exiles_later_arrivals = false;
+        let mut grants_keywords = false;
+        for ability in object
+            .abilities
+            .iter()
+            .filter(|ability| ability.kind == AbilityKind::Spell)
+        {
+            for effect in collect_chain_effects(ability) {
+                match effect {
+                    Effect::GenericEffect {
+                        static_abilities,
+                        duration,
+                        ..
+                    } => {
+                        let lasts_the_turn = matches!(duration, Some(Duration::UntilEndOfTurn))
+                            || duration.is_none()
+                                && matches!(ability.duration, Some(Duration::UntilEndOfTurn));
+                        if !lasts_the_turn {
+                            return None;
+                        }
+                        for definition in static_abilities {
+                            grants.extend(static_graveyard_access(definition)?);
+                            grants_keywords |= definition
+                                .modifications
+                                .iter()
+                                .any(|m| matches!(m, ContinuousModification::AddKeyword { .. }));
+                        }
+                    }
+                    // CR 614.1a: "If a card would be put into your graveyard
+                    // from anywhere this turn, exile it instead."
+                    Effect::AddTargetReplacement { replacement, .. }
+                        if replacement.destination_zone == Some(Zone::Graveyard) =>
+                    {
+                        exiles_later_arrivals = true;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if grants.is_empty() {
+            return None;
+        }
+        // A keyword a resolving spell adds reaches only the cards in the
+        // graveyard at that moment (CR 611.2c); a granted permission is a rule
+        // for the player and keeps reaching new arrivals unless they are
+        // exiled instead.
+        let counts_later_arrivals = !grants_keywords && !exiles_later_arrivals;
+        return Some(SameTurnGraveyardEnabler {
+            grants,
+            counts_later_arrivals,
+        });
+    }
+    if core.contains(&CoreType::Land) || !sacrifices_itself_at_end_step(object) {
+        return None;
+    }
+    let mut grants = Vec::new();
+    for definition in object.static_definitions.iter_unchecked() {
+        if let Some(access) = static_graveyard_access(definition) {
+            grants.extend(access);
+        }
+    }
+    (!grants.is_empty()).then_some(SameTurnGraveyardEnabler {
+        grants,
+        counts_later_arrivals: true,
+    })
+}
+
+/// Reject a same-turn graveyard-casting enabler cast into a graveyard it can't
+/// use: CR 702.138a (escape exiles `k` other cards, so the graveyard needs a
+/// matching card and `k` more), CR 702.34a / a cast permission (one matching
+/// card). The grant ends this turn (end-step sacrifice or "until end of
+/// turn"), so a blank cast is a card spent for nothing.
+///
+/// When the grant covers later arrivals, instants and sorceries in hand that
+/// the remaining mana could cast are counted as cards that will reach the
+/// graveyard this turn (CR 608.2n), so the ordinary "Breach first, then
+/// spells" line stands. A cast payoff on the AI's battlefield stands the veto
+/// down. Order: card-local class check, then the graveyard, then the hand,
+/// then one battlefield walk.
+fn graveyard_enabler_verdict(
+    ctx: &PolicyContext<'_>,
+    object_id: engine::types::identifiers::ObjectId,
+) -> PolicyVerdict {
+    let neutral = |kind: &'static str| PolicyVerdict::neutral(PolicyReason::new(kind));
+    let Some(object) = ctx.state.objects.get(&object_id) else {
+        return neutral("graveyard_enabler_na");
+    };
+    let Some(enabler) = same_turn_graveyard_enabler(object) else {
+        return neutral("graveyard_enabler_na");
+    };
+    let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
+        return neutral("graveyard_enabler_na");
+    };
+    let filter_context = FilterContext::from_source(ctx.state, object_id);
+    let graveyard_size = player.graveyard.len() as u32;
+    let arrivals = if enabler.counts_later_arrivals {
+        let reach =
+            available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
+        player
+            .hand
+            .iter()
+            .filter(|&&id| id != object_id)
+            .filter_map(|id| ctx.state.objects.get(id))
+            .filter(|card| {
+                (card.card_types.core_types.contains(&CoreType::Instant)
+                    || card.card_types.core_types.contains(&CoreType::Sorcery))
+                    && card.mana_cost.mana_value() <= reach
+            })
+            .count() as u32
+    } else {
+        0
+    };
+    let usable = enabler.grants.iter().any(|grant| {
+        let affected = match grant {
+            GraveyardAccess::Escape { affected, .. } | GraveyardAccess::Cast { affected } => {
+                *affected
+            }
+        };
+        let matching = player
+            .graveyard
+            .iter()
+            .filter(|&&id| matches_target_filter(ctx.state, id, affected, &filter_context))
+            .count() as u32
+            + arrivals;
+        match grant {
+            GraveyardAccess::Escape { exile, .. } => {
+                matching >= 1 && graveyard_size + arrivals > *exile
+            }
+            GraveyardAccess::Cast { .. } => matching >= 1,
+        }
+    });
+    if usable {
+        return neutral("graveyard_enabler_usable");
+    }
+    if own_cast_payoff_on_battlefield(ctx.state, ctx.ai_player) {
+        return neutral("graveyard_enabler_cast_payoff");
+    }
+    PolicyVerdict::reject(
+        PolicyReason::new("graveyard_enabler_unusable")
+            .with_fact("graveyard", graveyard_size as i64),
+    )
 }
 
 /// Check if a creature has triggers that fire when it leaves the battlefield
@@ -322,5 +589,256 @@ mod tests {
             score > 0.5,
             "Should bonus exile on recursive creature, got {score}"
         );
+    }
+
+    // ---- Same-turn graveyard-casting enablers cast into an unusable graveyard ----
+
+    use crate::context::AiContext;
+    use engine::game::scenario::{GameScenario, P0};
+    use engine::types::game_state::{CastPaymentMode, GameState};
+    use engine::types::mana::{ManaColor, ManaCostShard};
+
+    const BREACH_ORACLE: &str = "Each nonland card in your graveyard has escape. The escape cost is equal to the card's mana cost plus exile three other cards from your graveyard.\nAt the beginning of the end step, sacrifice this enchantment.";
+    const PAST_IN_FLAMES_ORACLE: &str = "Each instant and sorcery card in your graveyard gains flashback until end of turn. The flashback cost is equal to its mana cost.\nFlashback {4}{R}";
+    const WILL_ORACLE: &str = "Until end of turn, you may play lands and cast spells from your graveyard.\nIf a card would be put into your graveyard from anywhere this turn, exile that card instead.";
+    const GUTTERSNIPE_ORACLE: &str =
+        "Whenever you cast an instant or sorcery spell, this creature deals 2 damage to each opponent.";
+
+    #[derive(Clone, Copy)]
+    enum Enabler {
+        Breach,
+        PastInFlames,
+        Will,
+    }
+
+    /// Our own precombat main with `lands` untapped basics of the enabler's
+    /// colour, the enabler in
+    /// hand, `graveyard_creatures` creature cards and `graveyard_sorceries`
+    /// sorcery cards in the graveyard, and `hand_instants` one-mana instants
+    /// in hand.
+    fn enabler_board(
+        enabler: Enabler,
+        lands: usize,
+        graveyard_creatures: usize,
+        graveyard_sorceries: usize,
+        hand_instants: usize,
+        payoff: bool,
+    ) -> (GameState, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        let land_color = match enabler {
+            Enabler::Breach | Enabler::PastInFlames => ManaColor::Red,
+            Enabler::Will => ManaColor::Black,
+        };
+        for _ in 0..lands {
+            scenario.add_basic_land(P0, land_color);
+        }
+        let two = |shard| ManaCost::Cost {
+            shards: vec![shard],
+            generic: 1,
+        };
+        let id = match enabler {
+            Enabler::Breach => scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                .with_mana_cost(two(ManaCostShard::Red))
+                .id(),
+            Enabler::PastInFlames => scenario
+                .add_spell_to_hand_from_oracle(P0, "Past in Flames", false, PAST_IN_FLAMES_ORACLE)
+                .with_mana_cost(two(ManaCostShard::Red))
+                .id(),
+            Enabler::Will => scenario
+                .add_spell_to_hand_from_oracle(P0, "Yawgmoth's Will", false, WILL_ORACLE)
+                .with_mana_cost(two(ManaCostShard::Black))
+                .id(),
+        };
+        for _ in 0..graveyard_creatures {
+            scenario.add_creature_to_graveyard(P0, "Dead Bear", 2, 2);
+        }
+        for _ in 0..graveyard_sorceries {
+            scenario
+                .add_spell_to_graveyard(P0, "Spent Sorcery", false)
+                .with_mana_cost(ManaCost::Cost {
+                    shards: Vec::new(),
+                    generic: 1,
+                });
+        }
+        for _ in 0..hand_instants {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Cantrip", true, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: Vec::new(),
+                    generic: 1,
+                });
+        }
+        if payoff {
+            scenario.add_creature_from_oracle(P0, "Guttersnipe", 2, 2, GUTTERSNIPE_ORACLE);
+        }
+        (scenario.build().state().clone(), id)
+    }
+
+    fn enabler_verdict(state: &GameState, spell: ObjectId) -> PolicyVerdict {
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: spell,
+                card_id: state.objects[&spell].card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: ActionMetadata::for_actor(Some(P0), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority { player: P0 },
+            candidates: Vec::new(),
+        };
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        let ctx = PolicyContext {
+            state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: P0,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        };
+        RecursionAwarenessPolicy.verdict(&ctx)
+    }
+
+    fn kind(verdict: &PolicyVerdict) -> &'static str {
+        match verdict {
+            PolicyVerdict::Reject { reason } | PolicyVerdict::Score { reason, .. } => reason.kind,
+        }
+    }
+
+    /// Reach guard: each parsed card is recognised card-locally, with the
+    /// right escape count and later-arrival rule.
+    #[test]
+    fn graveyard_enablers_are_recognised_from_their_parsed_text() {
+        let (state, breach) = enabler_board(Enabler::Breach, 0, 0, 0, 0, false);
+        let parsed = same_turn_graveyard_enabler(&state.objects[&breach])
+            .expect("Underworld Breach is a same-turn graveyard enabler");
+        assert!(parsed.counts_later_arrivals);
+        assert!(matches!(
+            parsed.grants.as_slice(),
+            [GraveyardAccess::Escape { exile: 3, .. }]
+        ));
+        let (state, flames) = enabler_board(Enabler::PastInFlames, 0, 0, 0, 0, false);
+        let parsed = same_turn_graveyard_enabler(&state.objects[&flames])
+            .expect("Past in Flames is a same-turn graveyard enabler");
+        assert!(!parsed.counts_later_arrivals, "CR 611.2c: locked in");
+        let (state, will) = enabler_board(Enabler::Will, 0, 0, 0, 0, false);
+        let parsed = same_turn_graveyard_enabler(&state.objects[&will])
+            .expect("Yawgmoth's Will is a same-turn graveyard enabler");
+        assert!(!parsed.counts_later_arrivals, "later arrivals are exiled");
+    }
+
+    /// An empty graveyard and nothing to fill it: each enabler is a dead cast.
+    #[test]
+    fn graveyard_enabler_into_an_empty_graveyard_is_rejected() {
+        for enabler in [Enabler::Breach, Enabler::PastInFlames, Enabler::Will] {
+            let (state, spell) = enabler_board(enabler, 3, 0, 0, 0, false);
+            assert_eq!(
+                kind(&enabler_verdict(&state, spell)),
+                "graveyard_enabler_unusable"
+            );
+        }
+    }
+
+    /// CR 702.138a: escape exiles three OTHER cards, so three cards in the
+    /// graveyard are not enough and four are.
+    #[test]
+    fn escape_needs_a_matching_card_and_its_exile_count() {
+        let (state, breach) = enabler_board(Enabler::Breach, 3, 3, 0, 0, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, breach) = enabler_board(Enabler::Breach, 3, 4, 0, 0, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+    }
+
+    /// Past in Flames reaches instants and sorceries only: creature cards do
+    /// not count, one sorcery does.
+    #[test]
+    fn flashback_grant_needs_a_matching_card() {
+        let (state, flames) = enabler_board(Enabler::PastInFlames, 4, 5, 0, 0, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, flames)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, flames) = enabler_board(Enabler::PastInFlames, 4, 0, 1, 0, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, flames)),
+            "graveyard_enabler_usable"
+        );
+    }
+
+    /// Breach first, then spells: castable instants in hand will reach the
+    /// graveyard this turn and count. Yawgmoth's Will exiles them instead, and
+    /// Past in Flames' flashback was locked in at resolution (CR 611.2c).
+    #[test]
+    fn later_arrivals_count_only_where_the_grant_reaches_them() {
+        let (state, breach) = enabler_board(Enabler::Breach, 6, 0, 0, 4, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        // Two lands pay for Breach and leave nothing for the instants.
+        let (state, breach) = enabler_board(Enabler::Breach, 2, 0, 0, 4, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        for enabler in [Enabler::PastInFlames, Enabler::Will] {
+            let (state, spell) = enabler_board(enabler, 6, 0, 0, 4, false);
+            assert_eq!(
+                kind(&enabler_verdict(&state, spell)),
+                "graveyard_enabler_unusable"
+            );
+        }
+    }
+
+    /// A cast payoff on our battlefield makes the cast itself the value.
+    #[test]
+    fn graveyard_enabler_with_a_cast_payoff_stands_down() {
+        let (state, will) = enabler_board(Enabler::Will, 3, 0, 0, 0, true);
+        assert_eq!(
+            kind(&enabler_verdict(&state, will)),
+            "graveyard_enabler_cast_payoff"
+        );
+    }
+
+    /// Production path: the scored pool drops the blank Breach cast.
+    #[test]
+    fn blank_graveyard_enabler_is_dropped_from_the_scored_pool() {
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        let scored = |state: &GameState, spell: ObjectId| {
+            crate::search::score_candidates(state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                        && score.is_finite()
+                })
+        };
+        let (state, breach) = enabler_board(Enabler::Breach, 3, 0, 0, 0, false);
+        assert!(
+            engine::ai_support::candidate_actions(&state)
+                .iter()
+                .any(|candidate| matches!(
+                    candidate.action,
+                    GameAction::CastSpell { object_id, .. } if object_id == breach
+                )),
+            "reach guard: the engine issues the Breach cast"
+        );
+        assert!(!scored(&state, breach), "the blank Breach is vetoed");
+        let (state, breach) = enabler_board(Enabler::Breach, 3, 4, 0, 0, false);
+        assert!(scored(&state, breach), "a usable graveyard keeps the cast");
     }
 }
