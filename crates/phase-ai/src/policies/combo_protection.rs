@@ -142,7 +142,7 @@ fn combo_card_threatened(state: &GameState, player: PlayerId, cards: &[&str]) ->
         .stack
         .iter()
         .filter(|entry| entry.controller == player)
-        .filter(|entry| state.objects.get(&entry.source_id).is_some_and(&named))
+        .filter(|entry| state.objects.get(&entry.source_id).is_some_and(named))
         .map(|entry| entry.id);
     let exposed: Vec<ObjectId> = permanents.chain(spells).collect();
     exposed.into_iter().any(|id| {
