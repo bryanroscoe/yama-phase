@@ -2,11 +2,12 @@ use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, ContinuousModification, CostCategory, Duration,
-    Effect, StaticDefinition, TargetFilter, TargetRef,
+    Effect, FilterProp, StaticDefinition, TargetFilter, TargetRef, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
+use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{EscapeCost, FlashbackCost, Keyword};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -375,20 +376,28 @@ fn graveyard_enabler_verdict(
     if fuel.unbounded {
         return neutral("graveyard_enabler_filler");
     }
-    // A sacrificed permanent is exile fodder for escape; whether it also
-    // matches the grant's filter is not knowable before it is in the graveyard,
-    // so it is not counted as a castable card.
     let usable = enabler.grants.iter().any(|grant| {
         let affected = grant.affected();
+        let matching_sacrificed = if fuel.sacrificed_cards.is_empty() {
+            0
+        } else {
+            let card_filter = without_graveyard_zone_prop(affected);
+            fuel.sacrificed_cards
+                .iter()
+                .filter(|&&id| matches_target_filter(ctx.state, id, &card_filter, &filter_context))
+                .count() as u32
+        };
         let matching = player
             .graveyard
             .iter()
             .filter(|&&id| matches_target_filter(ctx.state, id, affected, &filter_context))
             .count() as u32
-            + arrivals;
+            + arrivals
+            + matching_sacrificed;
+        let sacrificed_count = fuel.sacrificed_cards.len() as u32;
         match grant {
             GraveyardAccess::Escape { exile, .. } => {
-                matching >= 1 && graveyard_size + arrivals + fuel.sacrificed_cards > *exile
+                matching >= 1 && graveyard_size + arrivals + sacrificed_count > *exile
             }
             GraveyardAccess::Cast { .. } => matching >= 1,
         }
@@ -452,43 +461,87 @@ fn effects_fill_own_graveyard(ability: &AbilityDefinition) -> bool {
         })
 }
 
+/// Strip graveyard zone constraints from `filter` so a battlefield permanent that
+/// is about to be sacrificed into its owner's graveyard can be tested against the
+/// grant's card-type and controller population rules.
+fn without_graveyard_zone_prop(filter: &TargetFilter) -> TargetFilter {
+    match filter {
+        TargetFilter::Typed(typed) => {
+            let properties = typed
+                .properties
+                .iter()
+                .filter(|prop| match prop {
+                    FilterProp::InZone {
+                        zone: Zone::Graveyard,
+                    } => false,
+                    FilterProp::InAnyZone { zones } if zones.contains(&Zone::Graveyard) => false,
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            TargetFilter::Typed(TypedFilter {
+                type_filters: typed.type_filters.clone(),
+                controller: typed.controller.clone(),
+                properties,
+            })
+        }
+        TargetFilter::Not { filter } => TargetFilter::Not {
+            filter: Box::new(without_graveyard_zone_prop(filter)),
+        },
+        TargetFilter::Or { filters } => TargetFilter::Or {
+            filters: filters.iter().map(without_graveyard_zone_prop).collect(),
+        },
+        TargetFilter::And { filters } => TargetFilter::And {
+            filters: filters.iter().map(without_graveyard_zone_prop).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
 /// Cards the AI can still put into its own graveyard this turn, beyond the
 /// instants and sorceries it casts: `unbounded` when a castable spell or a
 /// reachable activation discards or mills (a hand or a library is more than
-/// any escape count asks for), otherwise one card per permanent whose
-/// reachable activation sacrifices a non-token permanent as a cost.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// any escape count asks for), otherwise distinct non-token owned permanents
+/// sacrificed as reachable activation costs.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct GraveyardFuel {
     unbounded: bool,
-    sacrificed_cards: u32,
+    sacrificed_cards: Vec<ObjectId>,
 }
 
-/// Whether a sacrifice cost of `source`'s ability can put a card into the
-/// AI's graveyard (CR 701.21a). A token sacrificed this way ceases to exist
-/// there (CR 111.7 / CR 704.5d), so only a non-token permanent counts: the
-/// source itself for "Sacrifice this ...", otherwise some non-token permanent
-/// the AI controls that the cost's filter accepts.
-fn sacrifice_cost_yields_a_card(
+/// Returns up to one non-token permanent owned and controlled by `ctx.ai_player`
+/// per sacrifice cost node in `cost` that reaches the graveyard when sacrificed
+/// (CR 701.21a). Tokens vanish rather than becoming graveyard cards (CR 111.7 /
+/// CR 704.5d), and stolen permanents go to their owner's graveyard.
+fn sacrifice_cost_yield_candidates(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
     cost: &AbilityCost,
-) -> bool {
-    let mut yields = false;
+    already_counted: &[ObjectId],
+) -> Vec<ObjectId> {
+    let mut yielded = Vec::new();
     cost.for_each_cost_node(&mut |node| {
         let AbilityCost::Sacrifice(sacrifice) = node else {
             return;
         };
-        yields |= match &sacrifice.target {
-            TargetFilter::SelfRef => !source.is_token,
+        let pick = match &sacrifice.target {
+            TargetFilter::SelfRef => {
+                (!source.is_token && source.owner == ctx.ai_player).then_some(source.id)
+            }
             filter => {
                 let filter_context = FilterContext::from_source(ctx.state, source.id);
-                ctx.state
+                let mut best: Option<(bool, ObjectId)> = None;
+                for candidate in ctx
+                    .state
                     .battlefield
                     .iter()
                     .filter_map(|id| ctx.state.objects.get(id))
-                    .any(|candidate| {
+                    .filter(|candidate| {
                         candidate.controller == ctx.ai_player
+                            && candidate.owner == ctx.ai_player
                             && !candidate.is_token
+                            && !already_counted.contains(&candidate.id)
+                            && !yielded.contains(&candidate.id)
                             && matches_target_filter(
                                 ctx.state,
                                 candidate.id,
@@ -496,10 +549,25 @@ fn sacrifice_cost_yields_a_card(
                                 &filter_context,
                             )
                     })
+                {
+                    let is_nonland = !candidate.card_types.core_types.contains(&CoreType::Land);
+                    if best.is_none_or(|(best_nonland, _)| is_nonland && !best_nonland) {
+                        best = Some((is_nonland, candidate.id));
+                        if is_nonland {
+                            break;
+                        }
+                    }
+                }
+                best.map(|(_, id)| id)
             }
         };
+        if let Some(id) = pick {
+            if !already_counted.contains(&id) && !yielded.contains(&id) {
+                yielded.push(id);
+            }
+        }
     });
-    yields
+    yielded
 }
 
 /// For an enabler that also reaches cards arriving later this turn (Breach),
@@ -511,7 +579,7 @@ fn sacrifice_cost_yields_a_card(
 /// walk over the AI's battlefield.
 fn graveyard_fuel_in_reach(
     ctx: &PolicyContext<'_>,
-    enabler_id: engine::types::identifiers::ObjectId,
+    enabler_id: ObjectId,
     reach: u32,
 ) -> GraveyardFuel {
     let mut fuel = GraveyardFuel::default();
@@ -544,7 +612,6 @@ fn graveyard_fuel_in_reach(
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|object| object.controller == ctx.ai_player)
     {
-        let mut sacrifices_a_card = false;
         for ability in object
             .abilities
             .iter()
@@ -566,13 +633,14 @@ fn graveyard_fuel_in_reach(
                 fuel.unbounded = true;
                 return fuel;
             }
-            sacrifices_a_card |= categories.contains(&CostCategory::SacrificesPermanent)
-                && ability
-                    .cost
-                    .as_ref()
-                    .is_some_and(|cost| sacrifice_cost_yields_a_card(ctx, object, cost));
+            if categories.contains(&CostCategory::SacrificesPermanent) {
+                if let Some(cost) = ability.cost.as_ref() {
+                    let candidates =
+                        sacrifice_cost_yield_candidates(ctx, object, cost, &fuel.sacrificed_cards);
+                    fuel.sacrificed_cards.extend(candidates);
+                }
+            }
         }
-        fuel.sacrificed_cards += u32::from(sacrifices_a_card);
     }
     fuel
 }
@@ -1122,6 +1190,80 @@ mod tests {
             "a Treasure token never reaches the graveyard"
         );
         assert!(!scored_cast(&state, breach), "Treasure: Breach is vetoed");
+    }
+
+    /// Codex P2b: when the graveyard holds only lands, sacrificing a nonland
+    /// non-token permanent supplies BOTH the escape candidate and the 4th card,
+    /// whereas a fetchland supplies only land fodder and cannot be escaped.
+    #[test]
+    fn sacrificed_nonland_permanent_with_land_graveyard_enables_escape() {
+        let land_only_board = |fuel: Fuel| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let id = scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Red],
+                    generic: 1,
+                })
+                .id();
+            for _ in 0..3 {
+                scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            }
+            let token = match fuel {
+                Fuel::Petal => {
+                    scenario.add_artifact_from_oracle(P0, "Lotus Petal", PETAL_ORACLE);
+                    None
+                }
+                Fuel::Fetch => {
+                    scenario.add_land_from_oracle(P0, "Wooded Foothills", FETCH_ORACLE);
+                    None
+                }
+                Fuel::Treasure => Some(
+                    scenario
+                        .add_artifact_from_oracle(P0, "Treasure", PETAL_ORACLE)
+                        .id(),
+                ),
+                Fuel::None | Fuel::Diamond => unreachable!(),
+            };
+            let mut state = scenario.build().state().clone();
+            if let Some(token) = token {
+                state.objects.get_mut(&token).unwrap().is_token = true;
+            }
+            (state, id)
+        };
+
+        let (state, breach) = land_only_board(Fuel::Petal);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "sacrificed Lotus Petal becomes the matching nonland escape card alongside 3 lands"
+        );
+        assert!(
+            scored_cast(&state, breach),
+            "Lotus Petal + 3 graveyard lands keeps Breach in the scored pool"
+        );
+
+        let (state, breach) = land_only_board(Fuel::Fetch);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "sacrificed fetchland is a Land and cannot be escaped by Breach"
+        );
+        assert!(
+            !scored_cast(&state, breach),
+            "fetchland + 3 graveyard lands still vetoes Breach"
+        );
+
+        let (state, breach) = land_only_board(Fuel::Treasure);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "Treasure token never enters the graveyard"
+        );
     }
 
     /// Blocking 1: reach reads each source's real yield. One Mountain and a

@@ -288,6 +288,17 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     if hand_follow_up || commander_follow_up {
         return neutral("cast_prohibition_follow_up");
     }
+    let attacking_now = matches!(
+        ctx.state.phase,
+        Phase::DeclareAttackers | Phase::DeclareBlockers
+    ) && ctx
+        .state
+        .combat
+        .as_ref()
+        .is_some_and(|combat| !combat.attackers.is_empty());
+    if attacking_now {
+        return neutral("cast_prohibition_covers_attack");
+    }
     let before_combat = matches!(
         ctx.state.phase,
         Phase::Untap | Phase::Upkeep | Phase::Draw | Phase::PreCombatMain | Phase::BeginCombat
@@ -4646,5 +4657,43 @@ mod cast_prohibition_tests {
         assert!(!scored(&state, silence), "the idle Silence is vetoed");
         let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, true);
         assert!(scored(&state, silence), "covering an attack keeps the cast");
+    }
+
+    #[test]
+    fn cast_prohibition_covers_ongoing_attack_in_combat() {
+        for phase in [Phase::DeclareAttackers, Phase::DeclareBlockers] {
+            let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, true);
+            state.phase = phase;
+            let attacker_id = *state
+                .battlefield
+                .iter()
+                .find(|id| {
+                    state.objects.get(id).is_some_and(|obj| {
+                        obj.controller == P0
+                            && obj.card_types.core_types.contains(&CoreType::Creature)
+                    })
+                })
+                .expect("attacker creature exists");
+            state.objects.get_mut(&attacker_id).unwrap().tapped = true;
+            state.combat = Some(engine::game::combat::CombatState {
+                attackers: vec![engine::game::combat::AttackerInfo::attacking_player(
+                    attacker_id,
+                    P1,
+                )],
+                ..Default::default()
+            });
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_covers_attack",
+                "ongoing attack in {phase:?} must preserve Silence"
+            );
+
+            state.combat = Some(engine::game::combat::CombatState::default());
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_empty_turn",
+                "combat step in {phase:?} with no attackers still rejects empty-turn Silence"
+            );
+        }
     }
 }
