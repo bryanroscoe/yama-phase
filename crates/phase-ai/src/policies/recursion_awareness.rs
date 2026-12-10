@@ -1,8 +1,9 @@
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, ContinuousModification, CostCategory, Duration,
-    Effect, FilterProp, StaticDefinition, TargetFilter, TargetRef, TypedFilter,
+    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
+    CostCategory, CostObjectCount, Duration, Effect, FilterProp, QuantityExpr,
+    SacrificeRequirement, StaticDefinition, TargetFilter, TargetRef, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -509,64 +510,264 @@ struct GraveyardFuel {
     sacrificed_cards: Vec<ObjectId>,
 }
 
-/// Returns up to one non-token permanent owned and controlled by `ctx.ai_player`
-/// per sacrifice cost node in `cost` that reaches the graveyard when sacrificed
-/// (CR 701.21a). Tokens vanish rather than becoming graveyard cards (CR 111.7 /
-/// CR 704.5d), and stolen permanents go to their owner's graveyard.
+/// Upper bound on how many times `ability` can be activated this turn with
+/// `reach` mana left, returning `None` when activations are bounded only by
+/// the permanents available to sacrifice (e.g., free repeatable sacrifice
+/// outlets).
+fn max_sacrifice_activations(
+    ability: &AbilityDefinition,
+    cost: &AbilityCost,
+    categories: &[CostCategory],
+    mana: u32,
+    reach: u32,
+    life: i32,
+) -> Option<usize> {
+    let mut limit: Option<usize> = None;
+    let cap = |limit: &mut Option<usize>, n: usize| {
+        *limit = Some(limit.map_or(n, |cur| cur.min(n)));
+    };
+    if categories.iter().any(|category| {
+        matches!(
+            category,
+            CostCategory::TapsSelf
+                | CostCategory::UntapsSelf
+                | CostCategory::PaysLoyalty // CR 606.3: once per turn
+                | CostCategory::Exerts
+                | CostCategory::ReturnsToHand
+                | CostCategory::Unattaches
+                | CostCategory::RemovesCounters
+                | CostCategory::PaysEnergy
+                | CostCategory::PaysSpeed
+                | CostCategory::ExilesCards
+                | CostCategory::TapsOtherCreatures
+                | CostCategory::KeywordCost
+        )
+    }) {
+        cap(&mut limit, 1);
+    }
+    cost.for_each_cost_node(&mut |node| match node {
+        AbilityCost::Sacrifice(sacrifice) if matches!(sacrifice.target, TargetFilter::SelfRef) => {
+            cap(&mut limit, 1);
+        }
+        AbilityCost::PayLife { amount } => match amount {
+            // CR 119.4: life payment requires sufficient life; keep at least 1 life.
+            QuantityExpr::Fixed { value } if *value > 0 => {
+                cap(&mut limit, ((life - 1).max(0) / *value) as usize);
+            }
+            QuantityExpr::Fixed { .. } => {}
+            _ => cap(&mut limit, 1),
+        },
+        _ => {}
+    });
+    if let Some(mana_cap) = reach.checked_div(mana) {
+        cap(&mut limit, mana_cap as usize);
+    }
+    for restriction in &ability.activation_restrictions {
+        match restriction {
+            ActivationRestriction::OnlyOnceEachTurn | ActivationRestriction::OnlyOnce => {
+                cap(&mut limit, 1);
+            }
+            ActivationRestriction::MaxTimesEachTurn { count } => {
+                cap(&mut limit, *count as usize);
+            }
+            _ => {}
+        }
+    }
+    limit
+}
+
+/// Scans `ctx.state.battlefield` for permanents matching `filter` that are
+/// controlled by `ctx.ai_player` and not yet yielded: returns `(total_matching,
+/// non_token_owned)` where `total_matching` includes tokens (which can pay
+/// sacrifice costs per CR 701.21a) and `non_token_owned` lists cards owned by
+/// `ctx.ai_player` that reach the graveyard (CR 111.7 / CR 704.5d), ordered with
+/// nonland permanents first.
+fn eligible_sacrifice_permanents(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    filter: &TargetFilter,
+    already_counted: &[ObjectId],
+    yielded: &[ObjectId],
+) -> (usize, Vec<ObjectId>) {
+    let filter_context = FilterContext::from_source(ctx.state, source.id);
+    let mut total_matching = 0usize;
+    let mut nonlands = Vec::new();
+    let mut lands = Vec::new();
+    for candidate in ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|candidate| {
+            candidate.controller == ctx.ai_player
+                && !already_counted.contains(&candidate.id)
+                && !yielded.contains(&candidate.id)
+                && matches_target_filter(ctx.state, candidate.id, filter, &filter_context)
+        })
+    {
+        total_matching += 1;
+        if candidate.owner == ctx.ai_player && !candidate.is_token {
+            if candidate.card_types.core_types.contains(&CoreType::Land) {
+                lands.push(candidate.id);
+            } else {
+                nonlands.push(candidate.id);
+            }
+        }
+    }
+    nonlands.extend(lands);
+    (total_matching, nonlands)
+}
+
+fn collect_sacrifice_yields(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    cost: &AbilityCost,
+    max_activations: Option<usize>,
+    already_counted: &[ObjectId],
+    yielded: &mut Vec<ObjectId>,
+) {
+    if max_activations == Some(0) {
+        return;
+    }
+    match cost {
+        AbilityCost::Sacrifice(sacrifice) => match &sacrifice.target {
+            TargetFilter::SelfRef => {
+                if !source.is_token
+                    && source.owner == ctx.ai_player
+                    && !already_counted.contains(&source.id)
+                    && !yielded.contains(&source.id)
+                {
+                    yielded.push(source.id);
+                }
+            }
+            filter => {
+                let (total_matching, non_token_owned) =
+                    eligible_sacrifice_permanents(ctx, source, filter, already_counted, yielded);
+                match &sacrifice.requirement {
+                    SacrificeRequirement::ObjectCount {
+                        bounds: CostObjectCount::Exactly { count },
+                    } => {
+                        let per_activation = (*count).max(1) as usize;
+                        let possible = total_matching / per_activation;
+                        let activations = max_activations.map_or(possible, |cap| cap.min(possible));
+                        let max_yield = activations.saturating_mul(per_activation);
+                        yielded.extend(non_token_owned.into_iter().take(max_yield));
+                    }
+                    SacrificeRequirement::ObjectCount {
+                        bounds: CostObjectCount::AtLeast { count },
+                    } => {
+                        if total_matching >= (*count as usize) {
+                            yielded.extend(non_token_owned);
+                        }
+                    }
+                    SacrificeRequirement::Variable
+                    | SacrificeRequirement::All
+                    | SacrificeRequirement::Aggregate { .. } => {
+                        if total_matching > 0 {
+                            yielded.extend(non_token_owned);
+                        }
+                    }
+                }
+            }
+        },
+        AbilityCost::Composite { costs } => {
+            let mut composite_cap = max_activations;
+            for child in costs {
+                if let AbilityCost::Sacrifice(sacrifice) = child {
+                    let child_cap = match &sacrifice.target {
+                        TargetFilter::SelfRef => 1,
+                        filter => {
+                            let (total_matching, _) = eligible_sacrifice_permanents(
+                                ctx,
+                                source,
+                                filter,
+                                already_counted,
+                                yielded,
+                            );
+                            match &sacrifice.requirement {
+                                SacrificeRequirement::ObjectCount {
+                                    bounds: CostObjectCount::Exactly { count },
+                                } => total_matching / (*count).max(1) as usize,
+                                SacrificeRequirement::ObjectCount {
+                                    bounds: CostObjectCount::AtLeast { count },
+                                } => {
+                                    if total_matching < (*count as usize) {
+                                        0
+                                    } else {
+                                        usize::MAX
+                                    }
+                                }
+                                SacrificeRequirement::Variable
+                                | SacrificeRequirement::All
+                                | SacrificeRequirement::Aggregate { .. } => {
+                                    if total_matching == 0 {
+                                        0
+                                    } else {
+                                        usize::MAX
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if child_cap != usize::MAX {
+                        composite_cap =
+                            Some(composite_cap.map_or(child_cap, |cur| cur.min(child_cap)));
+                    }
+                }
+            }
+            if composite_cap != Some(0) {
+                for child in costs {
+                    collect_sacrifice_yields(
+                        ctx,
+                        source,
+                        child,
+                        composite_cap,
+                        already_counted,
+                        yielded,
+                    );
+                }
+            }
+        }
+        AbilityCost::OneOf { costs } => {
+            for child in costs {
+                collect_sacrifice_yields(
+                    ctx,
+                    source,
+                    child,
+                    max_activations,
+                    already_counted,
+                    yielded,
+                );
+            }
+        }
+        AbilityCost::PerCounter { base, .. } => {
+            collect_sacrifice_yields(ctx, source, base, max_activations, already_counted, yielded);
+        }
+        _ => {}
+    }
+}
+
+/// Returns non-token permanents owned and controlled by `ctx.ai_player` that
+/// reach the graveyard when sacrificed to pay `cost` across up to
+/// `max_activations` activations this turn (CR 701.21a). Tokens vanish rather
+/// than becoming graveyard cards (CR 111.7 / CR 704.5d), and stolen permanents
+/// go to their owner's graveyard.
 fn sacrifice_cost_yield_candidates(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
     cost: &AbilityCost,
+    max_activations: Option<usize>,
     already_counted: &[ObjectId],
 ) -> Vec<ObjectId> {
     let mut yielded = Vec::new();
-    cost.for_each_cost_node(&mut |node| {
-        let AbilityCost::Sacrifice(sacrifice) = node else {
-            return;
-        };
-        let pick = match &sacrifice.target {
-            TargetFilter::SelfRef => {
-                (!source.is_token && source.owner == ctx.ai_player).then_some(source.id)
-            }
-            filter => {
-                let filter_context = FilterContext::from_source(ctx.state, source.id);
-                let mut best: Option<(bool, ObjectId)> = None;
-                for candidate in ctx
-                    .state
-                    .battlefield
-                    .iter()
-                    .filter_map(|id| ctx.state.objects.get(id))
-                    .filter(|candidate| {
-                        candidate.controller == ctx.ai_player
-                            && candidate.owner == ctx.ai_player
-                            && !candidate.is_token
-                            && !already_counted.contains(&candidate.id)
-                            && !yielded.contains(&candidate.id)
-                            && matches_target_filter(
-                                ctx.state,
-                                candidate.id,
-                                filter,
-                                &filter_context,
-                            )
-                    })
-                {
-                    let is_nonland = !candidate.card_types.core_types.contains(&CoreType::Land);
-                    if best.is_none_or(|(best_nonland, _)| is_nonland && !best_nonland) {
-                        best = Some((is_nonland, candidate.id));
-                        if is_nonland {
-                            break;
-                        }
-                    }
-                }
-                best.map(|(_, id)| id)
-            }
-        };
-        if let Some(id) = pick {
-            if !already_counted.contains(&id) && !yielded.contains(&id) {
-                yielded.push(id);
-            }
-        }
-    });
+    collect_sacrifice_yields(
+        ctx,
+        source,
+        cost,
+        max_activations,
+        already_counted,
+        &mut yielded,
+    );
     yielded
 }
 
@@ -635,8 +836,21 @@ fn graveyard_fuel_in_reach(
             }
             if categories.contains(&CostCategory::SacrificesPermanent) {
                 if let Some(cost) = ability.cost.as_ref() {
-                    let candidates =
-                        sacrifice_cost_yield_candidates(ctx, object, cost, &fuel.sacrificed_cards);
+                    let max_activations = max_sacrifice_activations(
+                        ability,
+                        cost,
+                        &categories,
+                        mana,
+                        reach,
+                        player.life,
+                    );
+                    let candidates = sacrifice_cost_yield_candidates(
+                        ctx,
+                        object,
+                        cost,
+                        max_activations,
+                        &fuel.sacrificed_cards,
+                    );
                     fuel.sacrificed_cards.extend(candidates);
                 }
             }
@@ -1192,7 +1406,7 @@ mod tests {
         assert!(!scored_cast(&state, breach), "Treasure: Breach is vetoed");
     }
 
-    /// Codex P2b: when the graveyard holds only lands, sacrificing a nonland
+    /// When the graveyard holds only lands, sacrificing a nonland
     /// non-token permanent supplies BOTH the escape candidate and the 4th card,
     /// whereas a fetchland supplies only land fodder and cannot be escaped.
     #[test]
@@ -1428,5 +1642,190 @@ mod tests {
         assert!(!scored(&state, breach), "the blank Breach is vetoed");
         let (state, breach) = enabler_board(Enabler::Breach, 3, 4, 0, 0, false);
         assert!(scored(&state, breach), "a usable graveyard keeps the cast");
+    }
+
+    /// Free repeatable sacrifice outlets (Ashnod's Altar) supply up to as many
+    /// non-token graveyard cards as there are eligible fodder permanents, while
+    /// tap-gated, once-per-turn, mana-gated, multi-sacrifice, and token-only
+    /// cases stay strictly bounded by reachable activations and CR 111.7.
+    #[test]
+    fn reusable_sacrifice_outlet_counts_multiple_sacrifices() {
+        let outlet_board = |mountains: usize,
+                            creatures: usize,
+                            tokens: bool,
+                            outlet_name: &str,
+                            outlet_oracle: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let outlet_id = scenario
+                .add_artifact_from_oracle(P0, outlet_name, outlet_oracle)
+                .id();
+            let mut creature_ids = Vec::with_capacity(creatures);
+            for _ in 0..creatures {
+                let id = scenario.add_creature(P0, "Savannah Lions", 2, 1).id();
+                creature_ids.push(id);
+            }
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            let breach = scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Red],
+                    generic: 1,
+                })
+                .id();
+            let mut state = scenario.build().state().clone();
+            if tokens {
+                for id in creature_ids {
+                    state.objects.get_mut(&id).unwrap().is_token = true;
+                }
+            }
+            (state, outlet_id, breach)
+        };
+
+        // Free repeatable outlet + 3 non-token Lions + 1 Bolt reaches Breach's 4 cards.
+        let (state, altar, breach) = outlet_board(
+            3,
+            3,
+            false,
+            "Ashnod's Altar",
+            "Sacrifice a creature: Add {C}{C}.",
+        );
+        assert!(
+            state.objects[&altar].abilities.iter().any(|ability| {
+                ability.kind == AbilityKind::Activated
+                    && ability
+                        .cost_categories()
+                        .contains(&CostCategory::SacrificesPermanent)
+            }),
+            "reach guard: Ashnod's Altar parses with an activated sacrifice cost"
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(
+            scored_cast(&state, breach),
+            "Altar + 3 Lions + 1 Bolt keeps Breach in the scored pool"
+        );
+
+        // 2 non-token Lions + 1 Bolt = 3 cards, short of Escape 3's 4 cards.
+        let (state, _, breach) = outlet_board(
+            3,
+            2,
+            false,
+            "Ashnod's Altar",
+            "Sacrifice a creature: Add {C}{C}.",
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        assert!(
+            !scored_cast(&state, breach),
+            "Altar + 2 Lions + 1 Bolt still vetoes Breach"
+        );
+
+        // Token fodder never reaches the graveyard (CR 111.7).
+        let (state, _, breach) = outlet_board(
+            3,
+            3,
+            true,
+            "Ashnod's Altar",
+            "Sacrifice a creature: Add {C}{C}.",
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // Single-use tap outlet yields at most 1 sacrifice this turn.
+        let (state, _, breach) = outlet_board(
+            3,
+            3,
+            false,
+            "Tap Outlet",
+            "{T}, Sacrifice a creature: Scry 1.",
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // Once-per-turn outlet yields at most 1 sacrifice this turn.
+        let (state, once_outlet, breach) = outlet_board(
+            3,
+            3,
+            false,
+            "Once Outlet",
+            "Sacrifice a creature: Scry 1. Activate only once each turn.",
+        );
+        assert!(
+            state.objects[&once_outlet].abilities.iter().any(|ability| {
+                ability.kind == AbilityKind::Activated
+                    && ability
+                        .activation_restrictions
+                        .contains(&ActivationRestriction::OnlyOnceEachTurn)
+            }),
+            "reach guard: once-per-turn restriction parses on activated ability"
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // Mana-gated outlet scales by remaining mana after casting Breach ({1}{R}).
+        let (state, _, breach) = outlet_board(
+            3,
+            3,
+            false,
+            "Mana Outlet",
+            "{1}, Sacrifice a creature: Scry 1.",
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "3 Mountains leaves only 1 mana after Breach -> 1 sacrifice"
+        );
+        let (state, _, breach) = outlet_board(
+            5,
+            3,
+            false,
+            "Mana Outlet",
+            "{1}, Sacrifice a creature: Scry 1.",
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "5 Mountains leaves 3 mana after Breach -> 3 sacrifices"
+        );
+
+        // Multi-sacrifice-per-activation only yields whole activations.
+        let (state, _, breach) = outlet_board(
+            3,
+            3,
+            false,
+            "Two-Sac Outlet",
+            "Sacrifice two creatures: Scry 1.",
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "3 Lions allow only 1 activation (2 cards) + 1 Bolt = 3"
+        );
+        let (state, _, breach) = outlet_board(
+            3,
+            4,
+            false,
+            "Two-Sac Outlet",
+            "Sacrifice two creatures: Scry 1.",
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "4 Lions allow 2 activations (4 cards) + 1 Bolt = 5 > 3"
+        );
     }
 }
