@@ -194,7 +194,7 @@ Seed for seed against the second row, nine games turned into wins and none the o
 The list is weak against that opponent either way: most games are still lost. The rehearsal
 costs time in every game until a host keeps its results (Yama does, per list).
 
-Not done yet: mulligans, holding a piece back from a block, and protecting the turn the
+Not done yet: mulligans (done 2026-12-10, below), holding a piece back from a block, and protecting the turn the
 combo goes off. Progress in the position score is counted since 2026-12-09 (below), which
 also keeps a piece through a discard the evaluator picks. A rehearsal costs up
 to three searches. A rehearsal is one position: a card an opponent has in play when it runs
@@ -550,6 +550,81 @@ Still missing:
 - **Recording the exposure during the search.** The gate replays the line instead of reading
   what the search saw on the way, which is what costs the time above.
 
+### Mulligans (2026-12-10)
+
+The keep decision (CR 103.5) now reads the seat's rehearsed combos.
+
+- **What the hand offers** (`PursuitView::hand_access`). For each live combo (a rehearsal
+  won with it, and every card it still lacks may be in the library), how many of its cards
+  and `with` payoff the hand is short once its pieces are counted and each tutor in hand
+  stands in for one missing card it can find (`ComboRoles::finds`). Tutors and missing cards
+  are paired by a maximum matching, so two tutors that can only find the same card count
+  once, and a tutor that is itself one of the combo's cards does not count as its own
+  finder. The best combo is the one fewest cards short.
+- **Scoring it** (`policies/mulligan/combo_access.rs`, `ComboAccessMulligan`).
+
+  | Hand | Exhibition, Core, Upgraded | Optimized, cEDH |
+  |---|---|---|
+  | Short 0 cards | +4 | +4 |
+  | Short 1 card | +2 | +2 |
+  | Short 2 or more, some access | 0 | 0 |
+  | No piece and no tutor for any live combo | 0 | −5 while the next mulligan is free (CR 103.5c), −2 on a two-player first hand, else 0 |
+
+  The policy never forces a keep or a mulligan: a combo hand with one land and no fast mana
+  is still mulliganed by the land checks. The plan's −2 for no access was too small to
+  turn down a sound cEDH hand (+3 for its lands and +1 for its staples), so a free mulligan
+  takes −5; a costly first mulligan keeps the plan's −2.
+- **One authority for "the combo is in hand".** With a live catalogued combo,
+  `BracketKeepablesMulligan` no longer adds the hand-written registry's +5; a hand the
+  catalog calls complete still skips the staple checks, as before.
+- **Bottoming.** The bottoming before the mulligan decision (Tiny Leaders, TL:R 906.6) reads
+  the seat's combo roles, as the bottoming after a mulligan already did, and answers from
+  the seat's own issued selections.
+- **Fast mana in a one-land hand** (`policies/mulligan/fast_mana.rs`). `KeepablesByLandCount`
+  (six- and seven-card hands) and `BracketKeepablesMulligan` at cEDH no longer force a
+  mulligan on a one-land hand that holds artifact mana it can put on the battlefield and
+  tap on its first turn, plus another spell those sources can cast early. Read from the
+  parsed cards, failing closed: the mana ability may cost only tapping or sacrificing the
+  rock (CR 605.1a; Lion's Eye Diamond is out); activation restrictions are asked on the
+  turn-one board (CR 602.5; Mox Opal counts with three artifacts, not one); a rock that
+  enters by discarding a card needs a spare nonland card (Mox Diamond does not count beside
+  the only land); Chrome Mox takes the colors of a colored card nothing else spends; colors
+  read from other permanents or the commander (Mox Amber, Arcane Signet, which also costs
+  two) are not counted. Zero-land hands are unchanged.
+
+Measured 2026-12-10 on branch `ai/goal-1-combo-mulligans-20261210` (release build).
+`combo_mulligan_hands` (ignored; `MULLIGAN_HANDS`, `MULLIGAN_THREADS`) deals
+the same seeded opening hands to the combo seat twice, without and with its rehearsal, and
+plays the mulligan step through `deterministic_choice`. Two tables: the bench's 60-card deck,
+two players, and a 99-card Commander list of the three pieces, six tutors and U/B filler, four
+players with the free first mulligan. "Near" is a kept hand at most one card short of the
+combo; "access" is a kept hand with any piece or a tutor that finds one; the last two columns
+are combo pieces and tutors bottomed per 100 hands. 2000 hands per arm:
+
+| Table | Arm | keep@0 | keep@1 | keep@2 | near | access | pieces/100 | tutors/100 |
+|---|---|---|---|---|---|---|---|---|
+| Bench | without | 81.3% | 79.9% | 100% | 32.0% | 73.2% | 2.4 | 5.4 |
+| Bench | rehearsed | 81.3% | 79.9% | 100% | 34.9% | 76.5% | 0.0 | 0.2 |
+| Commander | without | 79.0% | 78.4% | 96.7% | 8.9% | 46.1% | 0.2 | 0.7 |
+| Commander | rehearsed | 79.0% | 78.4% | 96.7% | 9.4% | 46.5% | 0.0 | 0.0 |
+
+Seed for seed, the bench gains 58 near hands and 67 with access and loses none; the
+Commander table gains 11 and 8. The keep rate does not move at any depth: in these hands the
+land checks decide every mulligan, and what the rehearsal changes is which cards go to the
+bottom. Neither list holds fast mana, and the no-access markdown (Optimized and cEDH tables
+only) turns no keep into a mulligan here; the tests hold both.
+
+Whole games (`deck_knowledge_in_whole_games`, 40 games per arm and opponent) are the same
+row for row at the base and with this change: KnownBeforeGame wins 11 of 40 against the fair
+deck and 8 of 40 against the interactive one, as before. `cargo ai-gate` against the base
+run on the same card data, seed for seed, has the same winner and turn count in all 30
+games, both with the combo mulligans alone and with fast mana; `ai-perf-gate` is 0 FAIL / 45
+PASS both ways. No baseline was refreshed.
+
+Still missing: the plan's mana-progression read of a hand (whether its lands and rocks cast
+the combo on curve), a protection count for the combo turn, and hands that need a second
+land drawn by turn two.
+
 ## Design
 
 ### 1. Deck plan
@@ -581,7 +656,7 @@ plan) in the session, and re-ranks when the board changes. The route feeds decis
 already makes:
 
 - tutors fetch the missing piece (replacing the registry lookup in `policies/tutor.rs`),
-- mulligans keep hands with pieces or tutors,
+- mulligans keep hands with pieces or tutors (2026-12-10),
 - pieces are not thrown away as blockers, discards or sacrifices,
 - protection is held for the turn the combo goes off,
 - the position score counts progress toward the route, so search sees it too.
@@ -654,8 +729,8 @@ without Bryan's go-ahead.
    The search now looks for one among the seat's other cards once it holds a resource
    (2026-11-13); nothing yet ranks a likely payoff above the rest of the hand.
 6. **Goal**: tutors done 2026-11-15; keeping pieces (fork #26) and the score term (#29);
-   protection held for the combo turn and the choice of when to go off done 2026-12-09.
-   Still to do: mulligans.
+   protection held for the combo turn and the choice of when to go off done 2026-12-09;
+   mulligans done 2026-12-10.
 7. **Roles and opponents.**
 8. **Per-deck report** in Yama: for each deck, which of its combos the AI can run, and the
    engine gaps behind the ones it cannot.
