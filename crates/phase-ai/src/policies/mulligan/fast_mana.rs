@@ -20,22 +20,26 @@
 //!   the hand has no charge counters and makes nothing);
 //! - the rock must be cast for a payable cost (CR 118.6, CR 202.1b) with no
 //!   {X} in it (CR 107.3): a card with no mana cost (Lotus Bloom) is not cast
-//!   from the hand, and one whose X is 0 in the hand (CR 202.3e, Astral
-//!   Cornucopia) enters with nothing to make mana with;
+//!   from the hand, one whose X is 0 in the hand (CR 202.3e, Astral Cornucopia)
+//!   enters with nothing to make mana with, and duplicate legendary rocks
+//!   obey the legend rule (CR 704.5j);
 //! - the land face (including modal DFC land back faces, CR 712.12) must enter
-//!   the battlefield (Lotus Vale and Lake of the Dead sacrifice permanents on
-//!   turn one that the hand lacks) and have an unrestricted (CR 106.6),
-//!   non-summoning-sick (CR 302.6 — Dryad Arbor), positive-yielding mana ability
-//!   it can pay and activate on the turn-one board (Dark Depths, Maze of Ith,
-//!   Temple of the False God, Cabal Coffers, an empty-board Gaea's Cradle, and
-//!   lands whose dynamic type set is empty like Reflecting Pool, Exotic
-//!   Orchard, or Meteor Crater leave the hand unread, CR 106.5, CR 106.7); and
-//!   a land whose enters-tapped replacement applies on turn one (CR 614.12 —
-//!   Remote Isle, Hagra Mauling // Hagra Broodpit, a checkland with no other
-//!   lands, or a reveal land like Port Town with nothing matching in hand per
-//!   CR 701.20a, unlike fast lands, optional tap replacements like Echoing
-//!   Deeps, or shock/bolt lands when the player's life exceeds the payment per
-//!   CR 119.4) pays for no one-cost rock;
+//!   and remain on the battlefield through both entry replacements (Lotus Vale
+//!   and Lake of the Dead sacrifice permanents on turn one that the hand
+//!   lacks) and its own enters triggers (CR 603.6a — Simic Growth Chamber,
+//!   Coral Atoll, and Lotus Field bounce or sacrifice the lone land) and have
+//!   an unrestricted (CR 106.6), non-summoning-sick (CR 302.6 — Dryad Arbor),
+//!   positive-yielding mana ability it can pay and activate on the turn-one
+//!   board (Dark Depths, Maze of Ith, Temple of the False God, Cabal Coffers,
+//!   an empty-board Gaea's Cradle, and lands whose dynamic type set is empty
+//!   like Reflecting Pool, Exotic Orchard, or Meteor Crater leave the hand
+//!   unread, CR 106.5, CR 106.7); and a land whose enters-tapped replacement
+//!   applies on turn one (CR 614.12 — Remote Isle, Hagra Mauling // Hagra
+//!   Broodpit, a checkland with no other lands, or a reveal land like Port
+//!   Town with nothing matching in hand per CR 701.20b, unlike fast lands,
+//!   optional tap replacements like Echoing Deeps, or shock/bolt lands when
+//!   the player's life exceeds the payment per CR 119.4) pays for no one-cost
+//!   rock;
 //! - a rock that enters only by discarding a card instead (Mox Diamond) needs
 //!   a spare card its discard filter accepts, other than the hand's one land,
 //!   since spending the land would leave the hand no better off;
@@ -59,9 +63,9 @@ use engine::game::replacement::{find_applicable_replacements, replacement_regist
 use engine::game::restrictions::check_activation_restrictions;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, Effect, ManaProduction, QuantityExpr,
-    ReplacementMode, TapStateChange, TargetFilter,
+    ReplacementMode, SacrificeSelection, TapStateChange, TargetFilter,
 };
-use engine::types::card_type::CoreType;
+use engine::types::card_type::{CoreType, Supertype};
 use engine::types::game_state::{GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaCost, ManaCostShard, ManaType};
@@ -104,6 +108,7 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         return None;
     }
     let pre_land_board = turn_one_pre_land_board(state, player, land.id);
+    let land_face = pre_land_board.objects.get(&land.id).unwrap_or(land);
     // CR 614.12 + CR 712.12: evaluate whether the land face enters tapped or
     // cannot enter the battlefield on turn one (using its modal back face if
     // the front face is a spell).
@@ -124,14 +129,19 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         })
         .collect();
     // CR 202.3: what the hand casts on its first turn. Every zero-cost
-    // artifact that can enter; then verify the land actually makes unrestricted
-    // mana on turn one before selecting a one-cost artifact. CR 118.6 +
-    // CR 202.1b: a card with no mana cost (Lotus Bloom, Sol Talisman) has an
-    // unpayable cost, not a cost of {0}, so it is not cast from the hand.
+    // artifact that can enter; then verify the land survives its enters
+    // triggers (CR 603.6a) and makes unrestricted mana on turn one before
+    // selecting a one-cost artifact. CR 118.6 + CR 202.1b: a card with no mana
+    // cost (Lotus Bloom, Sol Talisman) has an unpayable cost, not a cost of
+    // {0}, so it is not cast from the hand. CR 704.5j: skip duplicate
+    // legendary permanents sharing a name on the turn-one battlefield.
     for artifact in artifacts
         .iter()
         .filter(|card| has_payable_cost(card) && card.mana_cost.mana_value() == 0)
     {
+        if conflicts_with_legend_rule(artifact, land_face, &entering) {
+            continue;
+        }
         if let Some(fodder) = entry_fodder(artifact, &cards, &spent, state) {
             entering.push(artifact);
             spent.extend(fodder);
@@ -139,6 +149,9 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         }
     }
     let pre_one_cost_board = turn_one_board(state, player, land.id, &entering);
+    if !land_survives_etb_triggers(&pre_one_cost_board, land.id, player) {
+        return None;
+    }
     let land_colors = land_usable_mana(&pre_one_cost_board, player, land.id)?;
     let pre_one_cost_count = entering.len();
 
@@ -146,6 +159,7 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         land_enters_untapped
             && has_payable_cost(card)
             && card.mana_cost.mana_value() == 1
+            && !conflicts_with_legend_rule(card, land_face, &entering)
             && spell_colors_available(&card.mana_cost, &land_colors, land_colors.len() >= 2)
             && entry_fodder(card, &cards, &spent, state) == Some(None)
     };
@@ -300,12 +314,34 @@ impl OpeningHand<'_> {
 }
 
 /// What a rock's mana ability makes, as far as the hand can show it.
+#[derive(Debug, PartialEq, Eq)]
 enum Production {
     /// These colors (none for colorless mana).
     Known(Vec<ManaType>),
     /// The colors of the card it exiles from the hand as it enters, which
     /// must match this filter.
     ExiledCardColors(TargetFilter),
+}
+
+/// CR 704.5j: `card` would clash under the legend rule with `land` or any
+/// permanent already in `entering` (same name and both carry `Legendary`).
+fn conflicts_with_legend_rule(
+    card: &GameObject,
+    land: &GameObject,
+    entering: &[&GameObject],
+) -> bool {
+    if !card.card_types.supertypes.contains(&Supertype::Legendary) {
+        return false;
+    }
+    std::iter::once(land)
+        .chain(entering.iter().copied())
+        .any(|existing| {
+            existing
+                .card_types
+                .supertypes
+                .contains(&Supertype::Legendary)
+                && existing.name == card.name
+        })
 }
 
 /// Whether `artifact` can enter the battlefield from the hand, and what it
@@ -535,8 +571,8 @@ fn chain_blocks_battlefield_entry(ability: &AbilityDefinition) -> bool {
     })
 }
 
-/// CR 701.20a/b: revealing a card from hand neither removes it from hand nor
-/// allows revealing the entering card itself.
+/// CR 701.20b: revealing a card from hand does not consume it, and
+/// CR 614.12 / card text prevents revealing the entering card itself.
 fn hand_can_reveal(
     pre_land_board: &GameState,
     land: ObjectId,
@@ -544,6 +580,8 @@ fn hand_can_reveal(
     filter: &TargetFilter,
     context: &FilterContext,
 ) -> bool {
+    // In a one-land hand, a reveal land that asks for another land subtype
+    // (Port Town) can never match; a nonland filter (e.g. a creature type) can.
     cards.iter().any(|card| {
         card.id != land && matches_target_filter(pre_land_board, card.id, filter, context)
     })
@@ -693,6 +731,107 @@ fn land_entry_state(
         }
     }
     overall
+}
+
+/// CR 603.6a: `true` unless one of `land`'s own non-optional self-enters
+/// triggers bounces or sacrifices the land itself on `board` (e.g. Simic
+/// Growth Chamber returning the only land, Coral Atoll sacrificing itself without
+/// an untapped Island to return, or Lotus Field sacrificing two lands when none
+/// are available) without an affordable fixed-life `unless_pay` cost (CR 119.4).
+fn land_survives_etb_triggers(board: &GameState, land_id: ObjectId, player: PlayerId) -> bool {
+    let Some(land) = board.objects.get(&land_id) else {
+        return false;
+    };
+    let life = board.players.get(player.0 as usize).map_or(0, |p| p.life);
+    let context = FilterContext::from_source(board, land_id);
+    for trigger in land
+        .trigger_definitions
+        .as_slice()
+        .iter()
+        .map(|entry| &entry.definition)
+    {
+        if trigger.optional
+            || trigger.mode != TriggerMode::ChangesZone
+            || trigger.destination != Some(Zone::Battlefield)
+            || trigger.valid_card != Some(TargetFilter::SelfRef)
+        {
+            continue;
+        }
+        if trigger
+            .unless_pay
+            .as_ref()
+            .and_then(|unless| fixed_life_entry_cost(&unless.cost))
+            .is_some_and(|cost| cost < life)
+        {
+            continue;
+        }
+        let Some(exec) = trigger.execute.as_deref() else {
+            continue;
+        };
+        if exec.optional {
+            continue;
+        }
+        let other_matching = |filter: &TargetFilter| -> usize {
+            board
+                .battlefield
+                .iter()
+                .filter(|&&id| id != land_id)
+                .filter(|&&id| {
+                    board
+                        .objects
+                        .get(&id)
+                        .is_some_and(|obj| obj.controller == player)
+                        && matches_target_filter(board, id, filter, &context)
+                })
+                .count()
+        };
+        for effect in collect_chain_effects(exec) {
+            match effect {
+                Effect::Sacrifice {
+                    target,
+                    count,
+                    min_count,
+                } => {
+                    if *target == TargetFilter::SelfRef {
+                        return false;
+                    }
+                    if matches_target_filter(board, land_id, target, &context) {
+                        let needed = match count {
+                            SacrificeSelection::EntireReferent => return false,
+                            SacrificeSelection::Count(QuantityExpr::Fixed { value }) => {
+                                (*value).max(1) as usize
+                            }
+                            SacrificeSelection::Count(expr) => {
+                                let resolved =
+                                    resolve_quantity(board, expr, player, land_id).max(0) as usize;
+                                resolved.max(*min_count)
+                            }
+                        };
+                        if other_matching(target) < needed {
+                            return false;
+                        }
+                    }
+                }
+                Effect::Bounce { target, .. } => {
+                    if *target == TargetFilter::SelfRef {
+                        return false;
+                    }
+                    if matches_target_filter(board, land_id, target, &context)
+                        && other_matching(target) == 0
+                    {
+                        return false;
+                    }
+                }
+                Effect::ChangeZone {
+                    target: TargetFilter::SelfRef,
+                    destination,
+                    ..
+                } if *destination != Zone::Battlefield => return false,
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 /// Costs a lone turn-one land can pay without external mana: tapping,
@@ -898,11 +1037,14 @@ fn turn_one_board(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use engine::game::bracket_estimate::effective_tier;
     use engine::game::bracket_estimate::CommanderBracketTier;
     use engine::game::scenario::{GameScenario, P0};
     use engine::game::scenario_db::GameScenarioDbExt;
     use engine::types::counter::parse_counter_type;
+    use engine::types::keywords::Keyword;
 
     use super::*;
     use crate::features::DeckFeatures;
@@ -1338,7 +1480,7 @@ mod tests {
 
     #[test]
     fn reveal_lands_enter_tapped_without_a_matching_card_in_hand() {
-        // CR 614.12 + CR 701.20a: Port Town enters tapped in a one-land hand
+        // CR 614.12 + CR 701.20b: Port Town enters tapped in a one-land hand
         // that cannot reveal another Plains or Island, so Mana Crypt still
         // counts while Sol Ring cannot be cast turn one.
         let crypt_hand = with_spells(&["Port Town", "Mana Crypt", "Counterspell"]);
@@ -1395,5 +1537,73 @@ mod tests {
             hand_of(&with_spells(&["Watery Grave", "Sol Ring", "Counterspell"]));
         sol_state.players[P0.0 as usize].life = 2;
         assert_eq!(one_land_fast_mana(&sol_ids, &sol_state), None);
+    }
+
+    #[test]
+    fn duplicate_legendary_rocks_do_not_bypass_the_legend_rule() {
+        // CR 704.5j: Two Mox Opals + Memnite put only one Mox Opal and
+        // Memnite onto the turn-one battlefield (2 artifacts < 3 metalcraft).
+        let hand = with_big_colorless(&["Island", "Mox Opal", "Mox Opal", "Memnite", "Ponder"]);
+        assert_eq!(rocks(&hand), None);
+        let (keepables, bracket) = verdicts(&hand);
+        assert!(forced_for_lands(&keepables), "{keepables:?}");
+        assert!(forced_for_lands(&bracket), "{bracket:?}");
+
+        // Counter-case: adding Ornithopter reaches 3 distinct artifacts so one
+        // Mox Opal counts (and only one — never both).
+        let hand = [
+            "Island",
+            "Mox Opal",
+            "Mox Opal",
+            "Memnite",
+            "Ornithopter",
+            "Ponder",
+            "Wurmcoil Engine",
+        ];
+        assert_eq!(rocks(&hand), Some(vec!["Mox Opal".to_string()]));
+    }
+
+    #[test]
+    fn lands_removed_by_their_own_etb_triggers_do_not_count() {
+        // CR 603.6a: Simic Growth Chamber bounces the only land, Coral Atoll
+        // sacrifices itself without an untapped Island, and Lotus Field
+        // sacrifices two lands when none are available.
+        for land in ["Simic Growth Chamber", "Coral Atoll", "Lotus Field"] {
+            for rock in ["Lotus Petal", "Mana Crypt"] {
+                let hand = with_spells(&[land, rock, "Counterspell"]);
+                assert_eq!(rocks(&hand), None, "{land} + {rock}");
+                let (keepables, bracket) = verdicts(&hand);
+                assert!(
+                    forced_for_lands(&keepables),
+                    "{land} + {rock}: {keepables:?}"
+                );
+                assert!(forced_for_lands(&bracket), "{land} + {rock}: {bracket:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn summoning_sick_artifact_creature_cannot_tap_on_turn_one() {
+        // CR 302.6: an artifact creature without haste entered this turn and
+        // cannot pay a `{T}` mana cost, whereas with haste it counts.
+        let (mut state, ids) = hand_of(&["Island", "Wastes", "Memnite"]);
+        let tap_for_c = state.objects[&ids[1]].abilities[0].clone();
+        Arc::make_mut(&mut state.objects.get_mut(&ids[2]).expect("Memnite").abilities)
+            .push(tap_for_c);
+        let memnite = state.objects[&ids[2]].clone();
+        let board = turn_one_board(&state, P0, ids[0], &[&memnite]);
+        assert_eq!(usable_production(&board.objects[&ids[2]], &board, P0), None);
+
+        let mut haste_board = board.clone();
+        haste_board
+            .objects
+            .get_mut(&ids[2])
+            .expect("on board")
+            .keywords
+            .push(Keyword::Haste);
+        assert_eq!(
+            usable_production(&haste_board.objects[&ids[2]], &haste_board, P0),
+            Some(Production::Known(Vec::new()))
+        );
     }
 }

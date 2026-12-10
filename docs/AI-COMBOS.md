@@ -595,21 +595,24 @@ The keep decision (CR 103.5) now reads the seat's rehearsed combos.
     with three artifacts, not one), and the ability must make mana there: a fixed positive
     amount or a count that resolves above zero (Everflowing Chalice cast from the hand has
     no charge counters);
-  - the rock must have a mana cost with no {X} (CR 118.6, CR 202.3e: Lotus Bloom, Sol
-    Talisman and Astral Cornucopia are not counted);
+  - a rock must be cast for a payable cost (CR 118.6, CR 202.1b) with no {X} (CR 107.3):
+    Lotus Bloom, Sol Talisman and Astral Cornucopia are not counted, and duplicate
+    legendary rocks respect the legend rule (CR 704.5j);
   - the land face (including modal DFC land back faces via `swap_object_faces`, CR 712.12)
-    must remain on the battlefield (Lotus Vale and Lake of the Dead sacrifice permanents on
-    turn one that the hand lacks) and must have an unrestricted (CR 106.6),
-    non-summoning-sick (CR 302.6 — Dryad Arbor), conservatively payable (CR 119.4 `< life`),
-    positive-yielding mana ability on the turn-one board via the engine's
-    `activatable_land_mana_options` (Dark Depths, Maze of Ith, Temple of the False God,
-    Cabal Coffers, an empty-board Gaea's Cradle, and lands whose dynamic type set is empty
-    like Reflecting Pool, Exotic Orchard, or Meteor Crater leave the hand unread per
-    CR 106.5 and CR 106.7; Wastes, Ancient Tomb, and Mana Confluence count);
+    must remain on the battlefield through both entry replacements (Lotus Vale and Lake of
+    the Dead sacrifice permanents on turn one that the hand lacks) and its own enters
+    triggers (CR 603.6a — Simic Growth Chamber, Coral Atoll, and Lotus Field leave the lone
+    land gone) and must have an unrestricted (CR 106.6), non-summoning-sick (CR 302.6 — Dryad
+    Arbor), conservatively payable (CR 119.4 `< life`), positive-yielding mana ability on
+    the turn-one board via the engine's `activatable_land_mana_options` (Dark Depths, Maze
+    of Ith, Temple of the False God, Cabal Coffers, an empty-board Gaea's Cradle, and lands
+    whose dynamic type set is empty like Reflecting Pool, Exotic Orchard, or Meteor Crater
+    leave the hand unread per CR 106.5 and CR 106.7; Wastes, Ancient Tomb, and Mana
+    Confluence count);
   - a land whose enters-tapped replacement applies on turn one (CR 614.12 — Remote Isle,
     Hagra Mauling // Hagra Broodpit, a checkland with no other lands, a Battlebond land with
     one opponent, or a reveal land like Port Town without a matching card in hand per
-    CR 701.20a) pays for no one-cost rock, whereas an optional tap replacement (Echoing Deeps),
+    CR 701.20b) pays for no one-cost rock, whereas an optional tap replacement (Echoing Deeps),
     a shock land (Watery Grave) or bolt-land back face (Shatterskull Smashing //
     Shatterskull, the Hammer Pass) with enough life (`< life`, CR 119.4), a fast land with
     zero other lands (Blackcleave Cliffs), or a four-player Battlebond land does;
