@@ -7,9 +7,10 @@ use engine::game::game_object::GameObject;
 use engine::game::quantity::resolve_quantity;
 use engine::game::restrictions::check_activation_restrictions;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
-    CostCategory, CostObjectCount, DiscardSelfScope, Duration, Effect, FilterProp, ManaProduction,
-    QuantityExpr, SacrificeRequirement, StaticDefinition, TargetFilter, TargetRef, TypedFilter,
+    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, AdditionalCost,
+    ContinuousModification, CostCategory, CostObjectCount, DiscardSelfScope, Duration, Effect,
+    FilterProp, ManaProduction, QuantityExpr, SacrificeRequirement, StaticDefinition, TargetFilter,
+    TargetRef, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -516,65 +517,164 @@ fn resolve_mana_count(
     }
 }
 
-/// Mana produced by activating `ability` without spend restrictions (CR 106.1,
-/// CR 106.6, CR 605.1a).
+fn mana_production_yield(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    produced: &ManaProduction,
+) -> u32 {
+    match produced {
+        ManaProduction::Fixed { colors, .. } => colors.len() as u32,
+        ManaProduction::Colorless { count } => resolve_mana_count(state, count, player, source),
+        ManaProduction::Mixed {
+            colorless_count,
+            colors,
+        } => colorless_count.saturating_add(colors.len() as u32),
+        ManaProduction::AnyOneColor {
+            count,
+            color_options,
+            ..
+        }
+        | ManaProduction::AnyCombination {
+            count,
+            color_options,
+        } => {
+            if color_options.is_empty() {
+                0
+            } else {
+                resolve_mana_count(state, count, player, source)
+            }
+        }
+        ManaProduction::ChoiceAmongCombinations { options } => options
+            .iter()
+            .map(|combo| combo.len() as u32)
+            .max()
+            .unwrap_or(0),
+        ManaProduction::ChosenColor { count, .. }
+        | ManaProduction::NotedType { count }
+        | ManaProduction::OpponentLandColors { count }
+        | ManaProduction::AnyCombinationOfObjectColors { count, .. }
+        | ManaProduction::AnyTypeProduceableBy { count, .. }
+        | ManaProduction::AnyInCommandersColorIdentity { count, .. }
+        | ManaProduction::AnyOneColorAmongPermanents { count, .. } => {
+            resolve_mana_count(state, count, player, source)
+        }
+        ManaProduction::ChoiceAmongExiledColors { .. }
+        | ManaProduction::DistinctColorsAmongPermanents { .. }
+        | ManaProduction::TriggerEventManaType => 0,
+    }
+}
+
+/// Unrestricted mana produced along `ability`'s unconditional chain (CR 106.1,
+/// CR 106.6, CR 605.1a). Conditional `sub_ability` nodes skip mana credit.
 fn ability_mana_yield(
     state: &GameState,
     player: PlayerId,
     source: ObjectId,
     ability: &AbilityDefinition,
 ) -> u32 {
-    collect_chain_effects(ability)
-        .into_iter()
-        .filter_map(|effect| match effect {
-            Effect::Mana {
-                produced,
-                restrictions,
-                ..
-            } if restrictions.is_empty() => Some(produced),
-            _ => None,
-        })
-        .map(|produced| match produced {
-            ManaProduction::Fixed { colors, .. } => colors.len() as u32,
-            ManaProduction::Colorless { count } => resolve_mana_count(state, count, player, source),
-            ManaProduction::Mixed {
-                colorless_count,
-                colors,
-            } => colorless_count.saturating_add(colors.len() as u32),
-            ManaProduction::AnyOneColor {
-                count,
-                color_options,
-                ..
-            }
-            | ManaProduction::AnyCombination {
-                count,
-                color_options,
-            } => {
-                if color_options.is_empty() {
-                    0
-                } else {
-                    resolve_mana_count(state, count, player, source)
+    let mut total = 0u32;
+    let mut cursor = Some(ability);
+    while let Some(node) = cursor {
+        if node.condition.is_none() {
+            match &*node.effect {
+                Effect::Mana {
+                    produced,
+                    restrictions,
+                    ..
+                } if restrictions.is_empty() => {
+                    total = total
+                        .saturating_add(mana_production_yield(state, player, source, produced));
                 }
+                _ => {}
             }
-            ManaProduction::ChoiceAmongCombinations { options } => options
-                .iter()
-                .map(|combo| combo.len() as u32)
-                .max()
-                .unwrap_or(0),
-            ManaProduction::ChosenColor { count, .. }
-            | ManaProduction::NotedType { count }
-            | ManaProduction::OpponentLandColors { count }
-            | ManaProduction::AnyCombinationOfObjectColors { count, .. }
-            | ManaProduction::AnyTypeProduceableBy { count, .. }
-            | ManaProduction::AnyInCommandersColorIdentity { count, .. }
-            | ManaProduction::AnyOneColorAmongPermanents { count, .. } => {
-                resolve_mana_count(state, count, player, source)
+        }
+        cursor = node.sub_ability.as_deref();
+    }
+    total
+}
+
+fn ability_has_legal_targets(
+    state: &GameState,
+    player: PlayerId,
+    card_id: ObjectId,
+    ability: &AbilityDefinition,
+) -> bool {
+    let resolved = build_resolved_from_def(ability, card_id, player);
+    build_target_slots(state, &resolved).is_ok_and(|slots| {
+        slots
+            .iter()
+            .all(|slot| slot.optional || !slot.legal_targets.is_empty())
+    })
+}
+
+/// Unrestricted mana produced by casting instant/sorcery `card` from hand
+/// (CR 106.1, CR 106.6, CR 601.2c), failing closed on mandatory additional
+/// costs, casting restrictions, or illegal targets.
+fn spell_mana_yield(state: &GameState, player: PlayerId, card: &GameObject) -> u32 {
+    if matches!(
+        card.additional_cost,
+        Some(AdditionalCost::Required(_) | AdditionalCost::Choice(_))
+    ) || !card.casting_restrictions.is_empty()
+    {
+        return 0;
+    }
+    let mut modal_best = 0u32;
+    let mut total = 0u32;
+    for ability in card
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+    {
+        if !ability_has_legal_targets(state, player, card.id, ability) {
+            if card.modal.is_none() {
+                return 0;
             }
-            ManaProduction::ChoiceAmongExiledColors { .. }
-            | ManaProduction::DistinctColorsAmongPermanents { .. }
-            | ManaProduction::TriggerEventManaType => 0,
+            continue;
+        }
+        let yield_mana = ability_mana_yield(state, player, card.id, ability);
+        if card.modal.is_some() {
+            modal_best = modal_best.max(yield_mana);
+        } else {
+            total = total.saturating_add(yield_mana);
+        }
+    }
+    if card.modal.is_some() {
+        modal_best
+    } else {
+        total
+    }
+}
+
+/// Whether `card`'s unconditional resolution moves `card` somewhere other than
+/// its owner's graveyard (e.g., Rousing Refrain exiling itself with time
+/// counters).
+fn spell_exiles_self_on_resolution(card: &GameObject) -> bool {
+    if card.modal.is_some() {
+        return false;
+    }
+    card.abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .any(|ability| {
+            let mut cursor = Some(ability);
+            while let Some(node) = cursor {
+                if node.condition.is_none()
+                    && matches!(
+                        *node.effect,
+                        Effect::ChangeZone {
+                            target: TargetFilter::SelfRef,
+                            destination,
+                            ..
+                        } if destination != Zone::Graveyard
+                    )
+                {
+                    return true;
+                }
+                cursor = node.sub_ability.as_deref();
+            }
+            false
         })
-        .fold(0u32, u32::saturating_add)
 }
 
 /// Cards the AI can still put into its own graveyard this turn: `unbounded`
@@ -1328,12 +1428,7 @@ fn hand_activation_is_legal(
     {
         return false;
     }
-    let resolved = build_resolved_from_def(ability, card_id, player);
-    build_target_slots(state, &resolved).is_ok_and(|slots| {
-        slots
-            .iter()
-            .all(|slot| slot.optional || !slot.legal_targets.is_empty())
-    })
+    ability_has_legal_targets(state, player, card_id, ability)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1542,14 +1637,21 @@ fn graveyard_fuel_in_reach_inner(
                 {
                     hand_fillers.push((mv, 0));
                 } else {
-                    nonland_phase2.push(HandGraveyardRoute {
+                    let returned_mana = spell_mana_yield(ctx.state, ctx.ai_player, card);
+                    let enters_graveyard = !spell_exiles_self_on_resolution(card);
+                    let route = HandGraveyardRoute {
                         total_mana: mv,
-                        returned_mana: 0,
+                        returned_mana,
                         life_cost: 0,
                         card_id: card.id,
                         is_land_drop: false,
-                        enters_graveyard: true,
-                    });
+                        enters_graveyard,
+                    };
+                    if returned_mana >= mv && (enters_graveyard || returned_mana > mv) {
+                        nonland_phase1.push(route);
+                    } else if enters_graveyard {
+                        nonland_phase2.push(route);
+                    }
                 }
             }
             continue;
@@ -3744,5 +3846,156 @@ mod tests {
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_unusable"
         );
+    }
+
+    #[test]
+    fn mana_producing_spells_credit_returned_mana_for_graveyard_arrivals() {
+        let db = crate::test_support::shared_integration_card_db();
+        let one_r = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 0,
+        };
+        let two_r = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 2,
+        };
+        let breach_cost = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 1,
+        };
+        let add_breach = |scenario: &mut GameScenario| {
+            scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                .with_mana_cost(breach_cost())
+                .id()
+        };
+
+        // 1. Exact Codex scenario: 4 Mountains (reach 2 after Breach),
+        //    Pyretic Ritual + Desperate Ritual in hand, Bolt + 1 land in GY.
+        let codex_ritual_board = |mountains: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let breach = add_breach(&mut scenario);
+            scenario.add_real_card(P0, "Pyretic Ritual", Zone::Hand, db);
+            scenario.add_real_card(P0, "Desperate Ritual", Zone::Hand, db);
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            (scenario.build().state().clone(), breach)
+        };
+        let (state, breach) = codex_ritual_board(4);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(scored_cast(&state, breach));
+
+        // 2. Negative control: 3 Mountains leaves reach 1 (< Pyretic Ritual's 2).
+        let (state, breach) = codex_ritual_board(3);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 3a. Chained net-positive rituals sorted cheapest first: reach 1 buys
+        //     Dark Ritual ({B} -> +3) which refunds Seething Song ({2}{R} -> +5).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Seething Song", true, "Add {R}{R}{R}{R}{R}.")
+            .with_mana_cost(two_r());
+        scenario.add_real_card(P0, "Dark Ritual", Zone::Hand, db);
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+
+        // 3b. Phase 1 net-neutral Manamorphose ({1}{R/G} -> +2) refunds Shock ({R}).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..4 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        scenario.add_real_card(P0, "Manamorphose", Zone::Hand, db);
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Shock", true, "Shock deals 2 damage to any target.")
+            .with_mana_cost(one_r());
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+
+        // 3c. Phase 1 Pyretic Ritual (2 -> +3, reach 2 -> 3) unlocks a 3-mana
+        //     discard/mill filler spell.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..4 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario);
+        scenario.add_real_card(P0, "Pyretic Ritual", Zone::Hand, db);
+        scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Wheel Filler",
+                false,
+                "Draw three cards, then discard three cards.",
+            )
+            .with_mana_cost(two_r());
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+
+        // 4. Fail-closed controls:
+        //    (a) Restricted spell mana (Meeting of the Five) yields 0.
+        //    (b) Mandatory additional cost (Sacrifice) yields 0.
+        //    (c) Targeted mana spell (Narset's Rebuke) needs a legal target (CR 601.2c).
+        //    (d) Self-exiling mana spell (Rousing Refrain) does not enter graveyard.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..10 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let meeting = scenario.add_real_card(P0, "Meeting of the Five", Zone::Hand, db);
+        let sacrifice = scenario.add_real_card(P0, "Sacrifice", Zone::Hand, db);
+        let rebuke = scenario.add_real_card(P0, "Narset's Rebuke", Zone::Hand, db);
+        let refrain = scenario.add_real_card(P0, "Rousing Refrain", Zone::Hand, db);
+        scenario.add_creature_from_oracle(P0, "Bear", 2, 2, "");
+        let no_creature_state = {
+            let mut s = GameScenario::new();
+            s.at_phase(Phase::PreCombatMain);
+            let r = s.add_real_card(P0, "Narset's Rebuke", Zone::Hand, db);
+            (s.build().state().clone(), r)
+        };
+        let state = scenario.build().state().clone();
+        assert_eq!(spell_mana_yield(&state, P0, &state.objects[&meeting]), 0);
+        assert_eq!(spell_mana_yield(&state, P0, &state.objects[&sacrifice]), 0);
+        assert_eq!(
+            spell_mana_yield(
+                &no_creature_state.0,
+                P0,
+                &no_creature_state.0.objects[&no_creature_state.1]
+            ),
+            0
+        );
+        assert_eq!(spell_mana_yield(&state, P0, &state.objects[&rebuke]), 3);
+        assert!(spell_exiles_self_on_resolution(&state.objects[&refrain]));
     }
 }
