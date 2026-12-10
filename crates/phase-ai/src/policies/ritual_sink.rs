@@ -84,10 +84,11 @@ use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
+use engine::game::static_abilities::player_mana_spend_permission_for_spell_object;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
-    Duration, Effect, ManaProduction, TargetFilter,
+    Duration, Effect, ManaProduction, ManaSpendPermission, TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -252,17 +253,34 @@ impl ManaSupply {
     /// outnumber the supply of those types. Exact for this bipartite shape and
     /// a fixed 64-subset walk per card.
     ///
+    /// When `permission` applies (CR 609.4b), each single-mana pip allowed by
+    /// the concession may be paid with any mana type: `AnyColor` relaxes
+    /// coloured pips but not `{C}` (CR 106.1a), while `AnyTypeOrColor` also
+    /// relaxes `{C}` (CR 118.14).
+    ///
     /// A pip whose payment is not one mana of a named type (Phyrexian life,
     /// {2/W}'s two generic, {S}, {Z}, {X}) is left out: it may be paid another
     /// way, so leaving it out over-states what is castable — the stand-down
     /// direction.
-    fn covers_pips(&self, cost: &ManaCost) -> bool {
+    fn covers_pips(&self, cost: &ManaCost, permission: Option<ManaSpendPermission>) -> bool {
         let ManaCost::Cost { shards, .. } = cost else {
             return true;
         };
+        let all_types: ManaTypeSet = ManaType::ALL.into_iter().collect();
         let pips: Vec<ManaTypeSet> = shards
             .iter()
-            .filter_map(|shard| shard.single_mana_payment_types())
+            .filter_map(|shard| {
+                let types = shard.single_mana_payment_types()?;
+                if permission.is_some_and(|perm| {
+                    types
+                        .iter()
+                        .any(|required| perm.allows_payment_as(required))
+                }) {
+                    Some(all_types)
+                } else {
+                    Some(types)
+                }
+            })
             .collect();
         if pips.is_empty() {
             return true;
@@ -442,6 +460,21 @@ fn is_mana_producer_spell(object: &GameObject) -> bool {
         || temporary_mana_grant_parts(object).is_some()
 }
 
+/// CR 601.2h + CR 609.4b + CR 118.14: whether `supply` covers `obj`'s
+/// coloured and colourless pips, consulting the engine's spend-permission
+/// authority only when raw pip matching fails.
+fn supply_covers_spell(ctx: &PolicyContext<'_>, supply: &ManaSupply, obj: &GameObject) -> bool {
+    if supply.covers_pips(&obj.mana_cost, None) {
+        return true;
+    }
+    let Some(permission) =
+        player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, obj.id)
+    else {
+        return false;
+    };
+    supply.covers_pips(&obj.mana_cost, Some(permission))
+}
+
 /// True when some nonland card in hand other than `ritual_id` costs at most
 /// `reach` AND can legally be cast in this window.
 ///
@@ -483,7 +516,7 @@ fn hand_has_sink(
         }
         obj.mana_cost.mana_value() <= reach
             && castable_in_window(obj, main_phase)
-            && colors.is_none_or(|supply| supply.covers_pips(&obj.mana_cost))
+            && colors.is_none_or(|supply| supply_covers_spell(ctx, supply, obj))
     })
 }
 
@@ -523,7 +556,7 @@ fn command_zone_has_sink(ctx: &PolicyContext<'_>, reach: u32, colors: Option<&Ma
                 .saturating_add(commander_tax(ctx.state, id))
                 <= reach
             && castable_in_window(obj, main_phase)
-            && colors.is_none_or(|supply| supply.covers_pips(&obj.mana_cost))
+            && colors.is_none_or(|supply| supply_covers_spell(ctx, supply, obj))
     })
 }
 
@@ -1354,23 +1387,39 @@ mod tests {
         let mut supply = ManaSupply::default();
         supply.add(ManaType::Blue, 1);
         supply.add(ManaType::White, 1);
-        assert!(supply.covers_pips(&cost(
-            3,
-            vec![ManaCostShard::WhiteBlue, ManaCostShard::Blue]
-        )));
-        assert!(!supply.covers_pips(&cost(
-            0,
-            vec![
-                ManaCostShard::Blue,
-                ManaCostShard::BlueBlack,
-                ManaCostShard::Blue
-            ]
-        )));
+        assert!(supply.covers_pips(
+            &cost(3, vec![ManaCostShard::WhiteBlue, ManaCostShard::Blue]),
+            None,
+        ));
+        assert!(!supply.covers_pips(
+            &cost(
+                0,
+                vec![
+                    ManaCostShard::Blue,
+                    ManaCostShard::BlueBlack,
+                    ManaCostShard::Blue
+                ]
+            ),
+            None,
+        ));
         // Phyrexian and {2/W} pips are payable another way: left out.
-        assert!(supply.covers_pips(&cost(
-            0,
-            vec![ManaCostShard::PhyrexianRed, ManaCostShard::TwoGreen]
-        )));
+        assert!(supply.covers_pips(
+            &cost(
+                0,
+                vec![ManaCostShard::PhyrexianRed, ManaCostShard::TwoGreen]
+            ),
+            None,
+        ));
+        let mut black_only = ManaSupply::default();
+        black_only.add(ManaType::Black, 3);
+        let two_u = cost(2, vec![ManaCostShard::Blue]);
+        let two_c = cost(2, vec![ManaCostShard::Colorless]);
+        assert!(!black_only.covers_pips(&two_u, None));
+        assert!(black_only.covers_pips(&two_u, Some(ManaSpendPermission::AnyColor)));
+        // CR 106.1a + CR 609.4b: "any color" relaxes coloured pips, not {C}.
+        assert!(!black_only.covers_pips(&two_c, Some(ManaSpendPermission::AnyColor)));
+        // CR 118.14: "mana of any type" also relaxes {C}.
+        assert!(black_only.covers_pips(&two_c, Some(ManaSpendPermission::AnyTypeOrColor)));
     }
 
     fn rain_board(lands: usize, follow_up_generic: u32) -> (GameState, ObjectId) {
@@ -1442,5 +1491,163 @@ mod tests {
             !casts(&state, ritual),
             "Dark Ritual off a Swamp into Divination is vetoed"
         );
+    }
+
+    /// Spend-as-any-color and mana-of-any-type permissions keep rituals that
+    /// fund off-colour follow-ups (and {C} when any-type applies) even when the
+    /// static source itself is tapped.
+    #[test]
+    fn spend_permission_keeps_off_colour_ritual_sink() {
+        const CHROMATIC_ORRERY: &str = "You may spend mana as though it were mana of any color.\n\
+{T}: Add {C}{C}{C}{C}{C}.\n\
+{5}, {T}: Draw a card for each color among permanents you control.";
+        const VIZIER_OF_THE_MENAGERIE: &str =
+            "You may look at the top card of your library any time.\n\
+You may cast creature spells from the top of your library.\n\
+You can spend mana of any type to cast creature spells.";
+
+        // 1. Tapped Chromatic Orrery + 1 Swamp + Dark Ritual + Divination ({2}{U}).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let orrery = scenario
+            .add_artifact_from_oracle(P0, "Chromatic Orrery", CHROMATIC_ORRERY)
+            .id();
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let divination = scenario
+            .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+            .with_mana_cost(cost(2, vec![ManaCostShard::Blue]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.objects.get_mut(&orrery).unwrap().tapped = true;
+        assert!(
+            state.objects[&orrery].tapped,
+            "reach guard: Orrery is tapped"
+        );
+        assert_eq!(
+            player_mana_spend_permission_for_spell_object(&state, P0, divination),
+            Some(ManaSpendPermission::AnyColor),
+            "reach guard: Orrery grants AnyColor while tapped"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let config = AiConfig::default();
+        assert!(
+            engine::ai_support::candidate_actions(&state)
+                .iter()
+                .any(|candidate| matches!(
+                    candidate.action,
+                    GameAction::CastSpell { object_id, .. } if object_id == ritual
+                )),
+            "reach guard: the engine issues the Dark Ritual cast"
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == ritual)
+                        && score.is_finite()
+                }),
+            "tapped Chromatic Orrery keeps Dark Ritual into Divination in the scored pool"
+        );
+
+        // 2. Tapped Chromatic Orrery does NOT cover a {2}{C} colourless pip (CR 106.1a).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let orrery = scenario
+            .add_artifact_from_oracle(P0, "Chromatic Orrery", CHROMATIC_ORRERY)
+            .id();
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Void Spell", false, "Draw a card.")
+            .with_mana_cost(cost(2, vec![ManaCostShard::Colorless]));
+        let mut state = scenario.build().state().clone();
+        state.objects.get_mut(&orrery).unwrap().tapped = true;
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 3. Vizier of the Menagerie covers {C} on creature spells, not sorceries.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_creature_from_oracle(
+            P0,
+            "Vizier of the Menagerie",
+            3,
+            4,
+            VIZIER_OF_THE_MENAGERIE,
+        );
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let eldrazi = scenario
+            .add_creature_to_hand(P0, "Eldrazi", 3, 2)
+            .with_mana_cost(cost(2, vec![ManaCostShard::Colorless]))
+            .id();
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            player_mana_spend_permission_for_spell_object(&state, P0, eldrazi),
+            Some(ManaSpendPermission::AnyTypeOrColor),
+            "reach guard: Vizier grants AnyTypeOrColor to creature spells"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_creature_from_oracle(
+            P0,
+            "Vizier of the Menagerie",
+            3,
+            4,
+            VIZIER_OF_THE_MENAGERIE,
+        );
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let divination = scenario
+            .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+            .with_mana_cost(cost(2, vec![ManaCostShard::Blue]))
+            .id();
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            player_mana_spend_permission_for_spell_object(&state, P0, divination),
+            None,
+            "reach guard: Vizier does not apply to non-creature spells"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 4. Tapped Chromatic Orrery + {2}{U} commander in command zone (no hand sinks).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let orrery = scenario
+            .add_artifact_from_oracle(P0, "Chromatic Orrery", CHROMATIC_ORRERY)
+            .id();
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.objects.get_mut(&orrery).unwrap().tapped = true;
+        let cmd_id = create_object(
+            &mut state,
+            CardId(99),
+            AI,
+            "Blue Commander".to_string(),
+            Zone::Command,
+        );
+        let cmd_obj = state.objects.get_mut(&cmd_id).unwrap();
+        cmd_obj.card_types.core_types.push(CoreType::Creature);
+        cmd_obj.mana_cost = cost(2, vec![ManaCostShard::Blue]);
+        cmd_obj.is_commander = true;
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_commander");
     }
 }
