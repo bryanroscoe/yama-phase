@@ -24488,8 +24488,11 @@ pub(crate) fn defending_player_reads_attack_authority(
 /// announced), a [`TargetFilter::ParentTargetSlot`] whose slot is absent,
 /// illegal or holds an object, a source owner whose identity is unavailable, or a filter
 /// declaring its own slot when no player was announced into it. The effect
-/// then affects no one; other filters retain their fallback.
-pub(crate) fn resolve_player_for_context_ref(
+/// then affects no one; other filters retain their fallback. Public so the AI
+/// reads the player a pending instruction names (`phase-ai`'s combo protection
+/// reads who a "loses the game" / "wins the game" on the stack names) as the
+/// resolver will, instead of re-deriving it.
+pub fn resolve_player_for_context_ref(
     state: &GameState,
     ability: &ResolvedAbility,
     target_filter: &TargetFilter,
