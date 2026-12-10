@@ -1,3 +1,4 @@
+use engine::game::casting::display_spell_cost;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::types::ability::{
@@ -356,7 +357,7 @@ fn graveyard_enabler_verdict(
     // (`mana_capacity`, every source's real yield) runs only then.
     let (arrivals, fuel) = if enabler.counts_later_arrivals {
         let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player)
-            .saturating_sub(object.mana_cost.mana_value());
+            .saturating_sub(effective_hand_mana_value(ctx.state, ctx.ai_player, object));
         let cast_arrivals = player
             .hand
             .iter()
@@ -365,7 +366,8 @@ fn graveyard_enabler_verdict(
             .filter(|card| {
                 (card.card_types.core_types.contains(&CoreType::Instant)
                     || card.card_types.core_types.contains(&CoreType::Sorcery))
-                    && card.mana_cost.mana_value() <= reach
+                    && matches!(card.mana_cost, ManaCost::Cost { .. })
+                    && effective_hand_mana_value(ctx.state, ctx.ai_player, card) <= reach
             })
             .count() as u32;
         (
@@ -383,7 +385,7 @@ fn graveyard_enabler_verdict(
         let matching_sacrificed = if fuel.sacrificed_cards.is_empty() {
             0
         } else {
-            let card_filter = without_graveyard_zone_prop(affected);
+            let card_filter = without_zone_prop(affected, Zone::Graveyard);
             fuel.sacrificed_cards
                 .iter()
                 .filter(|&&id| matches_target_filter(ctx.state, id, &card_filter, &filter_context))
@@ -463,20 +465,27 @@ fn effects_fill_own_graveyard(ability: &AbilityDefinition) -> bool {
         })
 }
 
-/// Strip graveyard zone constraints from `filter` so a battlefield permanent that
-/// is about to be sacrificed into its owner's graveyard can be tested against the
-/// grant's card-type and controller population rules.
-fn without_graveyard_zone_prop(filter: &TargetFilter) -> TargetFilter {
+/// CR 601.2f: effective mana value of casting `card` from hand, applying
+/// active cost reductions (`display_spell_cost`) when available.
+fn effective_hand_mana_value(state: &GameState, player: PlayerId, card: &GameObject) -> u32 {
+    display_spell_cost(state, player, card.id)
+        .as_ref()
+        .unwrap_or(&card.mana_cost)
+        .mana_value()
+}
+
+/// Strip `zone` constraints from `filter` so a permanent moving from the
+/// battlefield or hand into the target zone can be tested against the
+/// filter's type and controller rules.
+fn without_zone_prop(filter: &TargetFilter, zone: Zone) -> TargetFilter {
     match filter {
         TargetFilter::Typed(typed) => {
             let properties = typed
                 .properties
                 .iter()
                 .filter(|prop| match prop {
-                    FilterProp::InZone {
-                        zone: Zone::Graveyard,
-                    } => false,
-                    FilterProp::InAnyZone { zones } if zones.contains(&Zone::Graveyard) => false,
+                    FilterProp::InZone { zone: z } if *z == zone => false,
+                    FilterProp::InAnyZone { zones } if zones.contains(&zone) => false,
                     _ => true,
                 })
                 .cloned()
@@ -488,13 +497,19 @@ fn without_graveyard_zone_prop(filter: &TargetFilter) -> TargetFilter {
             })
         }
         TargetFilter::Not { filter } => TargetFilter::Not {
-            filter: Box::new(without_graveyard_zone_prop(filter)),
+            filter: Box::new(without_zone_prop(filter, zone)),
         },
         TargetFilter::Or { filters } => TargetFilter::Or {
-            filters: filters.iter().map(without_graveyard_zone_prop).collect(),
+            filters: filters
+                .iter()
+                .map(|inner| without_zone_prop(inner, zone))
+                .collect(),
         },
         TargetFilter::And { filters } => TargetFilter::And {
-            filters: filters.iter().map(without_graveyard_zone_prop).collect(),
+            filters: filters
+                .iter()
+                .map(|inner| without_zone_prop(inner, zone))
+                .collect(),
         },
         other => other.clone(),
     }
@@ -619,12 +634,126 @@ fn eligible_sacrifice_permanents(
     (total_matching, nonlands)
 }
 
+struct HandSacrificeBudget<'a> {
+    enabler_id: ObjectId,
+    hand: &'a engine::im::Vector<ObjectId>,
+    remaining_reach: &'a mut u32,
+    land_drop_available: &'a mut bool,
+    activation_mana: u32,
+}
+
+/// Scans `budget.hand` for permanent cards matching `filter` that could enter
+/// the battlefield this turn and be sacrificed by `source`: returns sorted
+/// `(cast_mv, is_land, id)` ordered cheapest first (and nonlands before lands).
+fn eligible_hand_sacrifice_permanents(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    filter: &TargetFilter,
+    already_counted: &[ObjectId],
+    yielded: &[ObjectId],
+    budget: &HandSacrificeBudget<'_>,
+) -> Vec<(u32, bool, ObjectId)> {
+    let card_filter = without_zone_prop(filter, Zone::Battlefield);
+    let filter_context = FilterContext::from_source(ctx.state, source.id);
+    let mut candidates = Vec::new();
+    for &id in budget.hand {
+        if id == budget.enabler_id || already_counted.contains(&id) || yielded.contains(&id) {
+            continue;
+        }
+        let Some(card) = ctx.state.objects.get(&id) else {
+            continue;
+        };
+        if card.card_types.core_types.contains(&CoreType::Instant)
+            || card.card_types.core_types.contains(&CoreType::Sorcery)
+        {
+            continue;
+        }
+        if card.card_types.core_types.contains(&CoreType::Land) {
+            if *budget.land_drop_available
+                && matches_target_filter(ctx.state, card.id, &card_filter, &filter_context)
+            {
+                candidates.push((0, true, card.id));
+            }
+            continue;
+        }
+        // CR 118.6 + CR 202.1b: `ManaCost::NoCost` cannot be cast from hand.
+        if !matches!(card.mana_cost, ManaCost::Cost { .. }) {
+            continue;
+        }
+        if matches_target_filter(ctx.state, card.id, &card_filter, &filter_context) {
+            let cast_mv = effective_hand_mana_value(ctx.state, ctx.ai_player, card);
+            candidates.push((cast_mv, false, card.id));
+        }
+    }
+    candidates.sort_by_key(|&(cast_mv, is_land, id)| (cast_mv, is_land, id));
+    candidates
+}
+
+fn plan_affordable_hand_fodder(
+    hand_candidates: &[(u32, bool, ObjectId)],
+    max_take: usize,
+    mut avail: u32,
+    mut land_avail: bool,
+    activation_mana: u32,
+) -> (Vec<ObjectId>, u32, bool) {
+    let mut taken = Vec::new();
+    for &(cast_mv, is_land, id) in hand_candidates {
+        if taken.len() >= max_take {
+            break;
+        }
+        if is_land && !land_avail {
+            continue;
+        }
+        let step_cost = cast_mv.saturating_add(activation_mana);
+        if step_cost <= avail {
+            avail = avail.saturating_sub(step_cost);
+            if is_land {
+                land_avail = false;
+            }
+            taken.push(id);
+        }
+    }
+    (taken, avail, land_avail)
+}
+
+fn count_affordable_hand_fodder(
+    hand_candidates: &[(u32, bool, ObjectId)],
+    budget: &HandSacrificeBudget<'_>,
+) -> usize {
+    let (taken, _, _) = plan_affordable_hand_fodder(
+        hand_candidates,
+        usize::MAX,
+        *budget.remaining_reach,
+        *budget.land_drop_available,
+        budget.activation_mana,
+    );
+    taken.len()
+}
+
+fn take_affordable_hand_fodder(
+    hand_candidates: &[(u32, bool, ObjectId)],
+    max_take: usize,
+    budget: &mut HandSacrificeBudget<'_>,
+) -> Vec<ObjectId> {
+    let (taken, next_reach, next_land) = plan_affordable_hand_fodder(
+        hand_candidates,
+        max_take,
+        *budget.remaining_reach,
+        *budget.land_drop_available,
+        budget.activation_mana,
+    );
+    *budget.remaining_reach = next_reach;
+    *budget.land_drop_available = next_land;
+    taken
+}
+
 fn collect_sacrifice_yields(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
     cost: &AbilityCost,
     max_activations: Option<usize>,
     already_counted: &[ObjectId],
+    hand_budget: &mut HandSacrificeBudget<'_>,
     yielded: &mut Vec<ObjectId>,
 ) {
     if max_activations == Some(0) {
@@ -642,8 +771,19 @@ fn collect_sacrifice_yields(
                 }
             }
             filter => {
-                let (total_matching, non_token_owned) =
+                let (bf_total, bf_non_token_owned) =
                     eligible_sacrifice_permanents(ctx, source, filter, already_counted, yielded);
+                let hand_candidates = eligible_hand_sacrifice_permanents(
+                    ctx,
+                    source,
+                    filter,
+                    already_counted,
+                    yielded,
+                    hand_budget,
+                );
+                let affordable_hand_count =
+                    count_affordable_hand_fodder(&hand_candidates, hand_budget);
+                let total_matching = bf_total + affordable_hand_count;
                 match &sacrifice.requirement {
                     SacrificeRequirement::ObjectCount {
                         bounds: CostObjectCount::Exactly { count },
@@ -651,21 +791,38 @@ fn collect_sacrifice_yields(
                         let per_activation = (*count).max(1) as usize;
                         let possible = total_matching / per_activation;
                         let activations = max_activations.map_or(possible, |cap| cap.min(possible));
-                        let max_yield = activations.saturating_mul(per_activation);
-                        yielded.extend(non_token_owned.into_iter().take(max_yield));
+                        let total_needed = activations.saturating_mul(per_activation);
+                        let bf_take = total_needed.min(bf_non_token_owned.len());
+                        let hand_needed = total_needed.saturating_sub(bf_take);
+                        let taken_hand =
+                            take_affordable_hand_fodder(&hand_candidates, hand_needed, hand_budget);
+                        yielded.extend(bf_non_token_owned.into_iter().take(bf_take));
+                        yielded.extend(taken_hand);
                     }
                     SacrificeRequirement::ObjectCount {
                         bounds: CostObjectCount::AtLeast { count },
                     } => {
                         if total_matching >= (*count as usize) {
-                            yielded.extend(non_token_owned);
+                            let taken_hand = take_affordable_hand_fodder(
+                                &hand_candidates,
+                                usize::MAX,
+                                hand_budget,
+                            );
+                            yielded.extend(bf_non_token_owned);
+                            yielded.extend(taken_hand);
                         }
                     }
                     SacrificeRequirement::Variable
                     | SacrificeRequirement::All
                     | SacrificeRequirement::Aggregate { .. } => {
                         if total_matching > 0 {
-                            yielded.extend(non_token_owned);
+                            let taken_hand = take_affordable_hand_fodder(
+                                &hand_candidates,
+                                usize::MAX,
+                                hand_budget,
+                            );
+                            yielded.extend(bf_non_token_owned);
+                            yielded.extend(taken_hand);
                         }
                     }
                 }
@@ -678,13 +835,23 @@ fn collect_sacrifice_yields(
                     let child_cap = match &sacrifice.target {
                         TargetFilter::SelfRef => 1,
                         filter => {
-                            let (total_matching, _) = eligible_sacrifice_permanents(
+                            let (bf_total, _) = eligible_sacrifice_permanents(
                                 ctx,
                                 source,
                                 filter,
                                 already_counted,
                                 yielded,
                             );
+                            let hand_candidates = eligible_hand_sacrifice_permanents(
+                                ctx,
+                                source,
+                                filter,
+                                already_counted,
+                                yielded,
+                                hand_budget,
+                            );
+                            let total_matching = bf_total
+                                + count_affordable_hand_fodder(&hand_candidates, hand_budget);
                             match &sacrifice.requirement {
                                 SacrificeRequirement::ObjectCount {
                                     bounds: CostObjectCount::Exactly { count },
@@ -724,6 +891,7 @@ fn collect_sacrifice_yields(
                         child,
                         composite_cap,
                         already_counted,
+                        hand_budget,
                         yielded,
                     );
                 }
@@ -737,28 +905,38 @@ fn collect_sacrifice_yields(
                     child,
                     max_activations,
                     already_counted,
+                    hand_budget,
                     yielded,
                 );
             }
         }
         AbilityCost::PerCounter { base, .. } => {
-            collect_sacrifice_yields(ctx, source, base, max_activations, already_counted, yielded);
+            collect_sacrifice_yields(
+                ctx,
+                source,
+                base,
+                max_activations,
+                already_counted,
+                hand_budget,
+                yielded,
+            );
         }
         _ => {}
     }
 }
 
-/// Returns non-token permanents owned and controlled by `ctx.ai_player` that
-/// reach the graveyard when sacrificed to pay `cost` across up to
-/// `max_activations` activations this turn (CR 701.21a). Tokens vanish rather
-/// than becoming graveyard cards (CR 111.7 / CR 704.5d), and stolen permanents
-/// go to their owner's graveyard.
+/// Returns non-token permanents owned and controlled by `ctx.ai_player` (and
+/// affordable matching permanents in hand) that reach the graveyard when
+/// sacrificed to pay `cost` across up to `max_activations` activations this turn
+/// (CR 701.21a). Tokens vanish rather than becoming graveyard cards (CR 111.7 /
+/// CR 704.5d), and stolen permanents go to their owner's graveyard.
 fn sacrifice_cost_yield_candidates(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
     cost: &AbilityCost,
     max_activations: Option<usize>,
     already_counted: &[ObjectId],
+    hand_budget: &mut HandSacrificeBudget<'_>,
 ) -> Vec<ObjectId> {
     let mut yielded = Vec::new();
     collect_sacrifice_yields(
@@ -767,6 +945,7 @@ fn sacrifice_cost_yield_candidates(
         cost,
         max_activations,
         already_counted,
+        hand_budget,
         &mut yielded,
     );
     yielded
@@ -823,7 +1002,8 @@ fn graveyard_fuel_in_reach(
         .any(|card| {
             (card.card_types.core_types.contains(&CoreType::Instant)
                 || card.card_types.core_types.contains(&CoreType::Sorcery))
-                && card.mana_cost.mana_value() <= reach
+                && matches!(card.mana_cost, ManaCost::Cost { .. })
+                && effective_hand_mana_value(ctx.state, ctx.ai_player, card) <= reach
                 && card
                     .abilities
                     .iter()
@@ -887,7 +1067,7 @@ fn graveyard_fuel_in_reach(
         if !matches!(card.mana_cost, ManaCost::Cost { .. }) {
             continue;
         }
-        let card_mv = card.mana_cost.mana_value();
+        let card_mv = effective_hand_mana_value(ctx.state, ctx.ai_player, card);
         let mut cheapest_self_sac: Option<u32> = None;
         for ability in card
             .abilities
@@ -942,6 +1122,7 @@ fn graveyard_fuel_in_reach(
     }
     hand_self_sacrificers.sort_by_key(|&(total_mana, _)| total_mana);
     let mut remaining_reach = reach;
+    let mut land_drop_available = player.lands_played_this_turn == 0;
     for (total_mana, card_id) in hand_self_sacrificers {
         if total_mana <= remaining_reach {
             remaining_reach = remaining_reach.saturating_sub(total_mana);
@@ -951,8 +1132,12 @@ fn graveyard_fuel_in_reach(
         }
     }
     if let Some((act_mana, land_id)) = hand_sac_land {
-        if act_mana <= remaining_reach && !fuel.sacrificed_cards.contains(&land_id) {
-            fuel.sacrificed_cards.push(land_id);
+        if act_mana <= remaining_reach && land_drop_available {
+            remaining_reach = remaining_reach.saturating_sub(act_mana);
+            land_drop_available = false;
+            if !fuel.sacrificed_cards.contains(&land_id) {
+                fuel.sacrificed_cards.push(land_id);
+            }
         }
     }
     for object in ctx
@@ -993,12 +1178,20 @@ fn graveyard_fuel_in_reach(
                         reach,
                         player.life,
                     );
+                    let mut hand_budget = HandSacrificeBudget {
+                        enabler_id,
+                        hand: &player.hand,
+                        remaining_reach: &mut remaining_reach,
+                        land_drop_available: &mut land_drop_available,
+                        activation_mana: mana,
+                    };
                     let candidates = sacrifice_cost_yield_candidates(
                         ctx,
                         object,
                         cost,
                         max_activations,
                         &fuel.sacrificed_cards,
+                        &mut hand_budget,
                     );
                     fuel.sacrificed_cards.extend(candidates);
                 }
@@ -2139,6 +2332,226 @@ mod tests {
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_unusable",
             "spent land drop prevents playing Wooded Foothills this turn"
+        );
+    }
+
+    /// CR 601.2f: prospective graveyard arrivals are priced with active cost
+    /// reductions (`display_spell_cost`), so stacked Goblin Electromancers
+    /// keep Underworld Breach when Divination ({2}{U} -> {U}) arrives within reach.
+    #[test]
+    fn effective_cost_reductions_reach_graveyard_arrivals() {
+        const ELECTROMANCER_ORACLE: &str =
+            "Instant and sorcery spells you cast cost {1} less to cast.";
+
+        let electromancer_board = |electromancers: usize, divination_cost: ManaCost| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            for _ in 0..electromancers {
+                scenario.add_creature_from_oracle(
+                    P0,
+                    "Goblin Electromancer",
+                    2,
+                    2,
+                    ELECTROMANCER_ORACLE,
+                );
+            }
+            let breach = scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Red],
+                    generic: 1,
+                })
+                .id();
+            let divination = scenario
+                .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+                .with_mana_cost(divination_cost)
+                .id();
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            for _ in 0..2 {
+                scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            }
+            (scenario.build().state().clone(), breach, divination)
+        };
+
+        let two_u = ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 2,
+        };
+        // Two Electromancers reduce {2}{U} Divination to MV 1, leaving {R} to escape Bolt.
+        let (state, breach, divination) = electromancer_board(2, two_u.clone());
+        assert_eq!(
+            display_spell_cost(&state, P0, divination).map(|cost| cost.mana_value()),
+            Some(1),
+            "reach guard: two Electromancers reduce {{2}}{{U}} Divination to MV 1"
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(
+            scored_cast(&state, breach),
+            "reduced Divination arrival keeps Breach in the scored pool"
+        );
+
+        // One Electromancer leaves {2}{U} at MV 2; with only 3 Mountains, Breach leaves reach 1? Wait: board has 4 lands -> reach 2!
+        // Use 3 total lands (2 Mountains + 1 Island) for the 1-Electromancer negative control so reach == 1 < 2.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_basic_land(P0, ManaColor::Blue);
+        scenario.add_creature_from_oracle(P0, "Goblin Electromancer", 2, 2, ELECTROMANCER_ORACLE);
+        let breach_short = scenario
+            .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 1,
+            })
+            .id();
+        let div_short = scenario
+            .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+            .with_mana_cost(two_u)
+            .id();
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        for _ in 0..2 {
+            scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        }
+        let state_short = scenario.build().state().clone();
+        assert_eq!(
+            display_spell_cost(&state_short, P0, div_short).map(|cost| cost.mana_value()),
+            Some(2),
+            "reach guard: one Electromancer leaves {{2}}{{U}} at MV 2"
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state_short, breach_short)),
+            "graveyard_enabler_unusable"
+        );
+
+        // Negative control: ManaCost::NoCost cannot be cast from hand (CR 118.6).
+        let (state_nocost, breach_nocost, _) = electromancer_board(0, ManaCost::NoCost);
+        assert_eq!(
+            kind(&enabler_verdict(&state_nocost, breach_nocost)),
+            "graveyard_enabler_unusable"
+        );
+    }
+
+    /// Affordable matching permanents in hand (e.g. Ornithopter) can be cast and
+    /// fed to an existing battlefield sacrifice outlet (Ashnod's Altar), bounded
+    /// by remaining mana and single-use outlet caps.
+    #[test]
+    fn hand_permanents_feed_battlefield_sacrifice_outlets() {
+        let outlet_hand_board =
+            |mountains: usize,
+             bf_lions: usize,
+             gy_lands: usize,
+             outlet_oracle: &str,
+             hand_creatures: &[(ManaCost, usize)]| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+                for _ in 0..mountains {
+                    scenario.add_basic_land(P0, ManaColor::Red);
+                }
+                scenario.add_artifact_from_oracle(P0, "Sacrifice Outlet", outlet_oracle);
+                for _ in 0..bf_lions {
+                    scenario.add_creature(P0, "Savannah Lions", 2, 1);
+                }
+                let breach = scenario
+                    .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                    .with_mana_cost(ManaCost::Cost {
+                        shards: vec![ManaCostShard::Red],
+                        generic: 1,
+                    })
+                    .id();
+                for (creature_cost, count) in hand_creatures {
+                    for _ in 0..*count {
+                        scenario
+                            .add_creature_to_hand(P0, "Fodder Creature", 0, 2)
+                            .with_mana_cost(creature_cost.clone());
+                    }
+                }
+                scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+                for _ in 0..gy_lands {
+                    scenario.add_land_to_graveyard(P0, "Spent Mountain");
+                }
+                (scenario.build().state().clone(), breach)
+            };
+
+        let one = || ManaCost::Cost {
+            shards: Vec::new(),
+            generic: 1,
+        };
+        let two = || ManaCost::Cost {
+            shards: Vec::new(),
+            generic: 2,
+        };
+
+        // 1. Exact scenario: Ashnod's Altar + Ornithopter ({0}) + Bolt + 2 lands.
+        let (state, breach) = outlet_hand_board(
+            3,
+            0,
+            2,
+            "Sacrifice a creature: Add {C}{C}.",
+            &[(ManaCost::zero(), 1)],
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(
+            scored_cast(&state, breach),
+            "Ornithopter in hand + Ashnod's Altar keeps Breach in the scored pool"
+        );
+
+        // 2. Budget cap: two {1} creatures in hand; 3 Mountains reaches only 1, 4 reaches both.
+        let (state, breach) =
+            outlet_hand_board(3, 0, 1, "Sacrifice a creature: Scry 1.", &[(one(), 2)]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "3 Mountains (reach 1) buys only 1 of two {{1}} creatures"
+        );
+        let (state, breach) =
+            outlet_hand_board(4, 0, 1, "Sacrifice a creature: Scry 1.", &[(one(), 2)]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "4 Mountains (reach 2) buys both {{1}} creatures"
+        );
+
+        // 3. Single-use tap outlet uses at most 1 total sacrifice across board + hand.
+        let (state, breach) = outlet_hand_board(
+            3,
+            1,
+            1,
+            "{T}, Sacrifice a creature: Scry 1.",
+            &[(ManaCost::zero(), 2)],
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 4. Unaffordable {2} creature and ManaCost::NoCost creature do not count.
+        let (state, breach) =
+            outlet_hand_board(3, 0, 2, "Sacrifice a creature: Scry 1.", &[(two(), 1)]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, breach) = outlet_hand_board(
+            3,
+            0,
+            2,
+            "Sacrifice a creature: Scry 1.",
+            &[(ManaCost::NoCost, 1)],
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
         );
     }
 }
