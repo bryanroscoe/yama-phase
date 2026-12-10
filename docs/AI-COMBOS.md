@@ -429,6 +429,127 @@ seat's own search and discards read the leaf with no blinds, as main does at eve
 seat still loses many of the games in which it assembled the combo (lost-assembled rises with
 the assembly count).
 
+### Protection and when to go off (2026-12-09)
+
+A certified line wins if every opponent passes (CR 117.3d). Two pieces now weigh the opponent
+who does not:
+
+- **Protection kept for the combo turn** (`policies/combo_protection.rs`,
+  `ComboProtectionReservePolicy`). While the deciding seat holds every card of a combo it
+  rehearsed and won with, and the cards of it still to be cast cost at most one mana more than
+  its mana sources make, tapped ones included (`PursuitView::complete_cards`,
+  `zone_eval::mana_capacity`; a `with` payoff with an X is left out, since it spends what the
+  combo makes), casting its protection is rejected: an instant-speed counterspell (CR 701.6a)
+  whose target may be a noncreature spell (CR 115.1a; Counterspell, Negate, Swan Song, not
+  Essence Scatter or Stifle, which cannot counter what the line casts), or an instant-speed
+  spell that gives its permanents hexproof, shroud, indestructible, protection, phasing or
+  damage prevention (CR 702.11b, CR 702.18a, CR 702.12b, CR 702.16a, CR 702.26a, CR 615.1a).
+  Preventing combat damage only (Fog) protects nothing from removal, so it is never kept.
+  Exceptions keep the rejection safe:
+  - an opponent's spell or ability on the stack that would take one of the combo's cards: by
+    target (counter, destroy, exile, bounce or damage it), or without one, by its filter:
+    destroy all (CR 701.8a, Wrath of God, Shatterstorm), exile or return all from the
+    battlefield (CR 406.1, Farewell, an overloaded Cyclonic Rift), damage to each creature
+    (CR 120.3, Blasphemous Act), or the seat sacrificing one of a kind (CR 701.21a, Diabolic
+    Edict; "each player" and "each opponent" edicts such as Innocent Blood and Liliana's
+    Triumph, read for the seat as the resolver repeats them for each player). Taking control
+    takes a piece too (CR 613.1b): a theft or exchange that targets it (Act of Treason,
+    Switcheroo), "gain control of each" of a kind (Subjugate the Hobbits), or an Aura spell
+    that gives its controller the permanent it enchants, aimed at it (CR 303.4a; Control Magic,
+    Steal Artifact). That is what the card is kept for.
+  - the seat losing without it: the opponents' damage and life loss on the stack adding up to
+    its life (CR 120.3a, CR 119.3, CR 104.3b), with X read as announced on casting (CR 601.2b;
+    Exsanguinate, Blaze) and an X not yet known taken as lethal; or a spell or ability that
+    makes it lose the game (CR 104.3e) or an opponent win (CR 104.2b, CR 104.1); or the
+    creatures attacking it dealing at least its life in combat damage (CR 510.1a), on an empty
+    stack as well: every attacker before blockers are declared, then the unblocked ones and the
+    blocked ones with trample (CR 509.1h, CR 702.19b), double strike counted twice
+    (CR 702.4b). Teferi's Protection is cast to survive a lethal attack, never held for a
+    combo the seat would not live to play.
+- **When to go off** (`combo/timing.rs`, called from `certify::next_line_action` for a new line
+  only, never one being played). The found line is replayed on a copy, the opponents passing
+  as the search assumed, to read what it exposes: the spells it casts that can be countered,
+  and the seat's permanents it targets or activates (CR 608.2b). For each opponent the chance
+  it answers now comes only from what the seat may know (CR 400.2, CR 402.3): no card in hand
+  or no untapped mana is no risk; otherwise each unseen card in its hand is an answer at the
+  rate of the cards it has shown (graveyard, battlefield, exile, a revealed card) that answer
+  this line and that its open mana can cast, pulled toward a deck-agnostic prior. Its hand,
+  library, deck list and the random stream are never read.
+  - **The prior is the table's.** Half an answer in ten cards, split among the opponents still
+    in the game: a pod of four is not taken to hold three times the answers before any of
+    them shows one. A two-player game reads the whole prior, as before.
+  - **Cover matches the threat.** A spell of the line is covered only by a counterspell the
+    seat can still pay for after that spell is cast (read on the replay) and that can counter
+    a noncreature spell (Essence Scatter covers nothing); a spell that
+    protects permanents, such as Heroic Intervention, does nothing for a spell on the stack.
+    A line that exposes only permanents is covered by a payable spell that protects them, or
+    by a payable counterspell while every answer the seat has seen can be countered.
+  - **Holding back.** The line is held back for the turn when that chance is at least
+    `WAIT_RISK` (0.25), the seat has no cover, and its opponents' creatures could not deal it
+    its life next turn (CR 508.1a). A seat holds back at most one turn a game. A held line is
+    searched again in the same phase (the search memo does not count it as a miss), so an
+    opponent tapping out later lets it go; the searches a turn stay capped at three.
+  - **Bounded.** The check shares the search's deadline and plays the line once it has
+    passed, as main does; the replay answers at most 32 prompts for the opponents per step.
+
+  While it waits, the payoff and the cards the line casts stay held (`combo_hold.rs`).
+
+A seat with no catalog decides as before: the policy finds no complete combo, and the gate
+runs only on a line the catalog search found.
+
+Whole games (`deck_knowledge_in_whole_games`, seeds 1000-1199, paired with main on the same
+seeds; `WAIT_RISK` chosen on seeds 1000-1079):
+
+| Opponent | Knowledge | Wins main → branch | Gained | Lost | Went off into an answer | Lost while assembled |
+|---|---|---|---|---|---|---|
+| Fair | Rehearsed | 64 → 64 | 0 | 0 | 0 → 0 | 36 → 36 |
+| Fair | KnownBeforeGame | 66 → 66 | 0 | 0 | 0 → 0 | 39 → 39 |
+| Interactive | Rehearsed | 52 → 53 | 1 | 0 | 7 → 5 | 18 → 19 |
+| Interactive | KnownBeforeGame | 52 → 53 | 1 | 0 | 7 → 5 | 19 → 20 |
+
+Two games turned into wins and none into losses (sign test p = 0.5); 14 of 800 rows changed.
+Rerun after the round-1 review fixes (threats without a target, lethal X and game loss, the
+imminence gate, cover matched to the threat, the prior split among opponents, a held line
+searched again in its phase): the same 800 rows, row for row. Rerun again after the round-2
+fixes (lethal combat, Fog left out, the counterspell's target read, theft, each-player
+edicts): again the same 800 rows, row for row, seed 1057 included. The bench has no lethal
+attacks into a held counterspell, no theft and no edicts at the combo seat, so none of them fires
+there; their tests cover them. The bench is two-player and its
+combo deck holds no protection, so of those only the re-search could have moved a game, and
+none did.
+The gain is one game, seed 1057, in both arms: the seat waited out a turn in which the
+opponent, with four lands open and three cards in hand, cast Essence Scatter on Walking
+Ballista on main. At 0.35 no game changed
+its winner. The seat that waits does not always gain: on seed 1084 it held its line, was not
+answered, and lost on the turn main lost after being countered (so one more game is lost
+while assembled), and on seed 1028 it ends a game main left undecided at the turn cap with a
+loss on turn 28. The bench's combo deck holds no protection, so Step 2 and the cover rule do
+not fire in it; their tests do. The combo bench (`assembled_combos_played_by_the_ai` and
+`_with_a_catalog`) is unchanged, row for row: its opponents hold no cards, so every gate reads
+no risk.
+
+Cost: the gate replays the found line once to read its exposure, and once more for cover
+when the risk is high enough. It runs only when the search finds a new line, at most once per
+position the search memo covers. In a debug build, under a loaded bench, a 48-step line took
+0.3-0.9 s (median 0.73 s over 114 gates in 480 games, about 0.2 s a game); a seat without a
+catalog never reaches it, and the policy returns at its first, card-local check for every cast
+that is not protection.
+
+Still missing:
+
+- **Next-turn cover.** The plan's rule "wait only if cover is likely next turn" is not built;
+  waiting buys only the chance that the opponent taps out or empties its hand. A seat that
+  could draw or tutor protection next turn does not weigh that.
+- **Free answers and abilities.** A counterspell cast for an alternative cost (CR 118.9), which
+  open mana does not limit, is outside the model, on both sides: the engine has no production
+  check of whether an alternative cost is payable (only a test-support probe), so neither the
+  opponents' free answers nor the seat's own free protection (Force of Will, Pact of Negation)
+  are counted. An opponent's activated ability on the battlefield is not modelled either.
+- **Several opponents.** The prior is split among them, but their risks are combined as if
+  independent, and the seat waits for the table, not for a window per opponent.
+- **Recording the exposure during the search.** The gate replays the line instead of reading
+  what the search saw on the way, which is what costs the time above.
+
 ## Design
 
 ### 1. Deck plan
@@ -532,8 +653,9 @@ without Bryan's go-ahead.
    make triggers, tokens or cards, so most entries need a payoff from the deck beside them.
    The search now looks for one among the seat's other cards once it holds a resource
    (2026-11-13); nothing yet ranks a likely payoff above the rest of the hand.
-6. **Goal**: tutors done 2026-11-15. Still to do: mulligans, keeping and protecting
-   pieces, score term.
+6. **Goal**: tutors done 2026-11-15; keeping pieces (fork #26) and the score term (#29);
+   protection held for the combo turn and the choice of when to go off done 2026-12-09.
+   Still to do: mulligans.
 7. **Roles and opponents.**
 8. **Per-deck report** in Yama: for each deck, which of its combos the AI can run, and the
    engine gaps behind the ones it cannot.

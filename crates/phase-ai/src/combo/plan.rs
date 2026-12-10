@@ -180,6 +180,10 @@ pub(crate) struct DeckPlan {
     last_turn: Option<u32>,
     /// Rehearsals run in this game.
     run: usize,
+    /// The turns on which the seat held back a certified line it had found,
+    /// waiting for a turn in which an opponent is less likely to answer it
+    /// ([`super::timing`]).
+    pub(crate) held_back: Vec<u32>,
 }
 
 /// Rehearse `combo` for `player` from `state`. `None` when `state` is not a
@@ -1093,6 +1097,37 @@ impl PursuedCombo {
             .chain(&self.setup)
             .map(String::as_str)
     }
+
+    /// The mana value (CR 202.3) of the cards its win needs that `player` does
+    /// not yet control on the battlefield, each priced by its cheapest copy
+    /// `player` holds outside the battlefield and library. A `with` card whose
+    /// cost has an X (CR 107.3a) is left out: it spends what the combo makes.
+    fn cost_to_deploy(&self, state: &GameState, player: PlayerId) -> u32 {
+        let named = |object: &GameObject, card: &str| object.name.eq_ignore_ascii_case(card);
+        self.cards()
+            .filter(|card| {
+                !state
+                    .battlefield
+                    .iter()
+                    .filter_map(|id| state.objects.get(id))
+                    .any(|object| object.controller == player && named(object, card))
+            })
+            .filter_map(|card| {
+                let payoff = self.with.iter().any(|with| with.eq_ignore_ascii_case(card));
+                state
+                    .objects
+                    .values()
+                    .filter(|object| {
+                        object.owner == player
+                            && !matches!(object.zone, Zone::Battlefield | Zone::Library)
+                            && named(object, card)
+                            && !(payoff && object.mana_cost.has_x())
+                    })
+                    .map(|object| object.mana_cost.mana_value())
+                    .min()
+            })
+            .sum()
+    }
 }
 
 impl PursuitView {
@@ -1263,6 +1298,41 @@ impl PursuitView {
             visible: Box::new(engine::ai_support::visible_identity_test(state, player)),
             probe: std::cell::OnceCell::new(),
         })
+    }
+
+    /// The cards of every combo the deciding seat holds together at `state`
+    /// and could play soon: each card its rehearsed win needs (the combo's own,
+    /// its payoff, its setup) is in reach ([`Reach::missing`] is empty), and
+    /// those not yet on the battlefield cost at most one mana more than the
+    /// seat's mana sources make ([`PursuedCombo::cost_to_deploy`],
+    /// [`crate::zone_eval::mana_capacity`]): a land drop away. Empty when none
+    /// is, and for a seat with nothing to pursue.
+    pub(crate) fn complete_cards<'a>(&'a self, state: &'a GameState) -> Vec<&'a str> {
+        if self.combos.is_empty() {
+            return Vec::new();
+        }
+        let Some(reach) = Reach::new(state, self.player, None) else {
+            return Vec::new();
+        };
+        let capacity = std::cell::OnceCell::new();
+        let mut cards: Vec<&str> = Vec::new();
+        for combo in &self.combos {
+            if reach
+                .missing(combo)
+                .is_some_and(|missing| missing.is_empty())
+                && combo.cost_to_deploy(state, self.player)
+                    <= capacity
+                        .get_or_init(|| crate::zone_eval::mana_capacity(state, self.player))
+                        .saturating_add(1)
+            {
+                for card in combo.cards() {
+                    if !cards.iter().any(|known| known.eq_ignore_ascii_case(card)) {
+                        cards.push(card);
+                    }
+                }
+            }
+        }
+        cards
     }
 
     /// How much `player` wants the card it wants most among those a library

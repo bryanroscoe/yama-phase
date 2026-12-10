@@ -1961,6 +1961,277 @@ fn a_seat_keeps_its_combo_cards_when_it_bottoms_after_a_mulligan() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// When to go off: a found line is played now, or held back a turn while an answer is likely.
+// ---------------------------------------------------------------------------------------------
+
+/// What P1 shows across the table when P0 finds its line.
+#[derive(Clone, Copy)]
+struct Across {
+    /// P1's untapped Islands: the mana it could answer with.
+    open: usize,
+    /// P1's tapped Islands.
+    tapped: usize,
+    /// P1's hand, hidden from P0 (CR 402.3).
+    hand: &'static [&'static str],
+    /// P1's graveyard, public (CR 404.2).
+    graveyard: &'static [&'static str],
+    /// Cards in P1's library beside its 30 Wastes, hidden from P0 (CR 401.2).
+    library: &'static [&'static str],
+    /// P1's creatures.
+    creatures: &'static [&'static str],
+}
+
+/// An opponent who has shown three Counterspells ("Counter target spell.") and holds three
+/// cards with two Islands open.
+const LIKELY_ANSWER: Across = Across {
+    open: 2,
+    tapped: 0,
+    hand: &["Island", "Island", "Island"],
+    graveyard: &["Counterspell", "Counterspell", "Counterspell"],
+    library: &[],
+    creatures: &[],
+};
+
+/// The same opponent tapped out: it can cast nothing now.
+const TAPPED_OUT: Across = Across {
+    open: 0,
+    tapped: 2,
+    ..LIKELY_ANSWER
+};
+
+/// P0's first main-phase decision with Basalt Monolith on the battlefield, Power Artifact and
+/// Walking Ballista in hand, `lands` on the battlefield and `extra` cards in hand at `life`,
+/// across from `across`, made with `session` (a fresh one holding the rehearsed combo when
+/// `None`). Returns the answer, labelled ([`label`]; `None` for a pass), and the session.
+fn timing_answer(
+    db: &CardDatabase,
+    across: Across,
+    lands: &[&str],
+    extra: &[&str],
+    life: i32,
+    turn: u32,
+    session: Option<Arc<AiSession>>,
+) -> (Option<String>, Arc<AiSession>) {
+    let mut board = Board::new(db);
+    board.battlefield("Basalt Monolith");
+    board.hand("Power Artifact");
+    board.hand("Walking Ballista");
+    for card in extra {
+        board.hand(card);
+    }
+    for land in lands {
+        board.lands(land, 1);
+    }
+    board.scenario.with_life(P0, life);
+    for card in across.hand {
+        board.scenario.add_real_card(P1, card, Zone::Hand, db);
+    }
+    for card in across.graveyard {
+        board.scenario.add_real_card(P1, card, Zone::Graveyard, db);
+    }
+    for card in across.creatures {
+        board
+            .scenario
+            .add_real_card(P1, card, Zone::Battlefield, db);
+    }
+    let mut tapped = Vec::new();
+    for index in 0..across.open + across.tapped {
+        let island = board
+            .scenario
+            .add_real_card(P1, "Island", Zone::Battlefield, db);
+        if index >= across.open {
+            tapped.push(island);
+        }
+    }
+    for card in across.library {
+        board.scenario.add_real_card(P1, card, Zone::Library, db);
+    }
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    state.turn_number = turn;
+    for island in tapped {
+        state.objects.get_mut(&island).expect("P1's Island").tapped = true;
+    }
+    let session = session.unwrap_or_else(|| {
+        let entry = mana_combo();
+        Arc::new(
+            AiSession::from_game(&state)
+                .with_combos(P0, vec![entry.clone()])
+                .with_rehearsals(P0, [(entry.id.clone(), mana_combo_wins())]),
+        )
+    });
+    let answer = p0_answer_with(&state, &session);
+    (label(&state, &answer), session)
+}
+
+/// P0's two Islands: the mana for Power Artifact.
+const TWO_ISLANDS: &[&str] = &["Island", "Island"];
+
+/// The answer that starts the Basalt Monolith line: its abilities cost {2} less under Power
+/// Artifact, and the line starts by tapping it for mana.
+const GOES_OFF: Option<&str> = Some("activate Basalt Monolith#1");
+
+/// Across from an opponent who can cast nothing now, the seat plays the line it finds, as it
+/// did before it weighed answers: waiting must never cost it a win no visible answer can stop.
+/// What the opponent holds is hidden (CR 402.3), so three Counterspells in its hand change
+/// nothing.
+#[test]
+fn a_seat_goes_off_across_from_a_tapped_out_opponent() {
+    let db = integration_card_db();
+    let answer = |across| timing_answer(&db, across, TWO_ISLANDS, &[], OPPONENT_LIFE, 5, None).0;
+    assert_eq!(answer(TAPPED_OUT).as_deref(), GOES_OFF);
+    let holding = Across {
+        hand: &["Counterspell", "Counterspell", "Counterspell"],
+        ..TAPPED_OUT
+    };
+    assert_eq!(answer(holding).as_deref(), GOES_OFF);
+}
+
+/// Across from an opponent with two Islands open who has shown three Counterspells, the seat
+/// holds its line back and passes, the payoff and Power Artifact kept in hand. It holds back
+/// once a game: on its next turn, the same board, it goes off.
+#[test]
+fn a_seat_holds_its_line_one_turn_while_an_answer_is_likely() {
+    let db = integration_card_db();
+    let (answer, session) =
+        timing_answer(&db, LIKELY_ANSWER, TWO_ISLANDS, &[], OPPONENT_LIFE, 5, None);
+    assert_eq!(answer, None);
+    let (answer, _) = timing_answer(
+        &db,
+        LIKELY_ANSWER,
+        TWO_ISLANDS,
+        &[],
+        OPPONENT_LIFE,
+        7,
+        Some(session),
+    );
+    assert_eq!(answer.as_deref(), GOES_OFF);
+}
+
+/// A line held back is searched again in the same phase: what decided to hold it, the
+/// opponent's open mana, is not part of the position the seat remembers searching. Once the
+/// opponent has tapped out, on the same turn, the seat goes off.
+#[test]
+fn a_held_line_goes_off_once_the_opponent_taps_out_that_phase() {
+    let db = integration_card_db();
+    let (answer, session) =
+        timing_answer(&db, LIKELY_ANSWER, TWO_ISLANDS, &[], OPPONENT_LIFE, 5, None);
+    assert_eq!(answer, None);
+    let (answer, _) = timing_answer(
+        &db,
+        TAPPED_OUT,
+        TWO_ISLANDS,
+        &[],
+        OPPONENT_LIFE,
+        5,
+        Some(session),
+    );
+    assert_eq!(answer.as_deref(), GOES_OFF);
+}
+
+/// CR 508.1a: with Hill Giant across the table and 3 life, waiting a turn may lose the game,
+/// so the seat goes off into the likely answer. At 40 life the same board waits.
+#[test]
+fn a_seat_under_lethal_pressure_does_not_hold_its_line() {
+    let db = integration_card_db();
+    let giant = Across {
+        creatures: &["Hill Giant"],
+        ..LIKELY_ANSWER
+    };
+    let answer = |life| timing_answer(&db, giant, TWO_ISLANDS, &[], life, 5, None).0;
+    assert_eq!(answer(3).as_deref(), GOES_OFF);
+    assert_eq!(answer(OPPONENT_LIFE), None);
+}
+
+/// A seat that holds its own Counterspell with the mana to cast it after each of the line's
+/// spells goes off: it can fight over the line. The same hand with Hill Giant in its place,
+/// which Islands cannot cast, waits.
+#[test]
+fn a_seat_with_protection_for_its_line_goes_off() {
+    let db = integration_card_db();
+    let answer = |extra| {
+        timing_answer(
+            &db,
+            LIKELY_ANSWER,
+            &["Island"; 4],
+            extra,
+            OPPONENT_LIFE,
+            5,
+            None,
+        )
+        .0
+    };
+    assert_eq!(answer(&["Counterspell"]).as_deref(), GOES_OFF);
+    assert_eq!(answer(&["Hill Giant"]), None);
+}
+
+/// Cover must answer what the line fears. Across from an opponent who has shown Counterspells,
+/// the line's spells risk being countered, and Heroic Intervention ("Permanents you control gain
+/// hexproof and indestructible until end of turn."), with the Forests to cast it, protects
+/// permanents, never a spell on the stack: the seat waits.
+#[test]
+fn protection_for_permanents_does_not_cover_a_counterspell() {
+    let db = integration_card_db();
+    let lands = ["Island", "Island", "Forest", "Forest"];
+    let answer = timing_answer(
+        &db,
+        LIKELY_ANSWER,
+        &lands,
+        &["Heroic Intervention"],
+        OPPONENT_LIFE,
+        5,
+        None,
+    )
+    .0;
+    assert_eq!(answer, None);
+}
+
+/// Essence Scatter ("Counter target creature spell.") cannot counter the opponent's Counterspell
+/// (CR 115.1a: a spell targets only what its "target [something]" names), so four Islands and Essence
+/// Scatter are no cover: the seat still waits.
+#[test]
+fn a_creature_counter_does_not_cover_a_counterspell() {
+    let db = integration_card_db();
+    let answer = timing_answer(
+        &db,
+        LIKELY_ANSWER,
+        &["Island"; 4],
+        &["Essence Scatter"],
+        OPPONENT_LIFE,
+        5,
+        None,
+    )
+    .0;
+    assert_eq!(answer, None);
+}
+
+/// Whether the seat waits reads only what it may know of the opponent: its open mana, hand
+/// size and the cards it has shown. Across from an opponent who has shown nothing, the seat goes
+/// off; three Counterspells in its hand (CR 402.3) in place of Islands, or ten more cards in its
+/// library (CR 401.2), all Counterspells, are hidden, and decide alike. Read, either would hold the line.
+#[test]
+fn whether_a_seat_holds_its_line_does_not_depend_on_hidden_cards() {
+    let db = integration_card_db();
+    let answer = |across| timing_answer(&db, across, TWO_ISLANDS, &[], OPPONENT_LIFE, 5, None).0;
+    let unshown = Across {
+        graveyard: &[],
+        ..LIKELY_ANSWER
+    };
+    assert_eq!(answer(unshown).as_deref(), GOES_OFF);
+    let in_hand = Across {
+        hand: &["Counterspell", "Counterspell", "Counterspell"],
+        ..unshown
+    };
+    assert_eq!(answer(in_hand).as_deref(), GOES_OFF);
+    let in_library = Across {
+        library: &["Counterspell"; 10],
+        ..unshown
+    };
+    assert_eq!(answer(in_library).as_deref(), GOES_OFF);
+}
+
+// ---------------------------------------------------------------------------------------------
 // The decision contract: what a certified line may submit beyond the candidate sample.
 // ---------------------------------------------------------------------------------------------
 
