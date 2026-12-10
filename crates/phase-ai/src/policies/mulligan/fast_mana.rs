@@ -571,8 +571,8 @@ fn chain_blocks_battlefield_entry(ability: &AbilityDefinition) -> bool {
     })
 }
 
-/// CR 701.20b: revealing a card from hand does not consume it, and
-/// CR 614.12 / card text prevents revealing the entering card itself.
+/// CR 701.20b: revealing a card from hand does not consume it, and card text
+/// ("from your hand") prevents revealing the entering card itself.
 fn hand_can_reveal(
     pre_land_board: &GameState,
     land: ObjectId,
@@ -1605,5 +1605,46 @@ mod tests {
             usable_production(&haste_board.objects[&ids[2]], &haste_board, P0),
             Some(Production::Known(Vec::new()))
         );
+    }
+
+    #[test]
+    fn no_cost_remaining_spells_do_not_satisfy_early_castable_check() {
+        // CR 118.6 + CR 202.1b: Ancestral Vision and Living End have
+        // `ManaCost::NoCost` and cannot be cast from hand, so they must not
+        // satisfy `finish`'s remaining early-castable spell requirement.
+        for unpayable in ["Ancestral Vision", "Living End"] {
+            let hand = [
+                "Island",
+                "Sol Ring",
+                unpayable,
+                "Omniscience",
+                "Omniscience",
+                "Omniscience",
+                "Omniscience",
+            ];
+            assert_eq!(rocks(&hand), None, "{unpayable}");
+            let (keepables, bracket) = verdicts(&hand);
+            assert!(forced_for_lands(&keepables), "{unpayable}: {keepables:?}");
+            assert!(forced_for_lands(&bracket), "{unpayable}: {bracket:?}");
+        }
+
+        // Counter-cases: real `{0}` (Memnite) and `{U}` (Ponder) spells carry
+        // `ManaCost::Cost` and satisfy the early-castable check.
+        for castable in ["Memnite", "Ponder"] {
+            let hand = [
+                "Island",
+                "Sol Ring",
+                castable,
+                "Omniscience",
+                "Omniscience",
+                "Omniscience",
+                "Omniscience",
+            ];
+            assert_eq!(
+                rocks(&hand),
+                Some(vec!["Sol Ring".to_string()]),
+                "{castable}"
+            );
+        }
     }
 }

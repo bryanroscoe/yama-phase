@@ -191,7 +191,9 @@ pub(super) fn spell_colors_available(
     has_two_or_more_color_source: bool,
 ) -> bool {
     let ManaCost::Cost { shards, .. } = cost else {
-        return true; // NoCost or SelfManaCost — always castable
+        // CR 118.6 + CR 202.1b: `ManaCost::NoCost` is an unpayable mana cost,
+        // and `ManaCost::SelfManaCost` is only an ability cost marker.
+        return false;
     };
 
     for shard in shards {
@@ -290,7 +292,12 @@ pub(super) fn spell_face_is_early_castable(
     available_colors: &[ManaType],
     has_two_or_more_color_source: bool,
 ) -> bool {
-    if core_types.contains(&CoreType::Land) || mana_cost.mana_value() > (land_count as u32 + 1) {
+    // CR 118.6 + CR 202.1b: `ManaCost::NoCost` cannot be paid to cast a card
+    // from hand; `{0}` and `{X}` spells carry `ManaCost::Cost` (CR 107.3a).
+    if core_types.contains(&CoreType::Land)
+        || !matches!(mana_cost, ManaCost::Cost { .. })
+        || mana_cost.mana_value() > (land_count as u32 + 1)
+    {
         return false;
     }
     spell_colors_available(mana_cost, available_colors, has_two_or_more_color_source)
@@ -646,6 +653,47 @@ mod tests {
                 assert_eq!(reason.kind, "hand_lenient_after_mulligans");
             }
             _ => panic!("expected Score"),
+        }
+    }
+
+    #[test]
+    fn unpayable_no_cost_spell_does_not_count_as_early_castable() {
+        // CR 118.6 + CR 202.1b: a suspend-only card with `ManaCost::NoCost`
+        // cannot be cast from hand and must not count as an early-castable spell.
+        let expensive = || HandCard {
+            name: "Omniscience".to_string(),
+            core_types: vec![CoreType::Enchantment],
+            subtypes: Vec::new(),
+            mana_cost: ManaCost::generic(8),
+        };
+        let state = setup_game(vec![
+            land("Island 1", "Island"),
+            land("Island 2", "Island"),
+            land("Island 3", "Island"),
+            HandCard {
+                name: "Ancestral Vision".to_string(),
+                core_types: vec![CoreType::Sorcery],
+                subtypes: Vec::new(),
+                mana_cost: ManaCost::NoCost,
+            },
+            expensive(),
+            expensive(),
+            expensive(),
+        ]);
+        let hand: Vec<_> = state.players[0].hand.iter().copied().collect();
+        let score = KeepablesByLandCount.evaluate(&MulliganInputs::new(
+            &hand,
+            &state,
+            &features(),
+            &plan(),
+            TurnOrder::OnPlay,
+            0,
+        ));
+        match score {
+            MulliganScore::ForceMulligan { reason } => {
+                assert_eq!(reason.kind, "hand_no_early_castable");
+            }
+            _ => panic!("expected ForceMulligan"),
         }
     }
 }
