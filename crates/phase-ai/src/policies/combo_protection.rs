@@ -34,11 +34,9 @@
 //! A seat with no complete combo, and every seat without a catalog, decides as
 //! it did without this policy.
 
-use engine::game::effects::matches_player_scope;
 use engine::game::effects::stack_reach::stack_entry_node_reach;
-use engine::game::filter::{
-    matches_target_filter, player_matches_target_filter_in_state, FilterContext,
-};
+use engine::game::effects::{matches_player_scope, resolve_player_for_context_ref};
+use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::game::quantity::resolve_quantity_with_targets;
 use engine::types::ability::{
@@ -312,18 +310,11 @@ fn stack_threatens_loss(state: &GameState, player: PlayerId) -> bool {
                 {
                     amount
                 }
-                Effect::LoseTheGame {
-                    target: Some(filter),
-                } if names_player(state, node, filter, player) => return true,
-                // "You win the game": the controller, an opponent here.
-                Effect::WinTheGame { target: None } if node.controller != player => return true,
-                Effect::WinTheGame {
-                    target: Some(filter),
-                } if state.players.iter().any(|seat| {
-                    seat.id != player
-                        && !seat.is_eliminated
-                        && names_player(state, node, filter, seat.id)
-                }) =>
+                Effect::LoseTheGame { target } if losers(state, node, target).contains(&player) => {
+                    return true
+                }
+                Effect::WinTheGame { target }
+                    if winner(state, node, target).is_some_and(|winner| winner != player) =>
                 {
                     return true
                 }
@@ -338,28 +329,48 @@ fn stack_threatens_loss(state: &GameState, player: PlayerId) -> bool {
     lost >= i64::from(state.players[player.0 as usize].life.max(0))
 }
 
-/// Whether `node`'s player `filter` names `player`: its targeted players when
-/// it has any (CR 115.1), otherwise the filter read for `node`'s controller and
-/// source ("you", "each opponent").
-fn names_player(
+/// The players `node`, a "loses the game" instruction, makes lose, as its
+/// resolver reads them (`effects::win_lose::resolve_lose`): the player its
+/// subject names ("you", "that player", "target player"); with none, each
+/// targeted player (CR 115.1), or else its controller.
+fn losers(
     state: &GameState,
     node: &ResolvedAbility,
-    filter: &TargetFilter,
-    player: PlayerId,
-) -> bool {
-    let mut targeted = node.targets.iter().filter_map(|target| match target {
-        TargetRef::Player(id) => Some(*id),
-        TargetRef::Object(_) => None,
-    });
-    match targeted.next() {
-        Some(first) => first == player || targeted.any(|id| id == player),
-        None => player_matches_target_filter_in_state(
-            state,
-            filter,
-            player,
-            Some(node.controller),
-            Some(node.source_id),
-        ),
+    target: &Option<TargetFilter>,
+) -> Vec<PlayerId> {
+    match target {
+        Some(filter) => resolve_player_for_context_ref(state, node, filter)
+            .into_iter()
+            .collect(),
+        None => {
+            let targeted: Vec<PlayerId> = node
+                .targets
+                .iter()
+                .filter_map(|target| match target {
+                    TargetRef::Player(id) => Some(*id),
+                    TargetRef::Object(_) => None,
+                })
+                .collect();
+            if targeted.is_empty() {
+                vec![node.controller]
+            } else {
+                targeted
+            }
+        }
+    }
+}
+
+/// The player `node`, a "wins the game" instruction, makes win, as its
+/// resolver reads it (`effects::win_lose::resolve_win`): the player its
+/// subject names, or its controller.
+fn winner(
+    state: &GameState,
+    node: &ResolvedAbility,
+    target: &Option<TargetFilter>,
+) -> Option<PlayerId> {
+    match target {
+        Some(filter) => resolve_player_for_context_ref(state, node, filter),
+        None => Some(node.controller),
     }
 }
 
@@ -440,6 +451,8 @@ mod tests {
         LoseTheGameAtP0,
         /// An instant reading "You win the game."
         WinTheGame,
+        /// An instant reading "You lose the game.": P1 loses, not P0.
+        LoseTheGameSelf,
     }
 
     impl P1Casts {
@@ -542,6 +555,9 @@ mod tests {
             P1Casts::WinTheGame => scenario
                 .add_spell_to_hand_from_oracle(P1, "Victory", true, "You win the game.")
                 .id(),
+            P1Casts::LoseTheGameSelf => scenario
+                .add_spell_to_hand_from_oracle(P1, "Concession", true, "You lose the game.")
+                .id(),
             other => {
                 let name = match other {
                     P1Casts::Creature => "Hill Giant",
@@ -554,7 +570,9 @@ mod tests {
                     P1Casts::EdictAtP0 => "Diabolic Edict",
                     P1Casts::Exsanguinate(_) => "Exsanguinate",
                     P1Casts::BlazeAtP0(_) => "Blaze",
-                    P1Casts::LoseTheGameAtP0 | P1Casts::WinTheGame => unreachable!(),
+                    P1Casts::LoseTheGameAtP0 | P1Casts::WinTheGame | P1Casts::LoseTheGameSelf => {
+                        unreachable!()
+                    }
                 };
                 scenario.add_real_card(P1, name, Zone::Hand, db)
             }
@@ -583,7 +601,8 @@ mod tests {
             | P1Casts::Shatterstorm
             | P1Casts::WrathOfGod
             | P1Casts::BlasphemousAct
-            | P1Casts::WinTheGame => cast,
+            | P1Casts::WinTheGame
+            | P1Casts::LoseTheGameSelf => cast,
         };
         cast.commit();
         // CR 117.3c: P1 holds priority after casting; it passes to P0.
@@ -830,11 +849,41 @@ mod tests {
 
     /// CR 104.3e: a spell that makes P0 lose the game, and CR 104.2b +
     /// CR 104.1: one that makes P1 win it, are answered whatever P0's life.
+    /// One that makes P1 itself lose is no threat to P0.
     #[test]
     fn a_complete_combo_spends_its_counterspell_on_losing_the_game() {
         for p1_casts in [P1Casts::LoseTheGameAtP0, P1Casts::WinTheGame] {
             assert_eq!(
                 reason(Fixture::new(p1_casts)),
+                (false, "combo_protection_survival")
+            );
+        }
+        assert_eq!(
+            reason(Fixture::new(P1Casts::LoseTheGameSelf)),
+            (true, "combo_protection_reserved")
+        );
+    }
+
+    /// The same instructions with no subject, read as their resolvers read
+    /// them: "wins the game" names its controller, P1; "loses the game" names
+    /// the targeted player, P0.
+    #[test]
+    fn game_loss_with_no_subject_is_read_as_its_resolver_reads_it() {
+        let drop_subject = |state: &mut GameState| {
+            for entry in state.stack.iter_mut() {
+                if let Some(ability) = entry.ability_mut() {
+                    match &mut ability.effect {
+                        Effect::WinTheGame { target } | Effect::LoseTheGame { target } => {
+                            *target = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        for p1_casts in [P1Casts::WinTheGame, P1Casts::LoseTheGameAtP0] {
+            assert_eq!(
+                reason_after(Fixture::new(p1_casts), drop_subject),
                 (false, "combo_protection_survival")
             );
         }
