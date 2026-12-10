@@ -129,7 +129,7 @@ impl TacticalPolicy for RecursionAwarenessPolicy {
 
 /// What a graveyard-casting grant lets its controller cast.
 #[derive(Debug, Clone, Copy)]
-enum GraveyardAccess<'a> {
+pub(super) enum GraveyardAccess<'a> {
     /// CR 702.138a: escape — a card matching `affected` is cast by paying its
     /// cost, which exiles `exile` OTHER cards from the graveyard.
     Escape {
@@ -143,7 +143,7 @@ enum GraveyardAccess<'a> {
 
 /// A spell whose whole point is casting from the graveyard this turn.
 #[derive(Debug)]
-struct SameTurnGraveyardEnabler<'a> {
+pub(super) struct SameTurnGraveyardEnabler<'a> {
     grants: Vec<GraveyardAccess<'a>>,
     /// Whether a card that reaches the graveyard after the cast is covered:
     /// true for a permanent's static (CR 611.3a: it applies to whatever
@@ -156,7 +156,9 @@ struct SameTurnGraveyardEnabler<'a> {
 
 /// The access a static definition grants to graveyard cards, if that is all
 /// it does.
-fn static_graveyard_access(definition: &StaticDefinition) -> Option<Vec<GraveyardAccess<'_>>> {
+pub(super) fn static_graveyard_access(
+    definition: &StaticDefinition,
+) -> Option<Vec<GraveyardAccess<'_>>> {
     if let StaticMode::GraveyardCastPermission { .. } = definition.mode {
         return Some(vec![GraveyardAccess::Cast {
             affected: definition.affected.as_ref()?,
@@ -234,7 +236,9 @@ fn sacrifices_itself_at_end_step(object: &GameObject) -> bool {
 ///   grants of graveyard casting (CR 514.2 + CR 611.2a: Past in Flames,
 ///   Yawgmoth's Will), optionally beside a replacement that exiles cards that
 ///   would reach the graveyard this turn.
-fn same_turn_graveyard_enabler(object: &GameObject) -> Option<SameTurnGraveyardEnabler<'_>> {
+pub(super) fn same_turn_graveyard_enabler(
+    object: &GameObject,
+) -> Option<SameTurnGraveyardEnabler<'_>> {
     let core = &object.card_types.core_types;
     if core.contains(&CoreType::Instant) || core.contains(&CoreType::Sorcery) {
         let mut grants = Vec::new();

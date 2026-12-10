@@ -1,11 +1,16 @@
 use engine::ai_support::current_target_selection_targets;
+use engine::game::combat::has_summoning_sickness;
 use engine::game::combat::{
     attacker_blockability_in_maximum_free_declaration, attacker_declaration_pending_for,
     defending_player_for_attacker, is_on_attacking_team, MaximumBlockDeclarationBlockability,
 };
+use engine::game::game_object::GameObject;
+use engine::game::mana_abilities::is_mana_ability;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
-    ContinuousModification, Duration, Effect, StaticDefinition, TargetRef,
+    AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
+    ContinuousModification, Duration, Effect, GameRestriction, ProhibitedActivity,
+    RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -16,6 +21,8 @@ use engine::types::player::PlayerId;
 
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
+use crate::tactical_gate::object_pays_off_casts;
+use crate::zone_eval::available_mana;
 
 use super::activation::turn_only;
 use super::context::{collect_ability_effects, PolicyContext};
@@ -102,6 +109,9 @@ impl TacticalPolicy for EffectTimingPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if let Some(verdict) = cast_prohibition_into_an_empty_turn(ctx) {
+            return verdict;
+        }
         if matches!(
             ctx.decision.waiting_for,
             WaitingFor::TargetSelection { .. }
@@ -128,6 +138,191 @@ impl TacticalPolicy for EffectTimingPolicy {
             reason: PolicyReason::new("effect_timing_score"),
         }
     }
+}
+
+/// Whether `effect` forbids other players to cast spells or activate
+/// abilities for the rest of this turn (CR 101.2: the "can't" wins) — the
+/// Silence / Orim's Chant shape — and whether that forbids casting.
+fn prohibition_of_others_this_turn(effect: &Effect) -> Option<bool> {
+    let Effect::AddRestriction {
+        restriction:
+            GameRestriction::ProhibitActivity {
+                affected_players,
+                expiry: RestrictionExpiry::EndOfTurn,
+                activity,
+                ..
+            },
+    } = effect
+    else {
+        return None;
+    };
+    if !matches!(
+        affected_players,
+        RestrictionPlayerScope::OpponentsOfSourceController
+            | RestrictionPlayerScope::TargetedPlayer
+            | RestrictionPlayerScope::ParentTargetedPlayer
+    ) {
+        return None;
+    }
+    match activity {
+        ProhibitedActivity::CastSpells { .. } => Some(true),
+        ProhibitedActivity::ActivateAbilities { .. } => Some(false),
+        _ => None,
+    }
+}
+
+/// Card-local class check: an instant or sorcery whose every unconditional
+/// instruction is a this-turn prohibition on other players
+/// ([`prohibition_of_others_this_turn`]) and at least one forbids casting
+/// spells. A rider that only happens when an additional cost was paid (Orim's
+/// Chant's kicker, CR 702.33d) is optional and left out; anything else (a
+/// cantrip, Abeyance's draw) makes the card something more than the
+/// prohibition.
+fn is_cast_prohibition_only(object: &GameObject) -> bool {
+    if !object
+        .card_types
+        .core_types
+        .iter()
+        .any(|core_type| matches!(core_type, CoreType::Instant | CoreType::Sorcery))
+    {
+        return false;
+    }
+    let mut forbids_casting = false;
+    for ability in object
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+    {
+        let mut node = Some(ability);
+        while let Some(current) = node {
+            if !matches!(
+                current.condition,
+                Some(AbilityCondition::AdditionalCostPaid { .. })
+            ) {
+                if current.else_ability.is_some() {
+                    return false;
+                }
+                match prohibition_of_others_this_turn(&current.effect) {
+                    Some(casting) => forbids_casting |= casting,
+                    None => return false,
+                }
+            }
+            node = current.sub_ability.as_deref();
+        }
+    }
+    forbids_casting
+}
+
+/// A spell that only stops opponents casting spells this turn, cast on the
+/// AI's own turn with an empty stack while it has nothing to do under that
+/// cover, just spends the card: no opponent spell was coming in a window the
+/// AI uses. Rejected only then:
+///
+/// * the AI's own turn (`turn_decision_maker`) and an empty stack — on an
+///   opponent's turn or in response, the prohibition stops a real play;
+/// * no affordable follow-up in this window: no other nonland, non-prohibition
+///   hand card with mana value within what is left after this cast and
+///   castable now (CR 307.1: sorcery speed only in a main phase of the AI's
+///   own turn; CR 304.1 + CR 702.8a: instants and flash anytime), and no
+///   non-mana activated ability on the AI's battlefield whose mana cost fits;
+/// * no attack still to come this turn that the prohibition would protect
+///   (before combat, with a creature that can attack: CR 302.6);
+/// * no cast payoff on the AI's battlefield.
+///
+/// Card-local class check first; then counts over the hand and one walk of
+/// the AI's battlefield. No target or mana-capacity sweep.
+fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<PolicyVerdict> {
+    let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
+        return None;
+    };
+    let object = ctx.state.objects.get(object_id)?;
+    if !is_cast_prohibition_only(object) {
+        return None;
+    }
+    let neutral = |kind: &'static str| Some(PolicyVerdict::neutral(PolicyReason::new(kind)));
+    if turn_control::turn_decision_maker(ctx.state) != ctx.ai_player || !ctx.state.stack.is_empty()
+    {
+        return neutral("cast_prohibition_live_window");
+    }
+    let main_phase = matches!(
+        ctx.state.phase,
+        Phase::PreCombatMain | Phase::PostCombatMain
+    );
+    let reach =
+        available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
+    let player = ctx.state.players.get(ctx.ai_player.0 as usize)?;
+    let hand_follow_up = player.hand.iter().any(|&id| {
+        id != *object_id
+            && ctx.state.objects.get(&id).is_some_and(|card| {
+                !card.card_types.core_types.contains(&CoreType::Land)
+                    && !is_cast_prohibition_only(card)
+                    && card.mana_cost.mana_value() <= reach
+                    && (main_phase
+                        || card.card_types.core_types.contains(&CoreType::Instant)
+                        || card.has_keyword(&Keyword::Flash))
+            })
+    });
+    if hand_follow_up {
+        return neutral("cast_prohibition_follow_up");
+    }
+    let before_combat = matches!(
+        ctx.state.phase,
+        Phase::Untap | Phase::Upkeep | Phase::Draw | Phase::PreCombatMain | Phase::BeginCombat
+    );
+    for object in ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|object| object.controller == ctx.ai_player)
+    {
+        if before_combat
+            && !object.tapped
+            && object.card_types.core_types.contains(&CoreType::Creature)
+            && !has_summoning_sickness(object)
+        {
+            return neutral("cast_prohibition_covers_attack");
+        }
+        if object
+            .abilities
+            .iter()
+            .any(|ability| activation_fits(ability, reach, main_phase))
+        {
+            return neutral("cast_prohibition_follow_up");
+        }
+        if object_pays_off_casts(object) {
+            return neutral("cast_prohibition_cast_payoff");
+        }
+    }
+    Some(PolicyVerdict::reject(PolicyReason::new(
+        "cast_prohibition_empty_turn",
+    )))
+}
+
+/// A non-mana activated ability (CR 605.1a) whose mana cost fits in `reach`
+/// and which may be activated in this window (CR 602.5d: "activate only as a
+/// sorcery" needs a main phase of the AI's own turn).
+fn activation_fits(ability: &AbilityDefinition, reach: u32, main_phase: bool) -> bool {
+    if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
+        return false;
+    }
+    if !main_phase
+        && ability
+            .activation_restrictions
+            .iter()
+            .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery))
+    {
+        return false;
+    }
+    let mut mana = 0u32;
+    if let Some(cost) = &ability.cost {
+        cost.for_each_cost_node(&mut |node| {
+            if let AbilityCost::Mana { cost } = node {
+                mana = mana.saturating_add(cost.mana_value());
+            }
+        });
+    }
+    mana <= reach
 }
 
 /// Scores only an ordinary, one-slot activated ability that grants its creature
@@ -4151,5 +4346,182 @@ Wilson, Subtle Bear can't be blocked.
         ] {
             assert!(delta < -1.5, "{name} is priced, got {delta}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cast_prohibition_tests {
+    use super::*;
+    use crate::config::AiConfig;
+    use crate::context::AiContext;
+    use engine::ai_support::{ActionMetadata, AiDecisionContext, CandidateAction, TacticalClass};
+    use engine::game::scenario::{GameScenario, P0, P1};
+    use engine::types::game_state::{CastPaymentMode, GameState, WaitingFor};
+    use engine::types::identifiers::ObjectId;
+    use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
+
+    const SILENCE_ORACLE: &str = "Your opponents can't cast spells this turn.";
+    const CHANT_ORACLE: &str = "Kicker {W}\nTarget player can't cast spells this turn.\nIf this spell was kicked, creatures can't attack this turn.";
+    const ABEYANCE_ORACLE: &str = "Until end of turn, target player can't cast instant or sorcery spells, and that player can't activate abilities that aren't mana abilities.\nDraw a card.";
+
+    fn white(generic: u32) -> ManaCost {
+        ManaCost::Cost {
+            shards: vec![ManaCostShard::White],
+            generic,
+        }
+    }
+
+    /// The AI's precombat main with `lands` Plains, `spell` in hand, and
+    /// optionally a cheap follow-up in hand or a non-sick creature.
+    fn prohibition_board(
+        name: &str,
+        oracle: &str,
+        lands: usize,
+        follow_up: bool,
+        attacker: bool,
+    ) -> (GameState, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..lands {
+            scenario.add_basic_land(P0, ManaColor::White);
+        }
+        let id = scenario
+            .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+            .with_mana_cost(white(0))
+            .id();
+        if follow_up {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Cantrip", false, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: Vec::new(),
+                    generic: 1,
+                });
+        }
+        if attacker {
+            scenario.add_creature(P0, "Ready Bear", 2, 2);
+        }
+        scenario.add_creature(P1, "Their Bear", 2, 2);
+        (scenario.build().state().clone(), id)
+    }
+
+    fn verdict(state: &GameState, spell: ObjectId) -> PolicyVerdict {
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: spell,
+                card_id: state.objects[&spell].card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: ActionMetadata::for_actor(Some(P0), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority { player: P0 },
+            candidates: Vec::new(),
+        };
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        EffectTimingPolicy.verdict(&PolicyContext {
+            state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: P0,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        })
+    }
+
+    fn kind(verdict: &PolicyVerdict) -> &'static str {
+        match verdict {
+            PolicyVerdict::Reject { reason } | PolicyVerdict::Score { reason, .. } => reason.kind,
+        }
+    }
+
+    /// Reach guard: the parsed cards fall in or out of the class card-locally.
+    #[test]
+    fn cast_prohibitions_are_recognised_from_their_parsed_text() {
+        let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        assert!(is_cast_prohibition_only(&state.objects[&silence]));
+        let (state, chant) = prohibition_board("Orim's Chant", CHANT_ORACLE, 1, false, false);
+        assert!(
+            is_cast_prohibition_only(&state.objects[&chant]),
+            "the kicked attack ban is an optional rider, not another payload"
+        );
+        let (state, abeyance) = prohibition_board("Abeyance", ABEYANCE_ORACLE, 1, false, false);
+        assert!(
+            !is_cast_prohibition_only(&state.objects[&abeyance]),
+            "a cantrip prohibition draws a card, so it is never a blank"
+        );
+    }
+
+    #[test]
+    fn cast_prohibition_into_an_empty_own_turn_is_rejected() {
+        for (name, oracle) in [("Silence", SILENCE_ORACLE), ("Orim's Chant", CHANT_ORACLE)] {
+            let (state, spell) = prohibition_board(name, oracle, 1, false, false);
+            let idle = verdict(&state, spell);
+            assert!(
+                matches!(idle, PolicyVerdict::Reject { .. }),
+                "{name}: {idle:?}"
+            );
+            assert_eq!(kind(&idle), "cast_prohibition_empty_turn");
+        }
+    }
+
+    #[test]
+    fn cast_prohibition_with_a_follow_up_or_attack_is_kept() {
+        let (state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 2, true, false);
+        assert_eq!(kind(&verdict(&state, spell)), "cast_prohibition_follow_up");
+        let (state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 1, true, false);
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_empty_turn",
+            "a follow-up the AI cannot pay for after the prohibition is no follow-up"
+        );
+        let (state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, true);
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_covers_attack"
+        );
+    }
+
+    #[test]
+    fn cast_prohibition_outside_an_idle_own_turn_is_left_alone() {
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        state.active_player = P1;
+        state.priority_player = P0;
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_live_window"
+        );
+    }
+
+    #[test]
+    fn idle_cast_prohibition_is_dropped_from_the_scored_pool() {
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        let scored = |state: &GameState, spell: ObjectId| {
+            crate::search::score_candidates(state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                        && score.is_finite()
+                })
+        };
+        let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        assert!(
+            engine::ai_support::candidate_actions(&state)
+                .iter()
+                .any(|candidate| matches!(
+                    candidate.action,
+                    GameAction::CastSpell { object_id, .. } if object_id == silence
+                )),
+            "reach guard: the engine issues the Silence cast"
+        );
+        assert!(!scored(&state, silence), "the idle Silence is vetoed");
+        let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, true);
+        assert!(scored(&state, silence), "covering an attack keeps the cast");
     }
 }
