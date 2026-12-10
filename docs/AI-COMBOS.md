@@ -439,20 +439,33 @@ who does not:
   rehearsed and won with, and the cards of it still to be cast cost at most one mana more than
   its mana sources make, tapped ones included (`PursuitView::complete_cards`,
   `zone_eval::mana_capacity`; a `with` payoff with an X is left out, since it spends what the
-  combo makes), casting its protection is rejected: an instant-speed counterspell (CR 701.6a),
-  or an instant-speed spell that gives its permanents hexproof, shroud, indestructible or
-  protection (CR 702.11b, CR 702.18a, CR 702.12b, CR 702.16a). Exceptions keep the rejection
-  safe:
+  combo makes), casting its protection is rejected: an instant-speed counterspell (CR 701.6a)
+  whose target may be a noncreature spell (CR 115.1a; Counterspell, Negate, Swan Song, not
+  Essence Scatter or Stifle, which cannot counter what the line casts), or an instant-speed
+  spell that gives its permanents hexproof, shroud, indestructible, protection, phasing or
+  damage prevention (CR 702.11b, CR 702.18a, CR 702.12b, CR 702.16a, CR 702.26a, CR 615.1a).
+  Preventing combat damage only (Fog) protects nothing from removal, so it is never kept.
+  Exceptions keep the rejection safe:
   - an opponent's spell or ability on the stack that would take one of the combo's cards: by
     target (counter, destroy, exile, bounce or damage it), or without one, by its filter:
     destroy all (CR 701.8a, Wrath of God, Shatterstorm), exile or return all from the
     battlefield (CR 406.1, Farewell, an overloaded Cyclonic Rift), damage to each creature
     (CR 120.3, Blasphemous Act), or the seat sacrificing one of a kind (CR 701.21a, Diabolic
-    Edict). That is what the card is kept for.
+    Edict; "each player" and "each opponent" edicts such as Innocent Blood and Liliana's
+    Triumph, read for the seat as the resolver repeats them for each player). Taking control
+    takes a piece too (CR 613.1b): a theft or exchange that targets it (Act of Treason,
+    Switcheroo), "gain control of each" of a kind (Subjugate the Hobbits), or an Aura spell
+    that gives its controller the permanent it enchants, aimed at it (CR 303.4a; Control Magic,
+    Steal Artifact). That is what the card is kept for.
   - the seat losing without it: the opponents' damage and life loss on the stack adding up to
     its life (CR 120.3a, CR 119.3, CR 104.3b), with X read as announced on casting (CR 601.2b;
     Exsanguinate, Blaze) and an X not yet known taken as lethal; or a spell or ability that
-    makes it lose the game (CR 104.3e) or an opponent win (CR 104.2b, CR 104.1).
+    makes it lose the game (CR 104.3e) or an opponent win (CR 104.2b, CR 104.1); or the
+    creatures attacking it dealing at least its life in combat damage (CR 510.1a), on an empty
+    stack as well: every attacker before blockers are declared, then the unblocked ones and the
+    blocked ones with trample (CR 509.1h, CR 702.19b), double strike counted twice
+    (CR 702.4b). Teferi's Protection is cast to survive a lethal attack, never held for a
+    combo the seat would not live to play.
 - **When to go off** (`combo/timing.rs`, called from `certify::next_line_action` for a new line
   only, never one being played). The found line is replayed on a copy, the opponents passing
   as the search assumed, to read what it exposes: the spells it casts that can be countered,
@@ -466,7 +479,8 @@ who does not:
     in the game: a pod of four is not taken to hold three times the answers before any of
     them shows one. A two-player game reads the whole prior, as before.
   - **Cover matches the threat.** A spell of the line is covered only by a counterspell the
-    seat can still pay for after that spell is cast (read on the replay); a spell that
+    seat can still pay for after that spell is cast (read on the replay) and that can counter
+    a noncreature spell (Essence Scatter covers nothing); a spell that
     protects permanents, such as Heroic Intervention, does nothing for a spell on the stack.
     A line that exposes only permanents is covered by a payable spell that protects them, or
     by a payable counterspell while every answer the seat has seen can be countered.
@@ -496,7 +510,11 @@ seeds; `WAIT_RISK` chosen on seeds 1000-1079):
 Two games turned into wins and none into losses (sign test p = 0.5); 14 of 800 rows changed.
 Rerun after the round-1 review fixes (threats without a target, lethal X and game loss, the
 imminence gate, cover matched to the threat, the prior split among opponents, a held line
-searched again in its phase): the same 800 rows, row for row. The bench is two-player and its
+searched again in its phase): the same 800 rows, row for row. Rerun again after the round-2
+fixes (lethal combat, Fog left out, the counterspell's target read, theft, each-player
+edicts): again the same 800 rows, row for row, seed 1057 included. The bench has no lethal
+attacks into a held counterspell, no theft and no edicts at the combo seat, so none of them fires
+there; their tests cover them. The bench is two-player and its
 combo deck holds no protection, so of those only the re-search could have moved a game, and
 none did.
 The gain is one game, seed 1057, in both arms: the seat waited out a turn in which the
