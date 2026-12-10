@@ -30,7 +30,6 @@ use crate::ability_chain::collect_chain_effects;
 use crate::features::lifegain::filter_is_opponent_scoped;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
-use crate::zone_eval::available_mana;
 
 /// Bonus for targeting opponents likely to have desired card types.
 const TARGET_BONUS: f64 = 0.3;
@@ -232,8 +231,8 @@ fn storm_mill_verdict(ctx: &PolicyContext<'_>, object_id: ObjectId) -> PolicyVer
     if total.saturating_mul(TRIVIAL_MILL_LIBRARY_FRACTION) > smallest_library {
         return neutral("storm_mill_meaningful");
     }
-    let reach =
-        available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
+    let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player)
+        .saturating_sub(object.mana_cost.mana_value());
     let hand = ctx
         .state
         .players

@@ -1847,7 +1847,7 @@ fn is_pure_counter_payload(effects: &[&Effect]) -> bool {
 /// so the AI loses both cards. This is a tactical heuristic, not a rules
 /// proof: a rider addressed to "its controller" (the Bird, the Treasures, the
 /// draws) does go to the AI when the countered spell is its own, and a combo
-/// can use exactly that — but a certified combo line is admitted before this
+/// can use exactly that — but a certified lethal line is admitted before this
 /// gate runs (`root_action_is_admitted`), so in ordinary play the rider is
 /// treated as not buying back the two lost cards. The shape is narrowed so the
 /// root itself always counters what it targets: it has no condition, is not

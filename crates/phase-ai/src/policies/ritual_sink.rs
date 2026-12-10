@@ -87,7 +87,7 @@ use engine::game::mana_abilities::is_mana_ability;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
-    Duration, Effect, ManaProduction, QuantityExpr, TargetFilter,
+    Duration, Effect, ManaProduction, TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -179,14 +179,17 @@ impl TacticalPolicy for RitualSinkPolicy {
         //     pips must come out of that (CR 106.4 + CR 601.2h): Cabal Ritual's
         //     {B}{B}{B} does not cast a {U} spell. With a source to spare the
         //     check stays count-only, the stand-down direction. So does it when
-        //     a source makes more than one mana or an unknown amount
-        //     (`available_mana` counts it as one): Dimir Aqueduct pays the
-        //     ritual's {B} and still leaves {U}.
-        let colors = (available <= ritual_cost && !controls_multi_mana_source(ctx)).then(|| {
-            let mut supply = output;
-            supply.add_pool(ctx.state, ctx.ai_player);
-            supply
-        });
+        //     a source yields more than `available_mana`'s one per source
+        //     (`mana_capacity` reads every source's real yield): Dimir Aqueduct
+        //     pays the ritual's {B} and still leaves {U}. That sweep runs only
+        //     once the count alone leaves nothing spare.
+        let colors = (available <= ritual_cost
+            && crate::reach::mana_capacity(ctx.state, ctx.ai_player) <= available)
+            .then(|| {
+                let mut supply = output;
+                supply.add_pool(ctx.state, ctx.ai_player);
+                supply
+            });
 
         // 4. Hand scan for something the mana could actually buy.
         if hand_has_sink(ctx, *object_id, reach, colors.as_ref()) {
@@ -310,70 +313,6 @@ fn fixed_mana_output(abilities: &[AbilityDefinition]) -> Option<ManaSupply> {
         }
     }
     Some(supply)
-}
-
-/// How much mana one resolution of `produced` adds, when that is fixed in the
-/// AST; `None` when it depends on the game (an X, a count of
-/// permanents, an exiled card's colours).
-fn fixed_production_amount(produced: &ManaProduction) -> Option<u32> {
-    let fixed = |count: &QuantityExpr| match count {
-        QuantityExpr::Fixed { value } => u32::try_from(*value).ok(),
-        _ => None,
-    };
-    match produced {
-        ManaProduction::Fixed { colors, .. } => u32::try_from(colors.len()).ok(),
-        ManaProduction::Mixed {
-            colorless_count,
-            colors,
-        } => colorless_count.checked_add(u32::try_from(colors.len()).ok()?),
-        ManaProduction::Colorless { count }
-        | ManaProduction::AnyOneColor { count, .. }
-        | ManaProduction::AnyCombination { count, .. }
-        | ManaProduction::ChosenColor { count, .. }
-        | ManaProduction::NotedType { count }
-        | ManaProduction::OpponentLandColors { count }
-        | ManaProduction::AnyCombinationOfObjectColors { count, .. }
-        | ManaProduction::AnyTypeProduceableBy { count, .. }
-        | ManaProduction::AnyInCommandersColorIdentity { count, .. }
-        | ManaProduction::AnyOneColorAmongPermanents { count, .. } => fixed(count),
-        ManaProduction::ChoiceAmongCombinations { options } => {
-            let first = options.first()?.len();
-            options
-                .iter()
-                .all(|option| option.len() == first)
-                .then(|| u32::try_from(first).ok())
-                .flatten()
-        }
-        ManaProduction::ChoiceAmongExiledColors { .. }
-        | ManaProduction::DistinctColorsAmongPermanents { .. }
-        | ManaProduction::TriggerEventManaType => None,
-    }
-}
-
-/// Whether one of the AI's untapped permanents has a mana ability (CR 605.1a)
-/// that adds more than one mana, or an amount the AST doesn't fix (Sol Ring,
-/// Dimir Aqueduct, Ancient Tomb, a Cradle). `available_mana` counts each
-/// source as one, so with such a source the colour check can't tell what is
-/// left after paying for the ritual.
-fn controls_multi_mana_source(ctx: &PolicyContext<'_>) -> bool {
-    ctx.state
-        .battlefield
-        .iter()
-        .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|object| object.controller == ctx.ai_player && !object.tapped)
-        .flat_map(|object| object.abilities.iter())
-        .filter(|ability| ability.kind == AbilityKind::Activated && is_mana_ability(ability))
-        .any(|ability| {
-            let mut total = Some(0u32);
-            for effect in collect_chain_effects(ability) {
-                if let Effect::Mana { produced, .. } = effect {
-                    total = total
-                        .zip(fixed_production_amount(produced))
-                        .and_then(|(sum, amount)| sum.checked_add(amount));
-                }
-            }
-            total.is_none_or(|amount| amount > 1)
-        })
 }
 
 /// One "until end of turn, [permanents] gain '[cost]: Add [mana].'" grant:
@@ -673,7 +612,7 @@ fn activation_is_sink(
 /// mana arm. Legacy quantity-only mana uses the policy's one-mana estimate.
 /// The engine has already priced a text-defined X before this fold. Every other cost shape (tap, sacrifice,
 /// life, discard, …) spends no mana and is not what a ritual buys.
-fn activation_mana_value(cost: &AbilityCost) -> Option<u32> {
+pub(super) fn activation_mana_value(cost: &AbilityCost) -> Option<u32> {
     match cost {
         AbilityCost::Mana { cost } => Some(cost.mana_value()),
         AbilityCost::ManaDynamic { printed: None, .. } => Some(1),

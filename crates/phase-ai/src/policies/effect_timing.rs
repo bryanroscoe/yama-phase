@@ -10,7 +10,7 @@ use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
-    AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
+    AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
     ContinuousModification, Duration, Effect, GameRestriction, ProhibitedActivity,
     RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TargetRef,
 };
@@ -24,7 +24,6 @@ use engine::types::player::PlayerId;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
-use crate::zone_eval::available_mana;
 
 use super::activation::turn_only;
 use super::context::{collect_ability_effects, PolicyContext};
@@ -35,6 +34,7 @@ use super::effect_classify::{
 use super::registry::{
     DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy, STRONG_MAX,
 };
+use super::ritual_sink::activation_mana_value;
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
     COUNTER_IMPACT_THRESHOLD,
@@ -250,8 +250,10 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         ctx.state.phase,
         Phase::PreCombatMain | Phase::PostCombatMain
     );
-    let reach =
-        available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
+    // Every source's real yield (Ancient Tomb's {C}{C}), not one per source;
+    // the sweep runs only for a class member on the AI's idle own turn.
+    let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player)
+        .saturating_sub(object.mana_cost.mana_value());
     let player = ctx.state.players.get(ctx.ai_player.0 as usize)?;
     let follow_up = |card: &GameObject, price: u32| {
         !card.card_types.core_types.contains(&CoreType::Land)
@@ -335,15 +337,12 @@ fn activation_fits(ability: &AbilityDefinition, reach: u32, main_phase: bool) ->
     {
         return false;
     }
-    let mut mana = 0u32;
-    if let Some(cost) = &ability.cost {
-        cost.for_each_cost_node(&mut |node| {
-            if let AbilityCost::Mana { cost } = node {
-                mana = mana.saturating_add(cost.mana_value());
-            }
-        });
-    }
-    mana <= reach
+    ability
+        .cost
+        .as_ref()
+        .and_then(activation_mana_value)
+        .unwrap_or(0)
+        <= reach
 }
 
 /// Scores only an ordinary, one-slot activated ability that grants its creature
@@ -4555,6 +4554,57 @@ mod cast_prohibition_tests {
             kind(&verdict(&state, spell)),
             "cast_prohibition_empty_turn",
             "{{2}} of tax puts the commander out of reach"
+        );
+    }
+
+    /// Blocking 1: Silence off Plains, Mountain and Ancient Tomb ("{T}: Add
+    /// {C}{C}.") leaves three mana for a three-drop; counting the Tomb as one
+    /// source would leave two. A two-land board keeps the veto.
+    #[test]
+    fn multi_mana_land_pays_the_follow_up() {
+        let board = |tomb: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(P0, ManaColor::Red);
+            if tomb {
+                scenario.add_land_from_oracle(P0, "Ancient Tomb", "{T}: Add {C}{C}.");
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Three Drop", false, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: Vec::new(),
+                    generic: 3,
+                });
+            scenario.add_creature(P1, "Their Bear", 2, 2);
+            (scenario.build().state().clone(), silence)
+        };
+        let (state, silence) = board(true);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Silence before the three-drop stays in the scored pool"
+        );
+        let (state, silence) = board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
         );
     }
 

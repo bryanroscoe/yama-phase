@@ -1,8 +1,8 @@
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, ContinuousModification, Duration, Effect,
-    StaticDefinition, TargetFilter, TargetRef,
+    AbilityCost, AbilityDefinition, AbilityKind, ContinuousModification, CostCategory, Duration,
+    Effect, StaticDefinition, TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -18,12 +18,12 @@ use crate::ability_chain::collect_chain_effects;
 use crate::features::lifegain::filter_is_opponent_scoped;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::own_cast_payoff_on_battlefield;
-use crate::zone_eval::available_mana;
 
 use super::activation::turn_only;
 use super::context::PolicyContext;
 use super::effect_classify::{effect_polarity, EffectPolarity};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
+use super::ritual_sink::activation_mana_value;
 
 pub struct RecursionAwarenessPolicy;
 
@@ -349,10 +349,12 @@ fn graveyard_enabler_verdict(
     }
     let filter_context = FilterContext::from_source(ctx.state, object_id);
     let graveyard_size = player.graveyard.len() as u32;
-    let reach =
-        available_mana(ctx.state, ctx.ai_player).saturating_sub(object.mana_cost.mana_value());
-    let arrivals = if enabler.counts_later_arrivals {
-        player
+    // Later arrivals only matter for a grant that reaches them; the mana sweep
+    // (`mana_capacity`, every source's real yield) runs only then.
+    let (arrivals, fuel) = if enabler.counts_later_arrivals {
+        let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player)
+            .saturating_sub(object.mana_cost.mana_value());
+        let cast_arrivals = player
             .hand
             .iter()
             .filter(|&&id| id != object_id)
@@ -362,10 +364,20 @@ fn graveyard_enabler_verdict(
                     || card.card_types.core_types.contains(&CoreType::Sorcery))
                     && card.mana_cost.mana_value() <= reach
             })
-            .count() as u32
+            .count() as u32;
+        (
+            cast_arrivals,
+            graveyard_fuel_in_reach(ctx, object_id, reach),
+        )
     } else {
-        0
+        (0, GraveyardFuel::default())
     };
+    if fuel.unbounded {
+        return neutral("graveyard_enabler_filler");
+    }
+    // A sacrificed permanent is exile fodder for escape; whether it also
+    // matches the grant's filter is not knowable before it is in the graveyard,
+    // so it is not counted as a castable card.
     let usable = enabler.grants.iter().any(|grant| {
         let affected = grant.affected();
         let matching = player
@@ -376,16 +388,13 @@ fn graveyard_enabler_verdict(
             + arrivals;
         match grant {
             GraveyardAccess::Escape { exile, .. } => {
-                matching >= 1 && graveyard_size + arrivals > *exile
+                matching >= 1 && graveyard_size + arrivals + fuel.sacrificed_cards > *exile
             }
             GraveyardAccess::Cast { .. } => matching >= 1,
         }
     });
     if usable {
         return neutral("graveyard_enabler_usable");
-    }
-    if enabler.counts_later_arrivals && graveyard_filler_in_reach(ctx, object_id, reach) {
-        return neutral("graveyard_enabler_filler");
     }
     if own_cast_payoff_on_battlefield(ctx.state, ctx.ai_player) {
         return neutral("graveyard_enabler_cast_payoff");
@@ -421,48 +430,96 @@ fn describes_a_card_population(filter: &TargetFilter) -> bool {
     }
 }
 
-/// Whether `ability` puts cards into its controller's graveyard as a cost or
-/// an effect: a discard cost (Lion's Eye Diamond's "Discard your hand"), a
-/// discard (a wheel, a looter) or a mill into the graveyard that isn't aimed
+/// Whether `ability`'s instructions put cards into its controller's graveyard:
+/// a discard (a wheel, a looter) or a mill into the graveyard, either not aimed
 /// only at opponents (CR 701.9a, CR 701.17a).
-fn fills_own_graveyard(ability: &AbilityDefinition) -> bool {
-    let mut discard_cost = false;
-    if let Some(cost) = &ability.cost {
-        cost.for_each_cost_node(&mut |node| {
-            discard_cost |= matches!(node, AbilityCost::Discard { .. });
-        });
-    }
-    discard_cost
-        || collect_chain_effects(ability).into_iter().any(|effect| {
-            matches!(effect, Effect::Discard { .. } | Effect::DiscardCard { .. })
-                || matches!(
-                    effect,
-                    Effect::Mill {
-                        destination: Zone::Graveyard,
-                        target,
-                        ..
-                    } if !matches!(target, TargetFilter::Opponent)
-                    && !filter_is_opponent_scoped(Some(target))
-                )
+fn effects_fill_own_graveyard(ability: &AbilityDefinition) -> bool {
+    let reaches_self = |target: &TargetFilter| {
+        !matches!(target, TargetFilter::Opponent) && !filter_is_opponent_scoped(Some(target))
+    };
+    collect_chain_effects(ability)
+        .into_iter()
+        .any(|effect| match effect {
+            Effect::Discard { target, .. } | Effect::DiscardCard { target, .. } => {
+                reaches_self(target)
+            }
+            Effect::Mill {
+                destination: Zone::Graveyard,
+                target,
+                ..
+            } => reaches_self(target),
+            _ => false,
         })
 }
 
+/// Cards the AI can still put into its own graveyard this turn, beyond the
+/// instants and sorceries it casts: `unbounded` when a castable spell or a
+/// reachable activation discards or mills (a hand or a library is more than
+/// any escape count asks for), otherwise one card per permanent whose
+/// reachable activation sacrifices a non-token permanent as a cost.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GraveyardFuel {
+    unbounded: bool,
+    sacrificed_cards: u32,
+}
+
+/// Whether a sacrifice cost of `source`'s ability can put a card into the
+/// AI's graveyard (CR 701.21a). A token sacrificed this way ceases to exist
+/// there (CR 111.7 / CR 704.5d), so only a non-token permanent counts: the
+/// source itself for "Sacrifice this ...", otherwise some non-token permanent
+/// the AI controls that the cost's filter accepts.
+fn sacrifice_cost_yields_a_card(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    cost: &AbilityCost,
+) -> bool {
+    let mut yields = false;
+    cost.for_each_cost_node(&mut |node| {
+        let AbilityCost::Sacrifice(sacrifice) = node else {
+            return;
+        };
+        yields |= match &sacrifice.target {
+            TargetFilter::SelfRef => !source.is_token,
+            filter => {
+                let filter_context = FilterContext::from_source(ctx.state, source.id);
+                ctx.state
+                    .battlefield
+                    .iter()
+                    .filter_map(|id| ctx.state.objects.get(id))
+                    .any(|candidate| {
+                        candidate.controller == ctx.ai_player
+                            && !candidate.is_token
+                            && matches_target_filter(
+                                ctx.state,
+                                candidate.id,
+                                filter,
+                                &filter_context,
+                            )
+                    })
+            }
+        };
+    });
+    yields
+}
+
 /// For an enabler that also reaches cards arriving later this turn (Breach),
-/// whether the AI can fill its graveyard this turn with `reach` mana left: a
-/// castable instant or sorcery in hand that discards or mills, or an untapped
-/// permanent's ability that does (CR 602.2: its mana cost fits). A discard
-/// needs another card in hand to put there. Hand first, then one walk over the
-/// AI's battlefield.
-fn graveyard_filler_in_reach(
+/// the [`GraveyardFuel`] in reach with `reach` mana left: castable instants
+/// and sorceries in hand that discard or mill, and the activated abilities of
+/// the AI's permanents whose mana cost fits (CR 602.2) and whose tap cost the
+/// permanent can pay. Costs are read through the cost-category authority; a
+/// discard cost needs another card in hand to discard. Hand first, then one
+/// walk over the AI's battlefield.
+fn graveyard_fuel_in_reach(
     ctx: &PolicyContext<'_>,
     enabler_id: engine::types::identifiers::ObjectId,
     reach: u32,
-) -> bool {
+) -> GraveyardFuel {
+    let mut fuel = GraveyardFuel::default();
     let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
-        return false;
+        return fuel;
     };
     let other_cards_in_hand = player.hand.iter().filter(|&&id| id != enabler_id).count();
-    let hand_filler = player
+    fuel.unbounded = player
         .hand
         .iter()
         .filter(|&&id| id != enabler_id)
@@ -475,41 +532,49 @@ fn graveyard_filler_in_reach(
                     .abilities
                     .iter()
                     .filter(|ability| ability.kind == AbilityKind::Spell)
-                    .any(fills_own_graveyard)
+                    .any(effects_fill_own_graveyard)
         });
-    if hand_filler {
-        return true;
+    if fuel.unbounded {
+        return fuel;
     }
-    ctx.state
+    for object in ctx
+        .state
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|object| object.controller == ctx.ai_player)
-        .any(|object| {
-            object
-                .abilities
-                .iter()
-                .filter(|ability| ability.kind == AbilityKind::Activated)
-                .any(|ability| {
-                    let mut mana = 0u32;
-                    let mut discard_cost = false;
-                    let mut tap_cost = false;
-                    if let Some(cost) = &ability.cost {
-                        cost.for_each_cost_node(&mut |node| match node {
-                            AbilityCost::Mana { cost } => {
-                                mana = mana.saturating_add(cost.mana_value())
-                            }
-                            AbilityCost::Discard { .. } => discard_cost = true,
-                            AbilityCost::Tap => tap_cost = true,
-                            _ => {}
-                        });
-                    }
-                    mana <= reach
-                        && !(tap_cost && object.tapped)
-                        && (!discard_cost || other_cards_in_hand > 0)
-                        && fills_own_graveyard(ability)
-                })
-        })
+    {
+        let mut sacrifices_a_card = false;
+        for ability in object
+            .abilities
+            .iter()
+            .filter(|ability| ability.kind == AbilityKind::Activated)
+        {
+            let categories = ability.cost_categories();
+            let mana = ability
+                .cost
+                .as_ref()
+                .and_then(activation_mana_value)
+                .unwrap_or(0);
+            if mana > reach || (categories.contains(&CostCategory::TapsSelf) && object.tapped) {
+                continue;
+            }
+            if categories.contains(&CostCategory::Mills)
+                || (categories.contains(&CostCategory::Discards) && other_cards_in_hand > 0)
+                || effects_fill_own_graveyard(ability)
+            {
+                fuel.unbounded = true;
+                return fuel;
+            }
+            sacrifices_a_card |= categories.contains(&CostCategory::SacrificesPermanent)
+                && ability
+                    .cost
+                    .as_ref()
+                    .is_some_and(|cost| sacrifice_cost_yields_a_card(ctx, object, cost));
+        }
+        fuel.sacrificed_cards += u32::from(sacrifices_a_card);
+    }
+    fuel
 }
 
 /// Check if a creature has triggers that fire when it leaves the battlefield
@@ -868,13 +933,36 @@ mod tests {
         (scenario.build().state().clone(), id)
     }
 
-    /// Underworld Breach into an empty graveyard with three Mountains, a
-    /// Lion's Eye Diamond shape on the battlefield when `diamond`, and a
-    /// creature card in hand when `hand_card`.
-    fn breach_filler_board(diamond: bool, hand_card: bool) -> (GameState, ObjectId) {
+    const PETAL_ORACLE: &str = "{T}, Sacrifice this artifact: Add one mana of any color.";
+    const FETCH_ORACLE: &str = "{T}, Pay 1 life, Sacrifice this land: Search your library for a Mountain or Forest card, put it onto the battlefield, then shuffle.";
+    const SOL_RING_ORACLE: &str = "{T}: Add {C}{C}.";
+
+    /// What the AI can fuel its graveyard with after Breach resolves.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fuel {
+        None,
+        /// Lion's Eye Diamond: discard the hand and sacrifice itself.
+        Diamond,
+        /// A non-token artifact that sacrifices itself for mana (Lotus Petal).
+        Petal,
+        /// A fetchland: sacrifices itself.
+        Fetch,
+        /// The Petal shape as a token (Treasure): it never reaches the graveyard.
+        Treasure,
+    }
+
+    /// Underworld Breach with `mountains` Mountains, `graveyard` creature
+    /// cards in the AI's graveyard, `fuel` on its battlefield and a creature
+    /// card in hand when `hand_card`.
+    fn breach_fuel_board(
+        fuel: Fuel,
+        mountains: usize,
+        graveyard: usize,
+        hand_card: bool,
+    ) -> (GameState, ObjectId) {
         let mut scenario = GameScenario::new();
         scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
-        for _ in 0..3 {
+        for _ in 0..mountains {
             scenario.add_basic_land(P0, ManaColor::Red);
         }
         let id = scenario
@@ -884,13 +972,37 @@ mod tests {
                 generic: 1,
             })
             .id();
-        if diamond {
-            scenario.add_artifact_from_oracle(P0, "Lion's Eye Diamond", DIAMOND_ORACLE);
+        for _ in 0..graveyard {
+            scenario.add_creature_to_graveyard(P0, "Dead Bear", 2, 2);
         }
+        let token = match fuel {
+            Fuel::None => None,
+            Fuel::Diamond => {
+                scenario.add_artifact_from_oracle(P0, "Lion's Eye Diamond", DIAMOND_ORACLE);
+                None
+            }
+            Fuel::Petal => {
+                scenario.add_artifact_from_oracle(P0, "Lotus Petal", PETAL_ORACLE);
+                None
+            }
+            Fuel::Fetch => {
+                scenario.add_land_from_oracle(P0, "Wooded Foothills", FETCH_ORACLE);
+                None
+            }
+            Fuel::Treasure => Some(
+                scenario
+                    .add_artifact_from_oracle(P0, "Treasure", PETAL_ORACLE)
+                    .id(),
+            ),
+        };
         if hand_card {
             scenario.add_creature_to_hand(P0, "Hand Bear", 2, 2);
         }
-        (scenario.build().state().clone(), id)
+        let mut state = scenario.build().state().clone();
+        if let Some(token) = token {
+            state.objects.get_mut(&token).unwrap().is_token = true;
+        }
+        (state, id)
     }
 
     /// B1: a grant bound to the spell's own target names no graveyard card
@@ -936,43 +1048,113 @@ mod tests {
         );
     }
 
-    /// S3: a permanent that discards the hand as a cost fills the graveyard
-    /// after Breach resolves, so Breach first is the line; with no card to
-    /// discard, or no filler, the empty-graveyard Breach is still rejected.
-    #[test]
-    fn graveyard_filler_in_reach_keeps_the_breach() {
-        let (state, breach) = breach_filler_board(true, true);
-        assert_eq!(
-            kind(&enabler_verdict(&state, breach)),
-            "graveyard_enabler_filler"
-        );
-        let (state, breach) = breach_filler_board(true, false);
-        assert_eq!(
-            kind(&enabler_verdict(&state, breach)),
-            "graveyard_enabler_unusable",
-            "a discard cost with an empty hand fills nothing"
-        );
-        let (state, breach) = breach_filler_board(false, true);
-        assert_eq!(
-            kind(&enabler_verdict(&state, breach)),
-            "graveyard_enabler_unusable"
-        );
+    fn scored_cast(state: &GameState, spell: ObjectId) -> bool {
         let config = crate::config::create_config(
             crate::config::AiDifficulty::VeryHard,
             crate::config::Platform::Wasm,
         );
-        let scored = |state: &GameState, spell: ObjectId| {
-            crate::search::score_candidates(state, P0, &config)
-                .iter()
-                .any(|(action, score)| {
-                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
-                        && score.is_finite()
-                })
-        };
-        let (state, breach) = breach_filler_board(true, true);
-        assert!(scored(&state, breach), "Breach before the Diamond is kept");
-        let (state, breach) = breach_filler_board(false, true);
-        assert!(!scored(&state, breach), "a blank Breach is still vetoed");
+        crate::search::score_candidates(state, P0, &config)
+            .iter()
+            .any(|(action, score)| {
+                matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                    && score.is_finite()
+            })
+    }
+
+    /// S3: a permanent that discards the hand as a cost fills the graveyard
+    /// after Breach resolves, so Breach first is the line. With no card to
+    /// discard, the Diamond's own sacrifice adds one card: two graveyard cards
+    /// plus it stay short of Breach's four (a card and three to exile), three
+    /// plus it reach four. No fuel leaves an empty graveyard rejected.
+    #[test]
+    fn graveyard_fuel_in_reach_keeps_the_breach() {
+        let (state, breach) = breach_fuel_board(Fuel::Diamond, 3, 0, true);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+        let (state, breach) = breach_fuel_board(Fuel::Diamond, 3, 2, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "two graveyard cards plus the Diamond itself stay short of four"
+        );
+        let (state, breach) = breach_fuel_board(Fuel::Diamond, 3, 3, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "three graveyard cards plus the Diamond itself reach four"
+        );
+        let (state, breach) = breach_fuel_board(Fuel::None, 3, 0, true);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, breach) = breach_fuel_board(Fuel::Diamond, 3, 0, true);
+        assert!(
+            scored_cast(&state, breach),
+            "Breach before the Diamond is kept"
+        );
+        let (state, breach) = breach_fuel_board(Fuel::None, 3, 0, true);
+        assert!(
+            !scored_cast(&state, breach),
+            "a blank Breach is still vetoed"
+        );
+    }
+
+    /// S3: a non-token permanent sacrificed as a cost (CR 701.21a) is one
+    /// more graveyard card; a token never gets there (CR 111.7).
+    #[test]
+    fn sacrificed_non_token_permanent_counts_as_fuel() {
+        for (fuel, name) in [(Fuel::Petal, "Lotus Petal"), (Fuel::Fetch, "fetchland")] {
+            let (state, breach) = breach_fuel_board(fuel, 3, 3, false);
+            assert_eq!(
+                kind(&enabler_verdict(&state, breach)),
+                "graveyard_enabler_usable",
+                "{name} + three graveyard cards"
+            );
+            assert!(scored_cast(&state, breach), "{name}: Breach is kept");
+        }
+        let (state, breach) = breach_fuel_board(Fuel::Treasure, 3, 3, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "a Treasure token never reaches the graveyard"
+        );
+        assert!(!scored_cast(&state, breach), "Treasure: Breach is vetoed");
+    }
+
+    /// Blocking 1: reach reads each source's real yield. One Mountain and a
+    /// Sol Ring pay Breach's {1}{R} with {C} to spare for a one-mana instant,
+    /// whose arrival makes three graveyard cards enough.
+    #[test]
+    fn multi_mana_source_reaches_the_later_arrival() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_artifact_from_oracle(P0, "Sol Ring", SOL_RING_ORACLE);
+        let breach = scenario
+            .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 1,
+            })
+            .id();
+        for _ in 0..3 {
+            scenario.add_creature_to_graveyard(P0, "Dead Bear", 2, 2);
+        }
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Cantrip", true, "Draw a card.")
+            .with_mana_cost(ManaCost::Cost {
+                shards: Vec::new(),
+                generic: 1,
+            });
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(scored_cast(&state, breach), "Breach off Sol Ring is kept");
     }
 
     /// Reach guard: each parsed card is recognised card-locally, with the
