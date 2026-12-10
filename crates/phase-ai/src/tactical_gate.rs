@@ -1936,10 +1936,10 @@ fn is_own_stack_spell(state: &GameState, ai_player: PlayerId, id: ObjectId) -> b
 ///   still resolves an independent sequential sibling when the root's gate is
 ///   false (`resolve_effect_chain`), so any further instruction may carry value
 ///   of its own and leaves the ability outside the proof.
-fn whole_ability_target_gate<'a>(
-    condition: Option<&'a AbilityCondition>,
+fn whole_ability_target_gate(
+    condition: Option<&AbilityCondition>,
     has_branches: bool,
-) -> Option<&'a TargetFilter> {
+) -> Option<&TargetFilter> {
     if has_branches {
         return None;
     }

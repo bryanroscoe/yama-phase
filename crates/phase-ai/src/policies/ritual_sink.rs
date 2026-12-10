@@ -366,9 +366,7 @@ fn temporary_mana_grant_parts(spell: &GameObject) -> Option<Vec<TemporaryManaGra
                     if !is_mana_ability(granted) {
                         return None;
                     }
-                    let Some(output) = fixed_mana_output_of_chain(granted) else {
-                        return None;
-                    };
+                    let output = fixed_mana_output_of_chain(granted)?;
                     for mana_type in ManaType::ALL {
                         per_activation.add(mana_type, output.0[mana_type as usize]);
                     }
