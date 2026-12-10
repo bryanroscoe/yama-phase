@@ -10,6 +10,7 @@ use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{EscapeCost, FlashbackCost, Keyword};
+use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::statics::StaticMode;
@@ -771,13 +772,39 @@ fn sacrifice_cost_yield_candidates(
     yielded
 }
 
+/// Whether `cost` includes a sacrifice cost node that can sacrifice `card`
+/// itself once on the battlefield (`SelfRef` or a filter matching `card`).
+fn cost_can_sacrifice_self(
+    state: &GameState,
+    card: &GameObject,
+    cost: &AbilityCost,
+    controller: PlayerId,
+) -> bool {
+    let filter_context = FilterContext::from_source_with_controller(card.id, controller);
+    let mut found = false;
+    cost.for_each_cost_node(&mut |node| {
+        if found {
+            return;
+        }
+        let AbilityCost::Sacrifice(sacrifice) = node else {
+            return;
+        };
+        found = match &sacrifice.target {
+            TargetFilter::SelfRef => true,
+            filter => matches_target_filter(state, card.id, filter, &filter_context),
+        };
+    });
+    found
+}
+
 /// For an enabler that also reaches cards arriving later this turn (Breach),
 /// the [`GraveyardFuel`] in reach with `reach` mana left: castable instants
-/// and sorceries in hand that discard or mill, and the activated abilities of
-/// the AI's permanents whose mana cost fits (CR 602.2) and whose tap cost the
-/// permanent can pay. Costs are read through the cost-category authority; a
-/// discard cost needs another card in hand to discard. Hand first, then one
-/// walk over the AI's battlefield.
+/// and sorceries in hand that discard or mill, castable self-sacrificing
+/// permanents (and one unplayed land drop) in hand, and the activated
+/// abilities of the AI's permanents whose mana cost fits (CR 602.2) and whose
+/// tap cost the permanent can pay. Costs are read through the cost-category
+/// authority; a discard cost needs another card in hand to discard. Hand first,
+/// then one walk over the AI's battlefield.
 fn graveyard_fuel_in_reach(
     ctx: &PolicyContext<'_>,
     enabler_id: ObjectId,
@@ -805,6 +832,128 @@ fn graveyard_fuel_in_reach(
         });
     if fuel.unbounded {
         return fuel;
+    }
+    let mut hand_self_sacrificers: Vec<(u32, ObjectId)> = Vec::new();
+    let mut hand_sac_land: Option<(u32, ObjectId)> = None;
+    for card in player
+        .hand
+        .iter()
+        .filter(|&&id| id != enabler_id)
+        .filter_map(|id| ctx.state.objects.get(id))
+    {
+        let is_instant_or_sorcery = card.card_types.core_types.contains(&CoreType::Instant)
+            || card.card_types.core_types.contains(&CoreType::Sorcery);
+        if is_instant_or_sorcery {
+            continue;
+        }
+        if card.card_types.core_types.contains(&CoreType::Land) {
+            if player.lands_played_this_turn != 0 {
+                continue;
+            }
+            for ability in card
+                .abilities
+                .iter()
+                .filter(|ability| ability.kind == AbilityKind::Activated)
+            {
+                let categories = ability.cost_categories();
+                let act_mana = ability
+                    .cost
+                    .as_ref()
+                    .and_then(activation_mana_value)
+                    .unwrap_or(0);
+                if act_mana > reach {
+                    continue;
+                }
+                if categories.contains(&CostCategory::SacrificesPermanent)
+                    && ability.cost.as_ref().is_some_and(|cost| {
+                        cost_can_sacrifice_self(ctx.state, card, cost, ctx.ai_player)
+                            && max_sacrifice_activations(
+                                ability,
+                                cost,
+                                &categories,
+                                act_mana,
+                                reach,
+                                player.life,
+                            ) != Some(0)
+                    })
+                    && hand_sac_land.is_none_or(|(best_mana, _)| act_mana < best_mana)
+                {
+                    hand_sac_land = Some((act_mana, card.id));
+                }
+            }
+            continue;
+        }
+        // CR 118.6 + CR 202.1b: `ManaCost::NoCost` cannot be cast from hand.
+        if !matches!(card.mana_cost, ManaCost::Cost { .. }) {
+            continue;
+        }
+        let card_mv = card.mana_cost.mana_value();
+        let mut cheapest_self_sac: Option<u32> = None;
+        for ability in card
+            .abilities
+            .iter()
+            .filter(|ability| ability.kind == AbilityKind::Activated)
+        {
+            let categories = ability.cost_categories();
+            // CR 302.6: non-haste creatures cannot pay `{T}` the turn they enter.
+            if card.card_types.core_types.contains(&CoreType::Creature)
+                && categories.contains(&CostCategory::TapsSelf)
+                && !card.keywords.contains(&Keyword::Haste)
+            {
+                continue;
+            }
+            let act_mana = ability
+                .cost
+                .as_ref()
+                .and_then(activation_mana_value)
+                .unwrap_or(0);
+            let total_mana = card_mv.saturating_add(act_mana);
+            if total_mana > reach {
+                continue;
+            }
+            let hand_after_cast = other_cards_in_hand.saturating_sub(1);
+            if categories.contains(&CostCategory::Mills)
+                || (categories.contains(&CostCategory::Discards) && hand_after_cast > 0)
+                || effects_fill_own_graveyard(ability)
+            {
+                fuel.unbounded = true;
+                return fuel;
+            }
+            if categories.contains(&CostCategory::SacrificesPermanent)
+                && ability.cost.as_ref().is_some_and(|cost| {
+                    cost_can_sacrifice_self(ctx.state, card, cost, ctx.ai_player)
+                        && max_sacrifice_activations(
+                            ability,
+                            cost,
+                            &categories,
+                            act_mana,
+                            reach.saturating_sub(card_mv),
+                            player.life,
+                        ) != Some(0)
+                })
+            {
+                cheapest_self_sac =
+                    Some(cheapest_self_sac.map_or(total_mana, |cur| cur.min(total_mana)));
+            }
+        }
+        if let Some(total_mana) = cheapest_self_sac {
+            hand_self_sacrificers.push((total_mana, card.id));
+        }
+    }
+    hand_self_sacrificers.sort_by_key(|&(total_mana, _)| total_mana);
+    let mut remaining_reach = reach;
+    for (total_mana, card_id) in hand_self_sacrificers {
+        if total_mana <= remaining_reach {
+            remaining_reach = remaining_reach.saturating_sub(total_mana);
+            if !fuel.sacrificed_cards.contains(&card_id) {
+                fuel.sacrificed_cards.push(card_id);
+            }
+        }
+    }
+    if let Some((act_mana, land_id)) = hand_sac_land {
+        if act_mana <= remaining_reach && !fuel.sacrificed_cards.contains(&land_id) {
+            fuel.sacrificed_cards.push(land_id);
+        }
     }
     for object in ctx
         .state
@@ -887,7 +1036,6 @@ mod tests {
     };
     use engine::types::identifiers::{CardId, ObjectId};
     use engine::types::keywords::Keyword;
-    use engine::types::mana::ManaCost;
     use engine::types::player::PlayerId;
 
     #[test]
@@ -1826,6 +1974,171 @@ mod tests {
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_usable",
             "4 Lions allow 2 activations (4 cards) + 1 Bolt = 5 > 3"
+        );
+    }
+
+    /// Castable permanents in hand that can sacrifice themselves (Lotus Petal,
+    /// Lion's Eye Diamond, unplayed fetchland) reach the graveyard this turn and
+    /// count toward Underworld Breach fuel and escape candidates, while NoCost
+    /// cards (CR 118.6 / CR 202.1b), summoning-sick tappers (CR 302.6), used
+    /// land drops (CR 305.2), and over-budget permanents do not.
+    #[test]
+    fn castable_self_sacrificing_permanent_in_hand_counts_as_fuel() {
+        let hand_breach_board = |mountains: usize, gy_bolts: usize, gy_lands: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let breach = scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", BREACH_ORACLE)
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Red],
+                    generic: 1,
+                })
+                .id();
+            for _ in 0..gy_bolts {
+                scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            }
+            for _ in 0..gy_lands {
+                scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            }
+            (scenario, breach)
+        };
+
+        // 1. 3 Mountains + Breach + Lotus Petal in hand + Bolt + 2 lands in GY.
+        let (mut scenario, breach) = hand_breach_board(3, 1, 2);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Lotus Petal", PETAL_ORACLE)
+            .with_mana_cost(ManaCost::zero());
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "Lotus Petal in hand provides the 4th card for Breach Escape"
+        );
+        assert!(
+            scored_cast(&state, breach),
+            "Lotus Petal in hand keeps Breach in the scored pool"
+        );
+
+        // 2. 3 Mountains + Breach + Lotus Petal in hand + 3 lands only in GY.
+        let (mut scenario, breach) = hand_breach_board(3, 0, 3);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Lotus Petal", PETAL_ORACLE)
+            .with_mana_cost(ManaCost::zero());
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "Lotus Petal in hand supplies both the 4th card and nonland escape target"
+        );
+
+        // 3. CR 118.6 / CR 202.1b: ManaCost::NoCost (Lotus Bloom) cannot be cast from hand.
+        let (mut scenario, breach) = hand_breach_board(3, 1, 2);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Lotus Bloom", PETAL_ORACLE)
+            .with_mana_cost(ManaCost::NoCost);
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 4. Mana bound: {2} self-sacrificing artifact needs reach >= 2.
+        let (mut scenario, breach) = hand_breach_board(3, 1, 2);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Expensive Petal", PETAL_ORACLE)
+            .with_mana_cost(ManaCost::Cost {
+                shards: Vec::new(),
+                generic: 2,
+            });
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "3 Mountains leaves only 1 mana after Breach -> {{2}} artifact unreachable"
+        );
+        let (mut scenario, breach) = hand_breach_board(4, 1, 2);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Expensive Petal", PETAL_ORACLE)
+            .with_mana_cost(ManaCost::Cost {
+                shards: Vec::new(),
+                generic: 2,
+            });
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "4 Mountains leaves 2 mana after Breach -> {{2}} artifact reachable"
+        );
+
+        // 5. CR 302.6: summoning-sick tap+sac creature does not count; tap-free sac creature does.
+        let (mut scenario, breach) = hand_breach_board(3, 1, 2);
+        scenario
+            .add_creature_to_hand_from_oracle(
+                P0,
+                "Sick Tap Sac",
+                1,
+                1,
+                "{T}, Sacrifice this creature: Add {G}.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: Vec::new(),
+                generic: 1,
+            });
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (mut scenario, breach) = hand_breach_board(3, 1, 2);
+        scenario
+            .add_creature_to_hand_from_oracle(
+                P0,
+                "Free Sac Creature",
+                1,
+                1,
+                "Sacrifice this creature: Add {G}.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: Vec::new(),
+                generic: 1,
+            });
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+
+        // 6. Lion's Eye Diamond in hand + another hand card fills empty graveyard.
+        let (mut scenario, breach) = hand_breach_board(3, 0, 0);
+        scenario
+            .add_artifact_to_hand_from_oracle(P0, "Lion's Eye Diamond", DIAMOND_ORACLE)
+            .with_mana_cost(ManaCost::zero());
+        scenario.add_creature_to_hand(P0, "Hand Bear", 2, 2);
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+
+        // 7. Fetchland in hand counts iff a land drop remains this turn (CR 305.2).
+        let (mut scenario, breach) = hand_breach_board(3, 1, 2);
+        scenario
+            .add_land_to_hand(P0, "Wooded Foothills")
+            .from_oracle_text(FETCH_ORACLE);
+        let mut state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable",
+            "unplayed land drop lets Wooded Foothills reach graveyard"
+        );
+        state.players[0].lands_played_this_turn = 1;
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "spent land drop prevents playing Wooded Foothills this turn"
         );
     }
 }

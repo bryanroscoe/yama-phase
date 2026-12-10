@@ -78,7 +78,7 @@
 //! together. No `find_legal_targets`, no `feasible_mana_capacity`, no state
 //! clone.
 
-use engine::game::casting::activation_cost_before_target_selection;
+use engine::game::casting::{activation_cost_before_target_selection, display_spell_cost};
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
@@ -460,19 +460,48 @@ fn is_mana_producer_spell(object: &GameObject) -> bool {
         || temporary_mana_grant_parts(object).is_some()
 }
 
-/// CR 601.2h + CR 609.4b + CR 118.14: whether `supply` covers `obj`'s
+/// CR 609.4b + CR 106.1a + CR 118.14: whether `supply` covers `cost`'s
 /// coloured and colourless pips, consulting the engine's spend-permission
 /// authority only when raw pip matching fails.
-fn supply_covers_spell(ctx: &PolicyContext<'_>, supply: &ManaSupply, obj: &GameObject) -> bool {
-    if supply.covers_pips(&obj.mana_cost, None) {
+fn supply_covers_cost(
+    ctx: &PolicyContext<'_>,
+    supply: &ManaSupply,
+    object_id: ObjectId,
+    cost: &ManaCost,
+) -> bool {
+    if supply.covers_pips(cost, None) {
         return true;
     }
     let Some(permission) =
-        player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, obj.id)
+        player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, object_id)
     else {
         return false;
     };
-    supply.covers_pips(&obj.mana_cost, Some(permission))
+    supply.covers_pips(cost, Some(permission))
+}
+
+/// CR 601.2f + CR 601.2h + CR 609.4b + CR 118.14: fast-path check against
+/// printed mana value and raw pips, falling back to the engine's
+/// cost-reduction authority (`display_spell_cost`) and spend permissions
+/// only when the raw check fails.
+fn sink_spell_covered(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    printed_total_mv: u32,
+    reach: u32,
+    colors: Option<&ManaSupply>,
+) -> bool {
+    if printed_total_mv <= reach
+        && colors.is_none_or(|supply| supply.covers_pips(&obj.mana_cost, None))
+    {
+        return true;
+    }
+    if let Some(effective) = display_spell_cost(ctx.state, ctx.ai_player, obj.id) {
+        return effective.mana_value() <= reach
+            && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &effective));
+    }
+    printed_total_mv <= reach
+        && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &obj.mana_cost))
 }
 
 /// True when some nonland card in hand other than `ritual_id` costs at most
@@ -514,9 +543,8 @@ fn hand_has_sink(
         if is_mana_producer_spell(obj) {
             return false;
         }
-        obj.mana_cost.mana_value() <= reach
-            && castable_in_window(obj, main_phase)
-            && colors.is_none_or(|supply| supply_covers_spell(ctx, supply, obj))
+        castable_in_window(obj, main_phase)
+            && sink_spell_covered(ctx, obj, obj.mana_cost.mana_value(), reach, colors)
     })
 }
 
@@ -547,16 +575,15 @@ fn command_zone_has_sink(ctx: &PolicyContext<'_>, reach: u32, colors: Option<&Ma
         let Some(obj) = ctx.state.objects.get(&id) else {
             return false;
         };
+        let printed_with_tax = obj
+            .mana_cost
+            .mana_value()
+            .saturating_add(commander_tax(ctx.state, id));
         obj.owner == ctx.ai_player
             && obj.is_commander
             && !is_mana_producer_spell(obj)
-            && obj
-                .mana_cost
-                .mana_value()
-                .saturating_add(commander_tax(ctx.state, id))
-                <= reach
             && castable_in_window(obj, main_phase)
-            && colors.is_none_or(|supply| supply_covers_spell(ctx, supply, obj))
+            && sink_spell_covered(ctx, obj, printed_with_tax, reach, colors)
     })
 }
 
@@ -1649,5 +1676,74 @@ You can spend mana of any type to cast creature spells.";
         cmd_obj.mana_cost = cost(2, vec![ManaCostShard::Blue]);
         cmd_obj.is_commander = true;
         assert_neutral(verdict_of(&state, ritual), "ritual_sink_commander");
+    }
+
+    /// CR 601.2f: colored cost reductions (Ragemonger: Minotaur spells cost
+    /// {B}{R} less to cast) eliminate off-colour printed pips and reduce total
+    /// mana value, so a ritual's mana can pay the modified cost.
+    #[test]
+    fn colored_cost_reduction_keeps_ritual_sink() {
+        const RAGEMONGER_ORACLE: &str = "Minotaur spells you cast cost {B}{R} less to cast. This effect reduces only the amount of colored mana you pay.";
+
+        let ragemonger_board = |subtypes: Vec<&str>, follow_up_cost: ManaCost| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario
+                .add_creature_from_oracle(P0, "Ragemonger", 2, 3, RAGEMONGER_ORACLE)
+                .with_subtypes(vec!["Minotaur", "Shaman"]);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let follow_up = scenario
+                .add_creature_to_hand(P0, "Follow Up Creature", 2, 2)
+                .with_subtypes(subtypes)
+                .with_mana_cost(follow_up_cost)
+                .id();
+            (scenario.build().state().clone(), ritual, follow_up)
+        };
+
+        // 1. Ragemonger reduces Minotaur Skullcleaver ({2}{R}) to {2}, payable by Dark Ritual's {B}{B}{B}.
+        let (state, ritual, skullcleaver) =
+            ragemonger_board(vec!["Minotaur"], cost(2, vec![ManaCostShard::Red]));
+        assert_eq!(
+            display_spell_cost(&state, P0, skullcleaver),
+            Some(cost(2, Vec::new())),
+            "reach guard: Ragemonger reduces {{2}}{{R}} Minotaur to {{2}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let config = AiConfig::default();
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == ritual)
+                        && score.is_finite()
+                }),
+            "Ragemonger keeps Dark Ritual into Minotaur Skullcleaver in the scored pool"
+        );
+
+        // 2. Printed MV 5 ({3}{B}{R}) reduced to {3} fits within reach 3.
+        let (state, ritual, big_minotaur) = ragemonger_board(
+            vec!["Minotaur"],
+            cost(3, vec![ManaCostShard::Black, ManaCostShard::Red]),
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, big_minotaur),
+            Some(cost(3, Vec::new())),
+            "reach guard: Ragemonger reduces {{3}}{{B}}{{R}} Minotaur to {{3}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 3. Negative control: non-Minotaur {2}{R} does not receive the reduction.
+        let (state, ritual, non_minotaur) =
+            ragemonger_board(vec!["Goblin"], cost(2, vec![ManaCostShard::Red]));
+        assert_eq!(
+            display_spell_cost(&state, P0, non_minotaur),
+            Some(cost(2, vec![ManaCostShard::Red])),
+            "reach guard: non-Minotaur keeps {{2}}{{R}}"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
     }
 }

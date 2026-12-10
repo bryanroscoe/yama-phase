@@ -1,4 +1,5 @@
 use engine::ai_support::current_target_selection_targets;
+use engine::game::casting::{display_spell_cost, spell_objects_available_to_cast};
 use engine::game::combat::has_summoning_sickness;
 use engine::game::combat::{
     attacker_blockability_in_maximum_free_declaration, attacker_declaration_pending_for,
@@ -20,6 +21,7 @@ use engine::types::game_state::{GameState, StackEntry, WaitingFor};
 use engine::types::keywords::Keyword;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
 
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
@@ -286,6 +288,30 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         })
     });
     if hand_follow_up || commander_follow_up {
+        return neutral("cast_prohibition_follow_up");
+    }
+    // CR 601.2a: spells castable from graveyard (Escape, Flashback,
+    // Yawgmoth's Will), exile (PlayFromExile, Foretell, Plot), or top of
+    // library via active engine permissions are follow-ups too.
+    let other_zone_follow_up = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+        .into_iter()
+        .any(|id| {
+            if id == *object_id {
+                return false;
+            }
+            let Some(card) = ctx.state.objects.get(&id) else {
+                return false;
+            };
+            if matches!(card.zone, Zone::Hand | Zone::Command) {
+                return false;
+            }
+            let price = display_spell_cost(ctx.state, ctx.ai_player, id)
+                .as_ref()
+                .unwrap_or(&card.mana_cost)
+                .mana_value();
+            follow_up(card, price)
+        });
+    if other_zone_follow_up {
         return neutral("cast_prohibition_follow_up");
     }
     let attacking_now = matches!(
@@ -4695,5 +4721,145 @@ mod cast_prohibition_tests {
                 "combat step in {phase:?} with no attackers still rejects empty-turn Silence"
             );
         }
+    }
+
+    /// CR 601.2a: affordable spells castable from the graveyard (Escape /
+    /// Flashback) or exile (`PlayFromExile`) count as Silence follow-ups,
+    /// while unaffordable or insufficient-fodder lines remain rejected.
+    #[test]
+    fn cast_prohibition_recognises_graveyard_and_exile_follow_ups() {
+        use engine::types::ability::{CardPlayMode, CastingPermission, PlayFromExileProvenance};
+        use engine::types::mana::ManaCostShard;
+        use engine::types::statics::CastFrequency;
+        use engine::types::zones::EtbTapState;
+
+        const BREACH_ORACLE: &str = "Each nonland card in your graveyard has escape. The escape cost is equal to the card's mana cost plus exile three other cards from your graveyard.\nAt the beginning of the end step, sacrifice this enchantment.";
+
+        let red = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 0,
+        };
+
+        let breach_board = |mountains: usize, gy_lands: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            scenario.add_enchantment_from_oracle(P0, "Underworld Breach", BREACH_ORACLE);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            let bolt = scenario
+                .add_spell_to_graveyard(P0, "Lightning Bolt", true)
+                .with_mana_cost(red())
+                .id();
+            for _ in 0..gy_lands {
+                scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            }
+            (scenario.build().state().clone(), silence, bolt)
+        };
+
+        // 1. Escape Bolt in graveyard with Underworld Breach + 3 lands.
+        let (state, silence, bolt) = breach_board(2, 3);
+        assert!(
+            spell_objects_available_to_cast(&state, P0).contains(&bolt),
+            "reach guard: Breach makes Lightning Bolt castable from graveyard"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Silence before Escape Bolt stays in the scored pool"
+        );
+
+        // 2. Unaffordable follow-up (only 1 Plains -> 0 reach left after Silence).
+        let (state, silence, _) = breach_board(0, 3);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "0 mana left after Silence leaves Escape Bolt unaffordable"
+        );
+
+        // 3. Insufficient escape fodder (Bolt + 1 land = 2 cards in graveyard).
+        let (state, silence, _) = breach_board(2, 1);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "insufficient escape fodder leaves Bolt uncastable"
+        );
+
+        // 4. PlayFromExile permission in exile counts when affordable, not when broke.
+        let exile_board = |has_mountain: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            if has_mountain {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            let exiled_bolt = scenario
+                .add_spell_to_exile(P0, "Lightning Bolt", true)
+                .with_mana_cost(red())
+                .id();
+            let mut state = scenario.build().state().clone();
+            state
+                .objects
+                .get_mut(&exiled_bolt)
+                .unwrap()
+                .casting_permissions
+                .push(CastingPermission::PlayFromExile {
+                    provenance: PlayFromExileProvenance::Impulse,
+                    mode: CardPlayMode::Play,
+                    duration: Duration::Permanent,
+                    granted_to: P0,
+                    frequency: CastFrequency::Unlimited,
+                    source_id: None,
+                    invalidation: None,
+                    exiled_by_ability_controller: None,
+                    mana_spend_permission: None,
+                    card_filter: None,
+                    single_use_group: None,
+                    single_use: false,
+                    cast_cost_modifier: None,
+                    alt_ability_cost: None,
+                    without_paying_mana_cost: false,
+                    land_enter_tapped: EtbTapState::Unspecified,
+                });
+            (state, silence, exiled_bolt)
+        };
+
+        let (state, silence, exiled_bolt) = exile_board(true);
+        assert!(
+            spell_objects_available_to_cast(&state, P0).contains(&exiled_bolt),
+            "reach guard: PlayFromExile makes Lightning Bolt castable from exile"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+
+        let (state, silence, _) = exile_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "0 mana left after Silence leaves exiled Bolt unaffordable"
+        );
     }
 }
