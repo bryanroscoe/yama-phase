@@ -436,13 +436,23 @@ who does not:
 
 - **Protection kept for the combo turn** (`policies/combo_protection.rs`,
   `ComboProtectionReservePolicy`). While the deciding seat holds every card of a combo it
-  rehearsed and won with (`PursuitView::complete_cards`), casting its protection is rejected:
-  an instant-speed counterspell (CR 701.6a), or an instant-speed spell that gives its
-  permanents hexproof, shroud, indestructible or protection (CR 702.11b, CR 702.18a,
-  CR 702.12b, CR 702.16a). Two exceptions keep the rejection safe: an opponent's spell or
-  ability on the stack that would counter, destroy, exile, bounce or damage one of the combo's
-  cards (what the card is kept for), and opponents' damage on the stack that would leave the
-  seat at 0 life (CR 120.3a, CR 104.3b).
+  rehearsed and won with, and the cards of it still to be cast cost at most one mana more than
+  its mana sources make, tapped ones included (`PursuitView::complete_cards`,
+  `zone_eval::mana_capacity`; a `with` payoff with an X is left out, since it spends what the
+  combo makes), casting its protection is rejected: an instant-speed counterspell (CR 701.6a),
+  or an instant-speed spell that gives its permanents hexproof, shroud, indestructible or
+  protection (CR 702.11b, CR 702.18a, CR 702.12b, CR 702.16a). Exceptions keep the rejection
+  safe:
+  - an opponent's spell or ability on the stack that would take one of the combo's cards: by
+    target (counter, destroy, exile, bounce or damage it), or without one, by its filter:
+    destroy all (CR 701.8a, Wrath of God, Shatterstorm), exile or return all from the
+    battlefield (CR 406.1, Farewell, an overloaded Cyclonic Rift), damage to each creature
+    (CR 120.3, Blasphemous Act), or the seat sacrificing one of a kind (CR 701.21a, Diabolic
+    Edict). That is what the card is kept for.
+  - the seat losing without it: the opponents' damage and life loss on the stack adding up to
+    its life (CR 120.3a, CR 119.3, CR 104.3b), with X read as announced on casting (CR 601.2b;
+    Exsanguinate, Blaze) and an X not yet known taken as lethal; or a spell or ability that
+    makes it lose the game (CR 104.3e) or an opponent win (CR 104.2b, CR 104.1).
 - **When to go off** (`combo/timing.rs`, called from `certify::next_line_action` for a new line
   only, never one being played). The found line is replayed on a copy, the opponents passing
   as the search assumed, to read what it exposes: the spells it casts that can be countered,
@@ -450,13 +460,25 @@ who does not:
   it answers now comes only from what the seat may know (CR 400.2, CR 402.3): no card in hand
   or no untapped mana is no risk; otherwise each unseen card in its hand is an answer at the
   rate of the cards it has shown (graveyard, battlefield, exile, a revealed card) that answer
-  this line and that its open mana can cast, pulled toward a deck-agnostic prior (half an
-  answer in ten cards). Its hand, library, deck list and the random stream are never read.
-  The line is held back for the turn when that chance is at least `WAIT_RISK` (0.25), the
-  seat holds no protection it can pay for at each exposed spell (read on the replay), and
-  its opponents' creatures could not deal it its life next turn (CR 508.1a). A seat holds
-  back at most one turn a game; a later search that turn plays the line if the chance has
-  fallen. While it waits, the payoff and Power Artifact stay held (`combo_hold.rs`).
+  this line and that its open mana can cast, pulled toward a deck-agnostic prior. Its hand,
+  library, deck list and the random stream are never read.
+  - **The prior is the table's.** Half an answer in ten cards, split among the opponents still
+    in the game: a pod of four is not taken to hold three times the answers before any of
+    them shows one. A two-player game reads the whole prior, as before.
+  - **Cover matches the threat.** A spell of the line is covered only by a counterspell the
+    seat can still pay for after that spell is cast (read on the replay); a spell that
+    protects permanents, such as Heroic Intervention, does nothing for a spell on the stack.
+    A line that exposes only permanents is covered by a payable spell that protects them, or
+    by a payable counterspell while every answer the seat has seen can be countered.
+  - **Holding back.** The line is held back for the turn when that chance is at least
+    `WAIT_RISK` (0.25), the seat has no cover, and its opponents' creatures could not deal it
+    its life next turn (CR 508.1a). A seat holds back at most one turn a game. A held line is
+    searched again in the same phase (the search memo does not count it as a miss), so an
+    opponent tapping out later lets it go; the searches a turn stay capped at three.
+  - **Bounded.** The check shares the search's deadline and plays the line once it has
+    passed, as main does; the replay answers at most 32 prompts for the opponents per step.
+
+  While it waits, the payoff and the cards the line casts stay held (`combo_hold.rs`).
 
 A seat with no catalog decides as before: the policy finds no complete combo, and the gate
 runs only on a line the catalog search found.
@@ -472,6 +494,11 @@ seeds; `WAIT_RISK` chosen on seeds 1000-1079):
 | Interactive | KnownBeforeGame | 52 → 53 | 1 | 0 | 7 → 5 | 19 → 20 |
 
 Two games turned into wins and none into losses (sign test p = 0.5); 14 of 800 rows changed.
+Rerun after the round-1 review fixes (threats without a target, lethal X and game loss, the
+imminence gate, cover matched to the threat, the prior split among opponents, a held line
+searched again in its phase): the same 800 rows, row for row. The bench is two-player and its
+combo deck holds no protection, so of those only the re-search could have moved a game, and
+none did.
 The gain is one game, seed 1057, in both arms: the seat waited out a turn in which the
 opponent, with four lands open and three cards in hand, cast Essence Scatter on Walking
 Ballista on main. At 0.35 no game changed
@@ -496,10 +523,12 @@ Still missing:
   waiting buys only the chance that the opponent taps out or empties its hand. A seat that
   could draw or tutor protection next turn does not weigh that.
 - **Free answers and abilities.** A counterspell cast for an alternative cost (CR 118.9), which
-  open mana does not limit, is outside the model, and so is an opponent's activated ability on
-  the battlefield.
-- **Several opponents.** The risks are combined as if independent, and the seat waits for the
-  table, not for a window per opponent.
+  open mana does not limit, is outside the model, on both sides: the engine has no production
+  check of whether an alternative cost is payable (only a test-support probe), so neither the
+  opponents' free answers nor the seat's own free protection (Force of Will, Pact of Negation)
+  are counted. An opponent's activated ability on the battlefield is not modelled either.
+- **Several opponents.** The prior is split among them, but their risks are combined as if
+  independent, and the seat waits for the table, not for a window per opponent.
 - **Recording the exposure during the search.** The gate replays the line instead of reading
   what the search saw on the way, which is what costs the time above.
 
