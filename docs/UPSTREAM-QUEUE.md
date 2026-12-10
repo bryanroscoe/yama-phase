@@ -1,149 +1,151 @@
 # Upstream candidates
 
-Status of each upstream candidate on `main`. Commits are named by subject, because SHAs change on every
-rebase. Review findings came from a fresh-context `/review-engine-impl` pass on 2026-10-29; the prepared
-branches below went through upstream's full `/engine-implementer` run and a Codex review. Each item
-is a candidate for one PR, and goes only with Bryan's go-ahead, through upstream's `/engine-implementer`
-pipeline (see [YAMA.md](YAMA.md)).
+Status of each upstream candidate on `sync/upstream-20261210` (rebased onto `phase-rs/phase` `main`
+at `79f0411376`, `v0.143.0` + `#12000`). Commits are named by subject, because SHAs change on every
+rebase. Every item goes upstream via fresh-upstream-based branches through `/engine-implementer`
+(or `Method: not-applicable` when strictly outside engine/parser scope) per [YAMA.md](YAMA.md)
+and upstream [AI-CONTRIBUTOR.md](AI-CONTRIBUTOR.md) / [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 Status:
 - **ready**: review clean, or only LOW notes listed here.
-- **work**: a MED finding to fix first.
-- **evidence**: needs measurements or a maintainer decision before a PR.
+- **work**: a MED finding or follow-up check to resolve first.
+- **evidence**: needs measurements, open-PR overlap check, or maintainer acceptance before a PR.
+- **blocked**: cannot be opened now (duplicate in flight or protected architecture awaiting issue acceptance).
 
-Verified on 2026-10-30 at the final stack on upstream df87a7c (`archive/pre-sync-20261030-2` keeps the
-previous stack, on b3dc314; `archive/pre-sync-20261030` the one before, on 57ef03d): engine integration tests
-14,239 passed / 0 failed / 11 ignored; phase-ai 3,235 passed / 0 failed / 24 ignored; `cargo fmt` and Gate A
-pass. The engine and phase-ai tests ran on e1fbe5c; df87a7c adds only the new `state-codec` crate and
-changes no engine or phase-ai file or their dependencies. Engine library tests were last run as one slice on the b3dc314 stack, because the full build doesn't
-fit the local 13 GiB compiler budget: the 48 test modules the stack touches plus the shared test-support
-modules, 10,644 passed / 0 failed / 4 ignored; they were not rerun on this base. Local runs on stable Rust
-with one Cargo job; clippy was not run on this base.
+## Sync verification note (2026-12-10, base `79f0411376`)
 
-## Suggested first PRs
+Local checks on `sync/upstream-20261210` (stable Rust, `CARGO_BUILD_JOBS=1`):
+- `cargo fmt --all -- --check`: clean.
+- `./scripts/check-parser-combinators.sh upstream/main`: Gate A PASS.
+- `node scripts/check-protocol-version.mjs --base upstream/main`: passes.
+- `cargo +stable check -p phase-engine --test integration`: passes.
+- `cargo +stable check -p phase-ai -p phase-llm -p phase-parser --tests`: passes.
+- `cargo +stable test -p phase-engine --test integration furygale_flocking`: 1 passed (`furygale_flocking_makes_two_hasty_flyers_for_each_opponent`).
 
-1. `fix(engine): stop the prospective payment search at its application allowance`: **ready**. Upstream
-   still has this unbounded search: an exhausted budget wraps to `usize::MAX`, and one AI decision
-   ran for over 20 minutes. Its test overflows without the fix. Prepared; see below.
-2. `fix(engine): allow {T} beside a sacrifice in an {X} activation's remaining cost`: **ready**.
-3. `fix(engine): a land's costed "Add one mana of any color" activates when chosen`: **ready**.
-4. `fix(parser): an animation's "where X is" takes any where-X expression`: **ready**.
-5. `fix(parser): "exile all the cards from your hand" is the whole hand`: **ready**.
+Full test suites, Clippy, WASM, frontend, and AI gate checks run on the check-only CI PR into `sync-base/upstream-20261210`.
 
-## Prepared upstream PR branches
+---
 
-Each branch in this repository is fresh `upstream/main` plus one commit, prepared through upstream's
-`/engine-implementer` with proof logs. `main` carries the same commit unchanged (identical patch). Not yet
-opened on phase-rs; that needs Bryan's go-ahead.
+## Upstream PR wave plan (Waves 1–4)
 
-| Commit | Status | Branch | Preview PR |
+Upstream PRs are grouped into coherent CR/subsystem waves rather than one mega-PR or dozens of tiny
+isolated edits. Every PR branch is cut cleanly from fresh `upstream/main` and verified for still-present
+reproduction and absence of duplicate open upstream PRs before opening.
+
+### Wave 1 (PRs 1–7 — fast, clean wins)
+
+| PR | Candidate commit(s) | Status | Notes / Pre-PR checks |
 |---|---|---|---|
-| fix(engine): stop the prospective payment search at its application allowance | ready | `upstream-pr/payment-search-allowance` | #9 |
-| fix(engine): finish a paused spell's resolution when its card is cast again during it | ready | `upstream-pr/creative-technique-recast` | #10 |
-| fix(engine): untapping a land during payment is not a cast cost mutation (CR 733.1) | ready | `upstream-pr/cancel-cast-untapped-land` | #11 |
-| fix(engine): a game that ends mid-resolution retires its pending choice (CR 104.1) | ready | `upstream-pr/game-over-clears-pending-choice` | #12 |
+| 1 | `fix(parser): "exile all the cards from your hand" is the whole hand` | ready | Hex Magic whole-hand exile; repro fixture on `upstream-submit/exile-whole-hand-20261102` |
+| 2 | `fix(engine): tap a source before sacrificing it to its own activation` | ready | Hashep Oasis non-X; LOW: assert the tap event; `{Q}` is out of scope |
+| 3 | `fix(engine): losing all counters removes energy counters too` + `fix(engine): count energy paid or lost each turn` | ready | CR 107.14 + remaining parser arm for `"energy paid or lost this turn"` (upstream already has `Player::energy_paid_or_lost_this_turn` and `QuantityRef::EnergyPaidOrLostThisTurn`) |
+| 4 | `fix(engine): log a speed change as the player's speed` | ready | Possessive log phrasing |
+| 5 | `fix(engine): The Lord of Pain targets a player other than the caster` + `Preserve the all-player domain of retained another-player choices` | ready | `"choose another target player"` in player-subject triggers while keeping the full opponent/player domain |
+| 6 | 11 `fix(llm):` commits (`show eliminated players as eliminated in the position`, `say which stack entries are abilities, with their text`, `show summoning sickness only on creatures it restricts`, `describe a delve payment as delve, not convoke`, `name the spell, ability or trigger a decision belongs to`, `say which optional cost is offered and how often it was paid`, `show tokens, copies and the command zone in the position`, `print keywords, counters and type lines as a player reads them`, `name a granted activated ability by its keyword and cost`, `say what pending abilities will do and what they target`, `tell a token and a copy from their namesake card in option labels`) | work | Audit each against current upstream `crates/phase-llm/` and drop any already covered; check whether `is_copied_permanent` requires `Method: /engine-implementer` vs reading already-exposed `DerivedViews` |
+| 7 | `fix(engine): build the forge feature against the current types` | ready | Sacrifice-cost count `Sac<N/...>`; LOW: `i32::try_from`; verify `--features forge` actually fails on `upstream/main` |
 
-The payment-search commit replaces the fork's earlier version of the same fix. The game-over commit
-on `main` is the reviewed branch's commit (identical patch), which replaced the fork's earlier version
-in the second 2026-10-30 sync: it also retires the library search, look and reveal sessions a
-finished resolution had opened.
+### Wave 2 (PRs 8–12 — coherent engine subsystem bundles)
 
-## AI
+| PR | Candidate commit(s) | Status | Notes / Pre-PR checks |
+|---|---|---|---|
+| 8 | Required additional cost joint castability (`judge a required cost's sacrifice and life beside its mana`, `keep a target discount when judging a kept sacrifice`, `reserve a required cost's life and sacrifice for each target assignment`, `price a target discount with the permission's costs and past the assignment cap`, `judge the assignment cap's best total without widening the declaration preview`, `judge each target assignment's committed cost by the declaration authority`, `name the declaration authority's target pricing with SpellCostTargets`, `a reserved creature can't also pay for harmonize or delve`, `delve fuel excludes a held card in the shared predicate`, and integration pins for Deadly Dispute + Phyrexian life + Killian + harmonize/Water Whip) | ready | Confirm Killian sacrifice mana-payment interaction behavior on `upstream/main` |
+| 9 | Repeatable optional cost & minimum-X offer/decline pricing (`price an X offer at its stated minimum X`, `offer a repeatable cost's payment only while the total is payable`, `price a repeatable cost's committed total by the authority that offered it`) | ready | Inspect open upstream `#11110` for any overlap before opening |
+| 10 | Surviving-player & active-team post-resolution priority (`give post-resolution priority to a surviving seat`, `preserve active-team priority after a representative leaves`, `retain the living active seat for priority`, `Keep reset priority prompts on the surviving recipient`) | ready | Cohesive multiplayer elimination / priority bundle |
+| 11 | Mana announcement probes within enclosing announcement (`probe mana payments within their enclosing announcement`, `require filter probes to preserve the outer action boundary`, `Settle intrinsic mana probe frames through the completed-frame collector`) | ready | Cohesive probe-frame isolation bundle |
+| 12 | `fix(engine): a land's costed "Add one mana of any color" activates when chosen` | evidence | Study Hall; inspect open upstream `#11896` (Overflowing Basin) first and defer if subsumed or conflicting |
 
-| Commit | Status | Before a PR |
-|---|---|---|
-| perf(ai): cache a projection bail that the clock did not decide | ready | |
-| fix(ai): classify named counters by the placing card's statics | ready | |
-| fix(ai): animate a man-land only if it can and would attack or block | work | Size the body from X only when P/T is `CostXPaid`; let crew and tap-cost animations through |
-| fix(ai): value "becomes a copy of target permanent" by what the copy gets | ready | |
-| feat(ai): register the Thespian's Stage + Dark Depths combo line | ready | Optional; maintainers may not want card-named lines |
-| fix(ai): score free-for-all attacks as a whole against the defender's block | work | Reuse `BlockStats`/`block_exchange` for gang blocks (indestructible, first strike) |
-| fix(ai): no two-player race chumps with two or more opponents left | ready | |
-| fix(ai): time board wipes by the leading opponent's board in a free-for-all | work | Apply the sweeper's filters to the leader's count too |
-| feat(engine): the AI's decision contract admits priority mana abilities and every deliverable shortcut count | work | Engine tests for both arms; run through `/engine-implementer`. Touches the area of upstream #10041 |
-| feat(ai): find and play the certified line of a catalogued combo | work | Needs maintainer agreement on a host-supplied catalog first; unit tests for `PlannedLine` and `SearchMemo`; `cargo ai-gate` report. Plan and measurements in `AI-COMBOS.md` |
-| feat(engine): `ai_support::practice_position`, a copy of a game with a player's cards set out | work | Engine test of its own; run through `/engine-implementer`. Goes with the rehearsal below |
-| feat(ai): a seat rehearses its combos, tutors for the missing cards and holds the payoff | work | After the two above. Whole-game measurement in `AI-COMBOS.md`; `cargo ai-gate` report |
-| feat(engine): the AI's decision contract admits any Oracle card name at an open name prompt | work | One validator (`filter::is_oracle_card_name`) for the reducer, secret agendas and the contract; goes with the contract-arm commit above. Run through `/engine-implementer` |
-| feat(engine): the card-name sample gives each source a share and offers a name the chooser owns none of | work | Stands alone; helps every open name prompt. Run through `/engine-implementer` |
+### Wave 3 (Remaining Rules & Parser queue + non-combo `phase-ai` policies)
 
-## Rules and parser
+#### Rules and parser
 
 | Commit | Status | Before a PR |
 |---|---|---|
-| fix(engine): plan every unit of "N mana of any one color" | ready | LOW: reuse `mana_options_from_production`; the other multi-mana productions are still out of scope |
-| fix(engine): tap a source before sacrificing it to its own activation | ready | LOW: also assert the tap event; `{Q}` is out of scope |
-| feat(engine): parse "~ is every nonbasic land type" (Planar Nexus) | work | Fold into one `AddAllLandTypes { scope }` variant |
-| fix(engine): creatures can't attack Jaces you control | work | Install as a rules-level `CantAttack` static, not a granted ability |
-| fix(parser): "they may pay" asks and charges the player it names | ready | |
-| fix(engine): don't re-stack a chain whose later target is already chosen | ready | LOW: move the guard below the modal router; add the 10-MV case |
-| fix(engine): give every token of a repeated creation the follow-up instruction | work | Use `scan_at_word_boundaries` for the relative-clause cut |
-| fix(parser): "<permanents> can't have <kind> counters put on them" | work | Add a runtime test (Melira) |
-| fix(parser): "if you're the monarch" for activation costs and restrictions | work | Add a runtime test (Crown of Gondor equip) |
-| fix(engine): a land's costed "Add one mana of any color" activates when chosen | ready | |
-| feat(parser): command-zone cast counts for any player and any phrasing | work | "it's been cast" must count that commander only; add runtime tests |
-| fix(parser): an animation's "where X is" takes any where-X expression | ready | |
-| fix(parser): "exile all the cards from your hand" is the whole hand | ready | |
-| fix(engine): decide layer-4 dependency on the board (CR 613.8) | evidence | Protected architecture: open an issue and get maintainer acceptance first; add an incremental-pass test; reduce per-pair state clones |
-| fix(parser): "becomes a <creature type>" keeps the object's card types | ready | |
-| fix(engine): "if that player / an opponent has more ... than you" reads the right players | ready | Needs a protocol bump |
-| fix(engine): a consumer that relays the chain set doesn't block its producer | ready | |
-| fix(parser): "a creature card put into a graveyard this way" reads the moved cards | work | One shared "this way" combinator instead of the fold-and-peel. Has a runtime test (Necromantic Selection) since the 2026-10-30 sync. It also binds Danse Macabre's singular die row, so it changes upstream's refusal pin for that row (`danse_put_into_zone_rows_refuse_honestly_while_neighbors_parse`, #9920); upstream defers this binding (unit 8e), so raise it with them first |
-| fix(engine): "each creature deals damage to itself" damages each source | ready | Needs a protocol bump |
-| fix(parser): an unreadable "for each" cost reduction is a gap, not a count of everything | work | Reject a partly read remainder too; the `oracle_cost.rs` guard is unreachable |
-| fix(parser): "enters with a counter for each ..." counts the right objects | work | Word-boundary split for the pair; drop the trailing-punctuation trim |
-| fix(parser): "Turn it face up if it's face down. Then it deals damage" keeps its source | work | Runtime test for face-up and face-down |
-| fix(engine): declined "up to one" targets leave "that creature" with no referent | work | Cast-path test with zero targets |
-| fix(parser): "that spell's mana value" after "counter target spell" is the target | work | Add `Token { count }` to the quantity visitor; runtime test |
-| fix(parser): "if it's a <type>" gates on the object the sentence names | work | Drop the CR 109.2 citation in `assembly.rs`; runtime test |
-| fix(parser): counter placements on mixed-type lists and "among those cards" | work | Clear the "that's a" guard only when that span was read |
-| fix(parser): "for each opponent who ..." population predicates | work | Move the grammar out of frozen `oracle_quantity.rs`; drop CR 107.1; check every player anaphor |
-| fix(parser): "They're <types> in addition to ..." and returned-card type lines | work | Require a battlefield-to-graveyard trigger for the dies binding |
-| fix(parser): damage and life amounts from the event or the turn | ready | LOW: word-bound the recipient words |
-| fix(engine): grant protection and hexproof from a non-persisting chosen color | evidence | Not yet reviewed; its 8 integration tests pass on this stack, not yet run without the fix |
+| `fix(engine): don't re-stack a chain whose later target is already chosen` | ready | LOW: move the guard below the modal router; add the 10-MV case |
+| `fix(parser): stop token keyword lists before relative clauses (Furygale Flocking)` | work | Parser cut in `token.rs` + runtime test only (`effects/mod.rs` hunk superseded by upstream `#11902`); verify word-boundary cut passes nom combinator audit |
+| `feat(engine): parse "~ is every nonbasic land type" (Planar Nexus)` | work | Fold into one `AddAllLandTypes { scope }` variant and review sibling-variant audit |
+| `feat(parser): command-zone cast counts for any player and any phrasing` | work | `"it's been cast"` must count that commander only without aggregating partners (PR #18 follow-up); add runtime tests |
+| `fix(parser): "becomes a <creature type>" keeps the object's card types` | ready | |
+| `fix(engine): "if that player / an opponent has more ... than you" reads the right players` | ready | Verify whether a protocol bump is required on current upstream |
+| `fix(engine): a consumer that relays the chain set doesn't block its producer` | ready | |
+| `fix(parser): "a creature card put into a graveyard this way" reads the moved cards` | work | One shared `"this way"` combinator instead of the fold-and-peel. Has a Necromantic Selection runtime test; binds Danse Macabre's singular die row (`#9920`), so check upstream's current refusal pin first |
+| `fix(parser): an unreadable "for each" cost reduction is a gap, not a count of everything` | work | Reject a partly read remainder too; the `oracle_cost.rs` guard is unreachable |
+| `fix(parser): "Turn it face up if it's face down. Then it deals damage" keeps its source` | work | Runtime test for face-up and face-down |
+| `fix(engine): declined "up to one" targets leave "that creature" with no referent` | work | Cast-path test with zero targets |
+| `fix(parser): "that spell's mana value" after "counter target spell" is the target` | work | Add `Token { count }` to the quantity visitor; runtime test |
+| `fix(parser): "if it's a <type>" gates on the object the sentence names` | work | Drop the CR 109.2 citation in `assembly.rs`; runtime test |
+| `fix(parser): counter placements on mixed-type lists and "among those cards"` | work | Clear the `"that's a"` guard only when that span was read |
+| `fix(parser): "for each opponent who ..." population predicates` | work | Move the grammar out of frozen `oracle_quantity.rs`; drop CR 107.1; check every player anaphor |
+| `fix(parser): "They're <types> in addition to ..." and returned-card type lines` | work | `#11738` addressed Grimoire of the Dead / Loam upstream; audit remaining Otherworldly Escort dies binding and Fallaji Wayfarer rider, and require a battlefield-to-graveyard trigger for the dies binding |
+| `fix(parser): damage and life amounts from the event or the turn` | work | LOW: word-bound the recipient words; check Venerable Warsinger / Mask of the Schemer coverage on current upstream |
+| `fix(engine): grant protection and hexproof from a non-persisting chosen color` | evidence | Needs fresh review + failure-without-fix verification of its 8 integration tests on `upstream/main` |
 
-## Performance
+#### Non-combo `phase-ai` policies
 
-All five preserve behaviour, according to review. Each needs benchmark numbers on upstream's own
-workload before a PR.
+Each candidate below needs `cargo ai-gate` evidence on `upstream/main` before opening an upstream PR:
 
 | Commit | Status | Before a PR |
 |---|---|---|
-| perf(engine): keep the off-battlefield static sources on the object store until it is next written | evidence | Benchmarks |
-| perf(engine): skip the off-zone keyword query for objects no effect can give a companion | evidence | Benchmarks; compose `collect_continuous_effects` from the part helpers |
-| perf(engine): share a scope's static-source gather when only the transients depend on context | evidence | Benchmarks; same composition |
-| perf(engine): build a trigger source's snapshot only when a trigger can read it | evidence | Benchmarks |
-| perf(engine): build the sorted card-name list once per database and share it | evidence | Benchmarks; reset the cache in `overlay_parser_backed_fixture_card` |
+| `perf(ai): cache a projection bail that the clock did not decide` | ready | `cargo ai-gate` |
+| `fix(ai): classify named counters by the placing card's statics` | ready | `cargo ai-gate` |
+| Man-land animation bundle (`fix(ai): animate a man-land only if it can and would attack or block`, `fix(ai): a man-land with a lasting payoff needs no combat ahead`, `fix(ai): read a man-land's animation duration as the resolver does`) | work | Size body from X only when P/T is `CostXPaid`; let crew and tap-cost animations through; check X-animation non-land mana sources (Lair of the Hydra + Sol Ring) and granted haste layer flush (`Mass Hysteria`) per PR #18 follow-ups; `cargo ai-gate` |
+| `fix(ai): value "becomes a copy of target permanent" by what the copy gets` | ready | `cargo ai-gate` |
+| `fix(ai): score free-for-all attacks as a whole against the defender's block` | work | Reuse `BlockStats`/`block_exchange` for gang blocks (indestructible, first strike); `cargo ai-gate` |
+| `fix(ai): time board wipes by the leading opponent's board in a free-for-all` | work | Apply the sweeper's filters to the leader's count too; `cargo ai-gate` |
 
-`keep the off-battlefield static sources ...` now feeds upstream's single off-zone walk
-(`off_zone_static_effect_source_candidates`, #10405), and its cache field is boxed so `GameState` stays
-within `game_state_size.rs`'s 14,848 B ceiling (unboxed it measured 14,864 B on aarch64-apple-darwin,
-stable). `share a scope's static-source gather ...` and the companion pre-check of `skip the off-zone
-keyword query ...` read the scope's off-zone source list from #10405, so a scope walks the object map once.
-The `share a scope ...` commit also updates #10405's
-`upkeep_collection_scans_off_zone_static_sources_once_per_keyword_scope` to expect the static part stored
-once per scope and reused, and exactly one walk per scope.
+### Wave 4 (Benchmarked engine performance)
 
-## Other
+All four preserve behavior according to prior review. Each needs fresh benchmark numbers (`perf-baseline` / criterion / AI gate counters) on `upstream/main`:
 
-| Commit | Status | Before a PR |
+| Commit | Status | Notes |
 |---|---|---|
-| fix(engine): build the forge feature against the current types | ready | LOW: `i32::try_from` for the sacrifice count |
+| `perf(engine): keep the off-battlefield static sources on the object store until it is next written` | evidence | Feeds `#10405`'s `off_zone_static_effect_source_candidates`; cache field is boxed to stay within `game_state_size.rs`'s ceiling |
+| `perf(engine): skip the off-zone keyword query for objects no effect can give a companion` | evidence | Reads scope's `#10405` off-zone list; compose `collect_continuous_effects` from the part helpers |
+| `perf(engine): share a scope's static-source gather when only the transients depend on context` | evidence | Reuses `#10405` scope walk and updates `upkeep_collection_scans_off_zone_static_sources_once_per_keyword_scope`; compose from part helpers |
+| `perf(engine): build a trigger source's snapshot only when a trigger can read it` | evidence | Benchmarks on `upstream/main` |
 
-## Dropped in the 2026-10-30 sync
+---
 
-Upstream made these redundant; the old commits stay reachable under `archive/pre-sync-20261030`.
+## Blocked / Do-Not-Duplicate upstream items
 
-- `fix(engine): a per-player sacrifice publishes what it sacrificed`: upstream #9920 (fac93d0) publishes a
-  completed player-scope sacrifice's set through `publish_tracked_set_with_causes`
-  (`publish_completed_sacrifice_clause_set`), the redesign this entry was waiting for. Keeping both would
-  publish twice. The dropped commit's three integration tests (Syphon Flesh with and without a
-  choice, Reign of the Pit) pass on the new base without it.
-- `perf(ai): reuse the engine's named-choice validity proof in the planner's legality gate`: upstream
-  #10417 (6102571) adds the same shortcut to `candidate_is_valid`, through
-  `ai_support::structurally_valid_prompt_answer`.
+- `fix(engine): "each creature deals damage to itself" damages each source` — **do not submit**: open upstream PR `#11972` already implements this.
+- `fix(engine): decide layer-4 dependency on the board (CR 613.8)` — **blocked (protected architecture)**: waiting on upstream issue `#10560` to receive the maintainer `accepted` label; still needs incremental-pass test and reduced per-pair state clones before submission.
+- **Tracked upstream issues:** `#10560` (CR 613.8 layer-4 dependency), `#10563` (Creative Technique recast), `#10732` (Overgrowth bonus mana), `#10803` (draft common counts, addressed by open upstream PR `#11873`).
 
-## Second 2026-10-30 sync (onto df87a7c)
+---
 
-Nothing dropped: upstream's five new commits (fc76cb6, 014ed49, c7ab1d2, e1fbe5c, df87a7c) overlap no commit here, and
-every commit other than the game-over fix rebased with an identical patch.
+## Kept separate on `yama-phase` (excluded from upstream queue)
+
+- **Combo Awareness Project** (stays on `yama-phase`, not pushed upstream):
+  - `feat(ai): register the Thespian's Stage + Dark Depths combo line`
+  - Combo catalog, certified line search, Tainted Pact proof & long-lap search, open card-name contract & sampling, combo rehearsal, tutor credit & matching, payoff projection/hold, combo protection timing, and combo-aware mulligans (PRs `#13`–`#17`, `#21`, `#23`–`#30`, plus open PRs `#31` & `#32`).
+- **Fork-only infrastructure**:
+  - Stable Rust build (`fork: build on stable Rust`), `docs/YAMA.md`, `docs/UPSTREAM-QUEUE.md`, `fork:` parser rewrites, `fork:` free-for-all two-player attack scoring, hosted client (`PHASE_BASE_PATH`, `VITE_HOSTED_CARD_ART=1` art attribution & unmodified-illustration policy, `gameplay_preferences` reconnect envelope & un-card opt-in hydration), `sync-base/**` CI workflow trigger, and Yama perf baselines / acceptance docs.
+
+---
+
+## Merged upstream & dropped/reduced history
+
+### Merged upstream PRs from earlier waves (Nov 3–17)
+
+- `#10561` — `fix(engine): bound sibling payment search applications`
+- `#10564` — `fix(engine): finish a paused resolution when its card is cast again`
+- `#10565` — `Do not start cast undo for a mana-ability reversal` (plus the Nov/Dec dead `CastUndoAction` add+delete pair)
+- `#10566` — `fix(engine): retire suspended resolution when a game ends`
+- `#10568` — `Fix tap and sacrifice payment for X-cost activations`
+- `#10579` — `fix(parser): bind animation where-X quantity expressions`
+- `#10583` — `fix(engine): account for full any-one-color mana output`
+- `#10804` — `fix(draft): break equal suggestion-color scores deterministically`
+- `#10811` — `Fix paused resolution cleanup after trusted match forfeits`
+
+### Dropped/reduced in the 2026-12-10 sync (onto `79f0411376`)
+
+- **Dropped:** `perf(engine): build the sorted card-name list once per database and share it` — superseded by upstream `#11980` (`bdad105ccc`, `CardDatabase::card_names()` returning `Arc<[String]>`). Remaining fork callers were updated to `card_names()`.
+- **Dropped:** `fork: keep two legacy-compat tripwires open through v0.141` — superseded by upstream `#11831` (`f55f627721`).
+- **Dropped:** Dead `CastUndoAction` add+delete no-op commit pair — already merged upstream as `#10565`.
+- **Reduced:** `fix(parser): stop token keyword lists before relative clauses (Furygale Flocking)` — dropped its `crates/engine/src/game/effects/mod.rs` hunk (superseded by upstream `#11902`, `fb00a5f6b0`'s repeated-creation referent union); retained `token.rs` relative-clause cut and integration test.
+- **Fork-dropped note:** `fix(ai): no two-player race chumps with two or more opponents left` was deliberately dropped inside the fork (`ca937dd1e4`, `drop the chump guard`).
+
+### Earlier sync drops (2026-10-30 & 2026-12-05)
+
+- **2026-12-05 (PR `#18`, onto `v0.141.0` `064a520817`):** upstream absorbed `#10583` (any-one-color mana), `#10009` (`creatures can't attack Jaces` and `"they may pay"`), `#10016` (`<permanents> can't have <kind> counters put on them`), `#9546` (`"enters with a counter for each ..."`), `#10864` (`"if you're the monarch"`), `#10954` & `#11032` (LLM option labels & trigger order), `#11461` (`ExileWithEnergyCost` / Amped Raptor), `#11016` & `#11056` (LLM keyword/counter/commander rendering reductions), `#11795` (shared WASM build script), and `#11345`/`#11346`/`#11365`/`#11388` (forge module updates except sacrifice count).
+- **2026-10-30 (`archive/pre-sync-20261030`):** upstream `#9920` (`fac93d0`, `publish_completed_sacrifice_clause_set`) absorbed `fix(engine): a per-player sacrifice publishes what it sacrificed`, and upstream `#10417` (`6102571`, `ai_support::structurally_valid_prompt_answer`) absorbed `perf(ai): reuse the engine's named-choice validity proof in the planner's legality gate`.
