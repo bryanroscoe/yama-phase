@@ -8,8 +8,9 @@
 //! prove from the hand alone:
 //!
 //! - the rock's mana ability (CR 605.1a) may cost only tapping or sacrificing
-//!   the rock itself: a cost that discards the hand (Lion's Eye Diamond) or
-//!   spends anything else does not count;
+//!   the rock itself (a cost that discards the hand like Lion's Eye Diamond or
+//!   spends anything else does not count) and must have no spend restrictions
+//!   (Jeweled Lotus is only for casting a commander);
 //! - an activation restriction (CR 602.1b) must hold on the turn-one board,
 //!   the land and the artifacts the hand can put there (Mox Opal's metalcraft
 //!   holds only with three artifacts);
@@ -20,8 +21,13 @@
 //!   {X} in it (CR 107.3): a card with no mana cost (Lotus Bloom) is not cast
 //!   from the hand, and one whose X is 0 in the hand (CR 202.3e, Astral
 //!   Cornucopia) enters with nothing to make mana with;
-//! - the land must have a mana ability (Dark Depths pays for nothing), and a
-//!   land that enters tapped (CR 614.12) pays for no one-cost rock that turn;
+//! - the land face (including modal DFC land back faces, CR 712.12) must have a
+//!   mana ability it can pay and activate on the turn-one board with no spend
+//!   restrictions (Dark Depths, Maze of Ith, Temple of the False God, Cabal
+//!   Coffers, and an empty-board Gaea's Cradle leave the hand unread), and a
+//!   land whose enters-tapped replacement applies on turn one (CR 614.12 —
+//!   Remote Isle, Hagra Mauling // Hagra Broodpit, or a checkland with no
+//!   other lands, unlike fast lands or shock lands) pays for no one-cost rock;
 //! - a rock that enters only by discarding a card instead (Mox Diamond) needs
 //!   a spare card its discard filter accepts, other than the hand's one land,
 //!   since spending the land would leave the hand no better off;
@@ -34,10 +40,14 @@
 //! The hand must also hold a spell, other than those rocks and the cards they
 //! discard or exile, that the land and the rocks can cast early.
 
+use std::sync::Arc;
+
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::game::mana_abilities::is_mana_ability;
+use engine::game::mana_payment::land_subtype_to_mana_type;
 use engine::game::quantity::resolve_quantity;
+use engine::game::replacement::{find_applicable_replacements, replacement_registry};
 use engine::game::restrictions::check_activation_restrictions;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, Effect, ManaProduction, QuantityExpr,
@@ -49,13 +59,12 @@ use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaCost, ManaCostShard, ManaType};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::proposed_event::ProposedEvent;
 use engine::types::replacements::ReplacementEvent;
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
-use super::keepables_by_land_count::{
-    land_produced_color_types, spell_colors_available, spell_face_is_early_castable,
-};
+use super::keepables_by_land_count::{spell_colors_available, spell_face_is_early_castable};
 use super::{has_spell_face, is_land_source, modal_back_face};
 use crate::policies::land_sequencing::is_etb_self_tap_replacement;
 
@@ -86,12 +95,10 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
     if lands.next().is_some() {
         return None;
     }
-    let land_colors = land_produced_color_types(land);
-    // The count below takes the land as one source: a land with no mana
-    // ability (Dark Depths) pays for nothing, so the hand is not read.
-    if land_colors.is_empty() && !land.abilities.iter().any(is_mana_ability) {
-        return None;
-    }
+    let pre_land_board = turn_one_pre_land_board(state, player, land.id);
+    // CR 614.12 + CR 712.12: evaluate whether the land face enters tapped on
+    // turn one (using its modal back face if the front face is a spell).
+    let land_enters_untapped = land_enters_untapped_turn_one(&pre_land_board, land.id);
 
     let mut entering: Vec<&GameObject> = Vec::new();
     let mut spent: Vec<ObjectId> = vec![land.id];
@@ -104,10 +111,10 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
         })
         .collect();
     // CR 202.3: what the hand casts on its first turn. Every zero-cost
-    // artifact that can enter; then one one-cost artifact the land pays for,
-    // a mana source first. CR 118.6 + CR 202.1b: a card with no mana cost
-    // (Lotus Bloom, Sol Talisman) has an unpayable cost, not a cost of {0},
-    // so it is not cast from the hand.
+    // artifact that can enter; then verify the land actually makes unrestricted
+    // mana on turn one before selecting a one-cost artifact. CR 118.6 +
+    // CR 202.1b: a card with no mana cost (Lotus Bloom, Sol Talisman) has an
+    // unpayable cost, not a cost of {0}, so it is not cast from the hand.
     for artifact in artifacts
         .iter()
         .filter(|card| has_payable_cost(card) && card.mana_cost.mana_value() == 0)
@@ -118,13 +125,10 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
             discarded.extend(fodder);
         }
     }
-    // CR 614.12: a land whose own replacement taps it as it enters cannot pay
-    // for anything on the turn it is played.
-    let land_enters_untapped = !land
-        .replacement_definitions
-        .as_slice()
-        .iter()
-        .any(is_etb_self_tap_replacement);
+    let pre_one_cost_board = turn_one_board(state, player, land.id, &entering);
+    let land_colors = land_usable_mana(&pre_one_cost_board, player, land.id)?;
+    let pre_one_cost_count = entering.len();
+
     let one_cost = |card: &&&GameObject| {
         land_enters_untapped
             && has_payable_cost(card)
@@ -142,7 +146,11 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
     }
     spent.extend(entering.iter().map(|card| card.id));
 
-    let board = turn_one_board(state, player, land.id, &entering);
+    let board = if entering.len() == pre_one_cost_count {
+        pre_one_cost_board
+    } else {
+        turn_one_board(state, player, land.id, &entering)
+    };
     let mut tally = Tally {
         colors: land_colors.clone(),
         two_or_more_color_source: land_colors.len() >= 2,
@@ -295,8 +303,10 @@ fn entry_fodder(
 ) -> Option<Option<ObjectId>> {
     let mut fodder = None;
     for replacement in artifact.replacement_definitions.as_slice() {
-        let own_entry = replacement.event == ReplacementEvent::Moved
-            && replacement.destination_zone == Some(Zone::Battlefield)
+        let own_entry = matches!(
+            replacement.event,
+            ReplacementEvent::ChangeZone | ReplacementEvent::Moved
+        ) && replacement.destination_zone == Some(Zone::Battlefield)
             && replacement.valid_card == Some(TargetFilter::SelfRef);
         if !own_entry {
             continue;
@@ -352,57 +362,209 @@ fn costs_only_itself(cost: &AbilityCost) -> bool {
     }
 }
 
-/// What `artifact`'s mana ability makes on the turn-one `board`, if it can be
-/// activated there (CR 602.1b), at no cost but the artifact itself, and makes
-/// mana there.
+/// What `artifact`'s mana abilities make on the turn-one `board` that can be
+/// activated there (CR 602.1b), cost nothing beyond the artifact itself,
+/// carry no spend restrictions, and make positive mana there.
 fn usable_production(
     artifact: &GameObject,
     board: &GameState,
     player: PlayerId,
 ) -> Option<Production> {
-    let (index, ability) = mana_ability(artifact)?;
-    if !ability.activation_restrictions.is_empty()
-        && check_activation_restrictions(
-            board,
-            player,
-            artifact.id,
-            index,
-            &ability.activation_restrictions,
-        )
-        .is_err()
-    {
-        return None;
+    let mut known_colors = Vec::new();
+    let mut has_known = false;
+    let mut exile_filter = None;
+    for (index, ability) in artifact.abilities.iter().enumerate() {
+        if ability.kind != AbilityKind::Activated
+            || !is_mana_ability(ability)
+            || !ability.cost.as_ref().is_some_and(costs_only_itself)
+        {
+            continue;
+        }
+        if !ability.activation_restrictions.is_empty()
+            && check_activation_restrictions(
+                board,
+                player,
+                artifact.id,
+                index,
+                &ability.activation_restrictions,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let Effect::Mana {
+            produced,
+            restrictions,
+            ..
+        } = &*ability.effect
+        else {
+            continue;
+        };
+        if !restrictions.is_empty() || !makes_mana(produced, board, player, artifact.id) {
+            continue;
+        }
+        match produced {
+            ManaProduction::Fixed { .. }
+            | ManaProduction::Colorless { .. }
+            | ManaProduction::Mixed { .. }
+            | ManaProduction::AnyOneColor { .. }
+            | ManaProduction::AnyCombination { .. }
+            | ManaProduction::ChoiceAmongCombinations { .. } => {
+                has_known = true;
+                crate::mana_colors::collect_mana_production_colors(&mut known_colors, produced);
+            }
+            ManaProduction::ChoiceAmongExiledColors { .. } => {
+                if exile_filter.is_none() {
+                    exile_filter = exiles_from_hand_on_entry(artifact);
+                }
+            }
+            ManaProduction::ChosenColor { .. }
+            | ManaProduction::NotedType { .. }
+            | ManaProduction::OpponentLandColors { .. }
+            | ManaProduction::AnyTypeProduceableBy { .. }
+            | ManaProduction::AnyInCommandersColorIdentity { .. }
+            | ManaProduction::DistinctColorsAmongPermanents { .. }
+            | ManaProduction::AnyOneColorAmongPermanents { .. }
+            | ManaProduction::AnyCombinationOfObjectColors { .. }
+            | ManaProduction::TriggerEventManaType => {}
+        }
     }
-    let Effect::Mana { produced, .. } = &*ability.effect else {
-        return None;
+    if has_known {
+        Some(Production::Known(known_colors))
+    } else {
+        exile_filter.map(Production::ExiledCardColors)
+    }
+}
+
+/// Swap `object` onto its modal back face if its front face is not a land
+/// (CR 712.12), so land-side abilities, types, and entry replacements are read.
+fn prepare_land_face(object: &mut GameObject) {
+    if object.card_types.core_types.contains(&CoreType::Land) {
+        return;
+    }
+    let Some(face) = modal_back_face(object).cloned() else {
+        return;
     };
-    if !makes_mana(produced, board, player, artifact.id) {
-        return None;
+    if !face.card_types.core_types.contains(&CoreType::Land) {
+        return;
     }
-    match produced {
-        ManaProduction::Fixed { .. }
-        | ManaProduction::Colorless { .. }
-        | ManaProduction::Mixed { .. }
-        | ManaProduction::AnyOneColor { .. }
-        | ManaProduction::AnyCombination { .. }
-        | ManaProduction::ChoiceAmongCombinations { .. } => {
-            let mut colors = Vec::new();
-            crate::mana_colors::collect_mana_production_colors(&mut colors, produced);
-            Some(Production::Known(colors))
-        }
-        ManaProduction::ChoiceAmongExiledColors { .. } => {
-            exiles_from_hand_on_entry(artifact).map(Production::ExiledCardColors)
-        }
-        ManaProduction::ChosenColor { .. }
-        | ManaProduction::NotedType { .. }
-        | ManaProduction::OpponentLandColors { .. }
-        | ManaProduction::AnyTypeProduceableBy { .. }
-        | ManaProduction::AnyInCommandersColorIdentity { .. }
-        | ManaProduction::DistinctColorsAmongPermanents { .. }
-        | ManaProduction::AnyOneColorAmongPermanents { .. }
-        | ManaProduction::AnyCombinationOfObjectColors { .. }
-        | ManaProduction::TriggerEventManaType => None,
+    object.card_types = face.card_types.clone();
+    object.base_card_types = face.card_types;
+    object.abilities = Arc::new(face.abilities);
+    object.replacement_definitions = face.replacement_definitions;
+}
+
+/// Turn-one pre-entry state with `land`'s land face still in hand, for asking
+/// the engine's replacement pipeline whether playing it enters tapped.
+fn turn_one_pre_land_board(state: &GameState, player: PlayerId, land: ObjectId) -> GameState {
+    let mut board = state.clone();
+    board.turn_number = 1;
+    board.phase = Phase::PreCombatMain;
+    board.active_player = player;
+    board.priority_player = player;
+    board.waiting_for = WaitingFor::Priority { player };
+    if let Some(object) = board.objects.get_mut(&land) {
+        object.controller = player;
+        prepare_land_face(object);
     }
+    board
+}
+
+/// CR 614.12: `true` iff no applicable self-ETB tap replacement on `land` fires
+/// when entering the battlefield on turn one (optional pay-life shocklands
+/// remain eligible).
+fn land_enters_untapped_turn_one(pre_land_board: &GameState, land: ObjectId) -> bool {
+    let Some(obj) = pre_land_board.objects.get(&land) else {
+        return false;
+    };
+    let event = ProposedEvent::zone_change(land, Zone::Hand, Zone::Battlefield, None);
+    !find_applicable_replacements(pre_land_board, &event, replacement_registry())
+        .into_iter()
+        .any(|rid| {
+            rid.source == land
+                && usize::try_from(rid.index).ok().is_some_and(|i| {
+                    obj.replacement_definitions
+                        .as_slice()
+                        .get(i)
+                        .is_some_and(is_etb_self_tap_replacement)
+                })
+        })
+}
+
+/// Costs a lone turn-one land can pay without external mana (CR 605.1a):
+/// tapping, sacrificing itself, and paying fixed life less than current life.
+fn land_costs_usable_turn_one(cost: &AbilityCost, life: i32) -> bool {
+    match cost {
+        AbilityCost::Tap => true,
+        AbilityCost::Sacrifice(sacrifice) => sacrifice.target == TargetFilter::SelfRef,
+        AbilityCost::PayLife {
+            amount: QuantityExpr::Fixed { value },
+        } => *value >= 0 && *value < life,
+        AbilityCost::Composite { costs } => {
+            costs.iter().all(|c| land_costs_usable_turn_one(c, life))
+        }
+        _ => false,
+    }
+}
+
+/// The colored mana types `land_id` can produce on turn-one `board` with
+/// payable, unrestricted, active mana abilities (or intrinsic basic-land
+/// subtypes per CR 305.6), returning `None` if it cannot produce any mana.
+fn land_usable_mana(
+    board: &GameState,
+    player: PlayerId,
+    land_id: ObjectId,
+) -> Option<Vec<ManaType>> {
+    let land = board.objects.get(&land_id)?;
+    let life = board.players.get(player.0 as usize).map_or(0, |p| p.life);
+    let mut makes_any = false;
+    let mut colors = Vec::new();
+    for subtype in &land.card_types.subtypes {
+        if let Some(mt) = land_subtype_to_mana_type(subtype) {
+            makes_any = true;
+            if !colors.contains(&mt) {
+                colors.push(mt);
+            }
+        }
+    }
+    for (index, ability) in land.abilities.iter().enumerate() {
+        if ability.kind != AbilityKind::Activated || !is_mana_ability(ability) {
+            continue;
+        }
+        if !ability
+            .cost
+            .as_ref()
+            .is_some_and(|cost| land_costs_usable_turn_one(cost, life))
+        {
+            continue;
+        }
+        if !ability.activation_restrictions.is_empty()
+            && check_activation_restrictions(
+                board,
+                player,
+                land_id,
+                index,
+                &ability.activation_restrictions,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let Effect::Mana {
+            produced,
+            restrictions,
+            ..
+        } = &*ability.effect
+        else {
+            continue;
+        };
+        if !restrictions.is_empty() || !makes_mana(produced, board, player, land_id) {
+            continue;
+        }
+        makes_any = true;
+        crate::mana_colors::collect_mana_production_colors(&mut colors, produced);
+    }
+    makes_any.then_some(colors)
 }
 
 /// Whether `produced` makes at least one mana on the turn-one `board`: a
@@ -493,6 +655,9 @@ fn turn_one_board(
             .retain(|card| *card != id);
         board.battlefield.push_back(id);
         if let Some(object) = board.objects.get_mut(&id) {
+            if id == land {
+                prepare_land_face(object);
+            }
             object.zone = Zone::Battlefield;
             object.controller = player;
             object.tapped = false;
@@ -785,5 +950,108 @@ mod tests {
             "Myr Battlesphere",
         ];
         assert_eq!(rocks(&hand), None);
+    }
+
+    #[test]
+    fn restricted_rock_mana_does_not_count_as_general_fast_mana() {
+        // Jeweled Lotus mana is restricted to casting a commander, so it
+        // cannot pay for Demonic Tutor in the hand.
+        let hand = with_big_colorless(&["Island", "Jeweled Lotus", "Demonic Tutor"]);
+        assert_eq!(rocks(&hand), None);
+        let (keepables, bracket) = verdicts(&hand);
+        assert!(forced_for_lands(&keepables), "{keepables:?}");
+        assert!(forced_for_lands(&bracket), "{bracket:?}");
+    }
+
+    #[test]
+    fn unusable_turn_one_lands_fail_while_usable_ones_count() {
+        // Temple of the False God (needs 5 lands), Cabal Coffers (needs {2}),
+        // Gaea's Cradle (0 creatures), and Maze of Ith (no mana ability) make
+        // no turn-one mana.
+        for land in ["Temple of the False God", "Cabal Coffers", "Maze of Ith"] {
+            for rock in ["Sol Ring", "Mana Crypt"] {
+                let hand = with_big_colorless(&[land, rock, "Myr Retriever"]);
+                assert_eq!(rocks(&hand), None, "{land} + {rock}");
+                let (keepables, bracket) = verdicts(&hand);
+                assert!(
+                    forced_for_lands(&keepables),
+                    "{land} + {rock}: {keepables:?}"
+                );
+                assert!(forced_for_lands(&bracket), "{land} + {rock}: {bracket:?}");
+            }
+        }
+        let hand = with_big_colorless(&["Gaea's Cradle", "Sol Ring", "Myr Retriever"]);
+        assert_eq!(rocks(&hand), None);
+
+        // Ancient Tomb ({T}: Add {C}{C}) and Mana Confluence ({T}, Pay 1 life)
+        // produce usable mana on turn one.
+        let hand = with_big_colorless(&["Ancient Tomb", "Sol Ring", "Myr Retriever"]);
+        assert_eq!(rocks(&hand), Some(vec!["Sol Ring".to_string()]));
+        let hand = with_spells(&["Mana Confluence", "Sol Ring", "Counterspell"]);
+        assert_eq!(rocks(&hand), Some(vec!["Sol Ring".to_string()]));
+    }
+
+    #[test]
+    fn mdfc_land_face_reads_tapped_entry_and_abilities() {
+        // Hagra Mauling's back face (Hagra Broodpit) enters tapped: no Sol
+        // Ring, though Mana Crypt still counts (pays for Myr Retriever).
+        let hand = with_big_colorless(&["Hagra Mauling", "Sol Ring", "Myr Retriever"]);
+        assert_eq!(rocks(&hand), None);
+        let hand = with_big_colorless(&["Hagra Mauling", "Mana Crypt", "Myr Retriever"]);
+        assert_eq!(rocks(&hand), Some(vec!["Mana Crypt".to_string()]));
+
+        // Shatterskull Smashing's back face may pay 3 life to enter untapped,
+        // so Sol Ring is castable turn one.
+        let hand = with_spells(&["Shatterskull Smashing", "Sol Ring", "Counterspell"]);
+        assert_eq!(rocks(&hand), Some(vec!["Sol Ring".to_string()]));
+    }
+
+    #[test]
+    fn conditional_etb_tapped_lands_evaluate_against_turn_one_board() {
+        // Fast land (Blackcleave Cliffs): enters untapped with 0 other lands.
+        let hand = with_spells(&["Blackcleave Cliffs", "Sol Ring", "Counterspell"]);
+        assert_eq!(rocks(&hand), Some(vec!["Sol Ring".to_string()]));
+
+        // Checkland (Dragonskull Summit): enters tapped on turn 1 with 0 lands.
+        let hand = with_spells(&["Dragonskull Summit", "Sol Ring", "Counterspell"]);
+        assert_eq!(rocks(&hand), None);
+        let hand = with_spells(&["Dragonskull Summit", "Mana Crypt", "Counterspell"]);
+        assert_eq!(rocks(&hand), Some(vec!["Mana Crypt".to_string()]));
+
+        // Battlebond land (Bountiful Promenade): enters tapped with 1 opponent
+        // (Mana Crypt still pays for Myr Retriever, Sol Ring does not),
+        // untapped in a 4-player pod.
+        let crypt_hand =
+            with_big_colorless(&["Bountiful Promenade", "Mana Crypt", "Myr Retriever"]);
+        assert_eq!(
+            rocks(&crypt_hand),
+            Some(vec!["Mana Crypt".to_string()]),
+            "reach guard: Bountiful Promenade makes mana in 2-player"
+        );
+        let hand = with_big_colorless(&["Bountiful Promenade", "Sol Ring", "Myr Retriever"]);
+        assert_eq!(
+            rocks(&hand),
+            None,
+            "2-player Bountiful Promenade enters tapped"
+        );
+
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new_n_player(4, 42);
+        let hand_ids: Vec<ObjectId> = hand
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Hand, db))
+            .collect();
+        let state = scenario.build().state().clone();
+        let found = one_land_fast_mana(&hand_ids, &state).map(|mana| {
+            mana.rocks
+                .iter()
+                .map(|id| name_of(&state, *id).to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            found,
+            Some(vec!["Sol Ring".to_string()]),
+            "4-player Bountiful Promenade enters untapped"
+        );
     }
 }

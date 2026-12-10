@@ -589,16 +589,22 @@ The keep decision (CR 103.5) now reads the seat's rehearsed combos.
   tap on its first turn, plus another spell those sources can cast early. Read from the
   parsed cards, failing closed:
   - the mana ability may cost only tapping or sacrificing the rock (CR 605.1a; Lion's Eye
-    Diamond is out);
+    Diamond is out) and must have no spend restrictions (Jeweled Lotus is out);
   - activation restrictions are asked on the turn-one board (CR 602.1b; Mox Opal counts
     with three artifacts, not one), and the ability must make mana there: a fixed positive
     amount or a count that resolves above zero (Everflowing Chalice cast from the hand has
     no charge counters);
   - the rock must have a mana cost with no {X} (CR 118.6, CR 202.3e: Lotus Bloom, Sol
     Talisman and Astral Cornucopia are not counted);
-  - the land must have a mana ability (Dark Depths leaves the hand unread), and a land that
-    enters tapped (CR 614.12, Remote Isle) pays for no one-cost rock; a shock land, which
-    may enter untapped, does;
+  - the land face (including modal DFC land back faces, CR 712.12) must have an unrestricted
+    mana ability it can pay and activate on the turn-one board (Dark Depths, Maze of Ith,
+    Temple of the False God, Cabal Coffers, and an empty-board Gaea's Cradle leave the hand
+    unread; Wastes, Ancient Tomb, and Mana Confluence count);
+  - a land whose enters-tapped replacement applies on turn one (CR 614.12 — Remote Isle,
+    Hagra Mauling // Hagra Broodpit, a checkland with no other lands, or a Battlebond land
+    with one opponent) pays for no one-cost rock, whereas a shock land (Watery Grave), a
+    bolt-land back face (Shatterskull Smashing // Shatterskull, the Hammer Pass), a fast
+    land with zero other lands (Blackcleave Cliffs), or a four-player Battlebond land does;
   - a rock that enters by discarding a card instead needs a spare card its discard filter
     accepts, other than the hand's one land (Mox Diamond does not count beside the only
     land), and the card it discards is not the hand's spell;
@@ -632,10 +638,10 @@ only) turns no keep into a mulligan here; the tests hold both.
 
 Whole games (`deck_knowledge_in_whole_games`, 40 games per arm and opponent) are the same
 row for row at the base and with this change: KnownBeforeGame wins 11 of 40 against the fair
-deck and 8 of 40 against the interactive one, as before. `cargo ai-gate` against the base
-run on the same card data, seed for seed, has the same winner and turn count in all 30
-games, both with the combo mulligans alone and with fast mana; `ai-perf-gate` is 0 FAIL / 45
-PASS both ways. No baseline was refreshed.
+deck and 8 of 40 against the interactive one, as before. Paired-seed `cargo ai-gate` (all
+30 games identical, same winner and turn count against base) and `cargo ai-perf-gate` (0 FAIL /
+45 PASS) were verified at `25ce72828b` (both with the combo mulligans alone and with fast
+mana; no baseline was refreshed).
 
 Still missing: the plan's mana-progression read of a hand (whether its lands and rocks cast
 the combo on curve), a protection count for the combo turn, and hands that need a second
