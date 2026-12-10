@@ -310,11 +310,14 @@ fn stack_threatens_loss(state: &GameState, player: PlayerId) -> bool {
                 {
                     amount
                 }
-                Effect::LoseTheGame { target } if losers(state, node, target).contains(&player) => {
+                Effect::LoseTheGame { target }
+                    if losers(state, node, target.as_ref()).contains(&player) =>
+                {
                     return true
                 }
                 Effect::WinTheGame { target }
-                    if winner(state, node, target).is_some_and(|winner| winner != player) =>
+                    if winner(state, node, target.as_ref())
+                        .is_some_and(|winner| winner != player) =>
                 {
                     return true
                 }
@@ -336,7 +339,7 @@ fn stack_threatens_loss(state: &GameState, player: PlayerId) -> bool {
 fn losers(
     state: &GameState,
     node: &ResolvedAbility,
-    target: &Option<TargetFilter>,
+    target: Option<&TargetFilter>,
 ) -> Vec<PlayerId> {
     match target {
         Some(filter) => resolve_player_for_context_ref(state, node, filter)
@@ -366,7 +369,7 @@ fn losers(
 fn winner(
     state: &GameState,
     node: &ResolvedAbility,
-    target: &Option<TargetFilter>,
+    target: Option<&TargetFilter>,
 ) -> Option<PlayerId> {
     match target {
         Some(filter) => resolve_player_for_context_ref(state, node, filter),
