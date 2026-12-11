@@ -14,14 +14,13 @@ use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 
 use crate::ability_chain::collect_chain_effects;
-use crate::combo::ComboRegistry;
+use crate::combo::{CardPredicate, ComboLine, ComboPiece, ComboRegistry};
 use crate::features::control::is_counterspell_parts;
 use crate::features::mana_ramp::{is_mana_dork_parts, is_ritual_parts};
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{is_land_only_source, is_land_source, MulliganPolicy, MulliganScore, TurnOrder};
+use super::fast_mana::one_land_fast_mana;
+use super::{is_land_only_source, is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 /// Land-count bounds this policy enforces at a given bracket tier. `None` = the policy
 /// does not apply at this tier — the early return the trait shape forces.
@@ -61,15 +60,14 @@ impl MulliganPolicy for BracketKeepablesMulligan {
         PolicyId::BracketKeepablesMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: cEDH structure checks do not use curve plan
-        _turn_order: TurnOrder, // input-unused: cEDH structure checks do not use play/draw
-        _mulligans_taken: u8, // input-unused: depth is bounded by `card_floor::MulliganCardFloor`; this policy judges composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            combo,
+            ..
+        } = *inputs;
         // Internal gate: tiers without bounds see a zero-delta Score (cheap no-op).
         let Some(bounds) = land_bounds_for(features.effective_bracket_tier.tier()) else {
             return MulliganScore::Score {
@@ -83,7 +81,14 @@ impl MulliganPolicy for BracketKeepablesMulligan {
 
         // Below `bounds.min_lands`: can't cast spells or accelerate. CR 103.5 — even
         // cEDH hands must develop a mana base; the Cedh row is calibrated to 37 lands.
-        if land_count < bounds.min_lands {
+        // A one-land hand with artifact mana it can tap on its first turn
+        // has the mana of the lands it is short (`fast_mana`).
+        let mana_sources = if land_count == 1 {
+            one_land_fast_mana(hand, state).map_or(land_count, |mana| mana.sources as u32)
+        } else {
+            land_count
+        };
+        if mana_sources < bounds.min_lands {
             return MulliganScore::ForceMulligan {
                 reason: PolicyReason::new("bracket_keepables_too_few_lands")
                     .with_fact("lands", land_count as i64),
@@ -105,7 +110,30 @@ impl MulliganPolicy for BracketKeepablesMulligan {
         // staple is also present. Real cEDH mulligan policy: "keep hands
         // that can win." This is the cheapest expression of that idea
         // available without modeling pseudo-state mana progression.
-        let combo_lines = self.combo_registry.lines_with_pieces_in_hand(hand, state);
+        //
+        // One authority per combo: a registry line whose cards a live
+        // catalogued combo also holds is the catalog's to score
+        // (`ComboAccessMulligan`), so the two never add up for the same
+        // combo; a registry line no live combo covers still counts. A hand
+        // the catalog calls complete skips the staple checks below.
+        if combo.best().is_some_and(|best| best.short == 0) {
+            return MulliganScore::Score {
+                delta: 0.0,
+                reason: PolicyReason::new("bracket_keepables_combo_in_hand_by_catalog"),
+            };
+        }
+        let registry_lines = self.combo_registry.lines();
+        let combo_lines: Vec<_> = self
+            .combo_registry
+            .lines_with_pieces_in_hand(hand, state)
+            .into_iter()
+            .filter(|id| {
+                registry_lines
+                    .iter()
+                    .find(|line| line.id == *id)
+                    .is_none_or(|line| !combo.covers(&line_cards(line)))
+            })
+            .collect();
         if !combo_lines.is_empty() {
             return MulliganScore::Score {
                 delta: 5.0,
@@ -153,6 +181,21 @@ where
 {
     hand.iter()
         .any(|&id| state.objects.get(&id).is_some_and(&pred))
+}
+
+/// The cards a registry line names, in every zone it needs them.
+fn line_cards(line: &ComboLine) -> Vec<&str> {
+    line.pieces
+        .iter()
+        .map(|piece| match piece {
+            ComboPiece::InHand(predicate)
+            | ComboPiece::OnBattlefield(predicate)
+            | ComboPiece::InGraveyard(predicate)
+            | ComboPiece::InLibrary(predicate) => match predicate {
+                CardPredicate::NameEquals(name) => *name,
+            },
+        })
+        .collect()
 }
 
 fn is_fast_mana_object(obj: &engine::game::GameObject) -> bool {
@@ -217,7 +260,9 @@ mod tests {
     use strum::IntoEnumIterator;
 
     use super::*;
+    use crate::features::DeckFeatures;
     use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::bracket_estimate::effective_tier;
 
     fn make_state() -> GameState {
@@ -345,14 +390,14 @@ mod tests {
     #[test]
     fn not_applicable_when_not_cedh() {
         let policy = BracketKeepablesMulligan::new();
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &[],
             &make_state(),
             &features_cedh(false),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, .. } => assert_eq!(delta, 0.0),
             _ => panic!("expected zero-delta Score, got {score:?}"),
@@ -362,14 +407,14 @@ mod tests {
     #[test]
     fn empty_hand_is_cedh_force_mulligan_too_few_lands() {
         let policy = BracketKeepablesMulligan::new();
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &[],
             &make_state(),
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(
             matches!(score, MulliganScore::ForceMulligan { .. }),
             "empty cEDH hand must be a ForceMulligan (< 2 lands), got {score:?}"
@@ -403,14 +448,14 @@ mod tests {
             vec![CoreType::Creature],
         ));
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::ForceMulligan { reason } => {
@@ -458,14 +503,14 @@ mod tests {
             ));
         }
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::Score { delta, reason } => {
@@ -502,14 +547,14 @@ mod tests {
         push_ability(&mut state, tutor, tutor_ability());
         hand.push(tutor);
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         assert!(
             matches!(score, MulliganScore::Score { delta, .. } if (delta - 1.0).abs() < f64::EPSILON),
@@ -536,14 +581,14 @@ mod tests {
         push_ability(&mut state, counter, counterspell_ability());
         hand.push(counter);
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         assert!(
             matches!(score, MulliganScore::Score { delta, .. } if (delta - 1.0).abs() < f64::EPSILON),
@@ -579,14 +624,14 @@ mod tests {
             ));
         }
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::ForceMulligan { reason } => {
@@ -621,14 +666,14 @@ mod tests {
         push_ability(&mut state, counter, counterspell_ability());
         hand.push(counter);
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(matches!(
             score,
             MulliganScore::Score { reason, .. } if reason.kind == "bracket_keepables_baseline_keep"
@@ -667,14 +712,14 @@ mod tests {
             vec![CoreType::Instant],
         ));
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(true),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
 
         match score {
             MulliganScore::Score { delta, reason } => {
@@ -717,14 +762,14 @@ mod tests {
         let mut state = GameState::new_two_player(42);
         let hand = make_bad_cedh_hand(&mut state);
 
-        let score = policy.evaluate(
+        let score = policy.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features_cedh(false),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             5,
-        );
+        ));
 
         match score {
             MulliganScore::Score { delta, .. } => {
@@ -734,5 +779,25 @@ mod tests {
                 "expected zero-delta Score for non-cEDH deck at high mulligan count, got {score:?}"
             ),
         }
+    }
+
+    #[test]
+    fn the_staple_check_counts_rocks_that_tap_or_sacrifice_themselves_as_fast_mana() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        let ids: Vec<_> = ["Lotus Petal", "Sol Ring", "Lightning Bolt"]
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Hand, db))
+            .collect();
+        let runner = scenario.build();
+        let fast: Vec<bool> = ids
+            .iter()
+            .map(|id| is_fast_mana_object(&runner.state().objects[id]))
+            .collect();
+        // Lotus Petal's cost is {T} and sacrificing it; Sol Ring's is {T}.
+        assert_eq!(fast, [true, true, false]);
     }
 }

@@ -27,6 +27,7 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::{card::LayoutKind, card_type::CoreType};
 
+use crate::combo::plan::HandAccess;
 use crate::features::DeckFeatures;
 use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
@@ -35,6 +36,8 @@ pub mod aggro_keepables;
 pub mod aristocrats_keepables;
 pub mod bracket_keepables;
 pub mod card_floor;
+pub mod combo_access;
+mod fast_mana;
 pub mod fixed_deck_keepables;
 pub mod keepables_by_land_count;
 pub mod landfall_keepables;
@@ -48,6 +51,7 @@ pub use aggro_keepables::AggroKeepablesMulligan;
 pub use aristocrats_keepables::AristocratsKeepablesMulligan;
 pub use bracket_keepables::BracketKeepablesMulligan;
 pub use card_floor::MulliganCardFloor;
+pub use combo_access::ComboAccessMulligan;
 pub use fixed_deck_keepables::FixedDeckKeepMulligan;
 pub use keepables_by_land_count::KeepablesByLandCount;
 pub use landfall_keepables::LandfallKeepablesMulligan;
@@ -239,20 +243,57 @@ pub struct MulliganDecision {
     pub trace: Vec<(PolicyId, MulliganScore)>,
 }
 
+/// What a mulligan policy reads about one opening hand. One parameter object,
+/// so a policy names the inputs it uses and a new input reaches every policy
+/// without widening each signature.
+#[derive(Clone, Copy)]
+pub struct MulliganInputs<'a> {
+    pub hand: &'a [ObjectId],
+    pub state: &'a GameState,
+    pub features: &'a DeckFeatures,
+    pub plan: &'a PlanSnapshot,
+    pub turn_order: TurnOrder,
+    pub mulligans_taken: u8,
+    /// What the hand offers toward the seat's rehearsed combos
+    /// ([`crate::combo::plan::PursuitView::hand_access`]); empty when the
+    /// session knows none (no rehearsals, no catalog, or a decision made
+    /// without a session).
+    pub(crate) combo: &'a HandAccess,
+}
+
+impl<'a> MulliganInputs<'a> {
+    pub fn new(
+        hand: &'a [ObjectId],
+        state: &'a GameState,
+        features: &'a DeckFeatures,
+        plan: &'a PlanSnapshot,
+        turn_order: TurnOrder,
+        mulligans_taken: u8,
+    ) -> Self {
+        Self {
+            hand,
+            state,
+            features,
+            plan,
+            turn_order,
+            mulligans_taken,
+            combo: HandAccess::none(),
+        }
+    }
+
+    /// These inputs with `combo` as what the hand offers toward the seat's
+    /// rehearsed combos.
+    pub(crate) fn with_combo(self, combo: &'a HandAccess) -> Self {
+        Self { combo, ..self }
+    }
+}
+
 /// Pre-game hand evaluation. Shares inputs with `TacticalPolicy` (features,
 /// plan) but uses a different scoring interface — mulligan is a one-shot
 /// choice, not a ranking over candidates.
 pub trait MulliganPolicy: Send + Sync {
     fn id(&self) -> PolicyId;
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        plan: &PlanSnapshot,
-        turn_order: TurnOrder,
-        mulligans_taken: u8,
-    ) -> MulliganScore;
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore;
 }
 
 /// Registry of mulligan policies. Aggregates per-policy verdicts into a
@@ -279,6 +320,7 @@ impl Default for MulliganRegistry {
                 Box::new(TokensWideKeepablesMulligan),
                 Box::new(PlusOneCountersMulligan),
                 Box::new(SpellslingerKeepablesMulligan),
+                Box::new(ComboAccessMulligan),
                 Box::new(BracketKeepablesMulligan::new()),
                 Box::new(FixedDeckKeepMulligan),
             ],
@@ -287,21 +329,14 @@ impl Default for MulliganRegistry {
 }
 
 impl MulliganRegistry {
-    pub fn evaluate_hand(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        plan: &PlanSnapshot,
-        turn_order: TurnOrder,
-        mulligans_taken: u8,
-    ) -> MulliganDecision {
+    pub fn evaluate_hand(&self, inputs: &MulliganInputs<'_>) -> MulliganDecision {
+        let mulligans_taken = inputs.mulligans_taken;
         let mut trace = Vec::with_capacity(self.policies.len());
         let mut forced_keep = false;
         let mut forced_mulligan = false;
         let mut total: f64 = 0.0;
         for policy in &self.policies {
-            let score = policy.evaluate(hand, state, features, plan, turn_order, mulligans_taken);
+            let score = policy.evaluate(inputs);
             match &score {
                 MulliganScore::ForceKeep { .. } => forced_keep = true,
                 MulliganScore::ForceMulligan { .. } => forced_mulligan = true,
@@ -361,14 +396,14 @@ pub(crate) fn registry_keeps(state: &GameState, player: PlayerId) -> bool {
         _ => 0,
     };
     MulliganRegistry::default()
-        .evaluate_hand(
+        .evaluate_hand(&MulliganInputs::new(
             &hand,
             state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             turn_order_for(state, player),
             count,
-        )
+        ))
         .keep
 }
 
@@ -444,15 +479,7 @@ mod cedh_registration_tests {
         fn id(&self) -> PolicyId {
             PolicyId::BracketKeepablesMulligan
         }
-        fn evaluate(
-            &self,
-            _hand: &[engine::types::identifiers::ObjectId],
-            _state: &GameState,
-            _features: &DeckFeatures,
-            _plan: &PlanSnapshot,
-            _turn_order: TurnOrder,
-            _mulligans_taken: u8,
-        ) -> MulliganScore {
+        fn evaluate(&self, _inputs: &MulliganInputs<'_>) -> MulliganScore {
             MulliganScore::ForceKeep {
                 reason: PolicyReason::new("test_force_keep"),
             }
@@ -465,15 +492,7 @@ mod cedh_registration_tests {
         fn id(&self) -> PolicyId {
             PolicyId::KeepablesByLandCount
         }
-        fn evaluate(
-            &self,
-            _hand: &[engine::types::identifiers::ObjectId],
-            _state: &GameState,
-            _features: &DeckFeatures,
-            _plan: &PlanSnapshot,
-            _turn_order: TurnOrder,
-            _mulligans_taken: u8,
-        ) -> MulliganScore {
+        fn evaluate(&self, _inputs: &MulliganInputs<'_>) -> MulliganScore {
             MulliganScore::ForceMulligan {
                 reason: PolicyReason::new("test_force_mulligan"),
             }
@@ -489,15 +508,7 @@ mod cedh_registration_tests {
         fn id(&self) -> PolicyId {
             PolicyId::TribalDensityMulligan
         }
-        fn evaluate(
-            &self,
-            _hand: &[engine::types::identifiers::ObjectId],
-            _state: &GameState,
-            _features: &DeckFeatures,
-            _plan: &PlanSnapshot,
-            _turn_order: TurnOrder,
-            _mulligans_taken: u8,
-        ) -> MulliganScore {
+        fn evaluate(&self, _inputs: &MulliganInputs<'_>) -> MulliganScore {
             MulliganScore::Score {
                 delta: -9.0,
                 reason: PolicyReason::new("test_always_negative"),
@@ -706,14 +717,14 @@ mod cedh_registration_tests {
             policies: vec![Box::new(AlwaysForceKeep), Box::new(AlwaysForceMulligan)],
         };
         let state = GameState::new_two_player(0);
-        let decision = registry.evaluate_hand(
+        let decision = registry.evaluate_hand(&MulliganInputs::new(
             &[],
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(
             decision.keep,
             "ForceKeep must override ForceMulligan; expected keep=true, got keep=false"
@@ -727,14 +738,14 @@ mod cedh_registration_tests {
             policies: vec![Box::new(AlwaysForceMulligan)],
         };
         let state = GameState::new_two_player(0);
-        let decision = registry.evaluate_hand(
+        let decision = registry.evaluate_hand(&MulliganInputs::new(
             &[],
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(
             !decision.keep,
             "ForceMulligan without ForceKeep must produce keep=false"
@@ -775,14 +786,14 @@ mod cedh_registration_tests {
                 Box::new(AlwaysForceMulligan),
             ],
         };
-        let decision = registry.evaluate_hand(
+        let decision = registry.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &cedh_features,
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             3,
-        );
+        ));
         assert!(
             decision.keep,
             "the universal floor's ForceKeep must override a real ForceMulligan \
@@ -792,14 +803,14 @@ mod cedh_registration_tests {
         // Contrast: at mulligans_taken == 0 the floor is not engaged, so the
         // real cEDH policy force-mulligans the empty hand (< 2 lands) and the
         // registry mulligans.
-        let decision_no_floor = registry.evaluate_hand(
+        let decision_no_floor = registry.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &cedh_features,
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(
             !decision_no_floor.keep,
             "without the floor engaged, the real cEDH policy must mulligan; \
@@ -821,14 +832,14 @@ mod cedh_registration_tests {
         let (state, hand) = landless_hand_on_mulligan_step("Opening Spell", 7);
         let registry = MulliganRegistry::default();
 
-        let decision = registry.evaluate_hand(
+        let decision = registry.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             4,
-        );
+        ));
         assert!(
             !decision.keep,
             "a certified dead landless hand must remain mulliganable at the card floor; \
@@ -840,14 +851,14 @@ mod cedh_registration_tests {
         // reuses the SAME `state` deliberately — a bare `GameState` would also
         // yield keep=false (the floor would abstain off-step), making the
         // contrast pass for the wrong reason.
-        let decision_above_floor = registry.evaluate_hand(
+        let decision_above_floor = registry.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             2,
-        );
+        ));
         assert!(
             !decision_above_floor.keep,
             "above the floor band the landless hand must still be mulliganed; \
@@ -885,27 +896,20 @@ mod cedh_registration_tests {
         );
         assert!(
             matches!(
-                MulliganCardFloor.evaluate(
-                    &[mdfc],
-                    &mdfc_state,
-                    &DeckFeatures::default(),
-                    &PlanSnapshot::default(),
-                    TurnOrder::OnPlay,
-                    3,
-                ),
+                MulliganCardFloor.evaluate(&MulliganInputs::new(&[mdfc], &mdfc_state, &DeckFeatures::default(), &PlanSnapshot::default(), TurnOrder::OnPlay, 3)),
                 MulliganScore::ForceKeep { ref reason } if reason.kind == "mulligan_card_floor"
             ),
             "the floor itself must ForceKeep the MDFC at depth three; the registry's land-count policy is not evidence for this classification"
         );
 
-        let mdfc_decision = registry.evaluate_hand(
+        let mdfc_decision = registry.evaluate_hand(&MulliganInputs::new(
             &[mdfc],
             &mdfc_state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             3,
-        );
+        ));
         assert!(
             mdfc_decision.keep,
             "an MDFC land play must not be certified dead"
@@ -925,14 +929,14 @@ mod cedh_registration_tests {
             "the fixture must witness a hand-activatable mana source, not a castable spell"
         );
 
-        let fast_mana_decision = registry.evaluate_hand(
+        let fast_mana_decision = registry.evaluate_hand(&MulliganInputs::new(
             &[fast_mana],
             &fast_mana_state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             3,
-        );
+        ));
         assert!(
             fast_mana_decision.keep,
             "an immediate nonland action must not be certified dead"
@@ -993,14 +997,14 @@ mod cedh_registration_tests {
             "an all-land Momir hand has a legal opening land play"
         );
 
-        let decision = MulliganRegistry::default().evaluate_hand(
+        let decision = MulliganRegistry::default().evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             4,
-        );
+        ));
         assert!(
             decision.keep,
             "the fixed-deck force keep must retain global precedence over ForceMulligan"
@@ -1032,14 +1036,14 @@ mod cedh_registration_tests {
         );
         let registry = MulliganRegistry::default();
 
-        let decision = registry.evaluate_hand(
+        let decision = registry.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             3,
-        );
+        ));
         assert!(
             !decision.keep,
             "a 4-card landless hand at mulligans_taken=3 must remain mulliganable when \
@@ -1057,14 +1061,14 @@ mod cedh_registration_tests {
         // It therefore carries evidence about the *predicate*, not about shipped
         // behaviour, and must not be counted as production-path coverage. The
         // production-reachable negative is the third assertion below.
-        let decision_above_floor = registry.evaluate_hand(
+        let decision_above_floor = registry.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             2,
-        );
+        ));
         assert!(
             !decision_above_floor.keep,
             "outside the floor band a 4-card landless hand is mulliganed; the deleted \
@@ -1080,14 +1084,14 @@ mod cedh_registration_tests {
         // hand first drops into the deleted branch's domain, with no gap and no
         // overlap.
         let (state_five, hand_five) = landless_hand_on_mulligan_step("Post-Powder Spell", 5);
-        let decision_five = registry.evaluate_hand(
+        let decision_five = registry.evaluate_hand(&MulliganInputs::new(
             &hand_five,
             &state_five,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             2,
-        );
+        ));
         assert!(
             !decision_five.keep,
             "a 5-card landless hand at mulligans_taken=2 — the production post-Powder \
@@ -1115,14 +1119,14 @@ mod cedh_registration_tests {
         let with_floor = MulliganRegistry {
             policies: vec![Box::new(MulliganCardFloor), Box::new(AlwaysNegativeScore)],
         };
-        let decision = with_floor.evaluate_hand(
+        let decision = with_floor.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             4,
-        );
+        ));
         assert!(
             decision.keep,
             "ForceKeep must outrank a strongly negative additive total; \
@@ -1135,14 +1139,14 @@ mod cedh_registration_tests {
         let without_floor = MulliganRegistry {
             policies: vec![Box::new(AlwaysNegativeScore)],
         };
-        let decision_unfloored = without_floor.evaluate_hand(
+        let decision_unfloored = without_floor.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             4,
-        );
+        ));
         assert!(
             !decision_unfloored.keep,
             "without the floor a -9.0 total must mulligan; expected keep=false"
@@ -1151,14 +1155,14 @@ mod cedh_registration_tests {
         // Contrast: with the floor present but outside its band the negative
         // total still wins. Reuses the SAME `state` — a bare `GameState` would
         // also yield keep=false, which would make this pass for the wrong reason.
-        let decision_above_floor = with_floor.evaluate_hand(
+        let decision_above_floor = with_floor.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             2,
-        );
+        ));
         assert!(
             !decision_above_floor.keep,
             "above the floor band the negative total must still mulligan; \
@@ -1174,28 +1178,28 @@ mod cedh_registration_tests {
         let (state, hand) = landless_hand_on_mulligan_step("Serum Powder", 7);
         let registry = MulliganRegistry::default();
 
-        let decision = registry.evaluate_hand(
+        let decision = registry.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             4,
-        );
+        ));
         assert!(
             !decision.keep,
             "a certified dead hand must stay mulliganable in the floor band so the \
              existing Serum Powder dispatch remains reachable"
         );
 
-        let decision_above_floor = registry.evaluate_hand(
+        let decision_above_floor = registry.evaluate_hand(&MulliganInputs::new(
             &hand,
             &state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             2,
-        );
+        ));
         assert!(
             !decision_above_floor.keep,
             "outside the floor band the Serum Powder path must remain reachable; \
