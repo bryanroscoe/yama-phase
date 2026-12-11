@@ -237,8 +237,9 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 ///   cost fits within what `mana_capacity` leaves after `display_spell_cost`
 ///   and whose timing is castable now (CR 307.1, CR 304.1, CR 702.8a), and no
 ///   non-mana activated ability on the AI's battlefield whose mana cost fits;
-/// * no attack in progress (`DeclareAttackers` / `DeclareBlockers`) or still to
-///   come before combat (with an untapped creature that can attack: CR 302.6);
+/// * no attack in progress (`DeclareAttackers` / `DeclareBlockers`, or
+///   `CombatDamage` before regular combat damage is dealt: CR 510.4) or still
+///   to come before combat (with an untapped creature that can attack: CR 302.6);
 /// * no cast payoff on the AI's battlefield.
 ///
 /// Card-local class check first; then reads `mana_capacity`,
@@ -354,14 +355,17 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     if other_zone_follow_up {
         return neutral("cast_prohibition_follow_up");
     }
-    let attacking_now = matches!(
-        ctx.state.phase,
-        Phase::DeclareAttackers | Phase::DeclareBlockers
-    ) && ctx
-        .state
-        .combat
-        .as_ref()
-        .is_some_and(|combat| !combat.attackers.is_empty());
+    // CR 508 / CR 509 / CR 510.4: Protect ongoing attacks in DeclareAttackers,
+    // DeclareBlockers, and the first-strike priority window of CombatDamage
+    // before regular combat damage is dealt. Once regular damage has resolved,
+    // no further combat damage step remains to shield.
+    let attacking_now = ctx.state.combat.as_ref().is_some_and(|combat| {
+        !combat.attackers.is_empty()
+            && (matches!(
+                ctx.state.phase,
+                Phase::DeclareAttackers | Phase::DeclareBlockers
+            ) || (ctx.state.phase == Phase::CombatDamage && !combat.regular_damage_done))
+    });
     if attacking_now {
         return neutral("cast_prohibition_covers_attack");
     }
@@ -4738,6 +4742,9 @@ mod cast_prohibition_tests {
 
     #[test]
     fn cast_prohibition_covers_ongoing_attack_in_combat() {
+        use engine::game::combat::AttackTarget;
+        use engine::game::scenario_db::GameScenarioDbExt;
+
         for phase in [Phase::DeclareAttackers, Phase::DeclareBlockers] {
             let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, true);
             state.phase = phase;
@@ -4772,6 +4779,90 @@ mod cast_prohibition_tests {
                 "combat step in {phase:?} with no attackers still rejects empty-turn Silence"
             );
         }
+
+        // CR 510.4: Between first-strike and regular combat damage, an attacking
+        // double-striker leaves regular damage still to be dealt, so Silence
+        // protects the combat step; once regular damage finishes or combat
+        // reaches EndCombat, Silence is again an empty-turn cast.
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::White);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        let ace = scenario.add_real_card(P0, "Fencing Ace", Zone::Battlefield, db);
+        let mut runner = scenario.build();
+
+        runner.advance_to_phase(Phase::DeclareAttackers);
+        runner
+            .declare_attackers(&[(ace, AttackTarget::Player(P1))])
+            .expect("Fencing Ace must be legal to attack P1");
+        for _ in 0..20 {
+            let state = runner.state();
+            if state.phase == Phase::CombatDamage
+                && state.stack.is_empty()
+                && state.waiting_for == (WaitingFor::Priority { player: P0 })
+            {
+                break;
+            }
+            if matches!(state.waiting_for, WaitingFor::DeclareBlockers { .. }) {
+                runner
+                    .declare_blockers(&[])
+                    .expect("declining blocks must be legal");
+                continue;
+            }
+            runner
+                .act(GameAction::PassPriority)
+                .expect("advancing through DeclareAttackers/DeclareBlockers must succeed");
+        }
+
+        let state = runner.state().clone();
+        assert_eq!(state.phase, Phase::CombatDamage);
+        assert!(state.stack.is_empty());
+        assert_eq!(state.players[1].life, 19);
+        let combat = state.combat.as_ref().expect("combat state active");
+        assert!(combat.first_strike_done);
+        assert!(!combat.regular_damage_done);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "post-first-strike priority window before regular combat damage must preserve Silence"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Silence must remain in the scored pool between first-strike and regular damage"
+        );
+
+        let mut after_regular = state.clone();
+        after_regular
+            .combat
+            .as_mut()
+            .expect("combat state active")
+            .regular_damage_done = true;
+        assert_eq!(
+            kind(&verdict(&after_regular, silence)),
+            "cast_prohibition_empty_turn",
+            "once regular combat damage has been dealt, CombatDamage rejects empty-turn Silence"
+        );
+
+        let mut end_combat = after_regular;
+        end_combat.phase = Phase::EndCombat;
+        assert_eq!(
+            kind(&verdict(&end_combat, silence)),
+            "cast_prohibition_empty_turn",
+            "EndCombat rejects empty-turn Silence"
+        );
     }
 
     /// CR 601.2a: affordable spells castable from the graveyard (Escape /
