@@ -15014,7 +15014,7 @@ fn accepted_defiler_reduction_entry(
 /// or Emerge sacrifice earns, read from the sacrificed permanent before it
 /// leaves. `amount` is its mana cost for Offering and its mana value as
 /// generic mana for Emerge.
-fn sacrifice_reduction_entry(
+pub(super) fn sacrifice_reduction_entry(
     object: &super::game_object::GameObject,
     amount: ManaCost,
     source: SpellCostSource,
