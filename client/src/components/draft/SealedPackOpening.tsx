@@ -35,7 +35,7 @@ function PullCard({ card, index, delay }: { card: DraftCardInstance; index: numb
           {card.name}
         </div>
       ) : (
-        <CardFoilImage
+        <CardFoilImage data-card-art
           key={src}
           ownerFace={ownerFace}
           src={src}

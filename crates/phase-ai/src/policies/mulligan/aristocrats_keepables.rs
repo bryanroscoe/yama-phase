@@ -9,14 +9,10 @@
 //! baseline `KeepablesByLandCount` policy is the sole voice for those decks.
 
 use engine::types::card_type::CoreType;
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
 
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{is_land_source, MulliganPolicy, MulliganScore, TurnOrder};
+use super::{is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 /// Commitment threshold below which this policy opts out.
 const COMMITMENT_THRESHOLD: f32 = 0.3;
@@ -30,15 +26,13 @@ impl MulliganPolicy for AristocratsKeepablesMulligan {
         PolicyId::AristocratsKeepablesMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: aristocrats opener scoring is card-composition only
-        _turn_order: TurnOrder, // input-unused: aristocrats opener scoring is card-composition only
-        _mulligans_taken: u8, // input-unused: aristocrats opener scoring is card-composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            ..
+        } = *inputs;
         let commitment = features.aristocrats.commitment;
         if commitment <= COMMITMENT_THRESHOLD {
             return MulliganScore::Score {
@@ -129,6 +123,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::zones::create_object;
     use engine::types::ability::{
         AbilityCost, AbilityDefinition, AbilityKind, ControllerRef, Effect, QuantityExpr,
@@ -137,6 +132,7 @@ mod tests {
     use engine::types::card_type::{CardType, CoreType};
     use engine::types::game_state::GameState;
     use engine::types::identifiers::CardId;
+    use engine::types::identifiers::ObjectId;
     use engine::types::mana::ManaCost;
     use engine::types::player::PlayerId;
     use engine::types::zones::Zone;
@@ -247,14 +243,14 @@ mod tests {
             Card::CheapCreature,
             Card::CheapCreature,
         ]);
-        let score = AristocratsKeepablesMulligan.evaluate(
+        let score = AristocratsKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -276,14 +272,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = AristocratsKeepablesMulligan.evaluate(
+        let score = AristocratsKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0, "expected positive delta, got {delta}");
@@ -306,14 +302,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = AristocratsKeepablesMulligan.evaluate(
+        let score = AristocratsKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0, "expected positive delta, got {delta}");
@@ -336,14 +332,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = AristocratsKeepablesMulligan.evaluate(
+        let score = AristocratsKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta < 0.0, "expected negative delta, got {delta}");
@@ -366,14 +362,14 @@ mod tests {
             Card::CheapCreature,
             Card::CheapCreature,
         ]);
-        let score = AristocratsKeepablesMulligan.evaluate(
+        let score = AristocratsKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);

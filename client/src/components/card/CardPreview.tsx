@@ -852,7 +852,13 @@ function CardPreviewInner({
     <motion.div
       ref={previewRef}
       className="fixed z-[100] pointer-events-none drop-shadow-[0_22px_28px_rgba(0,0,0,0.62)]"
-      style={{ ...style, transformOrigin }}
+      style={{
+        ...style,
+        transformOrigin,
+        ...(import.meta.env.VITE_HOSTED_CARD_ART === "1" && activeMobileHandDragObjectId != null
+          ? { visibility: "hidden" as const }
+          : {}),
+      }}
       initial={
         animatePreview
           ? handPreview && movePreview
@@ -1071,7 +1077,7 @@ function MobilePreviewOverlay({
           // stays empty rather than flashing a skeleton over the board.
           null
         ) : (
-          <CardFoilImage
+          <CardFoilImage data-card-art
             ownerFace={art.ownerFace}
             foilObjectId={art.foilObjectId}
             src={src}
@@ -1133,7 +1139,7 @@ function MobilePreviewOverlay({
             // Still resolving: a skeleton, not the artless tile.
             <div className="absolute inset-0 animate-pulse bg-gray-700" />
           ) : (
-            <CardFoilImage
+            <CardFoilImage data-card-art
               ownerFace={art.ownerFace}
               foilObjectId={art.foilObjectId}
               src={src}
@@ -1328,7 +1334,7 @@ function CardImagePreview({
             <span className="text-sm font-medium text-gray-300">{cardName}</span>
           </div>
         ) : (
-          <CardFoilImage
+          <CardFoilImage data-card-art
             ownerFace={art.ownerFace}
             foilObjectId={art.foilObjectId}
             src={src}

@@ -753,9 +753,8 @@ fn condition_reads_a_hand(condition: &ParsedCondition) -> bool {
         | ParsedCondition::CardsLeftYourGraveyardThisTurnAtLeast { .. }
         | ParsedCondition::PlayerCountAtLeast { .. }
         | ParsedCondition::HasCityBlessing
-        | ParsedCondition::HasEnduringStory
-        // CR 725.1: reads the monarch designation, not a hand.
         | ParsedCondition::IsMonarch
+        | ParsedCondition::HasEnduringStory
         | ParsedCondition::CompletedDungeon { .. }
         | ParsedCondition::HasMaxSpeed
         | ParsedCondition::IsYourTurn

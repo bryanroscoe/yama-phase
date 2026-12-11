@@ -131,6 +131,9 @@ pub enum PolicyId {
     ComboLineProgress,
     BracketKeepablesMulligan,
     FixedDeckKeepMulligan,
+    /// Opening hands scored by what they offer toward the seat's rehearsed
+    /// combos — see `policies::mulligan::combo_access`.
+    ComboAccessMulligan,
     /// Universal mulligan card-count floor — see `policies::mulligan::card_floor`.
     MulliganCardFloor,
     PlaneswalkerLoyalty,
@@ -185,6 +188,10 @@ pub enum PolicyId {
     /// when nothing in reach can spend it in this window.
     RitualSink,
     RevealUntilNameChoice,
+    /// Hold a rehearsed combo's payoff until the rest of the combo is in place.
+    ComboHold,
+    /// Keep counterspells and protection for the turn a complete combo goes off.
+    ComboProtectionReserve,
 }
 
 /// Coarse routing kind for a candidate decision. Each policy declares which
@@ -453,6 +460,8 @@ impl Default for PolicyRegistry {
             Box::new(super::pile_partition::PilePartitionPolicy),
             Box::new(super::ritual_sink::RitualSinkPolicy),
             Box::new(super::reveal_until_name_choice::RevealUntilNameChoicePolicy),
+            Box::new(super::combo_hold::ComboHoldPolicy),
+            Box::new(super::combo_protection::ComboProtectionReservePolicy),
         ];
         Self::from_policies(policies)
     }

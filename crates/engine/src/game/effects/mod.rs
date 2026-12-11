@@ -6161,6 +6161,18 @@ fn try_materialize_reflexive_trigger_inner(
     if !creates_reflexive_trigger && !reflexive.targets.is_empty() {
         return Ok(None);
     }
+    // CR 603.3d + CR 608.2c: an instruction that is no "when you do" reflexive
+    // trigger had its targets chosen with the ability it belongs to. When a
+    // later instruction of the chain already holds them (a token instruction
+    // with no target of its own, followed by a damage instruction holding the
+    // opponent), the node resolves in place. Building the chain's slots here
+    // would ask for that target again as a new triggered ability, and
+    // resolving that would do the same again, without end.
+    if !creates_reflexive_trigger
+        && !crate::game::ability_utils::declared_targets_in_chain(reflexive).is_empty()
+    {
+        return Ok(None);
+    }
 
     // CR 608.2c + CR 603.12: The reflexive triggered ability is put on the
     // stack during the parent ability's resolution, so target legality must see
@@ -10302,6 +10314,7 @@ fn declined_search_player_scope_dependency(
         | PlayerScope::AllPlayers { .. }
         | PlayerScope::DefendingPlayer { .. }
         | PlayerScope::SourceChosenPlayer
+        | PlayerScope::ChosenPlayer { .. }
         | PlayerScope::AnyTurn
         | PlayerScope::SpecificPlayer { .. } => false,
     }
@@ -11147,6 +11160,28 @@ fn settle_shared_continuation_gate(ability: &ResolvedAbility) -> Option<Resolved
     Some(settled)
 }
 
+/// CR 608.2c: whether a condition is a self-contained check of the game state
+/// ("if an opponent has more life than you", "if an opponent controls more
+/// creatures than you") that names nothing an earlier instruction produced —
+/// no target, tracked set, chosen player or "that"/"it" anaphor. A following
+/// sentence gated on such a condition is its own instruction, checked when it
+/// is reached, so a false gate on the sentence before it says nothing about
+/// it. Conservative: only `QuantityCheck`s whose two sides read source context
+/// alone (and `And`/`Or`/`Not` of them) qualify; anything else stays dependent.
+fn condition_reads_only_game_state(condition: &AbilityCondition) -> bool {
+    match condition {
+        AbilityCondition::QuantityCheck { lhs, rhs, .. } => {
+            crate::game::quantity::quantity_expr_reads_only_source_context(lhs)
+                && crate::game::quantity::quantity_expr_reads_only_source_context(rhs)
+        }
+        AbilityCondition::Not { condition } => condition_reads_only_game_state(condition),
+        AbilityCondition::And { conditions } | AbilityCondition::Or { conditions } => {
+            conditions.iter().all(condition_reads_only_game_state)
+        }
+        _ => false,
+    }
+}
+
 /// CR 603.12 + CR 615.5: Whether a SUB-ability's own gate makes it resolve even
 /// though its parent's condition was FALSE — the single authority for that
 /// question, with two consumers.
@@ -11628,6 +11663,7 @@ fn duration_outlives_declined_gate(duration: &Duration) -> bool {
             | PlayerScope::DefendingPlayer { .. }
             | PlayerScope::ParentObjectTarget { .. }
             | PlayerScope::SourceChosenPlayer
+            | PlayerScope::ChosenPlayer { index: _ }
             | PlayerScope::AnyTurn
             | PlayerScope::SpecificPlayer { id: _ } => false,
         },
@@ -12684,7 +12720,7 @@ fn effect_fields_read_filter_population(
                     EachDamageRecipient::OtherBatchSource { source_filters } => {
                         source_filters.iter().any(|filter| has_filter(filter))
                     }
-                    EachDamageRecipient::EachController => false,
+                    EachDamageRecipient::EachController | EachDamageRecipient::Itself => false,
                 }
         }
         Effect::Counter {
@@ -14447,6 +14483,7 @@ fn continuous_modification_reads_filter_population(
         | ContinuousModification::AddAllCreatureTypes
         | ContinuousModification::AddAllBasicLandTypes
         | ContinuousModification::AddAllLandTypes
+        | ContinuousModification::AddAllNonbasicLandTypes
         | ContinuousModification::AddChosenSubtype { .. }
         | ContinuousModification::AddChosenColor { .. }
         | ContinuousModification::RemoveChosenKeyword
@@ -18595,17 +18632,15 @@ fn is_sole_chain_producer(state: &GameState, ability: &ResolvedAbility) -> bool 
 /// branch executes, so counting both can only DECLINE a publish, never cause a
 /// wrong one).
 ///
-/// CHAIN-WIDE, NOT NEAREST-ANTECEDENT — and that is the sharp edge. Any later
-/// publisher position anywhere below this node declines the head, including the
-/// shape `head -> consumer{TrackedSet} -> consumer2{TrackedSet}`, where BOTH
-/// consumers wanted this head's population and both get nothing. No corpus row
-/// hits it today, but the loaded gun is named: **Motivated Pony**'s third node
-/// is `Unimplemented { name: "they" }` ("and they get an additional +2/+2").
-/// The day that clause parses into any tracked-set consumer, this leg declines
-/// the head, the untap regresses, and
-/// `motivated_pony_untaps_only_the_attacking_creatures_it_pumped` goes red. The
-/// fix at that point is to scope the leg to the nearest antecedent (CR 608.2c's
-/// actual rule) rather than to relax the test.
+/// CHAIN-WIDE, NOT NEAREST-ANTECEDENT, with one scoping: a later node in
+/// publisher position that itself consumes the chain set does not count (see
+/// [`node_or_later_is_publisher_position`]), so the shape
+/// `head -> consumer{TrackedSet} -> consumer2{TrackedSet}` publishes the head's
+/// population for both consumers ("Creatures you control gain indestructible
+/// ... put a +1/+1 counter on each of those creatures and they gain
+/// vigilance"; Motivated Pony's "and they get an additional +2/+2" once it
+/// parses). A later node that produces its own population still declines the
+/// head.
 ///
 /// CR 700.2: chain-wide, but NOT past a mode boundary. Without that stop, two
 /// publishing modes A → B make leg 2 walk past A's own consumer into B's root,
@@ -18640,7 +18675,13 @@ fn node_or_later_is_publisher_position(node: &ResolvedAbility) -> bool {
     // delayed-exile chain (Twinflame, Myra the Magnificent), putting the
     // ORIGINAL creature into the set the delayed "exile those tokens"
     // then binds — measured, not predicted.
-    next_sub_needs_tracked_set(node)
+    // CR 608.2c: a node that itself CONSUMES the chain set ("put a +1/+1
+    // counter on each of those creatures") acts on the earlier producer's
+    // population, so its being in publisher position for a later "they gain
+    // vigilance" relays that population rather than naming a competing one.
+    // Only a node that produces its own population competes with the head for
+    // the anaphor.
+    (next_sub_needs_tracked_set(node) && !effect_references_tracked_set(&node.effect))
         || node
             .child_links()
             .any(|(_, child)| node_or_later_is_publisher_position(child))
@@ -24447,8 +24488,11 @@ pub(crate) fn defending_player_reads_attack_authority(
 /// announced), a [`TargetFilter::ParentTargetSlot`] whose slot is absent,
 /// illegal or holds an object, a source owner whose identity is unavailable, or a filter
 /// declaring its own slot when no player was announced into it. The effect
-/// then affects no one; other filters retain their fallback.
-pub(crate) fn resolve_player_for_context_ref(
+/// then affects no one; other filters retain their fallback. Public so the AI
+/// reads the player a pending instruction names (`phase-ai`'s combo protection
+/// reads who a "loses the game" / "wins the game" on the stack names) as the
+/// resolver will, instead of re-deriving it.
+pub fn resolve_player_for_context_ref(
     state: &GameState,
     ability: &ResolvedAbility,
     target_filter: &TargetFilter,
@@ -36434,6 +36478,10 @@ pub(crate) enum FalseGateEscape {
     /// resolving ability, which needs the parent's chain context to read its
     /// `(source, ability_index)` ledger entry.
     OrdinalSibling,
+    /// A `SequentialSibling` gated on its own self-contained game-state check
+    /// ("If an opponent controls more creatures than you, ..."): the next
+    /// instruction in written order, checked on its own when reached.
+    SelfContainedConditionalSibling,
 }
 
 /// CR 608.2c: whether `sub`, the direct sub of a node whose own gate was false,
@@ -36537,6 +36585,18 @@ pub(crate) fn false_gate_escape(sub: &ResolvedAbility) -> Option<FalseGateEscape
     }
     if is_sequential_sibling && sub.condition.is_none() {
         return Some(FalseGateEscape::UnconditionalSibling);
+    }
+    // CR 608.2c: a following sentence gated on its own self-contained
+    // game-state check ("If an opponent controls more creatures than you, ...")
+    // is the next instruction in written order, checked on its own when
+    // reached (Sunset Revelry).
+    if is_sequential_sibling
+        && sub
+            .condition
+            .as_ref()
+            .is_some_and(condition_reads_only_game_state)
+    {
+        return Some(FalseGateEscape::SelfContainedConditionalSibling);
     }
     None
 }
@@ -39554,6 +39614,10 @@ fn resolve_grant_next_spell_ability(
         | PlayerScope::SpecificPlayer { .. }
         | PlayerScope::DefendingPlayer { .. }
         | PlayerScope::SourceChosenPlayer => Some(ability.controller),
+        // CR 608.2c: the player an earlier choice of this resolution picked.
+        PlayerScope::ChosenPlayer { index } => {
+            ability.chosen_players.get(usize::from(index)).copied()
+        }
         // CR 109.4 + CR 108.3: the controller/owner of the parent object target.
         PlayerScope::ParentObjectTarget { possession } => match possession {
             PossessionAxis::Controller => {

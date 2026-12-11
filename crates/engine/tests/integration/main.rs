@@ -425,6 +425,7 @@ mod through_the_forest_gate;
 mod resolution_progress_contract;
 mod reveal_hand_choose_single_prompt_9841;
 
+mod hashep_oasis_sacrifices_itself;
 mod ignite_memories_random_reveal;
 mod issue_8115_temporal_extortion_extra_turn;
 mod niambi_granted_trigger_once_each_turn;
@@ -436,3 +437,43 @@ mod two_player_terminal_board_preserved_11477;
 mod unless_sacrifice_cant_be_sacrificed;
 mod venat_heros_sundering_transform_8071;
 mod xira_death_payload_draws_and_tokens;
+
+mod planar_nexus_every_nonbasic_land_type;
+mod zaffai_thunder_conductor_magecraft;
+
+mod furygale_flocking_tokens_per_opponent;
+
+mod study_hall_costed_any_color_land;
+
+mod blood_moon_urborg_layer4_dependency;
+
+mod chosen_player_anaphor_quantities;
+
+mod independent_game_state_conditional_sentences;
+
+mod addendum_those_creatures_relay;
+
+mod put_into_graveyard_this_way_return;
+
+mod each_creature_deals_damage_to_itself;
+
+mod entered_under_your_control_counter_gap_coverage;
+
+mod damage_history_quantity_gap_coverage;
+
+mod nonpersisting_color_choice_grants;
+
+mod windgraces_judgment_one_per_opponent;
+
+mod sepulchral_primordial_one_per_graveyard;
+
+mod mana_probe_announcement;
+
+mod priority_after_active_departure;
+mod repeatable_optional_cost_affordability;
+mod x_minimum_offer_gate;
+
+mod another_target_player_trigger;
+mod energy_paid_or_lost_activation;
+
+mod lose_all_counters_energy;

@@ -324,7 +324,7 @@ pub(super) fn reach_sources(
 /// source's real yield and the floating pool — never less than the plain
 /// count of untapped mana sources. It is a board-wide sweep, so callers reach
 /// it only once the damage alone could already be lethal.
-pub(super) fn mana_capacity(state: &GameState, ai_player: PlayerId) -> u32 {
+pub(crate) fn mana_capacity(state: &GameState, ai_player: PlayerId) -> u32 {
     let bare_x = ManaCost::Cost {
         shards: vec![ManaCostShard::X],
         generic: 0,

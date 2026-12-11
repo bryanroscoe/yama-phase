@@ -879,7 +879,7 @@ fn scan_effect(x: &Effect, mode: ScanMode) -> Axes<'_> {
                         acc = acc.or(scan_target_filter(filter, target_ctx, mode));
                     }
                 }
-                EachDamageRecipient::EachController => {}
+                EachDamageRecipient::EachController | EachDamageRecipient::Itself => {}
             }
             acc
         }
@@ -4250,7 +4250,7 @@ fn scan_quantity_ref(x: &QuantityRef, mode: ScanMode) -> Axes<'_> {
             | CastManaSpentMetric::OfColor { color: _ } => Axes::CONSERVATIVE,
         },
         QuantityRef::ColorsInCommandersColorIdentity => Axes::NONE,
-        QuantityRef::CommanderCastFromCommandZoneCount => Axes::NONE,
+        QuantityRef::CommanderCastFromCommandZoneCount { player } => scan_player_scope(player),
         QuantityRef::CommanderManaValue { owner, zones: _ } => {
             // CR 903.3d / CR 903.3e: the owner axis is the scanned
             // `ControllerRef`; `zones` widens the census extent, not its axis
@@ -7266,6 +7266,9 @@ fn scan_player_scope(x: &PlayerScope) -> Axes<'_> {
             that_player: false,
         },
         PlayerScope::SourceChosenPlayer => Axes::NONE,
+        // CR 608.2c: a resolution-local choice — reads no event, sibling,
+        // projected or history axis.
+        PlayerScope::ChosenPlayer { .. } => Axes::NONE,
         // CR 513.1: turn-agnostic end-step deadline reached via the
         // `UntilNextStepOf` duration walk — a pure timing referent, no axes.
         PlayerScope::AnyTurn => Axes::NONE,
@@ -8961,6 +8964,7 @@ fn scan_continuous_modification(m: &ContinuousModification, mode: ScanMode) -> A
         | ContinuousModification::AddAllCreatureTypes
         | ContinuousModification::AddAllBasicLandTypes
         | ContinuousModification::AddAllLandTypes
+        | ContinuousModification::AddAllNonbasicLandTypes
         | ContinuousModification::AddChosenSubtype { .. }
         | ContinuousModification::AddChosenColor { .. }
         | ContinuousModification::RemoveChosenKeyword

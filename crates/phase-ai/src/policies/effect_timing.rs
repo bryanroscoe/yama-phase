@@ -1,21 +1,36 @@
 use engine::ai_support::current_target_selection_targets;
+use engine::game::casting::{
+    activation_cost_before_target_selection, display_alternative_spell_casts, display_spell_cost,
+    spell_objects_available_to_cast,
+};
+use engine::game::combat::has_summoning_sickness;
 use engine::game::combat::{
     attacker_blockability_in_maximum_free_declaration, attacker_declaration_pending_for,
     defending_player_for_attacker, is_on_attacking_team, MaximumBlockDeclarationBlockability,
 };
+use engine::game::commander::commander_tax;
+use engine::game::game_object::GameObject;
+use engine::game::keywords::has_flash;
+use engine::game::mana_abilities::is_mana_ability;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
-    ContinuousModification, Duration, Effect, StaticDefinition, TargetRef,
+    AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
+    ContinuousModification, Duration, Effect, GameRestriction, ProhibitedActivity,
+    RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, StackEntry, WaitingFor};
+use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
+use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
 
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
+use crate::tactical_gate::object_pays_off_casts;
 
 use super::activation::turn_only;
 use super::context::{collect_ability_effects, PolicyContext};
@@ -26,6 +41,7 @@ use super::effect_classify::{
 use super::registry::{
     DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy, STRONG_MAX,
 };
+use super::ritual_sink::activation_mana_value;
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
     COUNTER_IMPACT_THRESHOLD,
@@ -102,6 +118,9 @@ impl TacticalPolicy for EffectTimingPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if let Some(verdict) = cast_prohibition_into_an_empty_turn(ctx) {
+            return verdict;
+        }
         if matches!(
             ctx.decision.waiting_for,
             WaitingFor::TargetSelection { .. }
@@ -128,6 +147,294 @@ impl TacticalPolicy for EffectTimingPolicy {
             reason: PolicyReason::new("effect_timing_score"),
         }
     }
+}
+
+/// Whether `effect` forbids other players to cast spells or activate
+/// abilities for the rest of this turn (CR 101.2: the "can't" wins) — the
+/// Silence / Orim's Chant shape — and whether that forbids casting.
+fn prohibition_of_others_this_turn(effect: &Effect) -> Option<bool> {
+    let Effect::AddRestriction {
+        restriction:
+            GameRestriction::ProhibitActivity {
+                affected_players,
+                expiry: RestrictionExpiry::EndOfTurn,
+                activity,
+                ..
+            },
+    } = effect
+    else {
+        return None;
+    };
+    if !matches!(
+        affected_players,
+        RestrictionPlayerScope::OpponentsOfSourceController
+            | RestrictionPlayerScope::TargetedPlayer
+            | RestrictionPlayerScope::ParentTargetedPlayer
+    ) {
+        return None;
+    }
+    match activity {
+        ProhibitedActivity::CastSpells { .. } => Some(true),
+        ProhibitedActivity::ActivateAbilities { .. } => Some(false),
+        _ => None,
+    }
+}
+
+/// Card-local class check: an instant or sorcery whose every unconditional
+/// instruction is a this-turn prohibition on other players
+/// ([`prohibition_of_others_this_turn`]) and at least one forbids casting
+/// spells. A rider that only happens when an additional cost was paid (Orim's
+/// Chant's kicker, CR 702.33d) is optional and left out; anything else (a
+/// cantrip, Abeyance's draw) makes the card something more than the
+/// prohibition.
+fn is_cast_prohibition_only(object: &GameObject) -> bool {
+    if !object
+        .card_types
+        .core_types
+        .iter()
+        .any(|core_type| matches!(core_type, CoreType::Instant | CoreType::Sorcery))
+    {
+        return false;
+    }
+    let mut forbids_casting = false;
+    for ability in object
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+    {
+        let mut node = Some(ability);
+        while let Some(current) = node {
+            if !matches!(
+                current.condition,
+                Some(AbilityCondition::AdditionalCostPaid { .. })
+            ) {
+                if current.else_ability.is_some() {
+                    return false;
+                }
+                match prohibition_of_others_this_turn(&current.effect) {
+                    Some(casting) => forbids_casting |= casting,
+                    None => return false,
+                }
+            }
+            node = current.sub_ability.as_deref();
+        }
+    }
+    forbids_casting
+}
+
+/// A spell that only stops opponents casting spells this turn, cast on the
+/// AI's own turn with an empty stack while it has nothing to do under that
+/// cover, just spends the card: no opponent spell was coming in a window the
+/// AI uses. Rejected only then:
+///
+/// * the AI's own turn (`turn_decision_maker`) and an empty stack — on an
+///   opponent's turn or in response, the prohibition stops a real play;
+/// * no affordable follow-up in this window: no other nonland, non-prohibition
+///   spell in hand, the command zone (`commander_tax`), or another castable
+///   zone (`spell_objects_available_to_cast`) — nor any legal alternative
+///   casting method (`display_alternative_spell_casts`, e.g. Morph/Disguise,
+///   Prototype, Evoke, Adventure/Omen, Split/MDFC back face) — whose effective
+///   cost fits within what `mana_capacity` leaves after `display_spell_cost`
+///   and whose timing is castable now (CR 307.1, CR 304.1, CR 702.8a), and no
+///   non-mana activated ability on the AI's battlefield whose mana cost fits;
+/// * no attack in progress (`DeclareAttackers` / `DeclareBlockers`, or
+///   `CombatDamage` before regular combat damage is dealt: CR 510.4) or still
+///   to come before combat (with an untapped creature that can attack: CR 302.6);
+/// * no cast payoff on the AI's battlefield.
+///
+/// Card-local class check first; then reads `mana_capacity`,
+/// `display_spell_cost`, and `display_alternative_spell_casts`, checks hand,
+/// command-zone, and castable other-zone follow-ups, and walks the AI's
+/// battlefield once (no target sweep).
+fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<PolicyVerdict> {
+    let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
+        return None;
+    };
+    let object = ctx.state.objects.get(object_id)?;
+    if !is_cast_prohibition_only(object) {
+        return None;
+    }
+    let neutral = |kind: &'static str| Some(PolicyVerdict::neutral(PolicyReason::new(kind)));
+    if turn_control::turn_decision_maker(ctx.state) != ctx.ai_player || !ctx.state.stack.is_empty()
+    {
+        return neutral("cast_prohibition_live_window");
+    }
+    let main_phase = matches!(
+        ctx.state.phase,
+        Phase::PreCombatMain | Phase::PostCombatMain
+    );
+    // Every source's real yield (Ancient Tomb's {C}{C}), not one per source;
+    // the sweep runs only for a class member on the AI's idle own turn.
+    let self_cost = display_spell_cost(ctx.state, ctx.ai_player, *object_id)
+        .map_or_else(|| object.mana_cost.mana_value(), |cost| cost.mana_value());
+    let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player).saturating_sub(self_cost);
+    let player = ctx.state.players.get(ctx.ai_player.0 as usize)?;
+    let follow_up_card = |card: &GameObject| {
+        !card.card_types.core_types.contains(&CoreType::Land)
+            && !is_cast_prohibition_only(card)
+            && (main_phase
+                || card.card_types.core_types.contains(&CoreType::Instant)
+                || has_flash(card))
+    };
+    let alternative_follow_up_fits = |card: &GameObject| {
+        !is_cast_prohibition_only(card)
+            && display_alternative_spell_casts(ctx.state, ctx.ai_player, card.id)
+                .into_iter()
+                .any(|alt| {
+                    // `display_alternative_spell_casts` emits `NoCost` only for
+                    // already-validated zero-mana non-mana alternatives (e.g. pitch Evoke).
+                    (alt.instant_speed || main_phase)
+                        && matches!(alt.mana_cost, ManaCost::Cost { .. } | ManaCost::NoCost)
+                        && alt.mana_cost.mana_value() <= reach
+                })
+    };
+    let follow_up_fits = |card: &GameObject, printed_price: u32| {
+        let normal_fits = follow_up_card(card)
+            && if matches!(card.mana_cost, ManaCost::Cost { .. }) && printed_price <= reach {
+                true
+            } else {
+                // CR 601.2f: consult the engine's cost-modification authority
+                // (e.g., Goblin Electromancer, Ragemonger, Affinity) when the
+                // printed mana value alone exceeds `reach` or has no printed cost.
+                display_spell_cost(ctx.state, ctx.ai_player, card.id).is_some_and(|effective| {
+                    matches!(effective, ManaCost::Cost { .. }) && effective.mana_value() <= reach
+                })
+            };
+        normal_fits || alternative_follow_up_fits(card)
+    };
+    let hand_follow_up = player.hand.iter().any(|&id| {
+        id != *object_id
+            && ctx
+                .state
+                .objects
+                .get(&id)
+                .is_some_and(|card| follow_up_fits(card, card.mana_cost.mana_value()))
+    });
+    // CR 903.8: a commander in the command zone is cast from there for its
+    // mana cost plus {2} per earlier cast from there, and is not in the hand.
+    let commander_follow_up = ctx.state.command_zone.iter().any(|&id| {
+        ctx.state.objects.get(&id).is_some_and(|card| {
+            card.owner == ctx.ai_player
+                && card.is_commander
+                && follow_up_fits(
+                    card,
+                    card.mana_cost
+                        .mana_value()
+                        .saturating_add(commander_tax(ctx.state, id)),
+                )
+        })
+    });
+    if hand_follow_up || commander_follow_up {
+        return neutral("cast_prohibition_follow_up");
+    }
+    // CR 601.2a: spells castable from graveyard (Escape, Flashback,
+    // Yawgmoth's Will), exile (PlayFromExile, Foretell, Plot), or top of
+    // library via active engine permissions are follow-ups too.
+    let other_zone_follow_up = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+        .into_iter()
+        .any(|id| {
+            if id == *object_id {
+                return false;
+            }
+            let Some(card) = ctx.state.objects.get(&id) else {
+                return false;
+            };
+            if matches!(card.zone, Zone::Hand | Zone::Command) {
+                return false;
+            }
+            let normal_fits = follow_up_card(card)
+                && display_spell_cost(ctx.state, ctx.ai_player, id)
+                    .as_ref()
+                    .filter(|cost| matches!(cost, ManaCost::Cost { .. }))
+                    .or_else(|| {
+                        matches!(card.mana_cost, ManaCost::Cost { .. }).then_some(&card.mana_cost)
+                    })
+                    .is_some_and(|cost| cost.mana_value() <= reach);
+            normal_fits || alternative_follow_up_fits(card)
+        });
+    if other_zone_follow_up {
+        return neutral("cast_prohibition_follow_up");
+    }
+    // CR 508 / CR 509 / CR 510.4: Protect ongoing attacks in DeclareAttackers,
+    // DeclareBlockers, and the first-strike priority window of CombatDamage
+    // before regular combat damage is dealt. Once regular damage has resolved,
+    // no further combat damage step remains to shield.
+    let attacking_now = ctx.state.combat.as_ref().is_some_and(|combat| {
+        !combat.attackers.is_empty()
+            && (matches!(
+                ctx.state.phase,
+                Phase::DeclareAttackers | Phase::DeclareBlockers
+            ) || (ctx.state.phase == Phase::CombatDamage && !combat.regular_damage_done))
+    });
+    if attacking_now {
+        return neutral("cast_prohibition_covers_attack");
+    }
+    let before_combat = matches!(
+        ctx.state.phase,
+        Phase::Untap | Phase::Upkeep | Phase::Draw | Phase::PreCombatMain | Phase::BeginCombat
+    );
+    for object in ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|object| object.controller == ctx.ai_player)
+    {
+        if before_combat
+            && !object.tapped
+            && object.card_types.core_types.contains(&CoreType::Creature)
+            && !has_summoning_sickness(object)
+        {
+            return neutral("cast_prohibition_covers_attack");
+        }
+        if object.abilities.iter().enumerate().any(|(index, ability)| {
+            activation_fits(ctx, object.id, index, ability, reach, main_phase)
+        }) {
+            return neutral("cast_prohibition_follow_up");
+        }
+        if object_pays_off_casts(object) {
+            return neutral("cast_prohibition_cast_payoff");
+        }
+    }
+    Some(PolicyVerdict::reject(PolicyReason::new(
+        "cast_prohibition_empty_turn",
+    )))
+}
+
+/// A non-mana activated ability (CR 605.1a) whose effective mana cost from
+/// `activation_cost_before_target_selection` (CR 601.2f + CR 602.2b) fits in
+/// `reach` and which may be activated in this window (CR 602.5d: "activate only
+/// as a sorcery" needs a main phase of the AI's own turn).
+fn activation_fits(
+    ctx: &PolicyContext<'_>,
+    source_id: ObjectId,
+    index: usize,
+    ability: &AbilityDefinition,
+    reach: u32,
+    main_phase: bool,
+) -> bool {
+    if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
+        return false;
+    }
+    if !main_phase
+        && ability
+            .activation_restrictions
+            .iter()
+            .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery))
+    {
+        return false;
+    }
+    let effective_mana = if ability.cost.is_some() {
+        let Some(cost) =
+            activation_cost_before_target_selection(ctx.state, ctx.ai_player, source_id, index)
+        else {
+            return false;
+        };
+        activation_mana_value(&cost).unwrap_or(0)
+    } else {
+        0
+    };
+    effective_mana <= reach
 }
 
 /// Scores only an ordinary, one-slot activated ability that grants its creature
@@ -4151,5 +4458,938 @@ Wilson, Subtle Bear can't be blocked.
         ] {
             assert!(delta < -1.5, "{name} is priced, got {delta}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cast_prohibition_tests {
+    use super::*;
+    use crate::config::AiConfig;
+    use crate::context::AiContext;
+    use engine::ai_support::{ActionMetadata, AiDecisionContext, CandidateAction, TacticalClass};
+    use engine::game::scenario::{GameScenario, P0, P1};
+    use engine::types::game_state::{CastPaymentMode, GameState, WaitingFor};
+    use engine::types::identifiers::ObjectId;
+    use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
+
+    const SILENCE_ORACLE: &str = "Your opponents can't cast spells this turn.";
+    const CHANT_ORACLE: &str = "Kicker {W}\nTarget player can't cast spells this turn.\nIf this spell was kicked, creatures can't attack this turn.";
+    const ABEYANCE_ORACLE: &str = "Until end of turn, target player can't cast instant or sorcery spells, and that player can't activate abilities that aren't mana abilities.\nDraw a card.";
+
+    fn white(generic: u32) -> ManaCost {
+        ManaCost::Cost {
+            shards: vec![ManaCostShard::White],
+            generic,
+        }
+    }
+
+    /// The AI's precombat main with `lands` Plains, `spell` in hand, and
+    /// optionally a cheap follow-up in hand or a non-sick creature.
+    fn prohibition_board(
+        name: &str,
+        oracle: &str,
+        lands: usize,
+        follow_up: bool,
+        attacker: bool,
+    ) -> (GameState, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..lands {
+            scenario.add_basic_land(P0, ManaColor::White);
+        }
+        let id = scenario
+            .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+            .with_mana_cost(white(0))
+            .id();
+        if follow_up {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Cantrip", false, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: Vec::new(),
+                    generic: 1,
+                });
+        }
+        if attacker {
+            scenario.add_creature(P0, "Ready Bear", 2, 2);
+        }
+        scenario.add_creature(P1, "Their Bear", 2, 2);
+        (scenario.build().state().clone(), id)
+    }
+
+    fn verdict(state: &GameState, spell: ObjectId) -> PolicyVerdict {
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: spell,
+                card_id: state.objects[&spell].card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: ActionMetadata::for_actor(Some(P0), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority { player: P0 },
+            candidates: Vec::new(),
+        };
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        EffectTimingPolicy.verdict(&PolicyContext {
+            state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: P0,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        })
+    }
+
+    fn kind(verdict: &PolicyVerdict) -> &'static str {
+        match verdict {
+            PolicyVerdict::Reject { reason } | PolicyVerdict::Score { reason, .. } => reason.kind,
+        }
+    }
+
+    /// Reach guard: the parsed cards fall in or out of the class card-locally.
+    #[test]
+    fn cast_prohibitions_are_recognised_from_their_parsed_text() {
+        let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        assert!(is_cast_prohibition_only(&state.objects[&silence]));
+        let (state, chant) = prohibition_board("Orim's Chant", CHANT_ORACLE, 1, false, false);
+        assert!(
+            is_cast_prohibition_only(&state.objects[&chant]),
+            "the kicked attack ban is an optional rider, not another payload"
+        );
+        let (state, abeyance) = prohibition_board("Abeyance", ABEYANCE_ORACLE, 1, false, false);
+        assert!(
+            !is_cast_prohibition_only(&state.objects[&abeyance]),
+            "a cantrip prohibition draws a card, so it is never a blank"
+        );
+    }
+
+    #[test]
+    fn cast_prohibition_into_an_empty_own_turn_is_rejected() {
+        for (name, oracle) in [("Silence", SILENCE_ORACLE), ("Orim's Chant", CHANT_ORACLE)] {
+            let (state, spell) = prohibition_board(name, oracle, 1, false, false);
+            let idle = verdict(&state, spell);
+            assert!(
+                matches!(idle, PolicyVerdict::Reject { .. }),
+                "{name}: {idle:?}"
+            );
+            assert_eq!(kind(&idle), "cast_prohibition_empty_turn");
+        }
+    }
+
+    #[test]
+    fn cast_prohibition_with_a_follow_up_or_attack_is_kept() {
+        let (state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 2, true, false);
+        assert_eq!(kind(&verdict(&state, spell)), "cast_prohibition_follow_up");
+        let (state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 1, true, false);
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_empty_turn",
+            "a follow-up the AI cannot pay for after the prohibition is no follow-up"
+        );
+        let (state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, true);
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_covers_attack"
+        );
+    }
+
+    /// A two-mana commander the AI owns in the command zone, cast `casts`
+    /// times from there before.
+    fn add_commander(state: &mut GameState, casts: u32) -> ObjectId {
+        let id = engine::game::zones::create_object(
+            state,
+            engine::types::identifiers::CardId(state.next_object_id),
+            P0,
+            "Commander".to_string(),
+            engine::types::zones::Zone::Command,
+        );
+        let object = state.objects.get_mut(&id).unwrap();
+        object.card_types.core_types.push(CoreType::Creature);
+        object.mana_cost = ManaCost::Cost {
+            shards: Vec::new(),
+            generic: 2,
+        };
+        object.is_commander = true;
+        if casts > 0 {
+            state.commander_cast_count.insert(id, casts);
+        }
+        id
+    }
+
+    /// CR 903.8: a commander the AI can cast from the command zone after the
+    /// prohibition is a follow-up; one priced out by its tax is not.
+    #[test]
+    fn affordable_commander_is_a_follow_up() {
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 3, false, false);
+        add_commander(&mut state, 0);
+        assert_eq!(kind(&verdict(&state, spell)), "cast_prohibition_follow_up");
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == spell
+                ) && score.is_finite()),
+            "Silence before the commander stays in the scored pool"
+        );
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 3, false, false);
+        add_commander(&mut state, 1);
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_empty_turn",
+            "{{2}} of tax puts the commander out of reach"
+        );
+    }
+
+    /// Blocking 1: Silence off Plains, Mountain and Ancient Tomb ("{T}: Add
+    /// {C}{C}.") leaves three mana for a three-drop; counting the Tomb as one
+    /// source would leave two. A two-land board keeps the veto.
+    #[test]
+    fn multi_mana_land_pays_the_follow_up() {
+        let board = |tomb: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(P0, ManaColor::Red);
+            if tomb {
+                scenario.add_land_from_oracle(P0, "Ancient Tomb", "{T}: Add {C}{C}.");
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Three Drop", false, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: Vec::new(),
+                    generic: 3,
+                });
+            scenario.add_creature(P1, "Their Bear", 2, 2);
+            (scenario.build().state().clone(), silence)
+        };
+        let (state, silence) = board(true);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Silence before the three-drop stays in the scored pool"
+        );
+        let (state, silence) = board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    #[test]
+    fn cast_prohibition_outside_an_idle_own_turn_is_left_alone() {
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        state.active_player = P1;
+        state.priority_player = P0;
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_live_window"
+        );
+    }
+
+    #[test]
+    fn idle_cast_prohibition_is_dropped_from_the_scored_pool() {
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        let scored = |state: &GameState, spell: ObjectId| {
+            crate::search::score_candidates(state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                        && score.is_finite()
+                })
+        };
+        let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        assert!(
+            engine::ai_support::candidate_actions(&state)
+                .iter()
+                .any(|candidate| matches!(
+                    candidate.action,
+                    GameAction::CastSpell { object_id, .. } if object_id == silence
+                )),
+            "reach guard: the engine issues the Silence cast"
+        );
+        assert!(!scored(&state, silence), "the idle Silence is vetoed");
+        let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, true);
+        assert!(scored(&state, silence), "covering an attack keeps the cast");
+    }
+
+    #[test]
+    fn cast_prohibition_covers_ongoing_attack_in_combat() {
+        use engine::game::combat::AttackTarget;
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        for phase in [Phase::DeclareAttackers, Phase::DeclareBlockers] {
+            let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, true);
+            state.phase = phase;
+            let attacker_id = *state
+                .battlefield
+                .iter()
+                .find(|id| {
+                    state.objects.get(id).is_some_and(|obj| {
+                        obj.controller == P0
+                            && obj.card_types.core_types.contains(&CoreType::Creature)
+                    })
+                })
+                .expect("attacker creature exists");
+            state.objects.get_mut(&attacker_id).unwrap().tapped = true;
+            state.combat = Some(engine::game::combat::CombatState {
+                attackers: vec![engine::game::combat::AttackerInfo::attacking_player(
+                    attacker_id,
+                    P1,
+                )],
+                ..Default::default()
+            });
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_covers_attack",
+                "ongoing attack in {phase:?} must preserve Silence"
+            );
+
+            state.combat = Some(engine::game::combat::CombatState::default());
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_empty_turn",
+                "combat step in {phase:?} with no attackers still rejects empty-turn Silence"
+            );
+        }
+
+        // CR 510.4: Between first-strike and regular combat damage, an attacking
+        // double-striker leaves regular damage still to be dealt, so Silence
+        // protects the combat step; once regular damage finishes or combat
+        // reaches EndCombat, Silence is again an empty-turn cast.
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::White);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        let ace = scenario.add_real_card(P0, "Fencing Ace", Zone::Battlefield, db);
+        let mut runner = scenario.build();
+
+        runner.advance_to_phase(Phase::DeclareAttackers);
+        runner
+            .declare_attackers(&[(ace, AttackTarget::Player(P1))])
+            .expect("Fencing Ace must be legal to attack P1");
+        for _ in 0..20 {
+            let state = runner.state();
+            if state.phase == Phase::CombatDamage
+                && state.stack.is_empty()
+                && state.waiting_for == (WaitingFor::Priority { player: P0 })
+            {
+                break;
+            }
+            if matches!(state.waiting_for, WaitingFor::DeclareBlockers { .. }) {
+                runner
+                    .declare_blockers(&[])
+                    .expect("declining blocks must be legal");
+                continue;
+            }
+            runner
+                .act(GameAction::PassPriority)
+                .expect("advancing through DeclareAttackers/DeclareBlockers must succeed");
+        }
+
+        let state = runner.state().clone();
+        assert_eq!(state.phase, Phase::CombatDamage);
+        assert!(state.stack.is_empty());
+        assert_eq!(state.players[1].life, 19);
+        let combat = state.combat.as_ref().expect("combat state active");
+        assert!(combat.first_strike_done);
+        assert!(!combat.regular_damage_done);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "post-first-strike priority window before regular combat damage must preserve Silence"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Silence must remain in the scored pool between first-strike and regular damage"
+        );
+
+        let mut after_regular = state.clone();
+        after_regular
+            .combat
+            .as_mut()
+            .expect("combat state active")
+            .regular_damage_done = true;
+        assert_eq!(
+            kind(&verdict(&after_regular, silence)),
+            "cast_prohibition_empty_turn",
+            "once regular combat damage has been dealt, CombatDamage rejects empty-turn Silence"
+        );
+
+        let mut end_combat = after_regular;
+        end_combat.phase = Phase::EndCombat;
+        assert_eq!(
+            kind(&verdict(&end_combat, silence)),
+            "cast_prohibition_empty_turn",
+            "EndCombat rejects empty-turn Silence"
+        );
+    }
+
+    /// CR 601.2a: affordable spells castable from the graveyard (Escape /
+    /// Flashback) or exile (`PlayFromExile`) count as Silence follow-ups,
+    /// while unaffordable or insufficient-fodder lines remain rejected.
+    #[test]
+    fn cast_prohibition_recognises_graveyard_and_exile_follow_ups() {
+        use engine::types::ability::{CardPlayMode, CastingPermission, PlayFromExileProvenance};
+        use engine::types::mana::ManaCostShard;
+        use engine::types::statics::CastFrequency;
+        use engine::types::zones::EtbTapState;
+
+        const BREACH_ORACLE: &str = "Each nonland card in your graveyard has escape. The escape cost is equal to the card's mana cost plus exile three other cards from your graveyard.\nAt the beginning of the end step, sacrifice this enchantment.";
+
+        let red = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 0,
+        };
+
+        let breach_board = |mountains: usize, gy_lands: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            scenario.add_enchantment_from_oracle(P0, "Underworld Breach", BREACH_ORACLE);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            let bolt = scenario
+                .add_spell_to_graveyard(P0, "Lightning Bolt", true)
+                .with_mana_cost(red())
+                .id();
+            for _ in 0..gy_lands {
+                scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            }
+            (scenario.build().state().clone(), silence, bolt)
+        };
+
+        // 1. Escape Bolt in graveyard with Underworld Breach + 3 lands.
+        let (state, silence, bolt) = breach_board(2, 3);
+        assert!(
+            spell_objects_available_to_cast(&state, P0).contains(&bolt),
+            "reach guard: Breach makes Lightning Bolt castable from graveyard"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Silence before Escape Bolt stays in the scored pool"
+        );
+
+        // 2. Unaffordable follow-up (only 1 Plains -> 0 reach left after Silence).
+        let (state, silence, _) = breach_board(0, 3);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "0 mana left after Silence leaves Escape Bolt unaffordable"
+        );
+
+        // 3. Insufficient escape fodder (Bolt + 1 land = 2 cards in graveyard).
+        let (state, silence, _) = breach_board(2, 1);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "insufficient escape fodder leaves Bolt uncastable"
+        );
+
+        // 4. PlayFromExile permission in exile counts when affordable, not when broke.
+        let exile_board = |has_mountain: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            if has_mountain {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            let exiled_bolt = scenario
+                .add_spell_to_exile(P0, "Lightning Bolt", true)
+                .with_mana_cost(red())
+                .id();
+            let mut state = scenario.build().state().clone();
+            state
+                .objects
+                .get_mut(&exiled_bolt)
+                .unwrap()
+                .casting_permissions
+                .push(CastingPermission::PlayFromExile {
+                    graveyard_replacement: None,
+                    provenance: PlayFromExileProvenance::Impulse,
+                    mode: CardPlayMode::Play,
+                    duration: Duration::Permanent,
+                    granted_to: P0,
+                    frequency: CastFrequency::Unlimited,
+                    source_id: None,
+                    invalidation: None,
+                    source_name: None,
+                    exiled_by_ability_controller: None,
+                    mana_spend_permission: None,
+                    card_filter: None,
+                    single_use_group: None,
+                    single_use: false,
+                    cast_cost_modifier: None,
+                    alt_ability_cost: None,
+                    without_paying_mana_cost: false,
+                    land_enter_tapped: EtbTapState::Unspecified,
+                });
+            (state, silence, exiled_bolt)
+        };
+
+        let (state, silence, exiled_bolt) = exile_board(true);
+        assert!(
+            spell_objects_available_to_cast(&state, P0).contains(&exiled_bolt),
+            "reach guard: PlayFromExile makes Lightning Bolt castable from exile"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+
+        let (state, silence, _) = exile_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "0 mana left after Silence leaves exiled Bolt unaffordable"
+        );
+    }
+
+    /// CR 601.2f: hand and command-zone follow-ups are priced using their
+    /// effective casting cost (`display_spell_cost`), so cost reductions like
+    /// Goblin Electromancer or Ragemonger keep Silence when printed mana value
+    /// alone exceeded `reach`.
+    #[test]
+    fn cast_prohibition_prices_follow_ups_with_cost_reductions() {
+        use engine::types::mana::ManaCostShard;
+
+        const ELECTROMANCER_ORACLE: &str =
+            "Instant and sorcery spells you cast cost {1} less to cast.";
+        const RAGEMONGER_ORACLE: &str =
+            "Minotaur spells you cast cost {B}{R} less to cast. This effect reduces only the amount of colored mana you pay.";
+
+        let electromancer_board = |sorcery_follow_up: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            scenario.add_basic_land(P0, ManaColor::Red);
+            scenario.add_creature_from_oracle(
+                P0,
+                "Goblin Electromancer",
+                2,
+                2,
+                ELECTROMANCER_ORACLE,
+            );
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            let follow_up_cost = ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 2,
+            };
+            let follow_up = if sorcery_follow_up {
+                scenario
+                    .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+                    .with_mana_cost(follow_up_cost)
+                    .id()
+            } else {
+                scenario
+                    .add_creature_to_hand(P0, "Cloud Elemental", 2, 3)
+                    .with_mana_cost(follow_up_cost)
+                    .id()
+            };
+            (scenario.build().state().clone(), silence, follow_up)
+        };
+
+        // 1. Electromancer reduces Divination from 3 to 2, matching reach 2 after Silence.
+        let (state, silence, divination) = electromancer_board(true);
+        assert_eq!(
+            display_spell_cost(&state, P0, divination).map(|cost| cost.mana_value()),
+            Some(2),
+            "reach guard: Goblin Electromancer reduces Divination to mana value 2"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Silence before reduced Divination stays in the scored pool"
+        );
+
+        // 2. Negative control: creature spell is not reduced by Electromancer.
+        let (state, silence, creature) = electromancer_board(false);
+        assert_eq!(
+            display_spell_cost(&state, P0, creature).map(|cost| cost.mana_value()),
+            Some(3),
+            "reach guard: creature keeps mana value 3"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "unreduced 3-drop stays out of reach 2 after Silence"
+        );
+
+        // 3. Command-zone commander with colored cost reduction (Ragemonger).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        scenario.add_basic_land(P0, ManaColor::White);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario
+            .add_creature_from_oracle(P0, "Ragemonger", 2, 3, RAGEMONGER_ORACLE)
+            .with_subtypes(vec!["Minotaur", "Shaman"]);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.format_config.command_zone = true;
+        let cmd_card_id = engine::types::identifiers::CardId(state.next_object_id);
+        let cmd_id = engine::game::zones::create_object(
+            &mut state,
+            cmd_card_id,
+            P0,
+            "Minotaur Commander".to_string(),
+            Zone::Command,
+        );
+        let cmd_obj = state.objects.get_mut(&cmd_id).unwrap();
+        cmd_obj.card_types.core_types.push(CoreType::Creature);
+        cmd_obj.card_types.subtypes.push("Minotaur".to_string());
+        cmd_obj.base_card_types = cmd_obj.card_types.clone();
+        cmd_obj.mana_cost = ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 2,
+        };
+        cmd_obj.is_commander = true;
+        assert_eq!(
+            display_spell_cost(&state, P0, cmd_id).map(|cost| cost.mana_value()),
+            Some(2),
+            "reach guard: Ragemonger reduces Minotaur commander from 3 to 2"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+
+        // 4. Battlefield activation cost reduction (Training Grounds) keeps Silence
+        //    live when a reduced activation fits in `reach`.
+        let grounds_board = |with_grounds: bool| {
+            const TRAINING_GROUNDS_ORACLE: &str =
+                "Activated abilities of creatures you control cost {2} less to activate. This effect can't reduce the mana in that cost to less than one mana.";
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            if with_grounds {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Training Grounds",
+                    TRAINING_GROUNDS_ORACLE,
+                );
+            }
+            let creature = scenario
+                .add_creature_from_oracle(P0, "Frost Mage", 2, 2, "{3}: Draw a card.")
+                .id();
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            (scenario.build().state().clone(), silence, creature)
+        };
+        let (state, silence, creature) = grounds_board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, creature, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(1),
+            "reach guard: Training Grounds reduces {{3}} activation to {{1}}"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let (state, silence, _) = grounds_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+
+        // 5. Battlefield activation cost increase (Suppression Field) pushes a
+        //    printed {1} follow-up out of Silence's remaining 1-mana reach.
+        let tax_board = |with_tax: bool| {
+            const SUPPRESSION_FIELD_ORACLE: &str =
+                "Activated abilities cost {2} more to activate unless they're mana abilities.";
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            if with_tax {
+                scenario.add_enchantment_from_oracle(
+                    P1,
+                    "Suppression Field",
+                    SUPPRESSION_FIELD_ORACLE,
+                );
+            }
+            let creature = scenario
+                .add_creature_from_oracle(P0, "Taxed Probe", 2, 2, "{1}: Draw a card.")
+                .id();
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            (scenario.build().state().clone(), silence, creature)
+        };
+        let (state, silence, creature) = tax_board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, creature, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(3),
+            "reach guard: Suppression Field raises {{1}} activation to {{3}}"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        let (state, silence, _) = tax_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+    }
+
+    /// CR 601.2b + CR 702.37c + CR 708.4 + CR 715.3a + CR 702.74a:
+    /// alternative casting methods (Morph face-down {3}, instant Adventure {1}{R},
+    /// zero-mana pitch Evoke {0} when payable, and Morph land {3}) count as
+    /// affordable Silence follow-ups when legal in the current timing window.
+    #[test]
+    fn cast_prohibition_recognises_alternative_casting_follow_ups() {
+        use engine::game::game_object::BackFaceData;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::ability::{Effect, QuantityExpr, TargetFilter};
+        use engine::types::card::LayoutKind;
+
+        let db = crate::test_support::shared_integration_card_db();
+
+        // 1. Regression board: 4 untapped Plains, empty stack, PostCombatMain,
+        //    Silence + Zombie Cutthroat ({3}{B}{B}, Morph face-down {3}).
+        let cutthroat_board = |plains: usize, with_sphere: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            for _ in 0..plains {
+                scenario.add_basic_land(P0, ManaColor::White);
+            }
+            if with_sphere {
+                scenario.add_artifact_from_oracle(
+                    P1,
+                    "Sphere of Resistance",
+                    "Spells cost {1} more to cast.",
+                );
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario.add_real_card(P0, "Zombie Cutthroat", Zone::Hand, db);
+            (scenario.build().state().clone(), silence)
+        };
+        let (state, silence) = cutthroat_board(4, false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Zombie Cutthroat face-down cast keeps Silence in the scored pool"
+        );
+
+        // 2. Negative controls: 3 Plains (reach == 2 < 3), Sphere of Resistance
+        //    (Silence costs {1}{W}, Morph costs {4}), and non-main phase (End step).
+        let (state, silence) = cutthroat_board(3, false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        let (state, silence) = cutthroat_board(4, true);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        let (mut state, silence) = cutthroat_board(4, false);
+        state.phase = Phase::End;
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+
+        // 3. Instant Adventure (CR 715.3a): Stomp {1}{R} is instant-speed on P0's
+        //    own End step, so Silence sees an affordable follow-up.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::End);
+        scenario.add_basic_land(P0, ManaColor::White);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        let giant = scenario
+            .add_creature_to_hand(P0, "Giant Adventurer", 4, 3)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 2,
+            })
+            .id();
+        let mut state = scenario.build().state().clone();
+        let mut back = BackFaceData {
+            name: "Stomp".to_string(),
+            mana_cost: ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 1,
+            },
+            layout_kind: Some(LayoutKind::Adventure),
+            ..BackFaceData::default()
+        };
+        back.card_types.core_types.push(CoreType::Instant);
+        back.card_types.subtypes.push("Adventure".to_string());
+        back.abilities.push(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::DealDamage {
+                amount: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Any,
+                damage_source: None,
+                excess: None,
+            },
+        ));
+        state.objects.get_mut(&giant).unwrap().back_face = Some(back);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+
+        // 4. Pitch Evoke (CR 702.74a): Fury with another red card in hand is
+        //    castable at 0 mana; without a red card, Evoke is unpayable.
+        let fury_board = |with_red_pitch: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario.add_real_card(P0, "Fury", Zone::Hand, db);
+            if with_red_pitch {
+                scenario
+                    .add_creature_to_hand(P0, "Big Red Pitch", 5, 5)
+                    .with_mana_cost(ManaCost::Cost {
+                        shards: vec![ManaCostShard::Red, ManaCostShard::Red],
+                        generic: 4,
+                    });
+            }
+            (scenario.build().state().clone(), silence)
+        };
+        let (state, silence) = fury_board(true);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let (state, silence) = fury_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+
+        // 5. Morph land (CoreType::Land + Keyword::Morph): castable face down
+        //    for {3} during PostCombatMain with 4 Plains.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        for _ in 0..4 {
+            scenario.add_basic_land(P0, ManaColor::White);
+        }
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        scenario
+            .add_land_to_hand(P0, "Morphing Cavern")
+            .from_oracle_text("Morph {2}");
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
     }
 }

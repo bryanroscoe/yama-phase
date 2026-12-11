@@ -30,12 +30,13 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 
-use crate::card_value::{cmp_keep, intrinsic_value, keep_key};
+use crate::card_value::{cmp_draw, cmp_keep, draw_key, intrinsic_value, keep_key};
 use crate::cast_facts::cast_facts_for_action;
 use crate::combat_ai::{
     choose_attackers_with_targets_with_profile_and_deadline_and_threat, choose_blocker_declaration,
     AttackTargetingContext, CombatLookahead,
 };
+use crate::combo::plan::{ComboRoles, PieceRole, PursuitView};
 use crate::config::{AiConfig, PlannerMode, ThreatAwareness};
 use crate::context::AiContext;
 use crate::eval;
@@ -193,15 +194,19 @@ fn ability_definition_has_no_modeled_effect(ability: &AbilityDefinition) -> bool
 /// could restore that tie under the noncreature cap at any time. Within a tier
 /// the scalar still decides. This mirrors `card_value::cmp_keep` at the cleanup
 /// discard seam, which is the identical problem.
+///
+/// `roles` puts the permanents of a combo the deciding seat is putting
+/// together above every other tier ([`crate::combo::plan::ComboRoles`]).
 fn pick_lowest_value_sacrifices(
     state: &GameState,
     cards: &[ObjectId],
     count: usize,
     penalties: &crate::config::PolicyPenalties,
+    roles: Option<&ComboRoles<'_>>,
 ) -> Vec<ObjectId> {
     let mut scored: Vec<_> = cards
         .iter()
-        .map(|&id| (id, sacrifice_key(state, id, penalties)))
+        .map(|&id| (id, sacrifice_key(state, id, penalties, roles)))
         .collect();
     scored.sort_by(|a, b| cmp_sacrifice(&a.1, &b.1));
     scored.into_iter().take(count).map(|(id, _)| id).collect()
@@ -218,11 +223,12 @@ fn lowest_value_issued_sacrifice<'a>(
     state: &GameState,
     actions: impl IntoIterator<Item = &'a GameAction>,
     penalties: &crate::config::PolicyPenalties,
+    roles: Option<&ComboRoles<'_>>,
 ) -> Option<GameAction> {
     let sacrifice_rank = |cards: &[ObjectId]| {
         let mut keys: Vec<_> = cards
             .iter()
-            .map(|&id| sacrifice_key(state, id, penalties))
+            .map(|&id| sacrifice_key(state, id, penalties, roles))
             .collect();
         keys.sort_by(cmp_sacrifice);
         keys
@@ -421,6 +427,13 @@ fn choose_action_with_session_inner(
 
     if durable_pact_routes {
         retain_live_pact_route(state, ai_player, session);
+        // A certified combo line outranks every other answer: its last step is a
+        // won game. Only a session that outlives this decision can hold one.
+        if let Some(action) =
+            crate::combo::certify::next_line_action(state, ai_player, config, session, contract)
+        {
+            return direct(Some(action));
+        }
     }
 
     // A wholly unmodeled spell still has a real, engine-owned target prompt.
@@ -1904,6 +1917,7 @@ pub fn fallback_action(
                 .iter()
                 .map(|candidate| &candidate.action),
             &config.policy_penalties,
+            None,
         ),
 
         // CR 608.2d: a selection prompt's legal cardinality is a RUNTIME
@@ -4597,6 +4611,7 @@ pub(crate) fn build_ai_context_with_session(
         adjusted_weights,
         strategy,
         opponent_threat: None,
+        pursuit: Arc::new(pursuit_for(state, player, &session)),
         session,
         player,
         deadline: engine::util::Deadline::none(),
@@ -4631,6 +4646,79 @@ fn build_ai_context(state: &GameState, player: PlayerId, config: &AiConfig) -> A
     build_ai_context_with_session(state, player, config, AiSession::arc_from_game(state))
 }
 
+/// What `player` is putting together, for a decision made for `player` at
+/// `state`. Empty when another player makes the decision: CR 723.5 gives a
+/// player controlling `player`'s turn every choice `player` makes, and CR 723.4
+/// what `player` could see of the game's objects. A rehearsal is neither: it is
+/// `player`'s own analysis, kept by the session, so the controller decides
+/// without it, as the combo line's search does (`combo::certify`).
+fn pursuit_for(state: &GameState, player: PlayerId, session: &AiSession) -> PursuitView {
+    if AiDecisionContract::authorized_actor_for(state, player) == player {
+        PursuitView::of(session, player).seen_from(state)
+    } else {
+        PursuitView::default()
+    }
+}
+
+/// What the deciding seat's cards are to the combos it is putting together at
+/// `state` ([`crate::combo::plan::PursuitView::roles`]), for a decision that
+/// gives cards up. `None` without a view (another seat's prompt inside the
+/// search's quiescence, which keeps the scalar order) or without a live combo,
+/// so a seat with no rehearsed win decides as it always has.
+fn combo_roles<'a>(
+    pursuit: Option<&'a PursuitView>,
+    state: &'a GameState,
+) -> Option<ComboRoles<'a>> {
+    pursuit?.roles(state)
+}
+
+/// The combo roles of `cards`, highest first. Two of these compare by their
+/// most important card first, so a selection that takes (or gives up) a piece
+/// ranks above one that takes any number of tutors.
+fn combo_roles_in(roles: &ComboRoles<'_>, cards: &[ObjectId]) -> Vec<PieceRole> {
+    let mut found: Vec<PieceRole> = cards.iter().filter_map(|&card| roles.of(card)).collect();
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    found
+}
+
+/// CR 608.2d: a seam answers with one of the selections the engine issued,
+/// never one it builds. `ideal` is the seam's own pick; when the engine issued
+/// that set of cards (in any order) it is the answer, as it is when nothing
+/// was issued (the search's quiescence decides without a domain). Otherwise
+/// the answer is the issued selection with the highest `rank`, then the one
+/// closest to `ideal` (fewest cards in one and not the other), then the first
+/// issued.
+fn issued_selection_nearest<K: Ord>(
+    actions: &[GameAction],
+    ideal: Vec<ObjectId>,
+    rank: impl Fn(&[ObjectId]) -> K,
+) -> Vec<ObjectId> {
+    let ideal_set: std::collections::HashSet<ObjectId> = ideal.iter().copied().collect();
+    let mut issued = issued_selections(actions).peekable();
+    if issued.peek().is_none() {
+        return ideal;
+    }
+    let same_set = |cards: &[ObjectId]| {
+        cards.len() == ideal_set.len() && cards.iter().all(|card| ideal_set.contains(card))
+    };
+    let mut best: Option<(K, i64, &Vec<ObjectId>)> = None;
+    for cards in issued {
+        if same_set(cards) {
+            return ideal;
+        }
+        let shared = cards.iter().filter(|card| ideal_set.contains(card)).count() as i64;
+        let apart = (cards.len() as i64 - shared) + (ideal_set.len() as i64 - shared);
+        let key = (rank(cards), -apart);
+        if best
+            .as_ref()
+            .is_none_or(|(rank, closeness, _)| (&key.0, key.1) > (rank, *closeness))
+        {
+            best = Some((key.0, key.1, cards));
+        }
+    }
+    best.map_or(ideal, |(_, _, cards)| cards.clone())
+}
+
 /// Handle deterministic decisions that don't benefit from search or parallelism.
 /// Returns `Some(action)` for special cases, `None` to proceed to scoring.
 ///
@@ -4642,6 +4730,41 @@ pub(crate) fn deterministic_choice(
     config: &AiConfig,
     actions: &[GameAction],
     context: Option<&AiContext>,
+) -> Option<GameAction> {
+    deterministic_choice_in(
+        state,
+        ai_player,
+        config,
+        actions,
+        context,
+        context.map(|context| &*context.pursuit),
+    )
+}
+
+/// [`deterministic_choice`] without a decision context, the shape the search's
+/// quiescence answers simulated prompts with, but reading `pursuit` where the
+/// seat gives cards up or searches its library, as a real decision reads its
+/// context's ([`AiContext::pursuit`]). With `pursuit` `None` it is
+/// `deterministic_choice(.., None)`.
+pub(crate) fn deterministic_choice_pursuing(
+    state: &GameState,
+    ai_player: PlayerId,
+    config: &AiConfig,
+    actions: &[GameAction],
+    pursuit: Option<&PursuitView>,
+) -> Option<GameAction> {
+    deterministic_choice_in(state, ai_player, config, actions, None, pursuit)
+}
+
+/// [`deterministic_choice`] with what the seat is putting together given apart
+/// from its context: `pursuit` is the context's own whenever there is one.
+fn deterministic_choice_in(
+    state: &GameState,
+    ai_player: PlayerId,
+    config: &AiConfig,
+    actions: &[GameAction],
+    context: Option<&AiContext>,
+    pursuit: Option<&PursuitView>,
 ) -> Option<GameAction> {
     if let Some(action) = resolving_effect_mana_choice(state, ai_player, actions)
         .or_else(|| evoke_variant_choice(state, ai_player))
@@ -4740,6 +4863,8 @@ pub(crate) fn deterministic_choice(
                     PendingMulliganAction::UseSerumPowder { object_id } => Some(*object_id),
                     PendingMulliganAction::Keep => None,
                 };
+                // CR 103.5: what the player keeps reads only its own hand.
+                let roles = pursuit.unwrap_or(&ctx.pursuit).roles(state);
                 let to_bottom = plan_aware_bottom_cards(
                     state,
                     player,
@@ -4747,7 +4872,14 @@ pub(crate) fn deterministic_choice(
                     features,
                     plan,
                     exclude,
+                    roles.as_ref(),
                 );
+                let to_bottom = match roles.as_ref() {
+                    Some(roles) => issued_selection_nearest(actions, to_bottom, |cards| {
+                        std::cmp::Reverse(combo_roles_in(roles, cards))
+                    }),
+                    None => to_bottom,
+                };
                 return Some(GameAction::SelectCards { cards: to_bottom });
             }
             MulliganDecisionPhase::Declare => {
@@ -4757,8 +4889,21 @@ pub(crate) fn deterministic_choice(
                     .copied()
                     .collect();
                 let turn_order = crate::policies::mulligan::turn_order_for(state, player);
+                // CR 103.5: what the hand offers toward the seat's rehearsed
+                // combos reads only its own hand and deck list.
+                let combo = pursuit.unwrap_or(&ctx.pursuit).hand_access(state, &hand);
                 let decision = crate::policies::mulligan::MulliganRegistry::default()
-                    .evaluate_hand(&hand, state, features, plan, turn_order, mulligan_count);
+                    .evaluate_hand(
+                        &crate::policies::mulligan::MulliganInputs::new(
+                            &hand,
+                            state,
+                            features,
+                            plan,
+                            turn_order,
+                            mulligan_count,
+                        )
+                        .with_combo(&combo),
+                    );
                 // CR 103.5b + Serum Powder Oracle text: if the AI would mulligan
                 // and it has a Serum Powder in hand, prefer the Powder — it's a
                 // strictly better action than a mulligan (no mulligan count
@@ -4820,7 +4965,37 @@ pub(crate) fn deterministic_choice(
             .get(&ai_player)
             .unwrap_or(&default_features);
         let plan = ctx.session.plan.get(&ai_player).unwrap_or(&default_plan);
-        let to_bottom = plan_aware_bottom_cards(state, ai_player, count, features, plan, None);
+        // CR 103.5: as for the cards bottomed after a mulligan, what the
+        // player keeps reads only its own hand.
+        let roles = pursuit.unwrap_or(&ctx.pursuit).roles(state);
+        let to_bottom = plan_aware_bottom_cards(
+            state,
+            ai_player,
+            count,
+            features,
+            plan,
+            None,
+            roles.as_ref(),
+        );
+        let to_bottom = match roles.as_ref() {
+            Some(roles) => {
+                // The shared pool holds every pending player's selections:
+                // answer from `ai_player`'s own, sized for its entry.
+                let hand = &state.players[ai_player.0 as usize].hand;
+                let own: Vec<GameAction> = actions
+                    .iter()
+                    .filter(|action| {
+                        matches!(action, GameAction::SelectCards { cards }
+                            if cards.len() == count && cards.iter().all(|card| hand.contains(card)))
+                    })
+                    .cloned()
+                    .collect();
+                issued_selection_nearest(&own, to_bottom, |cards| {
+                    std::cmp::Reverse(combo_roles_in(roles, cards))
+                })
+            }
+            None => to_bottom,
+        };
         return Some(GameAction::SelectCards { cards: to_bottom });
     }
 
@@ -4845,16 +5020,28 @@ pub(crate) fn deterministic_choice(
         if selectable_cards.is_empty() {
             return Some(GameAction::SelectCards { cards: Vec::new() });
         }
+        // A card of a combo the seat is putting together is taken first.
+        let roles = combo_roles(pursuit, state);
         let mut scored: Vec<_> = selectable_cards
             .iter()
-            .map(|&id| (id, intrinsic_value(state, id)))
+            .map(|&id| (id, draw_key(state, id, roles.as_ref())))
             .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let kept: Vec<_> = if *up_to && scored.first().is_some_and(|(_, v)| *v < 0.1) {
+        scored.sort_by(|a, b| cmp_draw(&b.1, &a.1));
+        let kept: Vec<_> = if *up_to
+            && scored
+                .first()
+                .is_some_and(|(_, (role, v))| role.is_none() && *v < 0.1)
+        {
             // Up-to selection with no valuable cards — take nothing
             Vec::new()
         } else {
             scored.iter().take(*keep_count).map(|(id, _)| *id).collect()
+        };
+        let kept = match roles.as_ref() {
+            Some(roles) => {
+                issued_selection_nearest(actions, kept, |cards| combo_roles_in(roles, cards))
+            }
+            None => kept,
         };
         return Some(GameAction::SelectCards { cards: kept });
     }
@@ -4932,16 +5119,31 @@ pub(crate) fn deterministic_choice(
     }
 
     if let WaitingFor::SurveilChoice { cards, .. } = &state.waiting_for {
+        let roles = combo_roles(pursuit, state);
         let mut scored: Vec<_> = cards
             .iter()
-            .map(|&id| (id, intrinsic_value(state, id)))
+            .map(|&id| (id, draw_key(state, id, roles.as_ref())))
             .collect();
         // CR 701.25a: the action is the ordered keep-on-top set; cards left out
         // are milled. Keep the higher-value half on top (best drawn first) and
-        // let the worse half fall into the graveyard.
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let keep_count = scored.len() / 2;
+        // let the worse half fall into the graveyard. A card of a combo the
+        // seat is putting together is never milled: it sorts first and is
+        // always kept, even where half rounds down to none (surveil 1).
+        scored.sort_by(|a, b| cmp_draw(&b.1, &a.1));
+        let combo_cards = scored
+            .iter()
+            .filter(|(_, (role, _))| role.is_some())
+            .count();
+        let keep_count = (scored.len() / 2).max(combo_cards);
         let top_cards: Vec<_> = scored.iter().take(keep_count).map(|(id, _)| *id).collect();
+        // The engine issues no keep, one card or every card (CR 701.25a), so
+        // keeping every combo card can mean keeping every card.
+        let top_cards = match roles.as_ref() {
+            Some(roles) => {
+                issued_selection_nearest(actions, top_cards, |cards| combo_roles_in(roles, cards))
+            }
+            None => top_cards,
+        };
         return Some(GameAction::SelectCards { cards: top_cards });
     }
 
@@ -5006,14 +5208,26 @@ pub(crate) fn deterministic_choice(
             && !*up_to
             && *count > 0
         {
-            if let Some(action) =
-                lowest_value_issued_sacrifice(state, actions, &config.policy_penalties)
-            {
+            // A permanent of a combo the seat is putting together is given up
+            // last.
+            let roles = combo_roles(pursuit, state);
+            if let Some(action) = lowest_value_issued_sacrifice(
+                state,
+                actions,
+                &config.policy_penalties,
+                roles.as_ref(),
+            ) {
                 return Some(action);
             }
 
             return Some(GameAction::SelectCards {
-                cards: pick_lowest_value_sacrifices(state, cards, *count, &config.policy_penalties),
+                cards: pick_lowest_value_sacrifices(
+                    state,
+                    cards,
+                    *count,
+                    &config.policy_penalties,
+                    roles.as_ref(),
+                ),
             });
         }
     }
@@ -5035,11 +5249,16 @@ pub(crate) fn deterministic_choice(
     // selection constraint, so ranking its output covers both the single-card
     // and combinatorial cases without a second local beam.
     if matches!(state.waiting_for, WaitingFor::SearchChoice { .. }) {
+        // What the seat is looking for: the cards of a combo it has rehearsed
+        // and won with that it does not hold yet.
+        let wanted = pursuit
+            .map(|pursuit| pursuit.wanted(state, ai_player))
+            .unwrap_or_default();
         let mut scored: Vec<_> = issued_selections(actions)
             .map(|cards| {
                 (
                     cards,
-                    score_search_choice_selection(state, ai_player, cards),
+                    score_search_choice_selection(state, ai_player, cards, &wanted),
                 )
             })
             .collect();
@@ -5270,9 +5489,14 @@ pub(crate) fn deterministic_choice(
         let plan_state = context
             .and_then(|c| c.session.plan.get(player))
             .map(|plan| PlanState::realize(state, *player, plan));
+        // A card of a combo the discarding seat is putting together is kept
+        // over every other card. The roles answer for the deciding seat's own
+        // cards only, so a discard decided for another seat (CR 723.5) reads
+        // none of them.
+        let roles = combo_roles(pursuit, state);
         let mut scored: Vec<_> = cards
             .iter()
-            .map(|&id| (id, keep_key(state, id, plan_state)))
+            .map(|&id| (id, keep_key(state, id, plan_state, roles.as_ref())))
             .collect();
         // CR 723.5: while controlling another player, a player makes all the
         // choices and decisions that player is told to make — this discard
@@ -5666,6 +5890,27 @@ fn prefer_land_drop(
     land_actions.next().is_none().then(|| only_land.clone())
 }
 
+/// Give-up order for the cards a player bottoms after a mulligan (CR 103.5),
+/// lowest first. Without a live combo every card is `Ranked` and the existing
+/// score alone decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BottomTier {
+    /// Ordered by the plan-aware score.
+    Ranked,
+    /// A card of a combo the player is putting together, its payoff, or a
+    /// tutor that can find a missing card: kept over every other spell.
+    Combo(PieceRole),
+    /// A land the plan's land target still needs: kept over everything, since
+    /// a hand that cannot cast its combo does not win with it.
+    NeededLand,
+}
+
+/// CR 103.5: the `count` cards of `player`'s hand to put on the bottom of the
+/// library after a mulligan. `roles` are the player's combo roles: they read
+/// the cards in its own hand, and whether a missing card can still be found
+/// by name from its own deck, never a card of the library itself. With them a
+/// card of a live combo, its payoff or a tutor that can find a missing card is
+/// kept over every card but a land the plan still needs.
 fn plan_aware_bottom_cards(
     state: &GameState,
     player: PlayerId,
@@ -5673,6 +5918,7 @@ fn plan_aware_bottom_cards(
     features: &DeckFeatures,
     plan: &PlanSnapshot,
     exclude: Option<ObjectId>,
+    roles: Option<&ComboRoles<'_>>,
 ) -> Vec<ObjectId> {
     // The full hand — including any earmarked-Serum-Powder `exclude` object —
     // drives the hand-size and land-target arithmetic, because the earmarked
@@ -5698,24 +5944,37 @@ fn plan_aware_bottom_cards(
 
     // Only the candidate selection POOL excludes the earmarked object.
     for id in hand.into_iter().filter(|id| Some(*id) != exclude) {
-        let score = state.objects.get(&id).map_or(0.0, |obj| {
-            if is_plan_payoff_name(features, &obj.name) {
-                25.0 + intrinsic_value(state, id)
-            } else if obj.card_types.core_types.contains(&CoreType::Land) {
-                if surplus_lands > 0 {
-                    surplus_lands -= 1;
-                    -5.0
+        if let Some(role) = roles.and_then(|roles| roles.of(id)) {
+            scored.push((id, (BottomTier::Combo(role), intrinsic_value(state, id))));
+            continue;
+        }
+        let key = state
+            .objects
+            .get(&id)
+            .map_or((BottomTier::Ranked, 0.0), |obj| {
+                if is_plan_payoff_name(features, &obj.name) {
+                    (BottomTier::Ranked, 25.0 + intrinsic_value(state, id))
+                } else if obj.card_types.core_types.contains(&CoreType::Land) {
+                    if surplus_lands > 0 {
+                        surplus_lands -= 1;
+                        (BottomTier::Ranked, -5.0)
+                    } else if roles.is_some() {
+                        (BottomTier::NeededLand, 30.0)
+                    } else {
+                        (BottomTier::Ranked, 30.0)
+                    }
                 } else {
-                    30.0
+                    (BottomTier::Ranked, intrinsic_value(state, id))
                 }
-            } else {
-                intrinsic_value(state, id)
-            }
-        });
-        scored.push((id, score));
+            });
+        scored.push((id, key));
     }
 
-    scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+    scored.sort_by(|(_, (a_tier, a_score)), (_, (b_tier, b_score))| {
+        a_tier
+            .cmp(b_tier)
+            .then_with(|| a_score.partial_cmp(b_score).unwrap_or(Ordering::Equal))
+    });
     scored.into_iter().take(count).map(|(id, _)| id).collect()
 }
 
@@ -15795,6 +16054,7 @@ mod tests {
             &DeckFeatures::default(),
             &plan,
             None,
+            None,
         );
         let land_set: std::collections::HashSet<_> = lands.iter().copied().collect();
 
@@ -15826,6 +16086,7 @@ mod tests {
             1,
             &features,
             &PlanSnapshot::default(),
+            None,
             None,
         );
 
@@ -18048,22 +18309,22 @@ mod tests {
         let penalties = crate::config::PolicyPenalties::default();
 
         assert_eq!(
-            sacrifice_key(&state, bear, &penalties).1,
+            sacrifice_key(&state, bear, &penalties, None).1,
             10.0,
             "reach guard: the ordinary 4/4 must retain its board price"
         );
         assert_eq!(
-            sacrifice_key(&state, commander, &penalties).1,
+            sacrifice_key(&state, commander, &penalties, None).1,
             16.0,
             "reach guard: the owned commander must carry its 6.0 repurchase premium"
         );
         assert_eq!(
-            pick_lowest_value_sacrifices(&state, &[bear, commander], 1, &penalties),
+            pick_lowest_value_sacrifices(&state, &[bear, commander], 1, &penalties, None),
             vec![bear],
             "the bear is selected when it is already first"
         );
         assert_eq!(
-            pick_lowest_value_sacrifices(&state, &[commander, bear], 1, &penalties),
+            pick_lowest_value_sacrifices(&state, &[commander, bear], 1, &penalties, None),
             vec![bear],
             "the bear is still selected when the commander arrives first"
         );

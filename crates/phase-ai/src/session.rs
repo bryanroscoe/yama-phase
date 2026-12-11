@@ -21,6 +21,9 @@ use engine::types::game_state::GameState;
 use engine::types::player::PlayerId;
 use engine::util::Deadline;
 
+use crate::combo::certify::{PlannedLine, SearchMemo};
+use crate::combo::plan::DeckPlan;
+use crate::combo::{CatalogCombo, ComboCatalog, Rehearsal};
 use crate::combo::{ComboLineId, ComboReachability};
 use crate::deck_knowledge::{pool_holder, pool_seats};
 use crate::deck_profile::DeckProfile;
@@ -68,6 +71,20 @@ pub struct AiSession {
     pub plan: HashMap<PlayerId, PlanSnapshot>,
     pub strategy: HashMap<PlayerId, StrategyProfile>,
     pub synergy: HashMap<PlayerId, SynergyGraph>,
+    /// The catalogued combos whose cards are all in each seat's deck. Empty
+    /// unless the host supplied a catalog ([`AiSession::with_combo_catalog`]).
+    pub combos: HashMap<PlayerId, Arc<Vec<CatalogCombo>>>,
+    /// A certified combo line each seat is playing out, one step per decision.
+    pub(crate) combo_lines: Arc<RwLock<HashMap<PlayerId, PlannedLine>>>,
+    /// How many certified lines each seat has dropped because the game left
+    /// them ([`AiSession::certified_lines_dropped`]).
+    pub(crate) combo_lines_dropped: Arc<RwLock<HashMap<PlayerId, usize>>>,
+    /// The position each seat last searched for a combo line, so a position
+    /// that held none is not searched again.
+    pub(crate) combo_searched: Arc<RwLock<HashMap<PlayerId, SearchMemo>>>,
+    /// What each seat has learned by rehearsing its combos
+    /// ([`crate::combo::plan`]).
+    pub(crate) combo_plans: Arc<RwLock<HashMap<PlayerId, DeckPlan>>>,
     pub memory: Arc<RwLock<PolicyMemory>>,
     /// Turn-scoped cache for opponent-turn projections. Key includes
     /// `turn_number` + `active_player`, so stale entries from prior turns
@@ -80,6 +97,12 @@ pub struct AiSession {
     /// `fn verdict(&self, ..)` behind a `OnceLock`: a `RefCell` field will not compile and a
     /// `Mutex` field would be a process-global lock in the per-candidate inner loop.
     pub reachable_lines_cache: Arc<RwLock<HashMap<ReachableLinesKey, ReachableLines>>>,
+    /// The negative half of `projection_cache`: keys whose projection bailed
+    /// for a deterministic reason (`BailReason::is_deterministic`). Such a key
+    /// bails the same way on every call, so the bail is served without
+    /// re-running the traversal. Kept apart from `projection_cache` so that
+    /// map holds only completed projections.
+    pub projection_bail_cache: Arc<RwLock<HashMap<ProjectionKey, BailReason>>>,
     /// Test-only record of every `deadline` argument `get_or_project` has
     /// received, in call order. Lets a policy test observe the projection
     /// budget its caller hands over directly, instead of inferring it from
@@ -119,9 +142,12 @@ impl std::fmt::Debug for AiSession {
             .field("plan", &self.plan)
             .field("strategy", &self.strategy)
             .field("synergy", &self.synergy)
+            .field("combos", &self.combos)
+            .field("combo_lines", &self.combo_lines)
             .field("memory", &self.memory)
             .field("projection_cache", &self.projection_cache)
             .field("reachable_lines_cache", &self.reachable_lines_cache)
+            .field("projection_bail_cache", &self.projection_bail_cache)
             .field("prospective_fetch_prompt", &self.prospective_fetch_prompt)
             .field(
                 "prospective_fetch_follow_up",
@@ -176,9 +202,15 @@ impl AiSession {
             plan,
             strategy,
             synergy,
+            combos: HashMap::new(),
+            combo_lines: Arc::default(),
+            combo_lines_dropped: Arc::default(),
+            combo_searched: Arc::default(),
+            combo_plans: Arc::default(),
             memory: Arc::default(),
             projection_cache: Arc::default(),
             reachable_lines_cache: Arc::default(),
+            projection_bail_cache: Arc::default(),
             prospective_fetch_prompt: Arc::default(),
             prospective_fetch_follow_up: Arc::default(),
             prospective_fetch_proposals: Arc::default(),
@@ -189,6 +221,79 @@ impl AiSession {
             #[cfg(test)]
             projection_deadline_log: Arc::default(),
         }
+    }
+
+    /// Join a host-supplied combo catalog against each seat's deck. The seat
+    /// then looks for a winning line whenever every card of one of its combos
+    /// is somewhere it can use (see [`crate::combo`]). Every seat that shares a
+    /// pool's library shares its combos.
+    pub fn with_combo_catalog(mut self, state: &GameState, catalog: &ComboCatalog) -> Self {
+        for pool in &state.deck_pools {
+            let deck = analysis_deck(&pool.current_main, &pool.current_commander);
+            let combos = Arc::new(catalog.combos_in_deck(&deck));
+            for seat in std::iter::once(pool.player).chain(pool_seats(state, pool.player)) {
+                self.combos.insert(seat, Arc::clone(&combos));
+            }
+        }
+        self
+    }
+
+    /// Give one seat its combos directly, for a caller that has already joined
+    /// them or has no deck pool to join against.
+    pub fn with_combos(mut self, player: PlayerId, combos: Vec<CatalogCombo>) -> Self {
+        self.combos.insert(player, Arc::new(combos));
+        self
+    }
+
+    /// Give one seat what earlier rehearsals of its combos showed, by catalog
+    /// id, so the seat does not rehearse those again in this game. For a host
+    /// that keeps the results of [`crate::combo::rehearse`] for a deck.
+    pub fn with_rehearsals(
+        self,
+        player: PlayerId,
+        known: impl IntoIterator<Item = (String, Rehearsal)>,
+    ) -> Self {
+        if let Ok(mut plans) = self.combo_plans.write() {
+            plans.entry(player).or_default().known.extend(known);
+        }
+        self
+    }
+
+    /// What `player` knows about its combos so far, by catalog id, in id order.
+    pub fn rehearsals(&self, player: PlayerId) -> Vec<(String, Rehearsal)> {
+        let mut known: Vec<(String, Rehearsal)> = self
+            .combo_plans
+            .read()
+            .ok()
+            .and_then(|plans| plans.get(&player).map(|plan| plan.known.clone()))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        known.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        known
+    }
+
+    /// How many certified combo lines `player` has dropped because the game
+    /// left them: an opponent acted, or the line was spent without a win. A
+    /// host or test reads it to tell a line that was answered from one that
+    /// is still being played, including one found again at once.
+    pub fn certified_lines_dropped(&self, player: PlayerId) -> usize {
+        self.combo_lines_dropped
+            .read()
+            .ok()
+            .and_then(|dropped| dropped.get(&player).copied())
+            .unwrap_or(0)
+    }
+
+    /// How many steps of the certified combo line `player` holds have been
+    /// handed out, or `None` while it holds none. A host or test reads it to
+    /// tell an answer the line gave from one ordinary play gave.
+    pub fn certified_steps_issued(&self, player: PlayerId) -> Option<usize> {
+        self.combo_lines
+            .read()
+            .ok()?
+            .get(&player)
+            .map(crate::combo::certify::PlannedLine::issued)
     }
 
     /// Build a session for a single player from an explicit deck list.
@@ -272,8 +377,11 @@ impl AiSession {
     /// key means stale entries never match. Read-path is lock-free;
     /// write-path briefly acquires a write lock.
     ///
-    /// `deadline` bounds only the cache-miss computation; a cache HIT is
-    /// returned regardless of expiry. Callers holding an `AiConfig` must pass
+    /// A deterministic bail is cached as well and returned as the same `Err`
+    /// without re-running `project_to`; the wall-clock bail is never cached.
+    ///
+    /// `deadline` bounds only the cache-miss computation; a cache HIT (of
+    /// either kind) is returned regardless of expiry. Callers holding an `AiConfig` must pass
     /// `projection::projection_deadline(config.execution_mode)` — evaluated
     /// inline at the call, never hoisted into a `let` that spans multiple
     /// projections.
@@ -308,13 +416,23 @@ impl AiSession {
             }
         }
 
-        let projection = Arc::new(project_to(
-            base,
-            ai_player,
-            target_opponent,
-            horizon,
-            deadline,
-        )?);
+        if let Ok(bails) = self.projection_bail_cache.read() {
+            if let Some(bail) = bails.get(&key) {
+                return Err(bail.clone());
+            }
+        }
+
+        let projection = match project_to(base, ai_player, target_opponent, horizon, deadline) {
+            Ok(projection) => Arc::new(projection),
+            Err(bail) => {
+                if bail.is_deterministic() {
+                    if let Ok(mut bails) = self.projection_bail_cache.write() {
+                        bails.insert(key, bail.clone());
+                    }
+                }
+                return Err(bail);
+            }
+        };
 
         if let Ok(mut cache) = self.projection_cache.write() {
             cache.insert(key, Arc::clone(&projection));
@@ -479,6 +597,13 @@ pub enum PolicyState {
         last_held_turn: u32,
     },
 }
+
+// A session is shared across threads (`Arc<AiSession>` in `auto_play` and the
+// hosts), so every field must stay `Send + Sync`.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<AiSession>();
+};
 
 #[cfg(test)]
 mod tests {
@@ -800,6 +925,73 @@ mod tests {
             bailing.projection_cache.read().unwrap().len(),
             0,
             "arm 2: a bail must not be cached"
+        );
+        assert!(
+            bailing.projection_bail_cache.read().unwrap().is_empty(),
+            "arm 2: the wall-clock bail must not enter the bail cache"
+        );
+    }
+
+    /// A deterministic bail is cached and served without re-running
+    /// `project_to`; the wall-clock bail still is not.
+    ///
+    /// The fixture sits at `GameOver`, so `project_to` bails with
+    /// `GameOverDuringProjection` on its first step. The second call passes a
+    /// pre-expired deadline: a recomputation would bail with `TimeCapExceeded`
+    /// instead, so getting `GameOverDuringProjection` back proves the cached
+    /// bail was served.
+    #[test]
+    fn get_or_project_caches_a_deterministic_bail() {
+        let mut s = GameState::new_two_player(42);
+        s.turn_number = 2;
+        s.active_player = PlayerId(0);
+        s.stack.clear();
+        s.waiting_for = WaitingFor::GameOver { winner: None };
+
+        let session = AiSession::empty();
+        let first = session.get_or_project(
+            &s,
+            PlayerId(0),
+            PlayerId(1),
+            ProjectionHorizon::OpponentBeginCombat,
+            Deadline::none(),
+        );
+        assert!(
+            matches!(first, Err(BailReason::GameOverDuringProjection)),
+            "fixture precondition: the projection must bail on the game being over; got {first:?}"
+        );
+        assert_eq!(
+            session.projection_bail_cache.read().unwrap().len(),
+            1,
+            "a deterministic bail must be cached"
+        );
+        assert!(
+            session.projection_cache.read().unwrap().is_empty(),
+            "a bail must not enter the completed-projection cache"
+        );
+        assert!(
+            session
+                .cached_projection(
+                    &s,
+                    PlayerId(0),
+                    PlayerId(1),
+                    ProjectionHorizon::OpponentBeginCombat
+                )
+                .is_none(),
+            "cached_projection serves completed projections only"
+        );
+
+        let second = session.get_or_project(
+            &s,
+            PlayerId(0),
+            PlayerId(1),
+            ProjectionHorizon::OpponentBeginCombat,
+            Deadline::after(0),
+        );
+        assert!(
+            matches!(second, Err(BailReason::GameOverDuringProjection)),
+            "the second call must return the cached bail, not recompute (a recomputation \
+             under the expired deadline bails with TimeCapExceeded); got {second:?}"
         );
     }
 

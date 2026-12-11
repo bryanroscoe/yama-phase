@@ -18,15 +18,11 @@
 //! 5. else → 0.0 `spellslinger_defer_to_baseline`
 
 use engine::types::card_type::CoreType;
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
 
 use crate::features::spellslinger_prowess::{is_low_curve_spell_parts, MULLIGAN_FLOOR};
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{is_land_source, MulliganPolicy, MulliganScore, TurnOrder};
+use super::{is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 pub struct SpellslingerKeepablesMulligan;
 
@@ -35,15 +31,13 @@ impl MulliganPolicy for SpellslingerKeepablesMulligan {
         PolicyId::SpellslingerKeepablesMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: spellslinger opener scoring is card-composition only
-        _turn_order: TurnOrder, // input-unused: spellslinger opener scoring is card-composition only
-        _mulligans_taken: u8, // input-unused: spellslinger opener scoring is card-composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            ..
+        } = *inputs;
         let commitment = features.spellslinger_prowess.commitment;
 
         // Opt out when deck is not spellslinger-committed. CR 103.5: hand quality
@@ -154,6 +148,7 @@ mod tests {
     use crate::features::spellslinger_prowess::SpellslingerProwessFeature;
     use crate::features::DeckFeatures;
     use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::zones::create_object;
     use engine::types::card_type::{CardType, CoreType};
     use engine::types::game_state::GameState;
@@ -260,14 +255,14 @@ mod tests {
             Card::CheapSpell,
             Card::Payoff("Monk".to_string()),
         ]);
-        let score = SpellslingerKeepablesMulligan.evaluate(
+        let score = SpellslingerKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -282,14 +277,14 @@ mod tests {
         // Exactly == MULLIGAN_FLOOR (0.40) → opts out (≤ not <).
         let features = features_with(MULLIGAN_FLOOR, vec![]);
         let (state, hand) = make_hand(vec![Card::Land, Card::Land, Card::CheapSpell]);
-        let score = SpellslingerKeepablesMulligan.evaluate(
+        let score = SpellslingerKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -312,14 +307,14 @@ mod tests {
             Card::Payoff("Monastery Swiftspear".to_string()),
             Card::ExpensiveSpell,
         ]);
-        let score = SpellslingerKeepablesMulligan.evaluate(
+        let score = SpellslingerKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(
@@ -345,14 +340,14 @@ mod tests {
             Card::CheapSpell,
             Card::CheapSpell,
         ]);
-        let score = SpellslingerKeepablesMulligan.evaluate(
+        let score = SpellslingerKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(
@@ -378,14 +373,14 @@ mod tests {
             Card::ExpensiveSpell,
             Card::ExpensiveSpell,
         ]);
-        let score = SpellslingerKeepablesMulligan.evaluate(
+        let score = SpellslingerKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(
@@ -411,14 +406,14 @@ mod tests {
             Card::ExpensiveSpell,
             Card::ExpensiveSpell,
         ]);
-        let score = SpellslingerKeepablesMulligan.evaluate(
+        let score = SpellslingerKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(

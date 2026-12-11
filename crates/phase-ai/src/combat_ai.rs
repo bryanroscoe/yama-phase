@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use engine::ai_support::{adversarial_swarm_witness, SwarmWitnessResult};
+use engine::ai_support::adversarial_swarm_witness;
 use engine::game::combat::{
     can_block_pair, can_block_pair_with_precomputed, collect_block_restriction_statics,
     collect_blocker_allowed_statics, collect_blocker_restriction_statics, AttackTarget,
@@ -444,11 +444,14 @@ pub(crate) fn choose_attackers_with_targets_with_profile_and_deadline_and_threat
             .iter()
             .map(|&id| (id, AttackTarget::Player(opponents[0])))
             .collect();
-        if matches!(
-            adversarial_swarm_witness(state, player, &certified_attacks),
-            SwarmWitnessResult::Certified(witness)
-                if witness.is_lethal && witness.binds_declaration(state, &certified_attacks)
-        ) {
+        // Promotes on the life-loss replay of either complete verdict, as before
+        // the witness distinguished them.
+        if adversarial_swarm_witness(state, player, &certified_attacks)
+            .witness()
+            .is_some_and(|witness| {
+                witness.is_lethal && witness.binds_declaration(state, &certified_attacks)
+            })
+        {
             emit_attack_trace(player, &candidates, &certified_attacks);
             return certified_attacks;
         }
@@ -643,6 +646,71 @@ pub(crate) fn choose_attackers_with_targets_with_profile_and_deadline_and_threat
         });
     }
 
+    // A free-for-all down to two players: the free-for-all comparison no longer
+    // runs, and the duel's certified-lethal alpha strike above is gated on a
+    // two-player game, so attacks fall back to the per-attacker verdicts, which
+    // meet every attacker with the defender's best blocker: one untapped
+    // creature stops a whole attack on paper. Re-score the attack as a whole,
+    // as the comparison does. Under Stabilize the re-scored attack is taken
+    // only if it kills the opponent; PushLethal already attacks with
+    // everything. A whole attack that kills the opponent skips the crackback
+    // pruning below, as PushLethal does: a player who has lost doesn't swing
+    // back. Duels are unchanged.
+    let mut whole_attack_kills = false;
+    if opponents.len() == 1
+        && state.players.len() > 2
+        && matches!(
+            objective,
+            CombatObjective::Race | CombatObjective::PreserveAdvantage | CombatObjective::Stabilize
+        )
+    {
+        let mut chosen = attacking_ids.clone();
+        for &id in &mandatory {
+            if !chosen.contains(&id) {
+                chosen.push(id);
+            }
+        }
+        // `DownsideWeighted` held some attackers back for a man-land the
+        // defender can animate to block (latent blockers); the whole-attack
+        // model doesn't see those, so it may not add them back.
+        let held_for_latent: Vec<ObjectId> = if latent_blocker_bodies.is_empty() {
+            Vec::new()
+        } else {
+            candidates
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    latent_defender_best_block(
+                        state,
+                        id,
+                        evaluate_creature(state, id),
+                        &latent_blocker_bodies,
+                    )
+                    .is_some_and(|block| block.defender_gain > 0.0)
+                })
+                .collect()
+        };
+        if let Some(whole) = two_player_whole_attack(
+            state,
+            player,
+            opponents[0],
+            TwoPlayerAttack {
+                candidates: &candidates,
+                chosen: &chosen,
+                excluded: &held_for_latent,
+                blockers: &opponent_blockers,
+            },
+            &slices,
+            targeting.valid_attack_targets_by_attacker,
+        ) {
+            let stabilizing = matches!(objective, CombatObjective::Stabilize);
+            if whole.attackers.len() > chosen.len() && (!stabilizing || whole.tally.finishes) {
+                whole_attack_kills = whole.tally.finishes;
+                attacking_ids = whole.attackers;
+            }
+        }
+    }
+
     // CR 508.1d / CR 701.15b: union the mandatory must-attack set. These
     // creatures are declared regardless of the value heuristic's verdict.
     for &id in &mandatory {
@@ -653,7 +721,10 @@ pub(crate) fn choose_attackers_with_targets_with_profile_and_deadline_and_threat
 
     // Crackback analysis: if tapping our attackers leaves us dead on the swing-back,
     // hold back non-vigilance creatures (highest-value first) until we survive.
-    if !attacking_ids.is_empty() && !matches!(objective, CombatObjective::PushLethal) {
+    if !attacking_ids.is_empty()
+        && !matches!(objective, CombatObjective::PushLethal)
+        && !whole_attack_kills
+    {
         let my_life = state.players[player.0 as usize].life;
         // Project opponent's upcoming begin-combat + attacker declaration so
         // crackback_damage sees scaled creatures (Ouroboroid class) and
@@ -1400,6 +1471,12 @@ fn expanded_multiplayer_choice(
         let mut prevented_payoff = false;
         let mut commander_finish = false;
         let mut complete = true;
+        // Every attacker that may legally attack this defender, with the blockers
+        // that could legally (and, under a minimum-blocker floor, sufficiently)
+        // block it, and the attackers the single-block verdict below declined.
+        // Read by the whole-attack re-scoring after the loop.
+        let mut eligible_by_attacker: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
+        let mut declined: Vec<ObjectId> = Vec::new();
 
         for &attacker_id in input.candidates {
             #[cfg(test)]
@@ -1507,7 +1584,9 @@ fn expanded_multiplayer_choice(
             } else {
                 true
             };
+            eligible_by_attacker.push((attacker_id, damage_blockers.to_vec()));
             if !should_attack && !input.mandatory.contains(&attacker_id) {
+                declined.push(attacker_id);
                 continue;
             }
             attackers.push(attacker_id);
@@ -1560,37 +1639,57 @@ fn expanded_multiplayer_choice(
             0.25 * f64::from(damage.max(0).min(defender_life))
                 * (0.5 + threat_level(state, player, defender))
         };
-        let finishes = blocked_damage >= defender_life && defender_life > 0 || commander_finish;
-        let open_pressure = pressure(open_damage);
-        let pre_finish_utility =
-            (opposing_losses - own_losses + pressure(blocked_damage)).min(open_pressure);
-        // A proposal that deals no damage but carries an attack-trigger payoff,
-        // at no net loss, beats a decline and nothing else.
-        let payoff_only = prevented_payoff && open_damage == 0 && pre_finish_utility >= 0.0;
-        let utility = if payoff_only {
-            PAYOFF_ONLY_PROPOSAL_UTILITY
-        } else {
-            pre_finish_utility + if finishes { 2.0 } else { 0.0 }
+        let estimate = AttackTally {
+            damage: blocked_damage,
+            open_damage,
+            opposing_losses,
+            own_losses,
+            prevented_payoff,
+            finishes: blocked_damage >= defender_life && defender_life > 0 || commander_finish,
         };
+        // CR 509.1a: each creature blocks at most one attacker, so the
+        // per-attacker estimate above (every attacker met by every eligible
+        // blocker at once) is a floor, not a forecast: three attackers into one
+        // untapped blocker still put two through. Re-score the attack as a whole
+        // against the block this defender would declare, adding declined
+        // attackers whose blocks the defender can't afford. The estimate stands
+        // when nothing attacks either way.
+        let tally = match whole_attack_proposal(
+            state,
+            defender,
+            &attackers,
+            &declined,
+            &eligible_by_attacker,
+            &values,
+            &pressure,
+        ) {
+            Some(whole) => {
+                attackers = whole.attackers;
+                whole.tally
+            }
+            None => estimate,
+        };
+        let payoff_only = tally.payoff_only(&pressure);
+        let utility = tally.utility(&pressure);
         #[cfg(test)]
         EXPANDED_PROPOSAL_ACCOUNTING.with(|accounting| {
             accounting.borrow_mut().push(ProposalAccounting {
                 defender,
                 attackers: attackers.clone(),
-                blocked_damage,
-                opposing_losses,
-                own_losses,
-                pre_finish_utility,
-                open_pressure,
+                blocked_damage: tally.damage,
+                opposing_losses: tally.opposing_losses,
+                own_losses: tally.own_losses,
+                pre_finish_utility: tally.pre_finish_utility(&pressure),
+                open_pressure: pressure(tally.open_damage),
                 utility,
-                finishes,
+                finishes: tally.finishes,
             });
         });
         proposals.push(CombatProposal {
             defender,
             attackers,
             utility,
-            finishes,
+            finishes: tally.finishes,
             payoff_only,
         });
     }
@@ -1637,6 +1736,370 @@ fn expanded_multiplayer_choice(
         defender: selected.defender,
         attackers: Some(selected.attackers),
     })
+}
+
+/// Work ceiling for the whole-attack re-scoring of one defender's proposal,
+/// counted in attacker-blocker pairs handed to the block model.
+const WHOLE_ATTACK_WORK_LIMIT: usize = 4096;
+
+/// Utility bonus for a free-for-all attack that finishes its defender.
+const FINISH_BONUS: f64 = 2.0;
+
+/// One attack on one defender as the free-for-all comparison scores it.
+#[derive(Clone, Copy, Debug)]
+struct AttackTally {
+    /// Combat damage to the defender under the modeled block (trample excess included).
+    damage: i32,
+    /// Combat damage to the defender if nothing were blocked.
+    open_damage: i32,
+    opposing_losses: f64,
+    own_losses: f64,
+    prevented_payoff: bool,
+    finishes: bool,
+}
+
+impl AttackTally {
+    /// The exchange plus pressure, capped by the defender declining every block.
+    fn pre_finish_utility(&self, pressure: &dyn Fn(i32) -> f64) -> f64 {
+        (self.opposing_losses - self.own_losses + pressure(self.damage))
+            .min(pressure(self.open_damage))
+    }
+
+    fn payoff_only(&self, pressure: &dyn Fn(i32) -> f64) -> bool {
+        self.prevented_payoff && self.open_damage == 0 && self.pre_finish_utility(pressure) >= 0.0
+    }
+
+    fn utility(&self, pressure: &dyn Fn(i32) -> f64) -> f64 {
+        if self.payoff_only(pressure) {
+            PAYOFF_ONLY_PROPOSAL_UTILITY
+        } else {
+            self.pre_finish_utility(pressure) + if self.finishes { FINISH_BONUS } else { 0.0 }
+        }
+    }
+}
+
+/// A defender's proposal re-scored as one attack against one block declaration.
+struct WholeAttack {
+    attackers: Vec<ObjectId>,
+    tally: AttackTally,
+}
+
+/// Score `attack` as a whole: the defender answers it with the block the AI's own
+/// blocker heuristic would declare (one blocker per attacker unless it gang-blocks,
+/// chumping only when its objective calls for it), restricted to the blockers the
+/// comparison found legal (minimum-blocker floors included). Returns `None` when
+/// the attack set is empty.
+fn score_whole_attack(
+    state: &GameState,
+    defender: PlayerId,
+    attack: &[ObjectId],
+    eligible_by_attacker: &[(ObjectId, Vec<ObjectId>)],
+    values: &HashMap<ObjectId, CombatValue>,
+    work: &mut usize,
+) -> Option<WholeAttack> {
+    if attack.is_empty() {
+        return None;
+    }
+    // CR 509.1a: the legal blocks, keyed blocker -> attackers, for the block model.
+    let mut valid_block_targets: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    for (attacker_id, blockers) in eligible_by_attacker {
+        if !attack.contains(attacker_id) {
+            continue;
+        }
+        for &blocker in blockers {
+            *work += 1;
+            valid_block_targets
+                .entry(blocker)
+                .or_default()
+                .push(*attacker_id);
+        }
+    }
+    // The defender is modeled with a neutral profile: its real difficulty and
+    // archetype are not the attacker's to know.
+    let blocks = if valid_block_targets.is_empty() {
+        Vec::new()
+    } else {
+        choose_blockers_with_profile(
+            state,
+            defender,
+            attack,
+            &AiProfile::default(),
+            Some(&valid_block_targets),
+        )
+    };
+    let value_of = |id: ObjectId| -> f64 {
+        values.get(&id).map_or_else(
+            || evaluate_creature(state, id).max(0.0) / 5.0,
+            |value| value.normalized,
+        )
+    };
+    let defender_life = state.players[defender.0 as usize].life.max(0);
+    let mut damage = 0;
+    let mut open_damage = 0;
+    let mut own_losses = 0.0;
+    let mut opposing_losses = 0.0;
+    let mut commander_finish = false;
+    let mut killed_blockers: HashSet<ObjectId> = HashSet::new();
+    let mut prevented_payoff = false;
+    for &attacker_id in attack {
+        let prevented = player_damage_prevented(state, defender, attacker_id);
+        if prevented && attack_trigger_payoff(state, attacker_id, AttackTarget::Player(defender)) {
+            prevented_payoff = true;
+        }
+        let open = if prevented {
+            0
+        } else {
+            engine::game::combat_damage::combat_damage_to_defender(state, attacker_id, &[])
+        };
+        open_damage += open;
+        let blockers: Vec<ObjectId> = blocks
+            .iter()
+            .filter(|(_, blocked)| *blocked == attacker_id)
+            .map(|(blocker, _)| *blocker)
+            .collect();
+        let through = if prevented || blockers.is_empty() {
+            open
+        } else {
+            engine::game::combat_damage::combat_damage_to_defender(state, attacker_id, &blockers)
+        };
+        damage += through;
+        if !prevented && commander_attack_finishes(state, defender, attacker_id, through) {
+            commander_finish = true;
+        }
+        let Some(attacker) = state.objects.get(&attacker_id) else {
+            continue;
+        };
+        match blockers.as_slice() {
+            [] => {}
+            [blocker_id] => {
+                if let Some(blocker) = state.objects.get(blocker_id) {
+                    let (attacker_dies, blocker_survives) =
+                        evaluate_block_outcome(blocker, attacker);
+                    if attacker_dies {
+                        own_losses += value_of(attacker_id);
+                    }
+                    if !blocker_survives && killed_blockers.insert(*blocker_id) {
+                        opposing_losses += value_of(*blocker_id);
+                    }
+                }
+            }
+            gang => {
+                // CR 509.1a + CR 510.1c: a gang block. The attacker dies to the
+                // gang's combined damage (or any deathtouch), and kills what its
+                // power reaches, smallest toughness first. A coarse model for a
+                // rare case.
+                let stats: Vec<(ObjectId, i32, i32, bool)> = gang
+                    .iter()
+                    .filter_map(|id| {
+                        let blocker = state.objects.get(id)?;
+                        Some((
+                            *id,
+                            blocker.power.unwrap_or(0).max(0),
+                            blocker.toughness.unwrap_or(0)
+                                - i32::try_from(blocker.damage_marked).unwrap_or(0),
+                            blocker.has_keyword(&Keyword::Deathtouch),
+                        ))
+                    })
+                    .collect();
+                let gang_power: i32 = stats.iter().map(|stat| stat.1).sum();
+                let attacker_toughness = attacker.toughness.unwrap_or(0)
+                    - i32::try_from(attacker.damage_marked).unwrap_or(0);
+                if !attacker.has_keyword(&Keyword::Indestructible)
+                    && (gang_power >= attacker_toughness
+                        || stats.iter().any(|stat| stat.3 && stat.1 > 0))
+                {
+                    own_losses += value_of(attacker_id);
+                }
+                let mut remaining = attacker.power.unwrap_or(0).max(0);
+                let deathtouch = attacker.has_keyword(&Keyword::Deathtouch);
+                let mut by_toughness = stats;
+                by_toughness.sort_by_key(|stat| stat.2);
+                for (id, _, toughness, _) in by_toughness {
+                    let needed = if deathtouch { 1 } else { toughness.max(1) };
+                    if remaining < needed {
+                        break;
+                    }
+                    remaining -= needed;
+                    if killed_blockers.insert(id) {
+                        opposing_losses += value_of(id);
+                    }
+                }
+            }
+        }
+    }
+    Some(WholeAttack {
+        attackers: attack.to_vec(),
+        tally: AttackTally {
+            damage,
+            open_damage,
+            opposing_losses,
+            own_losses,
+            prevented_payoff,
+            finishes: damage >= defender_life && defender_life > 0 || commander_finish,
+        },
+    })
+}
+
+/// Re-score one defender's proposal as a whole attack (see [`score_whole_attack`])
+/// and consider adding the declined attackers, largest unblocked damage first:
+/// the attack with all of them is scored, then every prefix of that order, and
+/// the best is kept (ties keep the smaller attack, except among attacks that
+/// kill the defender, where the larger keeps a margin). Prefixes, not
+/// one-at-a-time additions, because overwhelming a defender's blockers takes a
+/// critical mass: one more attacker into a wall is worth nothing until there are
+/// more attackers than blockers. Declined commanders are never added: the
+/// single-block verdict already keeps a commander out of any block it doesn't
+/// survive. Past the work bound the best attack scored so far stands. `None`
+/// when nothing is attacking either way.
+fn whole_attack_proposal(
+    state: &GameState,
+    defender: PlayerId,
+    chosen: &[ObjectId],
+    declined: &[ObjectId],
+    eligible_by_attacker: &[(ObjectId, Vec<ObjectId>)],
+    values: &HashMap<ObjectId, CombatValue>,
+    pressure: &dyn Fn(i32) -> f64,
+) -> Option<WholeAttack> {
+    let mut work = 0usize;
+    let score = |attack: &[ObjectId], work: &mut usize| {
+        score_whole_attack(state, defender, attack, eligible_by_attacker, values, work)
+    };
+    let total = |whole: &Option<WholeAttack>| {
+        whole
+            .as_ref()
+            .map_or(0.0, |whole| whole.tally.utility(pressure))
+    };
+    // Candidates come smallest attack first. Ties keep the smaller attack,
+    // except between attacks that kill the defender, where the larger one keeps
+    // a margin against a miscounted block (damage past lethal scores nothing).
+    let better = |candidate: &Option<WholeAttack>, best: &Option<WholeAttack>| {
+        let finishes =
+            |whole: &Option<WholeAttack>| whole.as_ref().is_some_and(|whole| whole.tally.finishes);
+        candidate.is_some()
+            && (total(candidate) > total(best)
+                || (finishes(candidate) && finishes(best) && total(candidate) >= total(best)))
+    };
+    let mut best = score(chosen, &mut work);
+    let mut order: Vec<(ObjectId, i32)> = declined
+        .iter()
+        .filter(|id| !state.objects.get(id).is_some_and(|o| o.is_commander))
+        .map(|&id| {
+            (
+                id,
+                engine::game::combat_damage::combat_damage_to_defender(state, id, &[]),
+            )
+        })
+        .filter(|&(_, open)| open > 0)
+        .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let Some((_, prefixes)) = order.split_last() else {
+        return best;
+    };
+    // The all-in attack first, so a large board's critical mass is weighed even
+    // when the work bound cuts the prefix sweep short.
+    let all_in: Vec<ObjectId> = chosen
+        .iter()
+        .copied()
+        .chain(order.iter().map(|&(id, _)| id))
+        .collect();
+    let all_in_score = score(&all_in, &mut work);
+    let mut trial: Vec<ObjectId> = chosen.to_vec();
+    for &(candidate, _) in prefixes {
+        if work >= WHOLE_ATTACK_WORK_LIMIT {
+            break;
+        }
+        trial.push(candidate);
+        let scored = score(&trial, &mut work);
+        if better(&scored, &best) {
+            best = scored;
+        }
+    }
+    if better(&all_in_score, &best) {
+        best = all_in_score;
+    }
+    best
+}
+
+/// The attackers [`two_player_whole_attack`] re-scores: every candidate, the
+/// ones already chosen, the ones it may not add, and the defender's untapped
+/// blockers.
+struct TwoPlayerAttack<'a> {
+    candidates: &'a [ObjectId],
+    chosen: &'a [ObjectId],
+    excluded: &'a [ObjectId],
+    blockers: &'a [ObjectId],
+}
+
+/// [`whole_attack_proposal`] for a free-for-all down to two players: the single
+/// defender's legal blockers per attacker (minimum-blocker floors included),
+/// the creature values, and the comparison's pressure scale, built here
+/// because the free-for-all comparison that builds them otherwise doesn't run.
+fn two_player_whole_attack(
+    state: &GameState,
+    player: PlayerId,
+    defender: PlayerId,
+    attack: TwoPlayerAttack<'_>,
+    slices: &BlockLegalitySlices,
+    valid_attack_targets_by_attacker: Option<&HashMap<ObjectId, Vec<AttackTarget>>>,
+) -> Option<WholeAttack> {
+    let mut eligible_by_attacker: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
+    let mut declined: Vec<ObjectId> = Vec::new();
+    for &id in attack.candidates {
+        if valid_attack_targets_by_attacker.is_some_and(|targets_by_attacker| {
+            !targets_by_attacker
+                .get(&id)
+                .is_some_and(|targets| targets.contains(&AttackTarget::Player(defender)))
+        }) {
+            continue;
+        }
+        let eligible: Vec<ObjectId> = attack
+            .blockers
+            .iter()
+            .copied()
+            .filter(|&blocker| slices.can_block_pair(state, blocker, id))
+            .collect();
+        // CR 509.1b + CR 702.111b: too few legal blockers can't block it at all.
+        let required = engine::game::combat::min_blockers_required_from_precomputed(
+            state,
+            id,
+            &slices.block_restriction,
+        ) as usize;
+        let damage_blockers = if eligible.len() >= required {
+            eligible
+        } else {
+            Vec::new()
+        };
+        eligible_by_attacker.push((id, damage_blockers));
+        if !attack.chosen.contains(&id) && !attack.excluded.contains(&id) {
+            declined.push(id);
+        }
+    }
+    if declined.is_empty() {
+        return None;
+    }
+    let mut values: HashMap<ObjectId, CombatValue> = HashMap::new();
+    for &id in attack.candidates.iter().chain(attack.blockers) {
+        values.entry(id).or_insert_with(|| {
+            let raw = evaluate_creature(state, id);
+            CombatValue {
+                raw,
+                normalized: raw.max(0.0) / 5.0,
+            }
+        });
+    }
+    let defender_life = state.players[defender.0 as usize].life.max(0);
+    let threat = threat_level(state, player, defender);
+    let pressure =
+        |damage: i32| 0.25 * f64::from(damage.max(0).min(defender_life)) * (0.5 + threat);
+    whole_attack_proposal(
+        state,
+        defender,
+        attack.chosen,
+        &declined,
+        &eligible_by_attacker,
+        &values,
+        &pressure,
+    )
 }
 
 fn commander_attack_finishes(
@@ -3149,9 +3612,18 @@ fn determine_block_objective(
     }
 
     // Race detection: losing the damage race (opponent hits harder than we do)
-    // Only enter Race if we'd die in ~3 turns AND opponent outpaces us
+    // Only enter Race if we'd die in ~3 turns AND opponent outpaces us.
+    //
+    // This is a two-player race. With two or more living opponents there is no
+    // race against this one attacker: our creatures are our defence against
+    // every opponent and our only pressure on them, the attacker's creatures are
+    // split across several targets, and the turns-to-die above counts only this
+    // one player's attack. Imminent danger is still Stabilize, decided above.
     let my_board_power = battlefield_power(state, player);
-    if life as f64 <= threshold * 3.0 && incoming_power > my_board_power {
+    if life as f64 <= threshold * 3.0
+        && incoming_power > my_board_power
+        && players::opponents(state, player).len() < 2
+    {
         return CombatObjective::Race;
     }
 
@@ -3537,21 +4009,40 @@ pub fn is_lethal_attack_available(state: &GameState, ai_player: PlayerId) -> boo
     if any_untapped_blocker {
         return false;
     }
-    // Sum all AI creatures that could attack right now.
-    let attack_power: i32 = state
+    attack_power(state, ai_player) >= i64::from(min_opp_life)
+}
+
+/// The power of every creature `player` controls that could attack right now
+/// (CR 508.1a + CR 702.10b: untapped, and controlled since the turn began or
+/// hasty), summed. Summed wide: two creatures of a billion power each are past
+/// `i32`.
+pub(crate) fn attack_power(state: &GameState, player: PlayerId) -> i64 {
+    attackers_now(state, player)
+        .filter_map(|object| object.power)
+        .map(i64::from)
+        .sum()
+}
+
+/// The creatures `player` controls that could attack right now.
+fn attackers_now(
+    state: &GameState,
+    player: PlayerId,
+) -> impl Iterator<Item = &engine::game::game_object::GameObject> {
+    state
         .battlefield
         .iter()
-        .filter_map(|&id| {
-            if can_attack(state, id) {
-                let obj = state.objects.get(&id)?;
-                if obj.controller == ai_player {
-                    return obj.power;
-                }
-            }
-            None
-        })
-        .sum();
-    attack_power >= min_opp_life
+        .filter(move |&&id| can_attack(state, id))
+        .filter_map(move |id| state.objects.get(id))
+        .filter(move |object| object.controller == player)
+}
+
+/// The greatest power among the creatures `player` controls that could attack
+/// right now; zero when none could.
+pub(crate) fn strongest_attacker_power(state: &GameState, player: PlayerId) -> i64 {
+    attackers_now(state, player)
+        .filter_map(|object| object.power)
+        .max()
+        .map_or(0, |power| i64::from(power.max(0)))
 }
 
 /// Check if a creature has the absolute "can't be blocked" static ability.
@@ -4130,6 +4621,7 @@ mod tests {
     use crate::config::{create_config, AiDifficulty, Platform};
     use crate::planner::quick_state_hash;
     use crate::projection::ProjectionKey;
+    use engine::ai_support::SwarmWitnessResult;
     use engine::game::combat::{AttackerInfo, CombatState};
     use engine::game::game_object::ObjectIncarnationRefExt;
     use engine::game::scenario::{GameScenario, P0};
@@ -5044,6 +5536,46 @@ mod tests {
         );
     }
 
+    /// The two-player race band doesn't apply with two or more living opponents:
+    /// the same board that chumps in a duel keeps its creature in a free-for-all,
+    /// and still chumps once the attack threatens to kill (Stabilize).
+    #[test]
+    fn free_for_all_defender_does_not_race_chump_but_still_stabilizes() {
+        let mut state = setup_multiplayer(3);
+        let wall = add_creature(&mut state, PlayerId(0), "Wall", 2, 5, vec![]);
+        let ogre = add_creature(&mut state, PlayerId(0), "Ogre", 6, 6, vec![]);
+        let blocker = add_creature(&mut state, PlayerId(1), "Brawler", 4, 2, vec![]);
+        state.players[1].life = 22;
+
+        assert_eq!(
+            determine_block_objective(&state, PlayerId(1), &[wall, ogre], &AiProfile::default()),
+            CombatObjective::PreserveAdvantage,
+            "life 22 vs incoming 8 is the duel Race band, not a free-for-all one"
+        );
+        assert!(
+            choose_blockers(&state, PlayerId(1), &[wall, ogre]).is_empty(),
+            "no chump at 22 life with two opponents left"
+        );
+
+        state.players[1].life = 12;
+        assert_eq!(
+            determine_block_objective(&state, PlayerId(1), &[wall, ogre], &AiProfile::default()),
+            CombatObjective::Stabilize,
+        );
+        assert!(
+            choose_blockers(&state, PlayerId(1), &[wall, ogre]).contains(&(blocker, ogre)),
+            "at 12 life the 6/6 is chumped as before"
+        );
+
+        // With one opponent left the duel race band is back.
+        state.players[1].life = 22;
+        state.players[2].is_eliminated = true;
+        assert_eq!(
+            determine_block_objective(&state, PlayerId(1), &[wall, ogre], &AiProfile::default()),
+            CombatObjective::Race,
+        );
+    }
+
     /// The reservation only withholds a blocker that actually has a trade. With
     /// nothing on the board it can kill, the Race chump behaviour is unchanged.
     #[test]
@@ -5118,6 +5650,18 @@ mod tests {
             blockers.contains(&(blocker, ogre)),
             "facing lethal, the 4/2 must chump the 4/5 rather than hold its trade, got {blockers:?}"
         );
+    }
+
+    /// Two attackers of 1.1 billion power each sum past `i32::MAX` without
+    /// wrapping or panicking.
+    #[test]
+    fn attack_power_sums_past_i32() {
+        let mut state = setup();
+        for _ in 0..2 {
+            add_creature(&mut state, PlayerId(0), "Giant", 1_100_000_000, 1, vec![]);
+        }
+        assert_eq!(attack_power(&state, PlayerId(0)), 2_200_000_000);
+        assert_eq!(strongest_attacker_power(&state, PlayerId(0)), 1_100_000_000);
     }
 
     #[test]
@@ -5841,23 +6385,25 @@ mod tests {
             .find(|proposal| proposal.defender == PlayerId(2))
             .expect("the open defender has a complete proposal");
         assert_eq!(p1.own_losses, 0.0);
-        assert_eq!(
-            p1.opposing_losses,
-            evaluate_creature(&state, blocker) / 5.0,
+        // CR 509.1a: the lone untapped 2/2 blocks at most one attacker, so its
+        // value is credited at most once and at least four 5/5s connect.
+        assert!(
+            p1.opposing_losses <= evaluate_creature(&state, blocker) / 5.0,
             "five hypothetical blocks by one ObjectId may earn its value only once"
+        );
+        assert!(
+            p1.blocked_damage >= 20,
+            "one blocker stops at most one of five attackers, got {}",
+            p1.blocked_damage
         );
         assert!(
             p1.pre_finish_utility <= p1.open_pressure,
             "optional block credit is bounded by the defender declining every block"
         );
-        let fictional_repeated_credit =
-            (p1.opposing_losses * attackers.len() as f64).min(p1.open_pressure);
-        assert!(
-            p1.pre_finish_utility < p2.utility && p2.utility < fictional_repeated_credit,
-            "the open defender is between the deduplicated and fictional repeated-credit proposals"
-        );
-        assert_eq!(choice.defender, PlayerId(2));
+        assert_eq!(p2.blocked_damage, 25, "the open defender takes everything");
+        assert!(p1.utility > 0.0 && p2.utility > 0.0);
         assert_eq!(choice.attackers.as_deref(), Some(attackers.as_slice()));
+        let expected_defender = choice.defender;
 
         state.phase = engine::types::phase::Phase::DeclareAttackers;
         state.waiting_for = engine::game::combat::build_declare_attackers_waiting_for(&state);
@@ -5871,10 +6417,178 @@ mod tests {
             engine::types::actions::GameAction::DeclareAttackers { attacks, .. }
                 if attacks.len() == attackers.len()
                     && attacks.iter().all(|(id, target)| attackers.contains(id)
-                        && *target == AttackTarget::Player(PlayerId(2)))
+                        && *target == AttackTarget::Player(expected_defender))
         ));
         engine::game::engine::apply_as_current(&mut state, action)
             .expect("the deduplicated public selection is engine legal");
+    }
+
+    #[test]
+    fn free_for_all_attackers_outnumbering_a_wall_attack_through_it() {
+        // CR 509.1a: one untapped creature blocks one attacker. Each opponent holds
+        // a single 2/4 wall that a lone 3/3 just bounces off, so the single-block
+        // verdict declines every 3/3; together, all but one connect.
+        let mut state = setup_multiplayer(3);
+        let bears: Vec<_> = (0..3)
+            .map(|_| add_creature(&mut state, PlayerId(0), "Bear", 3, 3, vec![]))
+            .collect();
+        add_creature(&mut state, PlayerId(1), "Wall", 2, 4, vec![]);
+        add_creature(&mut state, PlayerId(2), "Wall", 2, 4, vec![]);
+        reset_expanded_comparison_counters();
+
+        let attacks = choose_attackers_with_targets(&state, PlayerId(0));
+
+        assert_eq!(
+            attacks.len(),
+            3,
+            "outnumbered walls can't stop the attack: {attacks:?}"
+        );
+        assert!(attacks.iter().all(|(id, _)| bears.contains(id)));
+        let target = attacks[0].1;
+        assert!(
+            attacks.iter().all(|(_, t)| *t == target),
+            "the comparison keeps one defender per combat"
+        );
+        let proposal = expanded_proposal_accounting()
+            .into_iter()
+            .find(|p| AttackTarget::Player(p.defender) == target)
+            .expect("the chosen defender's proposal is recorded");
+        assert_eq!(
+            proposal.blocked_damage, 6,
+            "the wall stops one bear, two connect"
+        );
+        assert_eq!(proposal.own_losses, 0.0);
+    }
+
+    #[test]
+    fn free_for_all_whole_attack_weighs_the_all_in_attack_on_a_large_board() {
+        // Forty 3/3s against opponents holding thirty-five 0/4 walls each (no
+        // power, so no crackback): only an attack with more bears than walls
+        // connects, and the prefix sweep runs out of work long before it gets
+        // there. The all-in attack is scored first, so it still wins.
+        let mut state = setup_multiplayer(3);
+        for _ in 0..40 {
+            add_creature(&mut state, PlayerId(0), "Bear", 3, 3, vec![]);
+        }
+        for opp in [PlayerId(1), PlayerId(2)] {
+            for _ in 0..35 {
+                add_creature(&mut state, opp, "Wall", 0, 4, vec![]);
+            }
+        }
+
+        let attacks = choose_attackers_with_targets(&state, PlayerId(0));
+
+        assert_eq!(attacks.len(), 40, "five bears get through an all-in attack");
+    }
+
+    #[test]
+    fn endgame_attackers_outnumbering_a_wall_attack_through_it_but_duels_are_unchanged() {
+        // A free-for-all down to two players: one 2/4 wall stops one of three
+        // 3/3s, so two connect, but each 3/3's single-block verdict says no.
+        let mut state = setup_multiplayer(3);
+        state.players[2].is_eliminated = true;
+        let bears: Vec<_> = (0..3)
+            .map(|_| add_creature(&mut state, PlayerId(0), "Bear", 3, 3, vec![]))
+            .collect();
+        add_creature(&mut state, PlayerId(1), "Wall", 2, 4, vec![]);
+
+        let attacks = choose_attackers_with_targets(&state, PlayerId(0));
+
+        assert_eq!(attacks.len(), 3, "{attacks:?}");
+        assert!(attacks
+            .iter()
+            .all(|(id, t)| bears.contains(id) && *t == AttackTarget::Player(PlayerId(1))));
+
+        // The same board in a duel keeps the duel's own verdicts.
+        let mut duel = setup();
+        for _ in 0..3 {
+            add_creature(&mut duel, PlayerId(0), "Bear", 3, 3, vec![]);
+        }
+        add_creature(&mut duel, PlayerId(1), "Wall", 2, 4, vec![]);
+        assert!(choose_attackers_with_targets(&duel, PlayerId(0)).is_empty());
+    }
+
+    #[test]
+    fn endgame_swarm_that_kills_through_blockers_attacks_and_ignores_crackback() {
+        // A four-player game down to two: ten 2/2s against three untapped 3/3s
+        // and 10 life. Each 2/2 alone dies to a 3/3, and at 5 life the attacker
+        // is in Stabilize with lethal crackback on board, but seven 2/2s get
+        // through for 14: the opponent dies, so nothing swings back.
+        let mut state = setup_multiplayer(3);
+        state.players[2].is_eliminated = true;
+        state.players[0].life = 5;
+        state.players[1].life = 10;
+        for _ in 0..10 {
+            add_creature(&mut state, PlayerId(0), "Bear", 2, 2, vec![]);
+        }
+        for _ in 0..3 {
+            add_creature(&mut state, PlayerId(1), "Guard", 3, 3, vec![]);
+        }
+
+        let attacks = choose_attackers_with_targets(&state, PlayerId(0));
+
+        assert_eq!(attacks.len(), 10, "{attacks:?}");
+    }
+
+    #[test]
+    fn endgame_stabilize_takes_no_non_lethal_whole_attack() {
+        // Stabilize keeps its defensive meaning: three 3/3s could put 6 through a
+        // lone wall, but that doesn't kill a 40-life opponent whose board threatens
+        // lethal, so nothing attacks.
+        let mut state = setup_multiplayer(3);
+        state.players[2].is_eliminated = true;
+        state.players[0].life = 5;
+        state.players[1].life = 40;
+        for _ in 0..3 {
+            add_creature(&mut state, PlayerId(0), "Bear", 3, 3, vec![]);
+        }
+        add_creature(&mut state, PlayerId(1), "Wall", 2, 4, vec![]);
+        for _ in 0..2 {
+            let giant = add_creature(&mut state, PlayerId(1), "Giant", 6, 6, vec![]);
+            state.objects.get_mut(&giant).unwrap().tapped = true;
+        }
+
+        assert!(choose_attackers_with_targets(&state, PlayerId(0)).is_empty());
+    }
+
+    #[test]
+    fn free_for_all_whole_attack_never_adds_a_declined_commander() {
+        // The single-block verdict keeps a commander out of any block it doesn't
+        // win; the whole-attack additions respect that.
+        let mut state = setup_multiplayer(3);
+        let bears: Vec<_> = (0..2)
+            .map(|_| add_creature(&mut state, PlayerId(0), "Bear", 3, 3, vec![]))
+            .collect();
+        let commander = add_creature(&mut state, PlayerId(0), "Commander", 3, 3, vec![]);
+        state.objects.get_mut(&commander).unwrap().is_commander = true;
+        add_creature(&mut state, PlayerId(1), "Wall", 2, 4, vec![]);
+        add_creature(&mut state, PlayerId(2), "Wall", 2, 4, vec![]);
+
+        let attacks = choose_attackers_with_targets(&state, PlayerId(0));
+
+        assert!(
+            attacks.iter().all(|(id, _)| *id != commander),
+            "{attacks:?}"
+        );
+        assert_eq!(attacks.len(), 2);
+        assert!(attacks.iter().all(|(id, _)| bears.contains(id)));
+    }
+
+    #[test]
+    fn free_for_all_whole_attack_declines_when_blockers_match_attackers() {
+        // Two bears into an opponent with two walls (and the other opponent the
+        // same): every bear is stopped, nothing connects, so nothing attacks.
+        let mut state = setup_multiplayer(3);
+        for _ in 0..2 {
+            add_creature(&mut state, PlayerId(0), "Bear", 3, 3, vec![]);
+        }
+        for opp in [PlayerId(1), PlayerId(2)] {
+            for _ in 0..2 {
+                add_creature(&mut state, opp, "Wall", 2, 4, vec![]);
+            }
+        }
+
+        assert!(choose_attackers_with_targets(&state, PlayerId(0)).is_empty());
     }
 
     #[test]
@@ -5882,7 +6596,9 @@ mod tests {
         let mut state = setup_multiplayer(3);
         let attacker = add_creature(&mut state, PlayerId(0), "Attacker", 10, 10, vec![]);
         add_creature(&mut state, PlayerId(1), "Chump", 4, 4, vec![]);
-        state.players[1].life = 30;
+        // Low enough that the modeled defender chumps (Stabilize): at 30 life it
+        // keeps the 4/4 in a free-for-all, and there is no chump credit to cap.
+        state.players[1].life = 20;
         let slices = BlockLegalitySlices::collect(&state);
         reset_expanded_comparison_counters();
 
@@ -8103,7 +8819,7 @@ mod tests {
             .map(|id| (id, AttackTarget::Player(PlayerId(1))))
             .collect();
         let result = adversarial_swarm_witness(runner.state(), PlayerId(0), &alpha_attacks);
-        let SwarmWitnessResult::Certified(witness) = result else {
+        let Some(witness) = result.witness() else {
             panic!("equal-count flying alpha must certify: {result:?}");
         };
         assert!(witness.is_lethal);
@@ -8121,7 +8837,7 @@ mod tests {
         );
         assert_eq!(
             attacks, alpha_attacks,
-            "only the engine Certified(lethal) witness may promote this hostile alpha strike"
+            "only a lethal engine witness may promote this hostile alpha strike"
         );
         runner
             .declare_attackers(&attacks)
@@ -8169,7 +8885,7 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &alpha_attacks),
-            SwarmWitnessResult::Certified(witness) if witness.is_lethal
+            ref result if result.witness().is_some_and(|witness| witness.is_lethal)
         ));
         assert!(
             6.0 <= evaluate_creature(runner.state(), bears[0]),
@@ -8187,7 +8903,7 @@ mod tests {
         );
         assert_eq!(
             attacks, alpha_attacks,
-            "only the engine Certified(lethal) witness may promote this hostile alpha strike"
+            "only a lethal engine witness may promote this hostile alpha strike"
         );
         runner
             .declare_attackers(&attacks)
@@ -8296,7 +9012,7 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &certified_attacks),
-            SwarmWitnessResult::Certified(witness) if witness.is_lethal
+            ref result if result.witness().is_some_and(|witness| witness.is_lethal)
         ));
         assert!(
             crackback_damage(runner.state(), PlayerId(0), &[PlayerId(1)], &bears, None) >= 5,
@@ -8356,8 +9072,9 @@ mod tests {
             .collect();
         assert!(matches!(
             adversarial_swarm_witness(runner.state(), PlayerId(0), &certified_attacks),
-            SwarmWitnessResult::Certified(witness)
-                if witness.is_lethal && witness.resulting_life_loss == 12
+            ref result if result.witness().is_some_and(
+                |witness| witness.is_lethal && witness.resulting_life_loss == 12
+            )
         ));
         assert!(
             bears
@@ -8455,7 +9172,7 @@ mod tests {
                 None,
             )
             .is_empty(),
-            "without a Certified(lethal) engine witness, the hostile alpha strike must abstain"
+            "without a lethal engine witness, the hostile alpha strike must abstain"
         );
     }
 

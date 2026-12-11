@@ -2363,6 +2363,12 @@ pub(crate) fn parse_static_line_inner(
         return Some(def);
     }
 
+    // CR 205.3i + CR 604.3: "~ is every nonbasic land type" (Planar Nexus), the
+    // land-type sibling of the self-reference CDA above.
+    if let Some(def) = parse_self_every_nonbasic_land_type(&tp, &text) {
+        return Some(def);
+    }
+
     // CR 702.16k: Player-subject protection ("You have protection from <X>")
     // must be claimed before the permanent-subject continuous path, which would
     // otherwise grant the protection keyword to permanents you control instead
@@ -4046,8 +4052,11 @@ pub(crate) fn parse_static_line_inner(
     // --- CR 601.2f: Cost modification statics ---
     // Patterns: "[Type] spells [you/your opponents] cast cost {N} less/more to cast"
     // Also: "Noncreature spells cost {1} more to cast" (Thalia, no "you cast")
+    // CR 903.3: "Your commander costs …" (Myth Unbound) names commander spells
+    // without the word "spell".
     if nom_primitives::scan_contains(tp.lower, "cost")
-        && nom_primitives::scan_contains(tp.lower, "spell")
+        && (nom_primitives::scan_contains(tp.lower, "spell")
+            || nom_primitives::scan_contains(tp.lower, "your commander"))
         && (nom_primitives::scan_contains(tp.lower, "less")
             || nom_primitives::scan_contains(tp.lower, "more"))
     {

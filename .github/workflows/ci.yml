@@ -21,7 +21,9 @@ on:
       - '.github/workflows/release.yml'
       - '.github/workflows/shell-release.yml'
   pull_request:
-    branches: [main]
+    # Yama fork: `sync-base/**` holds the upstream commit a sync rebases onto,
+    # so a rebased stack can run as a PR into it (docs/YAMA.md).
+    branches: [main, 'sync-base/**']
   merge_group:
 
 # Pull requests cancel their superseded run: only the newest head matters.
@@ -424,7 +426,7 @@ jobs:
           retention-days: 1
 
   rust-test:
-    name: Rust tests (shard ${{ matrix.shard }}/4)
+    name: Rust tests (shard ${{ matrix.shard }}/5)
     needs: rust-test-build
     runs-on: ubuntu-latest
     # A shard hit the 30-minute ceiling after over 10 minutes of archive setup;
@@ -866,7 +868,7 @@ jobs:
           jq --arg h "$HASH" '. + {card_data_hash: $h}' data/coverage-data.json > data/coverage-data.stamped.json
 
       - name: Upload data to R2 (preview)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'phase-rs/phase' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -894,7 +896,7 @@ jobs:
         # bounded by distinct parser states, not commit count. best-effort
         # (continue-on-error): a missed publish just defers a PR's comment to
         # "baseline pending" until the next main push, never wedges main.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'phase-rs/phase' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -1249,7 +1251,8 @@ jobs:
   frontend:
     name: Frontend (lint, type-check, test)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Lint/typecheck plus the 10k-test coverage suite exceeded the old 15m cap.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1343,7 +1346,11 @@ jobs:
         run: cd client && pnpm install --frozen-lockfile
 
       - name: Build both WASM engines
-        run: ./scripts/build-wasm.sh wasm-dev
+        # Exercise the orchestration with mock tools before spending compiler time.
+        # The actual modules and isolated match proofs below remain mandatory.
+        run: |
+          python3 scripts/tests/test_build_wasm.py
+          ./scripts/build-wasm.sh wasm-dev
 
       - name: Require generated bindings
         run: |

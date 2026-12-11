@@ -6727,7 +6727,22 @@ export type AiProposalSubmission =
  */
 export type UndoOutcome = { status: "restored" } | { status: "gameEnded" };
 
+/** Host-owned preferences for an attachment to a game already in progress.
+ * Temporary holds are deliberately separate from standing Full Control. */
+export interface GameplayPreferences {
+  phase_stops: PhaseStop[];
+  priority_passing_mode: PriorityPassingMode;
+  full_control: boolean;
+  /** Older hosts predate un-card actions and therefore have them disabled. */
+  un_card_actions_enabled?: boolean;
+}
+
 export interface EngineAdapter {
+  /** undefined: initialize from local defaults; null: read-only attachment;
+   * otherwise adopt these host preferences without sending bootstrap actions.
+   * Each accepted reconnect supplies a fresh immutable object, even when the
+   * adapter and game lifecycle remain the same. */
+  readonly initialGameplayPreferences?: GameplayPreferences | null;
   initialize(): Promise<void>;
   initializeGame(
     deckData?: unknown,

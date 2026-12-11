@@ -159,7 +159,7 @@ function VisibleOpponentCardThumbnail({ cardId, card, foilHidden }: { cardId: Ob
 
   if (src) {
     return (
-      <CardFoilImage
+      <CardFoilImage data-card-art
         ownerFace={ownerFace}
         foilHidden={foilHidden}
         foilObjectId={cardId}

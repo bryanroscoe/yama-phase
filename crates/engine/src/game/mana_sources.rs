@@ -858,6 +858,10 @@ pub(crate) fn live_land_mana_option_for_selection(
     selection: &ManaSourceSelection,
 ) -> Result<ManaSourceOption, EngineError> {
     let object_id = selection.source.object_id;
+    let deferred = matches!(
+        selection.output,
+        ManaSourceOutput::DeferredColorChoice { .. }
+    );
     let aura_sources = taps_for_mana_trigger_sources(state);
     let gates =
         mana_abilities::ManaActivationGates::compute_for(state, ManaActivationPurpose::Explicit);
@@ -869,13 +873,25 @@ pub(crate) fn live_land_mana_option_for_selection(
         &gates,
     )
     .into_iter()
-    .filter(|option| option.semantic_selection(state).as_ref() == Some(selection));
+    .filter(|option| {
+        option.semantic_selection(state).as_ref() == Some(selection)
+            || (deferred && manual_selection_for_option(state, option).as_ref() == Some(selection))
+    });
     let option = matches.next().ok_or_else(|| {
         EngineError::ActionNotAllowed(
             "Mana source selection is stale or no longer legal".to_string(),
         )
     })?;
-    if matches.next().is_some() {
+    // CR 605.3b: a deferred "one mana of any color" selection (the only form
+    // `activatable_mana_source_selections` offers for a land's any-color
+    // ability, Study Hall's "{1}, {T}: Add one mana of any color") names every
+    // per-color row of that one ability; its color is chosen as it resolves.
+    let ambiguous = if deferred {
+        matches.any(|other| other.ability_index != option.ability_index)
+    } else {
+        matches.next().is_some()
+    };
+    if ambiguous {
         return Err(EngineError::InvalidAction(
             "Mana source selection ambiguously matches multiple live options".to_string(),
         ));
@@ -1275,6 +1291,17 @@ pub(crate) fn preflight_tap_land_action(
     .into_iter()
     .filter(|candidate| candidate == action)
     .count();
+    // CR 605.3b: a land's any-color ability is offered as one deferred
+    // selection whose color is chosen as it resolves; it names the per-color
+    // rows of that ability rather than any one of them.
+    if matches == 0
+        && matches!(
+            selection.output,
+            ManaSourceOutput::DeferredColorChoice { .. }
+        )
+    {
+        return live_land_mana_option_for_selection(state, waiting_player, selection).map(|_| ());
+    }
     match matches {
         1 => Ok(()),
         0 => Err(EngineError::ActionNotAllowed(
@@ -1286,30 +1313,14 @@ pub(crate) fn preflight_tap_land_action(
     }
 }
 
-/// Activate one already-revalidated live land-mana option.
+/// Activate one already-revalidated live mana option.
 ///
 /// This is the single manual-activation authority for indexed printed mana
 /// abilities and subtype/Aura-derived fallback rows. It owns the exact
 /// production override, triggered-mana override provenance, tap/cost payment,
 /// mana production, and undo bookkeeping.
-pub(crate) fn activate_mana_source_option(
-    state: &mut GameState,
-    player: PlayerId,
-    option: &ManaSourceOption,
-    events: &mut Vec<GameEvent>,
-    resume: ManaAbilityResume,
-) -> Result<WaitingFor, EngineError> {
-    activate_mana_source_option_with_output(
-        state,
-        player,
-        option,
-        ManaSourceOutput::Concrete(option.mana_type),
-        events,
-        resume,
-    )
-}
-
-/// Activate a live source using the preserved output provenance. Deferred
+///
+/// It activates using the preserved output provenance. Deferred
 /// flexible outputs deliberately pass no production override, so the existing
 /// ManaChoice flow remains the single authority for the eventual color choice.
 pub(crate) fn activate_mana_source_option_with_output(
@@ -1889,6 +1900,50 @@ pub(crate) fn mana_ability_card_fodder(
     state: &GameState,
     player: PlayerId,
 ) -> std::collections::HashSet<ObjectId> {
+    mana_ability_cost_fodder(state, player, |zone| {
+        matches!(zone, Zone::Hand | Zone::Graveyard)
+    })
+}
+
+/// CR 605.1a + CR 118.3 + CR 701.21a: the permanents the costs of `player`'s
+/// battlefield mana abilities could sacrifice (a Treasure's own "Sacrifice this
+/// artifact", Ashnod's Altar's "Sacrifice a creature"), for holding a permanent
+/// for another leg of a cost. As for [`mana_ability_card_fodder`], whether an
+/// ability can be activated now isn't asked.
+pub(crate) fn mana_ability_permanent_fodder(
+    state: &GameState,
+    player: PlayerId,
+) -> std::collections::HashSet<ObjectId> {
+    let mut fodder = mana_ability_cost_fodder(state, player, |zone| zone == Zone::Battlefield);
+    // A self-sacrificing mana ability (a Treasure's) consumes its own source.
+    fodder.extend(
+        state
+            .battlefield
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|obj| obj.controller == player)
+            .filter(|obj| {
+                obj.abilities.iter().any(|ability| {
+                    ability.kind == AbilityKind::Activated
+                        && mana_abilities::is_mana_ability(ability)
+                        && cost_has_component(&ability.cost, |cost| {
+                            matches!(cost, AbilityCost::Sacrifice(sacrifice)
+                                if sacrifice.target == TargetFilter::SelfRef)
+                        })
+                })
+            })
+            .map(|obj| obj.id),
+    );
+    fodder
+}
+
+/// The objects in a zone `in_zone` accepts that the costs of `player`'s
+/// battlefield mana abilities could consume.
+fn mana_ability_cost_fodder(
+    state: &GameState,
+    player: PlayerId,
+    in_zone: impl Fn(Zone) -> bool,
+) -> std::collections::HashSet<ObjectId> {
     state
         .battlefield
         .iter()
@@ -1910,7 +1965,7 @@ pub(crate) fn mana_ability_card_fodder(
             state
                 .objects
                 .get(id)
-                .is_some_and(|card| matches!(card.zone, Zone::Hand | Zone::Graveyard))
+                .is_some_and(|object| in_zone(object.zone))
         })
         .collect()
 }
@@ -2129,7 +2184,9 @@ pub(crate) fn mana_ability_penalty(ability: &AbilityDefinition) -> ManaSourcePen
 /// the object carries no self-referential harmful `Taps` trigger.
 fn object_self_tap_harm_amount(state: &GameState, object_id: ObjectId) -> Option<Option<u16>> {
     let obj = state.objects.get(&object_id)?;
-    let source_context = trigger_source_context_for_latch(state, obj);
+    // Built only for a `Taps` trigger with a card filter to evaluate: most mana
+    // sources have none, and the snapshot copies the source's trigger list.
+    let source_context = std::cell::OnceCell::new();
     let mut harm_amounts = obj
         .trigger_definitions
         .iter_all()
@@ -2141,7 +2198,7 @@ fn object_self_tap_harm_amount(state: &GameState, object_id: ObjectId) -> Option
                     state,
                     object_id,
                     filter,
-                    &source_context,
+                    source_context.get_or_init(|| trigger_source_context_for_latch(state, obj)),
                 )
             })
         })

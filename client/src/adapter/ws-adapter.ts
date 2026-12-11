@@ -13,6 +13,7 @@ import type {
   GameFormat,
   GameLogEntry,
   GameState,
+  GameplayPreferences,
   LegalActionsResult,
   MatchConfig,
   ManaCost,
@@ -1974,6 +1975,7 @@ const NATIVE_RECONNECT_RULES: SessionIdentityRules = {
  * for multiplayer games.
  */
 export class WebSocketAdapter implements EngineAdapter {
+  initialGameplayPreferences?: GameplayPreferences | null;
   readonly supportsMatchConcede = true;
   readonly supportsTakeback = true;
   readonly supportsTurnRewind = true;
@@ -4139,7 +4141,7 @@ export class WebSocketAdapter implements EngineAdapter {
     }
   }
 
-  private handleMessage(msg: { type: string; data?: unknown; command_id?: unknown }): true | void {
+  private handleMessage(msg: { type: string; data?: unknown; command_id?: unknown; gameplay_preferences?: GameplayPreferences | null }): true | void {
     if (this.sessionIdentityRejected) return;
     if (this.routeFallbackEpisode(msg)) return;
 
@@ -4356,6 +4358,12 @@ export class WebSocketAdapter implements EngineAdapter {
         // The attachment is bootstrapped now: every identity guard above
         // passed and the snapshot is cached.
         this.stateCodec.accept(this.ws);
+        // Yama attachments carry host-owned settings outside the Phase wire
+        // payload. Every accepted GameStarted (including a reconnect) replaces
+        // them, before any notification below can wake subscriptions and retry
+        // queued work. Ordinary Phase servers omit the extension and keep local
+        // initialization.
+        this.initialGameplayPreferences = msg.gameplay_preferences;
         // The bootstrap's own waiters are captured before any listener runs: the
         // snapshot and binding are committed, so a listener that throws on the
         // announcements below must not leave them pending, and a waiter a

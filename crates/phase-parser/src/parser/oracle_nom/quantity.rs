@@ -1456,7 +1456,10 @@ pub fn parse_quantity_ref(input: &str) -> OracleResult<'_, QuantityRef> {
             parse_self_characteristic_ref,
             parse_attached_creature_pt_ref,
         )),
-        parse_damage_dealt_this_turn_ref,
+        alt((
+            parse_damage_dealt_this_turn_ref,
+            parse_event_damage_dealt_to_recipient_ref,
+        )),
         parse_life_lost_ref,
         parse_life_gained_ref,
         parse_starting_life_ref,
@@ -2736,6 +2739,9 @@ fn parse_number_of_inner(input: &str) -> OracleResult<'_, QuantityRef> {
             // with the other this-turn zone-change counts.
             parse_number_of_cards_put_into_graveyard_from_anywhere_this_turn,
             parse_number_of_times_you_chose_a_mode,
+            // CR 903.8: "times it's been cast from the command zone this game"
+            // (Study Hall's where-X) — the same grammar as the for-each form.
+            parse_commander_cast_count_times,
         )),
         parse_tokens_created_this_turn_tail,
         parse_distinct_colors_among_tail,
@@ -5407,25 +5413,7 @@ fn parse_attached_creature_pt_ref(input: &str) -> OracleResult<'_, QuantityRef> 
 fn parse_damage_dealt_this_turn_ref(input: &str) -> OracleResult<'_, QuantityRef> {
     let (input, _) = opt(tag("the ")).parse(input)?;
     alt((
-        value(
-            QuantityRef::DamageDealtThisTurn {
-                source: Box::new(TargetFilter::Any),
-                target: Box::new(TargetFilter::And {
-                    filters: vec![
-                        TargetFilter::Player,
-                        TargetFilter::Typed(
-                            TypedFilter::default().controller(ControllerRef::Opponent),
-                        ),
-                    ],
-                }),
-                aggregate: AggregateFunction::Sum,
-                group_by: None,
-                damage_kind: DamageKindFilter::NoncombatOnly,
-
-                channel: DamageChannel::Total,
-            },
-            tag("total amount of noncombat damage dealt to your opponents this turn"),
-        ),
+        parse_damage_dealt_to_your_opponents_this_turn,
         value(
             QuantityRef::DamageDealtThisTurn {
                 source: Box::new(TargetFilter::Any),
@@ -5445,8 +5433,111 @@ fn parse_damage_dealt_this_turn_ref(input: &str) -> OracleResult<'_, QuantityRef
             },
             tag("damage dealt to target opponent this turn"),
         ),
+        parse_damage_dealt_to_object_by_controlled_sources,
     ))
     .parse(input)
+}
+
+/// CR 120.1 + CR 120.2a + CR 120.2b: "[total amount of ][noncombat ]damage dealt to your
+/// opponents this turn" — every source's damage this turn to the controller's
+/// opponents, summed (Chandra's Incinerator: "total amount of noncombat damage
+/// …"; Notorious Throng: "damage dealt to your opponents this turn"). The
+/// optional "noncombat" word is the damage-kind axis.
+fn parse_damage_dealt_to_your_opponents_this_turn(input: &str) -> OracleResult<'_, QuantityRef> {
+    let (input, _) = opt(tag("total amount of ")).parse(input)?;
+    let (input, damage_kind) = opt(alt((
+        value(DamageKindFilter::NoncombatOnly, tag("noncombat ")),
+        value(DamageKindFilter::CombatOnly, tag("combat ")),
+    )))
+    .parse(input)?;
+    let damage_kind = damage_kind.unwrap_or(DamageKindFilter::Any);
+    let (input, _) = tag("damage dealt to your opponents this turn").parse(input)?;
+    Ok((
+        input,
+        QuantityRef::DamageDealtThisTurn {
+            source: Box::new(TargetFilter::Any),
+            target: Box::new(TargetFilter::And {
+                filters: vec![
+                    TargetFilter::Player,
+                    TargetFilter::Typed(TypedFilter::default().controller(ControllerRef::Opponent)),
+                ],
+            }),
+            aggregate: AggregateFunction::Sum,
+            group_by: None,
+            damage_kind,
+            channel: DamageChannel::Total,
+        },
+    ))
+}
+
+/// CR 120.1 + CR 608.2i: "[the ]amount of damage dealt to <object> this turn by
+/// sources <player> controlled" (Grothama, All-Devouring: "each player draws
+/// cards equal to the amount of damage dealt to Grothama this turn by sources
+/// they controlled"). The source filter carries the controller axis, matched
+/// against each damage record's look-back source snapshot; "they" is the
+/// per-player iteration anaphor (`ScopedPlayer`) and "you" the controller.
+fn parse_damage_dealt_to_object_by_controlled_sources(
+    input: &str,
+) -> OracleResult<'_, QuantityRef> {
+    let (input, _) = opt(tag("amount of ")).parse(input)?;
+    let (input, _) = tag("damage dealt to ").parse(input)?;
+    let (input, target) =
+        value(TargetFilter::SelfRef, alt((tag("~"), tag("this creature")))).parse(input)?;
+    let (input, _) = tag(" this turn by sources ").parse(input)?;
+    let (input, controller) = alt((
+        value(ControllerRef::ScopedPlayer, tag("they controlled")),
+        value(ControllerRef::You, tag("you controlled")),
+    ))
+    .parse(input)?;
+    Ok((
+        input,
+        QuantityRef::DamageDealtThisTurn {
+            source: Box::new(TargetFilter::Typed(
+                TypedFilter::default().controller(controller),
+            )),
+            target: Box::new(target),
+            aggregate: AggregateFunction::Sum,
+            group_by: None,
+            damage_kind: DamageKindFilter::Any,
+            channel: DamageChannel::Total,
+        },
+    ))
+}
+
+/// CR 120.1 + CR 120.9 + CR 608.2h: "[the ]amount of damage <those creatures |
+/// that creature> dealt to <recipient>" in a damage-trigger body names the
+/// damage of the triggering event (Quartzwood Crasher: "… those creatures dealt
+/// to that player"), and the counting form "1 damage dealt to <recipient>"
+/// (Anowon, the Ruin Thief: "mills a card for each 1 damage dealt to them") is
+/// the same amount. Both resolve to the trigger's `EventContextAmount`, exactly
+/// like "that much damage". Pronoun and self-reference subjects are not read
+/// here (see the grammar note below).
+fn parse_event_damage_dealt_to_recipient_ref(input: &str) -> OracleResult<'_, QuantityRef> {
+    let (input, _) = alt((
+        value(
+            (),
+            (
+                opt(tag("the ")),
+                tag("amount of damage "),
+                // A pronoun or self-reference subject ("it", "they", "this
+                // creature") stays a gap here: this context-free reader cannot
+                // tell the trigger's damage from another object's (upstream's
+                // `where_x_damage_dealt_explicit_grammar_requires_printed_subject`).
+                alt((tag("that creature "), tag("those creatures "))),
+            ),
+        ),
+        value((), tag("1 damage ")),
+    ))
+    .parse(input)?;
+    let (input, _) = tag("dealt to ").parse(input)?;
+    let (input, _) = alt((
+        tag("that player"),
+        tag("them"),
+        tag("that creature"),
+        tag("it"),
+    ))
+    .parse(input)?;
+    Ok((input, QuantityRef::EventContextAmount))
 }
 
 /// CR 119.3 + CR 608.2c: "life they|that player <verb> [this turn]" — the
@@ -5489,16 +5580,14 @@ fn parse_life_lost_ref(input: &str) -> OracleResult<'_, QuantityRef> {
                 },
                 window: TurnWindow::ThisTurn,
             },
-            tag("the total amount of life your opponents have lost this turn"),
-        ),
-        value(
-            QuantityRef::LifeLost {
-                player: PlayerScope::Opponent {
-                    aggregate: AggregateFunction::Sum,
-                },
-                window: TurnWindow::ThisTurn,
-            },
-            tag("total amount of life your opponents have lost this turn"),
+            // CR 119.3: "have lost" and the simple past "lost" (Florian,
+            // Voldaren Scion) name the same this-turn total.
+            (
+                opt(tag("the ")),
+                tag("total amount of life your opponents "),
+                opt(tag("have ")),
+                tag("lost this turn"),
+            ),
         ),
         // CR 119.3 + CR 608.2h: total the selected players' losses at resolution.
         map(
@@ -6695,6 +6784,29 @@ fn parse_for_each_dilemma_faced_this_turn(input: &str) -> OracleResult<'_, Quant
     .parse(input)
 }
 
+/// CR 608.2c: "<type> card among those cards" — the members of the set the
+/// preceding instruction acted on ("exile the top four cards of your library …
+/// put a +1/+1 counter on it for each creature card among those cards", Journey
+/// to the Lost City) that match the type phrase. The demonstrative names the
+/// chain's tracked set, so this is a `FilteredTrackedSetSize` with no
+/// producing-action restriction.
+fn parse_for_each_type_among_those_cards(input: &str) -> OracleResult<'_, QuantityRef> {
+    let (rest, type_text) =
+        terminated(take_until(" among those cards"), tag(" among those cards")).parse(input)?;
+    let (filter, remainder) = parse_type_phrase_folding(type_text);
+    if !remainder.trim().is_empty() || !quantity_filter_has_meaningful_content(&filter) {
+        return Err(oracle_err(input));
+    }
+    Ok((
+        rest,
+        QuantityRef::FilteredTrackedSetSize {
+            filter: Box::new(filter),
+            caused_by: None,
+            destination: None,
+        },
+    ))
+}
+
 /// Parse "for each differently named <type>" patterns.
 /// Used for patterns like "for each differently named dungeon you've completed".
 /// CR 201.2: Distinct-by-name population count.
@@ -7273,6 +7385,7 @@ fn parse_for_each_clause_ref_with_they_controller<'a>(
             // CR 108.3: owned-card populations; nested to keep the outer `alt`
             // within nom's tuple arity (21 items).
             alt((
+                parse_for_each_type_among_those_cards,
                 parse_foretold_cards_owned_in_exile,
                 parse_for_each_owned_cards_in_zones,
             )),
@@ -8352,16 +8465,56 @@ fn parse_foretold_cards_owned_in_exile(input: &str) -> OracleResult<'_, Quantity
 }
 
 fn parse_for_each_commander_cast_count(input: &str) -> OracleResult<'_, QuantityRef> {
+    parse_commander_cast_count_times(input)
+}
+
+/// CR 903.8: "time[s] <subject> cast <commander> from the command zone this
+/// game" — the command-zone cast count behind commander tax, read by "for each
+/// time …" and "the number of times …". The subject axis fixes whose casts are
+/// counted:
+/// - "you've cast your/a commander" → the controller (Skull Storm);
+/// - "they've cast their/a commander" → the clause's target player, the
+///   third-person anaphor convention shared with "life they lost this turn"
+///   (Commander's Insight: "Target player draws X cards plus an additional card
+///   for each time they've cast a commander …"); a per-player loop rebinds it;
+/// - "it's been cast" → the commander itself (Study Hall, Myth Unbound, Opal
+///   Palace), read as its controller's command-zone casts. The resolver sums
+///   every commander the player owns, so this is exact for a single commander
+///   and counts both partners' casts in a partner deck.
+pub(crate) fn parse_commander_cast_count_times(input: &str) -> OracleResult<'_, QuantityRef> {
     let (rest, _) = tag("time").parse(input)?;
     let (rest, _) = opt(tag("s")).parse(rest)?;
     let (rest, _) = tag(" ").parse(rest)?;
-    let (rest, _) = alt((tag("you've"), tag("youve"))).parse(rest)?;
-    // CR 903.8: "a commander" / "your commander" both count the controller's
-    // command-zone casts; the resolver sums over every commander the player owns.
-    let (rest, _) = tag(" cast ").parse(rest)?;
-    let (rest, _) = alt((tag("your"), tag("a"))).parse(rest)?;
-    let (rest, _) = tag(" commander from the command zone this game").parse(rest)?;
-    Ok((rest, QuantityRef::CommanderCastFromCommandZoneCount))
+    let (rest, player) = alt((
+        value(
+            PlayerScope::Controller,
+            (
+                alt((tag("you've"), tag("youve"))),
+                tag(" cast "),
+                alt((tag("your"), tag("a"))),
+                tag(" commander"),
+            ),
+        ),
+        value(
+            PlayerScope::Target,
+            (
+                alt((tag("they've"), tag("theyve"))),
+                tag(" cast "),
+                alt((tag("their"), tag("a"))),
+                tag(" commander"),
+            ),
+        ),
+        value(
+            PlayerScope::Controller,
+            (alt((tag("it's been"), tag("it has been"))), tag(" cast")),
+        ),
+    ))
+    .parse(rest)?;
+    let (rest, _) = tag(" from the command zone this game").parse(rest)?;
+    Ok((
+        rest,
+        QuantityRef::CommanderCastFromCommandZoneCount { player },
+    ))
 }
 
 /// CR 400.7 + CR 700.4: Parse a trailing "that died [under your control] this
@@ -16311,19 +16464,47 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_number_of_times_it_was_cast_from_the_command_zone() {
+        for text in [
+            "the number of times it's been cast from the command zone this game",
+            "the number of times it has been cast from the command zone this game",
+        ] {
+            let (rest, q) = parse_quantity_ref(text).unwrap();
+            assert_eq!(
+                q,
+                QuantityRef::CommanderCastFromCommandZoneCount {
+                    player: PlayerScope::Controller,
+                },
+                "{text}"
+            );
+            assert_eq!(rest, "");
+        }
+    }
+
+    #[test]
     fn test_parse_for_each_commander_cast_count() {
         let (rest, q) = parse_for_each_clause_ref(
             "times you've cast your commander from the command zone this game",
         )
         .unwrap();
-        assert_eq!(q, QuantityRef::CommanderCastFromCommandZoneCount);
+        assert_eq!(
+            q,
+            QuantityRef::CommanderCastFromCommandZoneCount {
+                player: PlayerScope::Controller,
+            }
+        );
         assert_eq!(rest, "");
 
         let (rest, q) = parse_for_each_clause_ref(
             "time youve cast your commander from the command zone this game",
         )
         .unwrap();
-        assert_eq!(q, QuantityRef::CommanderCastFromCommandZoneCount);
+        assert_eq!(
+            q,
+            QuantityRef::CommanderCastFromCommandZoneCount {
+                player: PlayerScope::Controller,
+            }
+        );
         assert_eq!(rest, "");
     }
 
@@ -16335,7 +16516,13 @@ mod tests {
             "times youve cast a commander from the command zone this game",
         ] {
             let (rest, q) = parse_for_each_clause_ref(text).unwrap();
-            assert_eq!(q, QuantityRef::CommanderCastFromCommandZoneCount, "{text}");
+            assert_eq!(
+                q,
+                QuantityRef::CommanderCastFromCommandZoneCount {
+                    player: PlayerScope::Controller,
+                },
+                "{text}"
+            );
             assert_eq!(rest, "");
         }
         assert!(parse_for_each_clause_ref(
@@ -18260,6 +18447,168 @@ mod tests {
         assert!(matches!(
             parse_quantity_ref("different kinds of counters among creatures you control"),
             Ok(("", QuantityRef::DistinctCounterKindsAmong { .. }))
+        ));
+    }
+
+    /// CR 903.8: the subject axis of the command-zone cast count — "you've"
+    /// (controller), "they've" (the clause's target player) and "it's been"
+    /// (the commander itself, read as its controller's casts).
+    #[test]
+    fn commander_cast_count_subject_axis() {
+        use crate::parser::oracle_quantity::parse_for_each_clause;
+        assert_eq!(
+            parse_quantity_ref(
+                "the number of times it's been cast from the command zone this game"
+            ),
+            Ok((
+                "",
+                QuantityRef::CommanderCastFromCommandZoneCount {
+                    player: PlayerScope::Controller,
+                }
+            ))
+        );
+        assert_eq!(
+            parse_for_each_clause("time they've cast a commander from the command zone this game"),
+            Some(QuantityRef::CommanderCastFromCommandZoneCount {
+                player: PlayerScope::Target,
+            })
+        );
+        assert_eq!(
+            parse_for_each_clause("time it's been cast from the command zone this game"),
+            Some(QuantityRef::CommanderCastFromCommandZoneCount {
+                player: PlayerScope::Controller,
+            })
+        );
+    }
+
+    /// CR 120.1 + CR 120.9: "the amount of damage <source> dealt to <recipient>"
+    /// and "1 damage dealt to them" read the triggering damage event.
+    #[test]
+    fn event_damage_dealt_to_recipient_is_event_amount() {
+        for text in [
+            "the amount of damage those creatures dealt to that player",
+            "the amount of damage that creature dealt to that player",
+            "1 damage dealt to them",
+        ] {
+            assert_eq!(
+                parse_quantity_ref(text),
+                Ok(("", QuantityRef::EventContextAmount)),
+                "{text}"
+            );
+        }
+    }
+
+    /// CR 120.1 + CR 608.2c: the source-to-recipient maximum can't be
+    /// represented by summing each source's damage across all recipients, so
+    /// it stays unparsed; the supported opponent-recipient totals still read.
+    #[test]
+    fn source_recipient_damage_maximum_stays_unsupported() {
+        for text in [
+            "the greatest amount of damage dealt by a source to a permanent or player this turn",
+            "greatest amount of damage dealt by a source to a permanent or player this turn",
+        ] {
+            assert!(parse_quantity_ref_complete(text).is_err(), "{text}");
+            assert!(parse_damage_dealt_this_turn_ref(text).is_err(), "{text}");
+        }
+
+        for (text, controller, damage_kind) in [
+            (
+                "damage dealt to target opponent this turn",
+                ControllerRef::TargetPlayer,
+                DamageKindFilter::Any,
+            ),
+            (
+                "the total amount of noncombat damage dealt to your opponents this turn",
+                ControllerRef::Opponent,
+                DamageKindFilter::NoncombatOnly,
+            ),
+            (
+                "damage dealt to your opponents this turn",
+                ControllerRef::Opponent,
+                DamageKindFilter::Any,
+            ),
+        ] {
+            let expected = QuantityRef::DamageDealtThisTurn {
+                source: Box::new(TargetFilter::Any),
+                target: Box::new(TargetFilter::And {
+                    filters: vec![
+                        TargetFilter::Player,
+                        TargetFilter::Typed(TypedFilter::default().controller(controller)),
+                    ],
+                }),
+                aggregate: AggregateFunction::Sum,
+                group_by: None,
+                damage_kind,
+                channel: DamageChannel::Total,
+            };
+            assert_eq!(
+                parse_damage_dealt_this_turn_ref(text),
+                Ok(("", expected.clone())),
+                "{text}"
+            );
+            assert_eq!(
+                parse_quantity_ref_complete(text),
+                Ok(("", expected)),
+                "{text}"
+            );
+        }
+    }
+
+    /// CR 120.1 + CR 608.2i: damage to an object this turn by sources a player
+    /// controlled carries the controller on the source filter.
+    #[test]
+    fn damage_to_self_by_controlled_sources() {
+        let (rest, qty) = parse_quantity_ref(
+            "the amount of damage dealt to ~ this turn by sources they controlled",
+        )
+        .unwrap();
+        assert_eq!(rest, "");
+        let QuantityRef::DamageDealtThisTurn { source, target, .. } = qty else {
+            panic!("expected DamageDealtThisTurn, got {qty:?}");
+        };
+        assert_eq!(*target, TargetFilter::SelfRef);
+        assert!(matches!(
+            *source,
+            TargetFilter::Typed(TypedFilter {
+                controller: Some(ControllerRef::ScopedPlayer),
+                ..
+            })
+        ));
+    }
+
+    /// CR 119.3: "lost" and "have lost" name the same opponents' total.
+    #[test]
+    fn opponents_life_lost_simple_past() {
+        for text in [
+            "the total amount of life your opponents lost this turn",
+            "the total amount of life your opponents have lost this turn",
+        ] {
+            assert_eq!(
+                parse_quantity_ref(text),
+                Ok((
+                    "",
+                    QuantityRef::LifeLost {
+                        player: PlayerScope::Opponent {
+                            aggregate: AggregateFunction::Sum,
+                        },
+                        window: TurnWindow::ThisTurn,
+                    }
+                )),
+                "{text}"
+            );
+        }
+    }
+
+    /// CR 608.2c: "<type> card among those cards" counts the matching members
+    /// of the chain's tracked set.
+    #[test]
+    fn type_among_those_cards_counts_tracked_set_members() {
+        assert!(matches!(
+            parse_for_each_clause("creature card among those cards"),
+            Some(QuantityRef::FilteredTrackedSetSize {
+                caused_by: None,
+                ..
+            })
         ));
     }
 }

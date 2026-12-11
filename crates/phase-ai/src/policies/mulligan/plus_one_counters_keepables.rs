@@ -11,17 +11,13 @@
 use engine::types::card_type::CoreType;
 #[cfg(test)]
 use engine::types::counter::CounterType;
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
 
 use crate::features::plus_one_counters::{
     ability_creates_token_with_plus_one_counters, ability_places_plus_one_counter, MULLIGAN_FLOOR,
 };
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{is_land_source, MulliganPolicy, MulliganScore, TurnOrder};
+use super::{is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 /// Cheap creature threshold — mana value ≤ 3 qualifies as an early counter target.
 const CHEAP_CREATURE_MV: u32 = 3;
@@ -33,15 +29,13 @@ impl MulliganPolicy for PlusOneCountersMulligan {
         PolicyId::PlusOneCountersMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: counters opener scoring is card-composition only
-        _turn_order: TurnOrder, // input-unused: counters opener scoring is card-composition only
-        _mulligans_taken: u8, // input-unused: counters opener scoring is card-composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            ..
+        } = *inputs;
         let commitment = features.plus_one_counters.commitment;
         if commitment <= MULLIGAN_FLOOR {
             return MulliganScore::Score {
@@ -150,6 +144,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::zones::create_object;
     use engine::types::ability::{
         AbilityDefinition, AbilityKind, Effect, QuantityExpr, TargetFilter,
@@ -157,6 +152,7 @@ mod tests {
     use engine::types::card_type::{CardType, CoreType};
     use engine::types::game_state::GameState;
     use engine::types::identifiers::CardId;
+    use engine::types::identifiers::ObjectId;
     use engine::types::mana::ManaCost;
     use engine::types::player::PlayerId;
     use engine::types::zones::Zone;
@@ -258,14 +254,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = PlusOneCountersMulligan.evaluate(
+        let score = PlusOneCountersMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -289,14 +285,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = PlusOneCountersMulligan.evaluate(
+        let score = PlusOneCountersMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0, "expected positive delta, got {delta}");
@@ -320,14 +316,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = PlusOneCountersMulligan.evaluate(
+        let score = PlusOneCountersMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0, "expected positive delta, got {delta}");
@@ -351,14 +347,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = PlusOneCountersMulligan.evaluate(
+        let score = PlusOneCountersMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta < 0.0, "expected negative delta, got {delta}");
@@ -383,14 +379,14 @@ mod tests {
             Card::CheapCreature,
             Card::CheapCreature,
         ]);
-        let score = PlusOneCountersMulligan.evaluate(
+        let score = PlusOneCountersMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -432,14 +428,14 @@ mod tests {
 
     fn evaluate(hand: &[ObjectId], state: &GameState) -> (f64, &'static str) {
         let features = features_with_commitment(0.9, vec![]);
-        match PlusOneCountersMulligan.evaluate(
+        match PlusOneCountersMulligan.evaluate(&MulliganInputs::new(
             hand,
             state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        ) {
+        )) {
             MulliganScore::Score { delta, reason } => (delta, reason.kind),
             _ => panic!("expected Score"),
         }

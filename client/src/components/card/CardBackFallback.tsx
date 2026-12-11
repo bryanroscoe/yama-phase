@@ -45,6 +45,7 @@ export function CardBackFallback({ sleeve, className = "", style }: CardBackFall
   if (src) {
     return (
       <img
+          data-card-art
         src={src}
         alt={label}
         draggable={false}

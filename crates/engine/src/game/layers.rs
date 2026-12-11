@@ -711,7 +711,8 @@ fn permission_scope_is_keyable(scope: &PlayerScope) -> bool {
         | PlayerScope::RecipientController
         | PlayerScope::DefendingPlayer { .. }
         | PlayerScope::ParentObjectTarget { .. }
-        | PlayerScope::SourceChosenPlayer => false,
+        | PlayerScope::SourceChosenPlayer
+        | PlayerScope::ChosenPlayer { .. } => false,
     }
 }
 
@@ -745,7 +746,8 @@ fn permission_scope_selects(
         | PlayerScope::RecipientController
         | PlayerScope::DefendingPlayer { .. }
         | PlayerScope::ParentObjectTarget { .. }
-        | PlayerScope::SourceChosenPlayer => false,
+        | PlayerScope::SourceChosenPlayer
+        | PlayerScope::ChosenPlayer { .. } => false,
     }
 }
 
@@ -1624,6 +1626,7 @@ impl ConditionContext {
             | PlayerScope::AllPlayers { .. }
             | PlayerScope::ParentObjectTarget { .. }
             | PlayerScope::SourceChosenPlayer
+            | PlayerScope::ChosenPlayer { .. }
             | PlayerScope::AnyTurn
             | PlayerScope::SpecificPlayer { .. } => false,
         }
@@ -1730,6 +1733,7 @@ fn designation_player(
         | PlayerScope::AllPlayers { .. }
         | PlayerScope::ParentObjectTarget { .. }
         | PlayerScope::SourceChosenPlayer
+        | PlayerScope::ChosenPlayer { .. }
         | PlayerScope::AnyTurn
         | PlayerScope::SpecificPlayer { .. } => None,
     }
@@ -4247,41 +4251,15 @@ fn derive_layer_characteristics(state: &mut GameState) -> Vec<ObjectId> {
 
         if !layer_bucket.is_empty() {
             let layer_effects: Vec<&ActiveContinuousEffect> = layer_bucket.iter().collect();
-            if *layer == Layer::Ability && layer_effects.iter().any(|e| is_referenced_grant(e)) {
-                apply_ability_effects_with_referenced_grants(
-                    state,
-                    &layer_effects,
-                    None,
-                    &mut abilities_suppressed,
-                    &mut zone_cache,
-                    &mut started_effect_sets,
-                );
-            } else if *layer == Layer::Control {
-                apply_control_effects_in_dependency_order(
-                    state,
-                    &layer_effects,
-                    None,
-                    &mut abilities_suppressed,
-                    &mut zone_cache,
-                    &mut started_effect_sets,
-                );
-            } else {
-                let ordered = if layer.has_dependency_ordering() {
-                    order_with_dependencies(&layer_effects, state)
-                } else {
-                    order_by_timestamp(&layer_effects)
-                };
-
-                for effect in &ordered {
-                    apply_continuous_effect(
-                        state,
-                        effect,
-                        &mut abilities_suppressed,
-                        &mut zone_cache,
-                        &mut started_effect_sets,
-                    );
-                }
-            }
+            apply_layer_bucket(
+                state,
+                *layer,
+                &layer_effects,
+                None,
+                &mut abilities_suppressed,
+                &mut zone_cache,
+                &mut started_effect_sets,
+            );
         }
 
         // CR 613.1f: "Effects that say an object can't have an ability" are
@@ -5089,7 +5067,7 @@ fn quantity_ref_reads_zone(qty: &QuantityRef, zone: Zone) -> bool {
         | QuantityRef::PlayerChosenNumber { .. }
         | QuantityRef::NotedNumber
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::CommanderCastFromCommandZoneCount { .. }
         | QuantityRef::ConvokedCreatureCount
         | QuantityRef::CostXPaid
         | QuantityRef::CounterAddedThisTurn { .. }
@@ -5504,7 +5482,7 @@ fn quantity_ref_reads_life(qty: &QuantityRef) -> bool {
         | QuantityRef::ConvokedCreatureCount
         | QuantityRef::TimesCostPaidThisResolution
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::CommanderCastFromCommandZoneCount { .. }
         | QuantityRef::CommanderManaValue { .. }
         | QuantityRef::VoteCount { .. } => false,
     }
@@ -6952,7 +6930,8 @@ fn modification_characteristic_writes_at(
         }
         ContinuousModification::SetCardTypes { .. }
         | ContinuousModification::AddAllBasicLandTypes
-        | ContinuousModification::AddAllLandTypes => land_type_line_writes(true),
+        | ContinuousModification::AddAllLandTypes
+        | ContinuousModification::AddAllNonbasicLandTypes => land_type_line_writes(true),
         ContinuousModification::AddAllCreatureTypes
         | ContinuousModification::AddSupertype { .. }
         | ContinuousModification::RemoveSupertype { .. } => CharacteristicKinds::CARD_TYPES,
@@ -7949,41 +7928,15 @@ fn apply_layers_incremental(
         }
         if !layer_bucket.is_empty() {
             let layer_effects: Vec<&ActiveContinuousEffect> = layer_bucket.iter().collect();
-            if *layer == Layer::Ability && layer_effects.iter().any(|e| is_referenced_grant(e)) {
-                apply_ability_effects_with_referenced_grants(
-                    state,
-                    &layer_effects,
-                    Some(&recipient_ids),
-                    &mut abilities_suppressed,
-                    &mut zone_cache,
-                    &mut started_effect_sets,
-                );
-            } else if *layer == Layer::Control {
-                apply_control_effects_in_dependency_order(
-                    state,
-                    &layer_effects,
-                    Some(&recipient_ids),
-                    &mut abilities_suppressed,
-                    &mut zone_cache,
-                    &mut started_effect_sets,
-                );
-            } else {
-                let ordered = if layer.has_dependency_ordering() {
-                    order_with_dependencies(&layer_effects, state)
-                } else {
-                    order_by_timestamp(&layer_effects)
-                };
-                for effect in &ordered {
-                    apply_continuous_effect_to(
-                        state,
-                        effect,
-                        &recipient_ids,
-                        &mut abilities_suppressed,
-                        &mut zone_cache,
-                        &mut started_effect_sets,
-                    );
-                }
-            }
+            apply_layer_bucket(
+                state,
+                *layer,
+                &layer_effects,
+                Some(&recipient_ids),
+                &mut abilities_suppressed,
+                &mut zone_cache,
+                &mut started_effect_sets,
+            );
         }
         // CR 613.1f: mirror the full-pass end-of-Layer-6 denial hook for the
         // incremental path, restricted to the freshly-entered objects that were
@@ -8618,9 +8571,15 @@ fn for_each_static_effect_source_from(
     // (CR 604.3) rather than through an opt-in `active_zones` list.
     // `active_continuous_effects_from_static_definitions` applies the
     // zone-of-function gate per-static (including the CDA all-zones rule via
-    // `static_functions_in_zone`), so scanning every object outside the
+    // `static_functions_in_zone`), so visiting every such object outside the
     // battlefield / command-zone passes already covered above is safe:
     // battlefield-default statics filter themselves out.
+    //
+    // `GameObject::may_source_statics_off_battlefield` is the admission (zone
+    // other than battlefield and command, which the loops above cover; phased
+    // in; an opt-in-zone static or a CDA). The object store keeps the admitted
+    // ids in its own iteration order until it is next written, so a gather does
+    // not walk every object in every library and hand to find them.
     match off_zone {
         OffZoneStaticSources::Scan => {
             for obj in off_zone_static_effect_source_candidates(state) {
@@ -8644,47 +8603,19 @@ fn for_each_static_effect_source_from(
     }
 }
 
-/// The one walk of `state`'s object map for off-zone static-effect sources, in
-/// map order. Both [`OffZoneStaticSources`] strategies come from it.
+/// The off-zone static-effect sources in map order: the ids the object store
+/// keeps for [`GameObject::may_source_statics_off_battlefield`] (CR 113.6b +
+/// CR 604.3), which it derives with one walk of the map and keeps until the
+/// map is next written. Both [`OffZoneStaticSources`] strategies come from it.
+///
+/// [`GameObject::may_source_statics_off_battlefield`]: crate::game::game_object::GameObject::may_source_statics_off_battlefield
 fn off_zone_static_effect_source_candidates(
     state: &GameState,
 ) -> impl Iterator<Item = &crate::game::game_object::GameObject> {
     #[cfg(test)]
     record_off_zone_static_source_scan();
-    state
-        .objects
-        .values()
-        .filter(|obj| is_off_zone_static_effect_source(obj))
-}
-
-/// CR 113.6b + CR 604.3: Whether `obj` is a static-effect source the off-zone
-/// arm of [`for_each_static_effect_source`] visits. Reads only the object's
-/// zone, phasing and static definitions, never a filter or condition, so the
-/// answer is a pure function of the object.
-fn is_off_zone_static_effect_source(obj: &crate::game::game_object::GameObject) -> bool {
-    // Battlefield objects were already processed above (phased-out gate
-    // included). Command-zone sources (emblems, face-up conspiracies, active
-    // planes/phenomena, and any other object with a CDA or a static that
-    // states the command zone, such as an Eminence commander) were fully
-    // handled by the two command loops above via
-    // `object_sources_static_from_command_zone`, so the `Command` arm is
-    // excluded here to avoid double-visiting
-    // (CR 113.6p + CR 901.7 + CR 113.6b + CR 604.3).
-    if matches!(obj.zone, Zone::Battlefield | Zone::Command) || obj.is_phased_out() {
-        return false;
-    }
-    // Cheap pre-check: only scan objects that carry at least one
-    // opt-in-zone static OR a characteristic-defining ability. Avoids
-    // iterating libraries/hands full of ordinary cards on every layer
-    // recomputation. A CDA (`characteristic_defining`) must be included
-    // here even though it typically carries an empty `active_zones` list
-    // (CR 604.3: CDAs function in all zones by definition, not by opt-in
-    // list) — otherwise a source whose ONLY static is a bare CDA would
-    // never even reach `active_continuous_effects_from_static_definitions`
-    // to have that CDA evaluated off-battlefield.
-    obj.static_definitions
-        .iter_all()
-        .any(|def| !def.active_zones.is_empty() || def.characteristic_defining)
+    let ids = state.objects.off_battlefield_static_source_ids();
+    (0..ids.len()).filter_map(move |i| state.objects.get(&ids[i]))
 }
 
 /// The continuous effects one source's live static definitions contribute to
@@ -8746,6 +8677,122 @@ pub(crate) fn active_continuous_effects_from_base_static_source(
         StaticZoneAdmission::PreFilteredBaseStatic,
         &mut GatherPass::matching(keep),
     )
+}
+
+/// The first part of [`collect_shared_active_continuous_effects_matching`]:
+/// the functioning static sources, narrowed to the modifications `keep`
+/// accepts, with what that part had to evaluate. The gather is this part, then
+/// [`collect_live_transient_effects_matching`], then
+/// [`collect_ring_emblem_effects_matching`], each run with its own pass; a
+/// pass's dependence only records what it evaluated, so the three parts
+/// concatenated are that gather element for element.
+///
+/// The static sources outside the battlefield and command zone are taken from
+/// `off_zone`.
+pub(crate) fn collect_static_source_effects_matching(
+    state: &GameState,
+    keep: fn(&ContinuousModification) -> bool,
+    off_zone: OffZoneStaticSources<'_>,
+) -> (Vec<ActiveContinuousEffect>, GatherDependence) {
+    let mut pass = GatherPass::matching(keep);
+    let mut effects = Vec::new();
+    for_each_static_effect_source_from(state, off_zone, |state, obj| {
+        effects.extend(static_source_effects_in_pass(state, obj, &mut pass));
+    });
+    (effects, pass.into_dependence())
+}
+
+/// The second part of [`collect_shared_active_continuous_effects_matching`]:
+/// the live stored transients, narrowed to the modifications `keep` accepts.
+/// See [`collect_static_source_effects_matching`].
+pub(crate) fn collect_live_transient_effects_matching(
+    state: &GameState,
+    keep: fn(&ContinuousModification) -> bool,
+) -> (Vec<ActiveContinuousEffect>, GatherDependence) {
+    let mut pass = GatherPass::matching(keep);
+    let mut effects = Vec::new();
+    gather_transient_continuous_effects_with(
+        state,
+        &mut effects,
+        transient_effect_is_live,
+        &mut pass,
+    );
+    (effects, pass.into_dependence())
+}
+
+/// The last part of [`collect_shared_active_continuous_effects_matching`]: the
+/// Ring emblem's effects, if `keep` accepts their modification. Evaluates no
+/// filter or condition. See [`collect_static_source_effects_matching`].
+pub(crate) fn collect_ring_emblem_effects_matching(
+    state: &GameState,
+    keep: fn(&ContinuousModification) -> bool,
+) -> Vec<ActiveContinuousEffect> {
+    let mut effects = Vec::new();
+    gather_ring_emblem_continuous_effects(
+        state,
+        &mut effects,
+        ModificationAdmission::Matching(keep),
+    );
+    effects
+}
+
+/// The transient half of [`collect_shared_active_continuous_effects_matching`],
+/// read from the stored transients alone: every modification that could yield
+/// an effect `keep` accepts, whether or not the transient is live, paired with
+/// the one object the effect can apply to when the transient's affected filter
+/// names it ([`TargetFilter::SpecificObject`] matches that id alone). A
+/// modification a granted static would donate to its hosts' recipients names
+/// no object. Evaluates no liveness, condition or filter, so it is a
+/// conservative superset of the transient effects any gather can keep.
+pub(crate) fn transient_modifications_reaching(
+    state: &GameState,
+    keep: fn(&ContinuousModification) -> bool,
+) -> Vec<(&ContinuousModification, Option<ObjectId>)> {
+    let mut reaching = Vec::new();
+    for tce in &state.transient_continuous_effects {
+        let recipient = match &tce.affected {
+            TargetFilter::SpecificObject { id } => Some(*id),
+            _ => None,
+        };
+        for modification in &tce.modifications {
+            if keep(modification) {
+                reaching.push((modification, recipient));
+            } else if let ContinuousModification::GrantStaticAbility { definition: inner } =
+                modification
+            {
+                reaching.extend(
+                    inner
+                        .modifications
+                        .iter()
+                        .filter(|granted| keep(granted))
+                        .map(|granted| (granted, None)),
+                );
+            }
+        }
+    }
+    reaching
+}
+
+/// Whether [`active_continuous_effects_from_base_static_source`] could return
+/// any effect for `source` under `keep`, decided from the definitions alone:
+/// that builder admits only the definitions this one admits, and produces an
+/// effect only for a modification that is not skipped and that
+/// [`ModificationAdmission::reaches_admitted`] accepts. A `false` is exact; a
+/// `true` may still produce nothing once conditions and filters are read.
+pub(crate) fn base_static_source_may_reach(
+    source: &crate::game::game_object::GameObject,
+    keep: fn(&ContinuousModification) -> bool,
+) -> bool {
+    let admission = ModificationAdmission::Matching(keep);
+    source
+        .base_static_definitions
+        .iter()
+        .filter(|def| base_static_can_source_off_zone_keyword_query(def, source.zone))
+        .any(|def| {
+            def.modifications.iter().any(|modification| {
+                !continuous_gather_skips(modification) && admission.reaches_admitted(modification)
+            })
+        })
 }
 
 fn base_static_can_source_off_zone_keyword_query(
@@ -10796,9 +10843,11 @@ fn order_with_dependencies(
         in_degree[dependent] += 1;
     }
 
-    // CR 613.8c: This fixed graph serves buckets without a referenced-provider grant;
+    // CR 613.8c: This fixed graph serves buckets without a referenced-provider grant
+    // and without a pair whose dependency needs the board (`dependency_needs_board`);
     // its predicate is state-blind, so computing it once equals re-evaluating after each
-    // application. Buckets with a live provider read use the one-at-a-time selector below.
+    // application. Buckets with a live provider read, or with a pair the board must
+    // settle, use the one-at-a-time selectors below.
     // CR 613.7a: an effect's modifications apply contiguously in written order.
     dependency_application_order(dependencies, in_degree)
         .into_iter()
@@ -11573,10 +11622,39 @@ fn granted_static_dependency(
 /// This makes it both over-broad (any type/ability/PT change is treated as a
 /// dependency whenever `a`'s filter merely references that axis, even if `b` can't
 /// change `a`'s membership) and under-broad (it ignores existence/value/color
-/// dependencies the rule covers). The referenced-provider reader uses the
-/// state-aware preview above, with one-at-a-time CR 613.8c reevaluation. This
-/// predicate remains the state-blind relation for other effect pairs.
+/// dependencies the rule covers). [`depends_on_in_state`] is the board-aware
+/// relation that settles the type axis and existence by preview; layer buckets
+/// that contain such a pair take [`apply_effects_with_dependency_reevaluation`].
+/// This predicate remains the fixed-graph relation for every other bucket.
 fn depends_on(a: &ActiveContinuousEffect, b: &ActiveContinuousEffect, _state: &GameState) -> bool {
+    matches!(
+        shape_dependency(a, b),
+        ShapeDependency::Dependent | ShapeDependency::MayChangeAffectedSet
+    )
+}
+
+/// CR 613.8a: what the state-blind shape of two effects says about whether the
+/// first depends on the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeDependency {
+    /// The pair can never be dependent: one static ability's own clauses, the
+    /// suppressed reverse of a granted-static edge, or effects of different CDA
+    /// classes (CR 613.8a(c)).
+    Never,
+    /// The shape establishes the dependency outright.
+    Dependent,
+    /// The provider changes types and the dependent's affected filter reads
+    /// types, so the provider may change what the dependent applies to; only
+    /// the board can say whether it does.
+    MayChangeAffectedSet,
+    /// No shape axis links the pair. Only existence (CR 305.7 / CR 613.1f
+    /// ability removal) can still make the dependent depend on the provider.
+    NoShapeAxis,
+}
+
+/// CR 613.8a: classify the pair (`a` the possible dependent, `b` the possible
+/// provider) by the shape of `b`'s modification and `a`'s affected filter.
+fn shape_dependency(a: &ActiveContinuousEffect, b: &ActiveContinuousEffect) -> ShapeDependency {
     // CR 613.7a + CR 613.8a: A single static ability's modifications share one
     // timestamp and apply in the order written (613.7a). "Depend on" (613.8a) is a
     // relationship between an effect and ANOTHER effect (distinct generators) — it
@@ -11586,38 +11664,22 @@ fn depends_on(a: &ActiveContinuousEffect, b: &ActiveContinuousEffect, _state: &G
     // AddSubtype survives, exactly as written.
     if a.source_id == b.source_id && a.def_index == b.def_index && a.transient_id == b.transient_id
     {
-        return false;
+        return ShapeDependency::Never;
     }
     if let Some(dependent) = granted_static_dependency(a, b) {
-        return dependent;
+        return if dependent {
+            ShapeDependency::Dependent
+        } else {
+            ShapeDependency::Never
+        };
     }
+    // CR 613.8a(c): only effects of the same CDA class can depend on each other.
     if a.characteristic_defining != b.characteristic_defining {
-        return false;
+        return ShapeDependency::Never;
     }
 
     if matches!(b.modification, ContinuousModification::CopyValues { .. }) {
-        return true;
-    }
-
-    // If b changes types (AddType/RemoveType) and a's filter references a type
-    let b_changes_types = matches!(
-        &b.modification,
-        ContinuousModification::AddType { .. }
-            | ContinuousModification::RemoveType { .. }
-            | ContinuousModification::AddSubtype { .. }
-            | ContinuousModification::RemoveSubtype { .. }
-            | ContinuousModification::AddSupertype { .. }
-            | ContinuousModification::RemoveSupertype { .. }
-            | ContinuousModification::AddAllCreatureTypes
-            | ContinuousModification::AddAllBasicLandTypes
-            | ContinuousModification::AddAllLandTypes
-            | ContinuousModification::AddChosenSubtype { .. }
-            | ContinuousModification::SetBasicLandType { .. }
-            | ContinuousModification::SetChosenBasicLandType
-    );
-
-    if b_changes_types && filter_references_type(&a.affected_filter) {
-        return true;
+        return ShapeDependency::Dependent;
     }
 
     // If b adds/removes abilities and a's filter checks for abilities
@@ -11641,7 +11703,7 @@ fn depends_on(a: &ActiveContinuousEffect, b: &ActiveContinuousEffect, _state: &G
     );
 
     if b_changes_abilities && filter_references_ability(&a.affected_filter) {
-        return true;
+        return ShapeDependency::Dependent;
     }
 
     // CR 613.8a: b modifies power/toughness and a's filter compares P/T.
@@ -11659,7 +11721,296 @@ fn depends_on(a: &ActiveContinuousEffect, b: &ActiveContinuousEffect, _state: &G
             | ContinuousModification::SetDynamicToughness { .. }
     );
 
-    b_changes_pt && filter_references_pt_stat(&a.affected_filter)
+    if b_changes_pt && filter_references_pt_stat(&a.affected_filter) {
+        return ShapeDependency::Dependent;
+    }
+
+    // If b changes types (AddType/RemoveType) and a's filter references a type
+    let b_changes_types = matches!(
+        &b.modification,
+        ContinuousModification::AddType { .. }
+            | ContinuousModification::RemoveType { .. }
+            | ContinuousModification::AddSubtype { .. }
+            | ContinuousModification::RemoveSubtype { .. }
+            | ContinuousModification::AddSupertype { .. }
+            | ContinuousModification::RemoveSupertype { .. }
+            | ContinuousModification::AddAllCreatureTypes
+            | ContinuousModification::AddAllBasicLandTypes
+            | ContinuousModification::AddAllLandTypes
+            | ContinuousModification::AddAllNonbasicLandTypes
+            | ContinuousModification::AddChosenSubtype { .. }
+            | ContinuousModification::SetBasicLandType { .. }
+            | ContinuousModification::SetChosenBasicLandType
+    );
+
+    if b_changes_types && filter_references_type(&a.affected_filter) {
+        return ShapeDependency::MayChangeAffectedSet;
+    }
+
+    ShapeDependency::NoShapeAxis
+}
+
+/// CR 613.8a: whether settling the pair needs the board — the shape leaves the
+/// affected set open, or the provider removes rules-text abilities from objects
+/// and the dependent is generated by an object's ability, so applying the
+/// provider might end the dependent's existence (CR 305.7 / CR 613.1f).
+fn dependency_needs_board(
+    dependent: &ActiveContinuousEffect,
+    provider: &ActiveContinuousEffect,
+) -> bool {
+    match shape_dependency(dependent, provider) {
+        ShapeDependency::Never | ShapeDependency::Dependent => false,
+        ShapeDependency::MayChangeAffectedSet => true,
+        ShapeDependency::NoShapeAxis => {
+            modification_removes_rules_text_abilities(&provider.modification)
+                && effect_generator_is_removable(dependent)
+        }
+    }
+}
+
+/// The layer pass's working state that a CR 613.8a preview starts from.
+struct DependencyPreview<'a> {
+    restrict_to: Option<&'a BTreeSet<ObjectId>>,
+    abilities_suppressed: &'a HashSet<ObjectId>,
+    started_effect_sets: &'a StartedContinuousEffectSets,
+}
+
+/// CR 613.8a: does `dependent` depend on `provider` on the board as it stands
+/// (re-asked after each application, CR 613.8c)? The shape decides where it
+/// can; otherwise `provider` is applied to a scratch board and the dependency
+/// exists when that would end `dependent`'s existence or change what it
+/// applies to.
+fn depends_on_in_state(
+    state: &GameState,
+    dependent: &ActiveContinuousEffect,
+    provider: &ActiveContinuousEffect,
+    preview: &DependencyPreview<'_>,
+) -> bool {
+    match shape_dependency(dependent, provider) {
+        ShapeDependency::Never => false,
+        ShapeDependency::Dependent => true,
+        ShapeDependency::MayChangeAffectedSet => previewed_dependency(
+            state,
+            dependent,
+            provider,
+            preview,
+            AffectedSetCheck::Compare,
+        ),
+        ShapeDependency::NoShapeAxis => {
+            dependency_needs_board(dependent, provider)
+                && previewed_dependency(state, dependent, provider, preview, AffectedSetCheck::Skip)
+        }
+    }
+}
+
+/// Whether a CR 613.8a preview also compares the dependent's affected set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AffectedSetCheck {
+    Compare,
+    Skip,
+}
+
+/// CR 613.8a: apply `provider` to a scratch copy of the board and report
+/// whether that would change `dependent`'s existence (its generating ability
+/// removed, CR 305.7 / CR 613.1f) or, when asked, what it applies to.
+fn previewed_dependency(
+    state: &GameState,
+    dependent: &ActiveContinuousEffect,
+    provider: &ActiveContinuousEffect,
+    preview: &DependencyPreview<'_>,
+    affected_set: AffectedSetCheck,
+) -> bool {
+    // CR 613.6: an effect that has started applying keeps its set of objects
+    // and continues even if the ability generating it is removed.
+    if continuous_effect_group_key(state, dependent)
+        .is_some_and(|key| preview.started_effect_sets.contains_key(&key))
+    {
+        return false;
+    }
+    // An effect whose generator is already gone applies to nothing; it has
+    // nothing to wait for.
+    if unstarted_effect_generator_is_suppressed(dependent, preview.abilities_suppressed) {
+        return false;
+    }
+    let mut scratch = state.clone();
+    let mut scratch_suppressed = preview.abilities_suppressed.clone();
+    let mut scratch_started = preview.started_effect_sets.clone();
+    apply_continuous_effect_filtered(
+        &mut scratch,
+        provider,
+        preview.restrict_to,
+        &mut scratch_suppressed,
+        &mut LayerZoneObjectCache::default(),
+        &mut scratch_started,
+    );
+    // CR 613.8a "existence" + CR 305.7 / CR 613.1f: the provider removes the
+    // ability that generates the dependent.
+    if unstarted_effect_generator_is_suppressed(dependent, &scratch_suppressed) {
+        return true;
+    }
+    // CR 613.8a "what it applies to".
+    affected_set == AffectedSetCheck::Compare
+        && scan_effect_affected_ids(
+            state,
+            dependent,
+            preview.restrict_to,
+            &mut LayerZoneObjectCache::default(),
+        ) != scan_effect_affected_ids(
+            &scratch,
+            dependent,
+            preview.restrict_to,
+            &mut LayerZoneObjectCache::default(),
+        )
+}
+
+/// CR 613.8b-c: apply one layer's effects one at a time, choosing each next
+/// effect from the dependencies among those still waiting and re-deciding them
+/// against the board after every application (CR 613.8c). An effect waits for
+/// the effects it depends on; a dependency loop falls back to timestamp order
+/// among its members. Each effect's modifications in this layer apply together
+/// in written order (CR 613.7a).
+fn apply_effects_with_dependency_reevaluation(
+    state: &mut GameState,
+    effects: &[&ActiveContinuousEffect],
+    restrict_to: Option<&BTreeSet<ObjectId>>,
+    abilities_suppressed: &mut HashSet<ObjectId>,
+    zone_cache: &mut LayerZoneObjectCache,
+    started_effect_sets: &mut StartedContinuousEffectSets,
+) {
+    // CR 613.3 + CR 613.7: timestamp rank, CDAs first; `select_next_effect`
+    // reads node indices as that rank.
+    let sorted = order_by_timestamp(effects);
+    let sorted_refs: Vec<&ActiveContinuousEffect> = sorted.iter().collect();
+    let mut pending: Vec<Vec<&ActiveContinuousEffect>> = effect_nodes(&sorted_refs, state)
+        .into_iter()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| sorted_refs[entry])
+                .collect()
+        })
+        .collect();
+    while !pending.is_empty() {
+        let next = {
+            let preview = DependencyPreview {
+                restrict_to,
+                abilities_suppressed,
+                started_effect_sets,
+            };
+            let edges: Vec<Vec<usize>> = pending
+                .iter()
+                .enumerate()
+                .map(|(i, dependent)| {
+                    pending
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, provider)| {
+                            i != j
+                                && dependent.iter().any(|d| {
+                                    provider
+                                        .iter()
+                                        .any(|p| depends_on_in_state(state, d, p, &preview))
+                                })
+                        })
+                        .map(|(j, _)| j)
+                        .collect()
+                })
+                .collect();
+            select_next_effect(&edges)
+        };
+        for effect in pending.remove(next) {
+            apply_continuous_effect_filtered(
+                state,
+                effect,
+                restrict_to,
+                abilities_suppressed,
+                zone_cache,
+                started_effect_sets,
+            );
+        }
+    }
+}
+
+/// CR 613.3 + CR 613.7 + CR 613.8: apply one layer's bucket of effects in
+/// order. Shared by the full and incremental passes (`restrict_to`).
+fn apply_layer_bucket(
+    state: &mut GameState,
+    layer: Layer,
+    layer_effects: &[&ActiveContinuousEffect],
+    restrict_to: Option<&BTreeSet<ObjectId>>,
+    abilities_suppressed: &mut HashSet<ObjectId>,
+    zone_cache: &mut LayerZoneObjectCache,
+    started_effect_sets: &mut StartedContinuousEffectSets,
+) {
+    if layer == Layer::Ability && layer_effects.iter().any(|e| is_referenced_grant(e)) {
+        apply_ability_effects_with_referenced_grants(
+            state,
+            layer_effects,
+            restrict_to,
+            abilities_suppressed,
+            zone_cache,
+            started_effect_sets,
+        );
+        return;
+    }
+    if layer == Layer::Control {
+        apply_control_effects_in_dependency_order(
+            state,
+            layer_effects,
+            restrict_to,
+            abilities_suppressed,
+            zone_cache,
+            started_effect_sets,
+        );
+        return;
+    }
+    if !layer.has_dependency_ordering() {
+        for effect in &order_by_timestamp(layer_effects) {
+            apply_continuous_effect_filtered(
+                state,
+                effect,
+                restrict_to,
+                abilities_suppressed,
+                zone_cache,
+                started_effect_sets,
+            );
+        }
+        return;
+    }
+    // CR 613.8a: when some pair's dependency turns on the board, decide the
+    // whole bucket one application at a time (CR 613.8c); otherwise the
+    // state-blind relation's fixed graph gives the same order.
+    //
+    // The board-aware relation is scoped to layer 4 (CR 613.1d), where a type
+    // setter can end another type effect's existence or change what it applies
+    // to (Blood Moon and Urborg); the other layers keep the fixed graph.
+    let needs_board = layer == Layer::Type
+        && layer_effects.iter().any(|dependent| {
+            layer_effects
+                .iter()
+                .any(|provider| dependency_needs_board(dependent, provider))
+        });
+    if needs_board {
+        apply_effects_with_dependency_reevaluation(
+            state,
+            layer_effects,
+            restrict_to,
+            abilities_suppressed,
+            zone_cache,
+            started_effect_sets,
+        );
+        return;
+    }
+    for effect in &order_with_dependencies(layer_effects, state) {
+        apply_continuous_effect_filtered(
+            state,
+            effect,
+            restrict_to,
+            abilities_suppressed,
+            zone_cache,
+            started_effect_sets,
+        );
+    }
 }
 
 /// Check if a TargetFilter references a card type (used for dependency ordering).
@@ -12543,6 +12894,33 @@ fn unstarted_effect_generator_is_suppressed(
         || abilities_suppressed.contains(&source.object_id)
 }
 
+/// CR 613.1f + CR 613.8a: whether removing an object's abilities can end this
+/// effect's existence — the effects [`unstarted_effect_generator_is_suppressed`]
+/// can ever report suppressed: printed and granted statics, not resolution
+/// transients or synthesized effects without a static origin.
+fn effect_generator_is_removable(effect: &ActiveContinuousEffect) -> bool {
+    effect.def_index.is_some()
+        || (effect.transient_id.is_none()
+            && matches!(
+                effect.trigger_producer_origin,
+                Some(TriggerProducerOrigin::Static { .. })
+            ))
+}
+
+/// CR 305.7 + CR 613.1f: modifications whose application removes the
+/// rules-text abilities of the objects they apply to — setting a land's subtype
+/// to a basic land type, or removing all abilities. Exactly the
+/// `apply_continuous_effect_filtered` arms that add the recipient to
+/// `abilities_suppressed`.
+fn modification_removes_rules_text_abilities(modification: &ContinuousModification) -> bool {
+    matches!(
+        modification,
+        ContinuousModification::SetBasicLandType { .. }
+            | ContinuousModification::SetChosenBasicLandType
+            | ContinuousModification::RemoveAllAbilities
+    )
+}
+
 /// CR 611.3a + CR 611.3b: computes the set of zones `apply_continuous_effect_filtered`
 /// must scan for `filter`'s affected population. A bare filter (or a filter
 /// with a single explicit zone marker) yields exactly one zone, identical to
@@ -12782,6 +13160,80 @@ fn grant_ability_is_duplicate(
     obj.abilities[base_end..].iter().any(|a| a == granted)
 }
 
+/// CR 611.3a + CR 613.1: the objects an effect that has not started applying
+/// would apply to on the board as it stands — its affected filter and enabling
+/// condition, narrowed to `restrict_to` on the incremental path. The apply path
+/// and the CR 613.8a dependency preview share this one reading.
+fn scan_effect_affected_ids(
+    state: &GameState,
+    effect: &ActiveContinuousEffect,
+    restrict_to: Option<&BTreeSet<ObjectId>>,
+    zone_cache: &mut LayerZoneObjectCache,
+) -> Vec<ObjectId> {
+    let scan_ids =
+        declared_zone_self_static_candidates(state, effect, zone_cache).unwrap_or_else(|| {
+            effect_candidate_ids(state, &effect.affected_filter, effect.source_id, zone_cache)
+        });
+    // CR 109.5 + CR 611.2c: a continuous effect created by a RESOLVED spell
+    // or ability reads "you"/"your" as that spell or ability's controller,
+    // not as whoever controls the source object at the moment of some later
+    // layer pass. CR 109.5 fixes this for EVERY resolution-created case:
+    // "The words 'you' and 'your' on an object refer to the object's
+    // controller" (so, for a spell, the spell's controller); "For an
+    // activated ability, this is the player who activated the ability";
+    // "For a triggered ability, this is the controller of the object when
+    // the ability triggered". `effect.controller` is that player in all
+    // three cases. CR 611.2c makes only "the set of objects" dynamic for a
+    // rules-modifying continuous effect; the PLAYER reference stays fixed,
+    // so a controller-relative `affected` filter ("creatures your opponents
+    // control") must be evaluated against the snapshot the TCE already
+    // carries. A PRINTED static keeps the live reading (CR 109.5: "For a
+    // static ability, this is the current controller of the object it's
+    // on"), which is exactly what `transient_id` discriminates: `Some(..)`
+    // for resolution-created transients (`gather_transient_continuous_effects`),
+    // `None` for printed static-definition entries.
+    //
+    // Second half of the CR 611.2c migration that keeps the
+    // `MustAttackAwayFromSource` affected filter intact
+    // (`effects/effect.rs`) — see the T13 regression
+    // (`affected_population_does_not_follow_a_stolen_source`).
+    let condition_controller = active_effect_condition_controller(state, effect);
+    let ctx = FilterContext::from_source_with_controller(effect.source_id, condition_controller);
+    let condition_uses_recipient = effect
+        .condition
+        .as_ref()
+        .is_some_and(condition_uses_recipient_context);
+    let non_recipient_condition_passes = effect.condition.as_ref().is_none_or(|condition| {
+        condition_uses_recipient
+            || evaluate_condition(state, condition, condition_controller, effect.source_id)
+    });
+    // CR 607.2a: a pile filter's direct `ExiledBySource` membership reads the link store once for this scan, not per candidate.
+    let pile = super::filter::scan_linked_pile(state, &effect.affected_filter, &ctx);
+    let scan_ctx = ctx.scoped_to(&pile);
+    scan_ids
+        .iter()
+        // Incremental fast path: re-apply only to the freshly-entered objects.
+        // The rest of the battlefield was not reset and keeps its prior derived
+        // values, so re-applying to it would double-apply.
+        .filter(|&&id| restrict_to.is_none_or(|ids| ids.contains(&id)))
+        .filter(|&&id| matches_target_filter(state, id, &effect.affected_filter, &scan_ctx))
+        .filter(|&&id| {
+            non_recipient_condition_passes
+                && effect.condition.as_ref().is_none_or(|condition| {
+                    !condition_uses_recipient
+                        || evaluate_condition_with_recipient(
+                            state,
+                            condition,
+                            condition_controller,
+                            effect.source_id,
+                            id,
+                        )
+                })
+        })
+        .copied()
+        .collect()
+}
+
 fn apply_continuous_effect_filtered(
     state: &mut GameState,
     effect: &ActiveContinuousEffect,
@@ -12826,69 +13278,7 @@ fn apply_continuous_effect_filtered(
     let affected_ids: &[ObjectId] = if let Some(retained) = retained_affected_ids {
         retained
     } else {
-        let scan_ids = declared_zone_self_static_candidates(state, effect, zone_cache)
-            .unwrap_or_else(|| {
-                effect_candidate_ids(state, &effect.affected_filter, effect.source_id, zone_cache)
-            });
-        // CR 109.5 + CR 611.2c: a continuous effect created by a RESOLVED spell
-        // or ability reads "you"/"your" as that spell or ability's controller,
-        // not as whoever controls the source object at the moment of some later
-        // layer pass. CR 109.5 fixes this for EVERY resolution-created case:
-        // "The words 'you' and 'your' on an object refer to the object's
-        // controller" (so, for a spell, the spell's controller); "For an
-        // activated ability, this is the player who activated the ability";
-        // "For a triggered ability, this is the controller of the object when
-        // the ability triggered". `effect.controller` is that player in all
-        // three cases. CR 611.2c makes only "the set of objects" dynamic for a
-        // rules-modifying continuous effect; the PLAYER reference stays fixed,
-        // so a controller-relative `affected` filter ("creatures your opponents
-        // control") must be evaluated against the snapshot the TCE already
-        // carries. A PRINTED static keeps the live reading (CR 109.5: "For a
-        // static ability, this is the current controller of the object it's
-        // on"), which is exactly what `transient_id` discriminates: `Some(..)`
-        // for resolution-created transients (`gather_transient_continuous_effects`),
-        // `None` for printed static-definition entries.
-        //
-        // Second half of the CR 611.2c migration that keeps the
-        // `MustAttackAwayFromSource` affected filter intact
-        // (`effects/effect.rs`) — see the T13 regression
-        // (`affected_population_does_not_follow_a_stolen_source`).
-        let condition_controller = active_effect_condition_controller(state, effect);
-        let ctx =
-            FilterContext::from_source_with_controller(effect.source_id, condition_controller);
-        let condition_uses_recipient = effect
-            .condition
-            .as_ref()
-            .is_some_and(condition_uses_recipient_context);
-        let non_recipient_condition_passes = effect.condition.as_ref().is_none_or(|condition| {
-            condition_uses_recipient
-                || evaluate_condition(state, condition, condition_controller, effect.source_id)
-        });
-        // CR 607.2a: a pile filter's direct `ExiledBySource` membership reads the link store once for this scan, not per candidate.
-        let pile = super::filter::scan_linked_pile(state, &effect.affected_filter, &ctx);
-        let scan_ctx = ctx.scoped_to(&pile);
-        newly_affected_ids = scan_ids
-            .iter()
-            // Incremental fast path: re-apply only to the freshly-entered objects.
-            // The rest of the battlefield was not reset and keeps its prior derived
-            // values, so re-applying to it would double-apply.
-            .filter(|&&id| restrict_to.is_none_or(|ids| ids.contains(&id)))
-            .filter(|&&id| matches_target_filter(state, id, &effect.affected_filter, &scan_ctx))
-            .filter(|&&id| {
-                non_recipient_condition_passes
-                    && effect.condition.as_ref().is_none_or(|condition| {
-                        !condition_uses_recipient
-                            || evaluate_condition_with_recipient(
-                                state,
-                                condition,
-                                condition_controller,
-                                effect.source_id,
-                                id,
-                            )
-                    })
-            })
-            .copied()
-            .collect();
+        newly_affected_ids = scan_effect_affected_ids(state, effect, restrict_to, zone_cache);
         if let Some(key) = group_key {
             started_effect_sets
                 .entry(key)
@@ -13022,7 +13412,7 @@ fn apply_continuous_effect_filtered(
     //     is baked live, every evaluation, right here);
     // (b) a resolution-generated `AddKeyword { HexproofFrom(ChosenColor) }` grant whose
     //     source announced no colour at all (the `None` fallback arm of
-    //     `snapshot_transient_modifications`, CR 609.3 + follow-up F1) — the
+    //     `snapshot_transient_modifications`, CR 609.3) — the
     //     modification is left unresolved and still needs this live read;
     // (c) `ContinuousModification::AddChosenColor` (CR 105.3) — Mondo Gecko,
     //     Foraging Wickermaw;
@@ -13653,6 +14043,7 @@ fn apply_continuous_effect_filtered(
             | ContinuousModification::AddAllCreatureTypes
             | ContinuousModification::AddAllBasicLandTypes
             | ContinuousModification::AddAllLandTypes
+            | ContinuousModification::AddAllNonbasicLandTypes
             | ContinuousModification::AddChosenSubtype { .. }
             | ContinuousModification::AddChosenColor { .. }) => {
                 let applied = apply_type_or_color_modification(
@@ -14131,6 +14522,19 @@ pub(crate) fn apply_type_or_color_modification(
         // automatically via `apply_intrinsic_basic_land_mana_abilities`.
         ContinuousModification::AddAllLandTypes => {
             for subtype in crate::types::card_type::LAND_SUBTYPES {
+                if !obj.card_types.subtypes.iter().any(|s| s == subtype) {
+                    obj.card_types.subtypes.push((*subtype).to_string());
+                }
+            }
+        }
+        // CR 205.3i + CR 305.6: every land type except the five basic land
+        // types. Additive; no intrinsic mana ability comes with a nonbasic
+        // land type.
+        ContinuousModification::AddAllNonbasicLandTypes => {
+            for subtype in crate::types::card_type::LAND_SUBTYPES
+                .iter()
+                .filter(|subtype| subtype.parse::<BasicLandType>().is_err())
+            {
                 if !obj.card_types.subtypes.iter().any(|s| s == subtype) {
                     obj.card_types.subtypes.push((*subtype).to_string());
                 }

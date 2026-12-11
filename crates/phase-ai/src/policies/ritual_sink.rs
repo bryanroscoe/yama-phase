@@ -41,8 +41,22 @@
 //!   graveyard-scaled second half, any `AnyOneColor`/`Colorless` quantity
 //!   expression — is never vetoed at all, because its output is not knowable
 //!   card-locally.
-//! * Another ritual in hand is not counted as a sink: chaining rituals only
-//!   defers the same question, so it must not be the thing that answers it.
+//! * Colour is checked only when paying for the ritual can use up every mana
+//!   source the reach counts (`available_mana <=` effective casting cost from
+//!   `display_spell_cost`, CR 601.2f): the mana left is then the ritual's own
+//!   fixed output plus anything floating, so a follow-up's coloured pips must
+//!   come out of it (Cabal Ritual's {B}{B}{B} does not cast a {U}{U} spell).
+//!   With a source to spare, that source might make the missing colour, so the
+//!   check stays count-only. The pip match is card-local
+//!   (`ManaSupply::covers_pips`), never a payment solve.
+//! * A temporary mana-ability grant (Rain of Filth: "Until end of turn, lands
+//!   you control gain 'Sacrifice this land: Add {B}.'") is a ritual whose
+//!   output is one activation per permanent it grants to. It is recognised
+//!   card-locally (`temporary_mana_grant_parts`) before one battlefield walk
+//!   counts those permanents, and then faces the same sink question.
+//! * Another ritual or grant in hand is not counted as a sink: chaining rituals
+//!   only defers the same question, so it must not be the thing that answers
+//!   it.
 //! * A commander in the command zone is a sink like a hand card: CR 903.8 lets
 //!   it be cast from there for its cost plus the tax, and that zone is not
 //!   `player.hand`, so the hand scan alone would veto the ordinary Commander
@@ -52,6 +66,10 @@
 //!   counter) rather than a card. Mana abilities are never sinks (CR 605.1a:
 //!   they make mana, they do not spend it), and sorcery-speed activations
 //!   count only in our own main phase, mirroring the hand scan.
+//! * An alternative casting method or alternate spell face on a hand or
+//!   command-zone card (Morph/Disguise `{3}`, Prototype, Evoke, Adventure, Split)
+//!   that spends positive mana, fits reach and colours, and is legal in the
+//!   current timing window is a sink too (CR 601.2b, CR 708.4, CR 715.3a).
 //! * Storm/prowess payoffs on our own board (Aetherflux Reservoir, Guttersnipe,
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
 //!   the mana buys. That is the last stand-down.
@@ -62,22 +80,28 @@
 //! `available_mana` (one battlefield count), then a hand scan, then a
 //! command-zone scan (a handful of objects), then — only if all three fail —
 //! one battlefield walk that checks activation sinks and cast payoffs
-//! together. No `find_legal_targets`, no `feasible_mana_capacity`, no state
-//! clone.
+//! together. No `find_legal_targets`, no `feasible_mana_capacity`, no full
+//! state clones on ordinary single-method cards.
 
-use engine::game::casting::activation_cost_before_target_selection;
+use engine::game::casting::{
+    activation_cost_before_target_selection, display_alternative_spell_casts, display_spell_cost,
+};
 use engine::game::commander::commander_tax;
+use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
+use engine::game::static_abilities::player_mana_spend_permission_for_spell_object;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, Effect, ManaProduction,
+    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
+    Duration, Effect, ManaProduction, ManaSpendPermission, TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
+use engine::types::mana::{ManaCost, ManaType, ManaTypeSet};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 
@@ -85,8 +109,8 @@ use super::context::PolicyContext;
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use crate::ability_chain::collect_chain_effects;
 use crate::features::mana_ramp::is_ritual_parts;
-use crate::features::spellslinger_prowess::{has_prowess_parts, is_cast_payoff_parts};
 use crate::features::DeckFeatures;
+use crate::tactical_gate::object_pays_off_casts;
 use crate::zone_eval::available_mana;
 
 pub struct RitualSinkPolicy;
@@ -127,35 +151,66 @@ impl TacticalPolicy for RitualSinkPolicy {
             return neutral("ritual_sink_na");
         };
 
-        // 1. Card-local class check, before anything that reads the board.
-        if !is_ritual_parts(&ritual.card_types.core_types, &ritual.abilities) {
+        // 1–2. Card-local class check and output fold, before anything that
+        //      reads the board. A ritual's output is its fixed colour list; a
+        //      temporary mana-ability grant (Rain of Filth) is checked
+        //      card-locally first and only then counts the permanents it grants
+        //      to. A non-fixed producer is not knowable here.
+        let output = if is_ritual_parts(&ritual.card_types.core_types, &ritual.abilities) {
+            let Some(colors) = fixed_mana_output(&ritual.abilities) else {
+                return neutral("ritual_sink_output_unknown");
+            };
+            colors
+        } else if let Some(grants) = temporary_mana_grant_parts(ritual) {
+            granted_mana_output(ctx, ritual.id, &grants)
+        } else {
             return neutral("ritual_sink_na");
-        }
-
-        // 2. Card-local output fold. A non-fixed producer is not knowable here.
-        let Some(produced) = fixed_mana_output(&ritual.abilities) else {
-            return neutral("ritual_sink_output_unknown");
         };
+        let produced = output.total();
         if produced == 0 {
             return neutral("ritual_sink_output_unknown");
         }
 
         // 3. What the pool can reach once the ritual has been paid for and has
-        //    resolved. `saturating_sub` because `available_mana` counts sources
-        //    rather than solving payment, so it can read below the ritual's own
-        //    mana value in states where the cast is nonetheless legal.
-        let reach = available_mana(ctx.state, ctx.ai_player)
-            .saturating_sub(ritual.mana_cost.mana_value())
+        //    resolved, using the engine's cost-modification authority
+        //    (`display_spell_cost`, CR 601.2f) so cost reductions set both
+        //    remaining reach and whether payment exhausts every counted source.
+        //    `saturating_sub` handles `available_mana` counting sources rather
+        //    than solving payment, so it can read below `ritual_cost` when the
+        //    cast is nonetheless legal.
+        let available = available_mana(ctx.state, ctx.ai_player);
+        let ritual_cost = display_spell_cost(ctx.state, ctx.ai_player, ritual.id)
+            .map_or_else(|| ritual.mana_cost.mana_value(), |cost| cost.mana_value());
+        let reach = available
+            .saturating_sub(ritual_cost)
             .saturating_add(produced);
 
+        // 3b. Colour. When paying for the ritual can use up every mana source
+        //     the AI counts, the only mana left afterwards is what the ritual
+        //     adds plus what was already floating, so a follow-up's coloured
+        //     pips must come out of that (CR 106.4 + CR 601.2h): Cabal Ritual's
+        //     {B}{B}{B} does not cast a {U} spell. With a source to spare the
+        //     check stays count-only, the stand-down direction. So does it when
+        //     a source yields more than `available_mana`'s one per source
+        //     (`mana_capacity` reads every source's real yield): Dimir Aqueduct
+        //     pays the ritual's {B} and still leaves {U}. That sweep runs only
+        //     once the count alone leaves nothing spare.
+        let colors = (available <= ritual_cost
+            && crate::reach::mana_capacity(ctx.state, ctx.ai_player) <= available)
+            .then(|| {
+                let mut supply = output;
+                supply.add_pool(ctx.state, ctx.ai_player);
+                supply
+            });
+
         // 4. Hand scan for something the mana could actually buy.
-        if hand_has_sink(ctx, *object_id, reach) {
+        if hand_has_sink(ctx, *object_id, reach, colors.as_ref()) {
             return neutral("ritual_sink_present");
         }
 
         // 5. CR 903.8: a commander in the command zone is castable from there
         //    and is not in `player.hand`, so the hand scan cannot see it.
-        if command_zone_has_sink(ctx, reach) {
+        if command_zone_has_sink(ctx, reach, colors.as_ref()) {
             return neutral("ritual_sink_commander");
         }
 
@@ -172,7 +227,93 @@ impl TacticalPolicy for RitualSinkPolicy {
     }
 }
 
-/// Total mana a spell's unconditional chain adds, or `None` when any
+/// Mana a ritual leaves in the pool, by type (CR 106.1b order: W, U, B, R, G,
+/// C). A supply, not a payment solve: it answers whether coloured pips can be
+/// matched to it, never which source pays what.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ManaSupply([u32; 6]);
+
+impl ManaSupply {
+    fn add(&mut self, mana_type: ManaType, count: u32) {
+        let slot = &mut self.0[mana_type as usize];
+        *slot = slot.saturating_add(count);
+    }
+
+    fn total(&self) -> u32 {
+        self.0
+            .iter()
+            .fold(0u32, |sum, count| sum.saturating_add(*count))
+    }
+
+    /// CR 106.4: mana already floating stays in the pool for the follow-up.
+    /// Restricted floating mana is counted as unrestricted, the stand-down
+    /// direction.
+    fn add_pool(&mut self, state: &GameState, player: PlayerId) {
+        let Some(pool) = state.players.get(player.0 as usize).map(|p| &p.mana_pool) else {
+            return;
+        };
+        for mana_type in ManaType::ALL {
+            self.add(mana_type, pool.count_color(mana_type) as u32);
+        }
+    }
+
+    /// Whether the coloured and colourless pips of `cost` can each take a
+    /// distinct mana of this supply (CR 601.2h; generic mana is the reach
+    /// check's job). Hall's condition over the six mana types: for every set
+    /// of types, the pips that accept only types in that set must not
+    /// outnumber the supply of those types. Exact for this bipartite shape and
+    /// a fixed 64-subset walk per card.
+    ///
+    /// When `permission` applies (CR 609.4b), each single-mana pip allowed by
+    /// the concession may be paid with any mana type: `AnyColor` relaxes
+    /// coloured pips but not `{C}` (CR 106.1a), while `AnyTypeOrColor` also
+    /// relaxes `{C}` (CR 118.14).
+    ///
+    /// A pip whose payment is not one mana of a named type (Phyrexian life,
+    /// {2/W}'s two generic, {S}, {Z}, {X}) is left out: it may be paid another
+    /// way, so leaving it out over-states what is castable — the stand-down
+    /// direction.
+    fn covers_pips(&self, cost: &ManaCost, permission: Option<ManaSpendPermission>) -> bool {
+        let ManaCost::Cost { shards, .. } = cost else {
+            return true;
+        };
+        let all_types: ManaTypeSet = ManaType::ALL.into_iter().collect();
+        let pips: Vec<ManaTypeSet> = shards
+            .iter()
+            .filter_map(|shard| {
+                let types = shard.single_mana_payment_types()?;
+                if permission.is_some_and(|perm| {
+                    types
+                        .iter()
+                        .any(|required| perm.allows_payment_as(required))
+                }) {
+                    Some(all_types)
+                } else {
+                    Some(types)
+                }
+            })
+            .collect();
+        if pips.is_empty() {
+            return true;
+        }
+        (1u8..64).all(|mask| {
+            let types = ManaType::ALL
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .fold(ManaTypeSet::EMPTY, |set, (_, mana_type)| {
+                    set.with(mana_type)
+                });
+            let demand = pips.iter().filter(|pip| pip.is_subset_of(types)).count() as u32;
+            let supply = types.iter().fold(0u32, |sum, mana_type| {
+                sum.saturating_add(self.0[mana_type as usize])
+            });
+            demand <= supply
+        })
+    }
+}
+
+/// What a spell's unconditional chain adds, by type, or `None` when any
 /// `Effect::Mana` in that chain is not a fixed colour list.
 ///
 /// Only `AbilityKind::Spell` chains count — the same abilities `is_ritual_parts`
@@ -185,8 +326,8 @@ impl TacticalPolicy for RitualSinkPolicy {
 /// a conditional second half (Cabal Ritual's threshold "instead" parses as a
 /// `sub_ability`) is double-counted — over-counting reach only makes a hand
 /// card look reachable, which is the stand-down direction.
-fn fixed_mana_output(abilities: &[AbilityDefinition]) -> Option<u32> {
-    let mut total: u32 = 0;
+fn fixed_mana_output(abilities: &[AbilityDefinition]) -> Option<ManaSupply> {
+    let mut supply = ManaSupply::default();
     for ability in abilities.iter().filter(|a| a.kind == AbilityKind::Spell) {
         for effect in collect_chain_effects(ability) {
             let Effect::Mana { produced, .. } = effect else {
@@ -195,14 +336,216 @@ fn fixed_mana_output(abilities: &[AbilityDefinition]) -> Option<u32> {
             let ManaProduction::Fixed { colors, .. } = produced else {
                 return None;
             };
-            total = total.saturating_add(colors.len() as u32);
+            for color in colors {
+                supply.add(ManaType::from(*color), 1);
+            }
         }
     }
-    Some(total)
+    Some(supply)
 }
 
-/// True when some nonland card in hand other than `ritual_id` costs at most
-/// `reach` AND can legally be cast in this window.
+/// One "until end of turn, [permanents] gain '[cost]: Add [mana].'" grant:
+/// which permanents gain the mana ability and what one activation adds.
+struct TemporaryManaGrant<'a> {
+    affected: &'a TargetFilter,
+    per_activation: ManaSupply,
+}
+
+/// Card-local class check for a temporary mana-ability grant spell (Rain of
+/// Filth: "Until end of turn, lands you control gain 'Sacrifice this land: Add
+/// {B}.'"): an instant or sorcery whose every spell instruction is a
+/// `GenericEffect` lasting until end of turn (CR 514.2 + CR 611.2a) whose
+/// every static only grants mana abilities (CR 605.1a) with a fixed colour
+/// list. Such a spell is a ritual whose output is the permanents it grants to,
+/// so the same sink question applies. `None` for anything else, including a
+/// grant with any other modification or a variable output.
+fn temporary_mana_grant_parts(spell: &GameObject) -> Option<Vec<TemporaryManaGrant<'_>>> {
+    if !spell
+        .card_types
+        .core_types
+        .iter()
+        .any(|core_type| matches!(core_type, CoreType::Instant | CoreType::Sorcery))
+    {
+        return None;
+    }
+    let mut grants = Vec::new();
+    for ability in spell
+        .abilities
+        .iter()
+        .filter(|a| a.kind == AbilityKind::Spell)
+    {
+        for effect in collect_chain_effects(ability) {
+            let Effect::GenericEffect {
+                static_abilities,
+                duration,
+                ..
+            } = effect
+            else {
+                return None;
+            };
+            let lasts_the_turn = matches!(duration, Some(Duration::UntilEndOfTurn))
+                || duration.is_none() && matches!(ability.duration, Some(Duration::UntilEndOfTurn));
+            if !lasts_the_turn {
+                return None;
+            }
+            for definition in static_abilities {
+                let affected = definition.affected.as_ref()?;
+                let mut per_activation = ManaSupply::default();
+                for modification in &definition.modifications {
+                    let ContinuousModification::GrantAbility {
+                        definition: granted,
+                    } = modification
+                    else {
+                        return None;
+                    };
+                    if !is_mana_ability(granted) {
+                        return None;
+                    }
+                    let output = fixed_mana_output_of_chain(granted)?;
+                    for mana_type in ManaType::ALL {
+                        per_activation.add(mana_type, output.0[mana_type as usize]);
+                    }
+                }
+                grants.push(TemporaryManaGrant {
+                    affected,
+                    per_activation,
+                });
+            }
+        }
+    }
+    (!grants.is_empty()).then_some(grants)
+}
+
+/// [`fixed_mana_output`] for one ability's chain of any kind.
+fn fixed_mana_output_of_chain(ability: &AbilityDefinition) -> Option<ManaSupply> {
+    let mut supply = ManaSupply::default();
+    for effect in collect_chain_effects(ability) {
+        let Effect::Mana { produced, .. } = effect else {
+            continue;
+        };
+        let ManaProduction::Fixed { colors, .. } = produced else {
+            return None;
+        };
+        for color in colors {
+            supply.add(ManaType::from(*color), 1);
+        }
+    }
+    Some(supply)
+}
+
+/// Total mana the grants make available this turn: one activation per
+/// battlefield permanent the AI controls that the grant affects. Tapped
+/// permanents count — a granted sacrifice ability needs no tap (CR 602.2) — so
+/// this is the most the grant can add; over-counting only makes a sink look
+/// reachable, the stand-down direction. One battlefield walk, run only after
+/// the card-local class check.
+fn granted_mana_output(
+    ctx: &PolicyContext<'_>,
+    spell_id: ObjectId,
+    grants: &[TemporaryManaGrant<'_>],
+) -> ManaSupply {
+    let filter_context = FilterContext::from_source(ctx.state, spell_id);
+    let mut supply = ManaSupply::default();
+    for &id in &ctx.state.battlefield {
+        let Some(object) = ctx.state.objects.get(&id) else {
+            continue;
+        };
+        if object.controller != ctx.ai_player {
+            continue;
+        }
+        for grant in grants {
+            if matches_target_filter(ctx.state, id, grant.affected, &filter_context) {
+                for mana_type in ManaType::ALL {
+                    supply.add(mana_type, grant.per_activation.0[mana_type as usize]);
+                }
+            }
+        }
+    }
+    supply
+}
+
+/// A spell that is itself a ritual-class producer: a fixed-output ritual or a
+/// temporary mana-ability grant. Never a sink — chaining defers the question.
+fn is_mana_producer_spell(object: &GameObject) -> bool {
+    is_ritual_parts(&object.card_types.core_types, &object.abilities)
+        || temporary_mana_grant_parts(object).is_some()
+}
+
+/// CR 609.4b + CR 106.1a + CR 118.14: whether `supply` covers `cost`'s
+/// coloured and colourless pips, consulting the engine's spend-permission
+/// authority only when raw pip matching fails.
+fn supply_covers_cost(
+    ctx: &PolicyContext<'_>,
+    supply: &ManaSupply,
+    object_id: ObjectId,
+    cost: &ManaCost,
+) -> bool {
+    if supply.covers_pips(cost, None) {
+        return true;
+    }
+    let Some(permission) =
+        player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, object_id)
+    else {
+        return false;
+    };
+    supply.covers_pips(cost, Some(permission))
+}
+
+/// CR 601.2f + CR 601.2h + CR 609.4b + CR 118.14: fast-path check against
+/// printed mana value and raw pips, falling back to the engine's
+/// cost-reduction authority (`display_spell_cost`) and spend permissions
+/// only when the raw check fails.
+fn sink_spell_covered(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    printed_total_mv: u32,
+    reach: u32,
+    colors: Option<&ManaSupply>,
+) -> bool {
+    if printed_total_mv <= reach
+        && colors.is_none_or(|supply| supply.covers_pips(&obj.mana_cost, None))
+    {
+        return true;
+    }
+    if let Some(effective) = display_spell_cost(ctx.state, ctx.ai_player, obj.id) {
+        return effective.mana_value() <= reach
+            && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &effective));
+    }
+    printed_total_mv <= reach
+        && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &obj.mana_cost))
+}
+
+/// CR 601.2b + CR 601.2f + CR 702.37c + CR 702.168b + CR 708.4: whether any
+/// alternative casting method or alternate spell face (Morph/Disguise face-down
+/// `{3}`, Prototype, Evoke, Adventure/Omen, Split/MDFC back face, etc.) spends
+/// positive mana (or `{X}`), fits `reach` and `colors`, and is legal in this
+/// timing window.
+fn alternative_cast_is_covered(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    reach: u32,
+    colors: Option<&ManaSupply>,
+    main_phase: bool,
+) -> bool {
+    display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id)
+        .into_iter()
+        .any(|alt| {
+            (alt.instant_speed || main_phase)
+                && matches!(alt.mana_cost, ManaCost::Cost { .. })
+                && (alt.mana_cost.mana_value() > 0 || alt.mana_cost.has_x())
+                && alt.mana_cost.mana_value() <= reach
+                && colors.is_none_or(|supply| {
+                    supply.covers_pips(&alt.mana_cost, None)
+                        || alt
+                            .spend_permission
+                            .is_some_and(|perm| supply.covers_pips(&alt.mana_cost, Some(perm)))
+                })
+        })
+}
+
+/// True when some nonland card in hand (or a card castable through an
+/// alternative method, such as a Morph land) other than `ritual_id` costs at
+/// most `reach` AND can legally be cast in this window.
 ///
 /// CR 304.1 + CR 702.8a: an instant, or a card with flash, is castable whenever
 /// the AI has priority, so it counts unconditionally. CR 307.1: everything else
@@ -213,7 +556,16 @@ fn fixed_mana_output(abilities: &[AbilityDefinition]) -> Option<u32> {
 ///
 /// Another ritual is not a sink: chaining rituals defers the question this
 /// policy is asking rather than answering it.
-fn hand_has_sink(ctx: &PolicyContext<'_>, ritual_id: ObjectId, reach: u32) -> bool {
+///
+/// `colors` is `Some` when the ritual's own output (plus floating mana) is all
+/// the mana left (see the verdict's step 3b); a sink must then also have its
+/// coloured pips covered by it.
+fn hand_has_sink(
+    ctx: &PolicyContext<'_>,
+    ritual_id: ObjectId,
+    reach: u32,
+    colors: Option<&ManaSupply>,
+) -> bool {
     let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
         return false;
     };
@@ -225,19 +577,19 @@ fn hand_has_sink(ctx: &PolicyContext<'_>, ritual_id: ObjectId, reach: u32) -> bo
         let Some(obj) = ctx.state.objects.get(&oid) else {
             return false;
         };
-        if obj.card_types.core_types.contains(&CoreType::Land) {
+        if is_mana_producer_spell(obj) {
             return false;
         }
-        if is_ritual_parts(&obj.card_types.core_types, &obj.abilities) {
-            return false;
-        }
-        obj.mana_cost.mana_value() <= reach && castable_in_window(obj, main_phase)
+        let normal_covered = !obj.card_types.core_types.contains(&CoreType::Land)
+            && castable_in_window(obj, main_phase)
+            && sink_spell_covered(ctx, obj, obj.mana_cost.mana_value(), reach, colors);
+        normal_covered || alternative_cast_is_covered(ctx, obj, reach, colors, main_phase)
     })
 }
 
 /// CR 307.1: whether this is a main phase of the AI's own turn — the window in
 /// which sorcery-speed casts and activations are legal.
-fn own_main_phase(ctx: &PolicyContext<'_>) -> bool {
+pub(super) fn own_main_phase(ctx: &PolicyContext<'_>) -> bool {
     turn_decision_maker(ctx.state) == ctx.ai_player
         && matches!(
             ctx.state.phase,
@@ -256,21 +608,22 @@ fn castable_in_window(obj: &GameObject, main_phase: bool) -> bool {
 /// from there with `reach` in this window. CR 903.8: the cast costs the
 /// commander's mana cost plus {2} for each previous cast from the command zone,
 /// so the tax is part of the price the ritual has to cover.
-fn command_zone_has_sink(ctx: &PolicyContext<'_>, reach: u32) -> bool {
+fn command_zone_has_sink(ctx: &PolicyContext<'_>, reach: u32, colors: Option<&ManaSupply>) -> bool {
     let main_phase = own_main_phase(ctx);
     ctx.state.command_zone.iter().any(|&id| {
         let Some(obj) = ctx.state.objects.get(&id) else {
             return false;
         };
+        let printed_with_tax = obj
+            .mana_cost
+            .mana_value()
+            .saturating_add(commander_tax(ctx.state, id));
         obj.owner == ctx.ai_player
             && obj.is_commander
-            && !is_ritual_parts(&obj.card_types.core_types, &obj.abilities)
-            && obj
-                .mana_cost
-                .mana_value()
-                .saturating_add(commander_tax(ctx.state, id))
-                <= reach
-            && castable_in_window(obj, main_phase)
+            && !is_mana_producer_spell(obj)
+            && ((castable_in_window(obj, main_phase)
+                && sink_spell_covered(ctx, obj, printed_with_tax, reach, colors))
+                || alternative_cast_is_covered(ctx, obj, reach, colors, main_phase))
     })
 }
 
@@ -296,13 +649,7 @@ fn battlefield_sink(ctx: &PolicyContext<'_>, reach: u32) -> Option<&'static str>
                 activation_is_sink(ctx, obj.id, index, ability, reach, main_phase)
             }) {
                 Some("ritual_sink_activation")
-            } else if has_prowess_parts(&obj.keywords)
-                || is_cast_payoff_parts(
-                    obj.trigger_definitions
-                        .iter_unchecked()
-                        .map(|entry| &entry.definition),
-                )
-            {
+            } else if object_pays_off_casts(obj) {
                 Some("ritual_sink_cast_payoff")
             } else {
                 None
@@ -336,26 +683,12 @@ fn activation_is_sink(
     if sorcery_speed && !main_phase {
         return false;
     }
-    let Some(cost) = &ability.cost else {
+    if ability.cost.is_none() {
         return false;
-    };
-    let mut has_defined_x = false;
-    cost.for_each_cost_node(&mut |leg| {
-        has_defined_x |= matches!(
-            leg,
-            AbilityCost::ManaDynamic {
-                printed: Some(_),
-                ..
-            }
-        );
-    });
-    let amount = if has_defined_x {
-        activation_cost_before_target_selection(ctx.state, ctx.ai_player, source, index)
-            .as_ref()
-            .and_then(activation_mana_value)
-    } else {
-        activation_mana_value(cost)
-    };
+    }
+    let amount = activation_cost_before_target_selection(ctx.state, ctx.ai_player, source, index)
+        .as_ref()
+        .and_then(activation_mana_value);
     amount.is_some_and(|mana_value| mana_value >= 1 && mana_value <= reach)
 }
 
@@ -365,7 +698,7 @@ fn activation_is_sink(
 /// mana arm. Legacy quantity-only mana uses the policy's one-mana estimate.
 /// The engine has already priced a text-defined X before this fold. Every other cost shape (tap, sacrifice,
 /// life, discard, …) spends no mana and is not what a ritual buys.
-fn activation_mana_value(cost: &AbilityCost) -> Option<u32> {
+pub(super) fn activation_mana_value(cost: &AbilityCost) -> Option<u32> {
     match cost {
         AbilityCost::Mana { cost } => Some(cost.mana_value()),
         AbilityCost::ManaDynamic { printed: None, .. } => Some(1),
@@ -968,5 +1301,919 @@ mod tests {
     #[test]
     fn registry_registers_ritual_sink() {
         assert!(PolicyRegistry::default().has_policy(PolicyId::RitualSink));
+    }
+
+    // ---- Colour-aware sinks and temporary mana-ability grants ----
+
+    use engine::game::scenario::{GameScenario, P0, P1};
+    use engine::types::mana::ManaCostShard;
+
+    const CABAL_RITUAL_ORACLE: &str =
+        "Add {B}{B}{B}.\nThreshold — Add {B}{B}{B}{B}{B} instead if there are seven or more cards in your graveyard.";
+    const RAIN_OF_FILTH_ORACLE: &str =
+        "Until end of turn, lands you control gain \"Sacrifice this land: Add {B}.\"";
+
+    fn cost(generic: u32, shards: Vec<ManaCostShard>) -> ManaCost {
+        ManaCost::Cost { shards, generic }
+    }
+
+    /// The AI's own precombat main with `lands` untapped Swamps, `spell` (from
+    /// Oracle) in hand at `spell_cost`, and a creature at `follow_up` in hand.
+    fn producer_board(
+        lands: usize,
+        name: &str,
+        oracle: &str,
+        spell_cost: ManaCost,
+        follow_up: ManaCost,
+    ) -> (GameState, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..lands {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+            .with_mana_cost(spell_cost)
+            .id();
+        scenario
+            .add_creature_to_hand(P0, "Follow Up", 2, 2)
+            .with_mana_cost(follow_up);
+        let runner = scenario.build();
+        (runner.state().clone(), spell)
+    }
+
+    fn cabal_board(lands: usize, follow_up: ManaCost) -> (GameState, ObjectId) {
+        producer_board(
+            lands,
+            "Cabal Ritual",
+            CABAL_RITUAL_ORACLE,
+            cost(1, vec![ManaCostShard::Black]),
+            follow_up,
+        )
+    }
+
+    fn verdict_of(state: &GameState, spell: ObjectId) -> PolicyVerdict {
+        verdict(state, spell, state.objects[&spell].card_id)
+    }
+
+    /// Cabal Ritual on two Swamps leaves only {B}s: a {U}{U} follow-up is out
+    /// of reach although its mana value is not.
+    #[test]
+    fn fixed_colour_ritual_cannot_buy_an_off_colour_follow_up() {
+        let (state, ritual) = cabal_board(2, cost(0, vec![ManaCostShard::Blue; 2]));
+        assert!(
+            is_ritual_parts(
+                &state.objects[&ritual].card_types.core_types,
+                &state.objects[&ritual].abilities
+            ),
+            "reach guard: the parsed Cabal Ritual is a ritual"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+    }
+
+    /// Positive controls: an on-colour follow-up, a hybrid pip the ritual's
+    /// colour pays, and a spare source (three Swamps for a two-mana ritual)
+    /// each keep the cast.
+    #[test]
+    fn fixed_colour_ritual_with_a_payable_or_spare_source_follow_up_is_kept() {
+        let (state, ritual) = cabal_board(2, cost(0, vec![ManaCostShard::Black; 2]));
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let (state, ritual) = cabal_board(2, cost(0, vec![ManaCostShard::BlueBlack; 2]));
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let (state, ritual) = cabal_board(3, cost(0, vec![ManaCostShard::Blue; 2]));
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+    }
+
+    /// CR 106.4: mana already floating stays for the follow-up and can pay its
+    /// off-colour pip.
+    #[test]
+    fn floating_mana_covers_the_missing_colour() {
+        let (mut state, ritual) = cabal_board(2, cost(0, vec![ManaCostShard::Blue]));
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+        state.players[0]
+            .mana_pool
+            .add(engine::types::mana::ManaUnit::new(
+                engine::types::mana::ManaType::Blue,
+                ObjectId(0),
+                false,
+                vec![],
+            ));
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+    }
+
+    /// Dark Ritual paid from one source, with Divination ({2}{U}) to follow.
+    /// `aqueduct` makes that source Dimir Aqueduct ("{T}: Add {U}{B}."),
+    /// otherwise a Swamp.
+    fn dark_ritual_board(aqueduct: bool) -> (GameState, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        if aqueduct {
+            scenario.add_land_from_oracle(P0, "Dimir Aqueduct", "{T}: Add {U}{B}.");
+        } else {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+            .with_mana_cost(cost(2, vec![ManaCostShard::Blue]));
+        (scenario.build().state().clone(), ritual)
+    }
+
+    /// A source making two mana is counted as one, so after paying the ritual
+    /// it still has mana (here the {U}) the colour check can't see: the check
+    /// stands down to the count. A single-mana Swamp keeps it.
+    #[test]
+    fn multi_mana_source_stands_the_colour_check_down() {
+        let (state, ritual) = dark_ritual_board(false);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+        let (state, ritual) = dark_ritual_board(true);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+    }
+
+    /// Hall's condition, not a greedy pass: two pips that both accept only
+    /// blue need two blue, whatever the hybrid order.
+    #[test]
+    fn pip_cover_is_an_exact_matching() {
+        let mut supply = ManaSupply::default();
+        supply.add(ManaType::Blue, 1);
+        supply.add(ManaType::White, 1);
+        assert!(supply.covers_pips(
+            &cost(3, vec![ManaCostShard::WhiteBlue, ManaCostShard::Blue]),
+            None,
+        ));
+        assert!(!supply.covers_pips(
+            &cost(
+                0,
+                vec![
+                    ManaCostShard::Blue,
+                    ManaCostShard::BlueBlack,
+                    ManaCostShard::Blue
+                ]
+            ),
+            None,
+        ));
+        // Phyrexian and {2/W} pips are payable another way: left out.
+        assert!(supply.covers_pips(
+            &cost(
+                0,
+                vec![ManaCostShard::PhyrexianRed, ManaCostShard::TwoGreen]
+            ),
+            None,
+        ));
+        let mut black_only = ManaSupply::default();
+        black_only.add(ManaType::Black, 3);
+        let two_u = cost(2, vec![ManaCostShard::Blue]);
+        let two_c = cost(2, vec![ManaCostShard::Colorless]);
+        assert!(!black_only.covers_pips(&two_u, None));
+        assert!(black_only.covers_pips(&two_u, Some(ManaSpendPermission::AnyColor)));
+        // CR 106.1a + CR 609.4b: "any color" relaxes coloured pips, not {C}.
+        assert!(!black_only.covers_pips(&two_c, Some(ManaSpendPermission::AnyColor)));
+        // CR 118.14: "mana of any type" also relaxes {C}.
+        assert!(black_only.covers_pips(&two_c, Some(ManaSpendPermission::AnyTypeOrColor)));
+    }
+
+    fn rain_board(lands: usize, follow_up_generic: u32) -> (GameState, ObjectId) {
+        producer_board(
+            lands,
+            "Rain of Filth",
+            RAIN_OF_FILTH_ORACLE,
+            cost(0, vec![ManaCostShard::Black]),
+            cost(follow_up_generic, Vec::new()),
+        )
+    }
+
+    /// Turn one, one Swamp: Rain of Filth leaves one sacrifice for {B}, so a
+    /// three-mana follow-up is out of reach and the card is wasted.
+    #[test]
+    fn temporary_mana_grant_with_no_reachable_sink_is_rejected() {
+        let (state, rain) = rain_board(1, 3);
+        assert!(
+            temporary_mana_grant_parts(&state.objects[&rain]).is_some(),
+            "reach guard: the parsed Rain of Filth is a temporary mana grant: {:#?}",
+            state.objects[&rain].abilities
+        );
+        assert_rejected(verdict_of(&state, rain), "ritual_no_sink");
+    }
+
+    /// Three Swamps: after paying {B}, two taps plus three sacrifices reach a
+    /// five-mana follow-up.
+    #[test]
+    fn temporary_mana_grant_with_a_reachable_sink_is_kept() {
+        let (state, rain) = rain_board(3, 5);
+        assert_neutral(verdict_of(&state, rain), "ritual_sink_present");
+        let (state, rain) = rain_board(3, 6);
+        assert_rejected(verdict_of(&state, rain), "ritual_no_sink");
+    }
+
+    /// Production path: the scored pool drops the Cabal Ritual cast with only
+    /// an off-colour follow-up and keeps it with an on-colour one.
+    #[test]
+    fn off_colour_ritual_is_dropped_from_the_scored_pool() {
+        let config = AiConfig::default();
+        let casts = |state: &GameState, spell: ObjectId| {
+            crate::search::score_candidates(state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                        && score.is_finite()
+                })
+        };
+        let (state, ritual) = cabal_board(2, cost(0, vec![ManaCostShard::Blue; 2]));
+        assert!(
+            engine::ai_support::candidate_actions(&state)
+                .iter()
+                .any(|candidate| matches!(
+                    candidate.action,
+                    GameAction::CastSpell { object_id, .. } if object_id == ritual
+                )),
+            "reach guard: the engine issues the Cabal Ritual cast"
+        );
+        assert!(!casts(&state, ritual), "the off-colour ritual is vetoed");
+        let (state, ritual) = cabal_board(2, cost(0, vec![ManaCostShard::Black; 2]));
+        assert!(casts(&state, ritual), "the on-colour ritual is kept");
+        let (state, ritual) = dark_ritual_board(true);
+        assert!(
+            casts(&state, ritual),
+            "Dark Ritual off Dimir Aqueduct into Divination is kept"
+        );
+        let (state, ritual) = dark_ritual_board(false);
+        assert!(
+            !casts(&state, ritual),
+            "Dark Ritual off a Swamp into Divination is vetoed"
+        );
+    }
+
+    /// Spend-as-any-color and mana-of-any-type permissions keep rituals that
+    /// fund off-colour follow-ups (and {C} when any-type applies) even when the
+    /// static source itself is tapped.
+    #[test]
+    fn spend_permission_keeps_off_colour_ritual_sink() {
+        const CHROMATIC_ORRERY: &str = "You may spend mana as though it were mana of any color.\n\
+{T}: Add {C}{C}{C}{C}{C}.\n\
+{5}, {T}: Draw a card for each color among permanents you control.";
+        const VIZIER_OF_THE_MENAGERIE: &str =
+            "You may look at the top card of your library any time.\n\
+You may cast creature spells from the top of your library.\n\
+You can spend mana of any type to cast creature spells.";
+
+        // 1. Tapped Chromatic Orrery + 1 Swamp + Dark Ritual + Divination ({2}{U}).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let orrery = scenario
+            .add_artifact_from_oracle(P0, "Chromatic Orrery", CHROMATIC_ORRERY)
+            .id();
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let divination = scenario
+            .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+            .with_mana_cost(cost(2, vec![ManaCostShard::Blue]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.objects.get_mut(&orrery).unwrap().tapped = true;
+        assert!(
+            state.objects[&orrery].tapped,
+            "reach guard: Orrery is tapped"
+        );
+        assert_eq!(
+            player_mana_spend_permission_for_spell_object(&state, P0, divination),
+            Some(ManaSpendPermission::AnyColor),
+            "reach guard: Orrery grants AnyColor while tapped"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let config = AiConfig::default();
+        assert!(
+            engine::ai_support::candidate_actions(&state)
+                .iter()
+                .any(|candidate| matches!(
+                    candidate.action,
+                    GameAction::CastSpell { object_id, .. } if object_id == ritual
+                )),
+            "reach guard: the engine issues the Dark Ritual cast"
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == ritual)
+                        && score.is_finite()
+                }),
+            "tapped Chromatic Orrery keeps Dark Ritual into Divination in the scored pool"
+        );
+
+        // 2. Tapped Chromatic Orrery does NOT cover a {2}{C} colourless pip (CR 106.1a).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let orrery = scenario
+            .add_artifact_from_oracle(P0, "Chromatic Orrery", CHROMATIC_ORRERY)
+            .id();
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Void Spell", false, "Draw a card.")
+            .with_mana_cost(cost(2, vec![ManaCostShard::Colorless]));
+        let mut state = scenario.build().state().clone();
+        state.objects.get_mut(&orrery).unwrap().tapped = true;
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 3. Vizier of the Menagerie covers {C} on creature spells, not sorceries.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_creature_from_oracle(
+            P0,
+            "Vizier of the Menagerie",
+            3,
+            4,
+            VIZIER_OF_THE_MENAGERIE,
+        );
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let eldrazi = scenario
+            .add_creature_to_hand(P0, "Eldrazi", 3, 2)
+            .with_mana_cost(cost(2, vec![ManaCostShard::Colorless]))
+            .id();
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            player_mana_spend_permission_for_spell_object(&state, P0, eldrazi),
+            Some(ManaSpendPermission::AnyTypeOrColor),
+            "reach guard: Vizier grants AnyTypeOrColor to creature spells"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_creature_from_oracle(
+            P0,
+            "Vizier of the Menagerie",
+            3,
+            4,
+            VIZIER_OF_THE_MENAGERIE,
+        );
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let divination = scenario
+            .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
+            .with_mana_cost(cost(2, vec![ManaCostShard::Blue]))
+            .id();
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            player_mana_spend_permission_for_spell_object(&state, P0, divination),
+            None,
+            "reach guard: Vizier does not apply to non-creature spells"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 4. Tapped Chromatic Orrery + {2}{U} commander in command zone (no hand sinks).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let orrery = scenario
+            .add_artifact_from_oracle(P0, "Chromatic Orrery", CHROMATIC_ORRERY)
+            .id();
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.objects.get_mut(&orrery).unwrap().tapped = true;
+        let cmd_id = create_object(
+            &mut state,
+            CardId(99),
+            AI,
+            "Blue Commander".to_string(),
+            Zone::Command,
+        );
+        let cmd_obj = state.objects.get_mut(&cmd_id).unwrap();
+        cmd_obj.card_types.core_types.push(CoreType::Creature);
+        cmd_obj.mana_cost = cost(2, vec![ManaCostShard::Blue]);
+        cmd_obj.is_commander = true;
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_commander");
+    }
+
+    /// CR 601.2f: colored cost reductions (Ragemonger: Minotaur spells cost
+    /// {B}{R} less to cast) eliminate off-colour printed pips and reduce total
+    /// mana value, so a ritual's mana can pay the modified cost.
+    #[test]
+    fn colored_cost_reduction_keeps_ritual_sink() {
+        const RAGEMONGER_ORACLE: &str = "Minotaur spells you cast cost {B}{R} less to cast. This effect reduces only the amount of colored mana you pay.";
+
+        let ragemonger_board = |subtypes: Vec<&str>, follow_up_cost: ManaCost| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario
+                .add_creature_from_oracle(P0, "Ragemonger", 2, 3, RAGEMONGER_ORACLE)
+                .with_subtypes(vec!["Minotaur", "Shaman"]);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let follow_up = scenario
+                .add_creature_to_hand(P0, "Follow Up Creature", 2, 2)
+                .with_subtypes(subtypes)
+                .with_mana_cost(follow_up_cost)
+                .id();
+            (scenario.build().state().clone(), ritual, follow_up)
+        };
+
+        // 1. Ragemonger reduces Minotaur Skullcleaver ({2}{R}) to {2}, payable by Dark Ritual's {B}{B}{B}.
+        let (state, ritual, skullcleaver) =
+            ragemonger_board(vec!["Minotaur"], cost(2, vec![ManaCostShard::Red]));
+        assert_eq!(
+            display_spell_cost(&state, P0, skullcleaver),
+            Some(cost(2, Vec::new())),
+            "reach guard: Ragemonger reduces {{2}}{{R}} Minotaur to {{2}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let config = AiConfig::default();
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == ritual)
+                        && score.is_finite()
+                }),
+            "Ragemonger keeps Dark Ritual into Minotaur Skullcleaver in the scored pool"
+        );
+
+        // 2. Printed MV 5 ({3}{B}{R}) reduced to {3} fits within reach 3.
+        let (state, ritual, big_minotaur) = ragemonger_board(
+            vec!["Minotaur"],
+            cost(3, vec![ManaCostShard::Black, ManaCostShard::Red]),
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, big_minotaur),
+            Some(cost(3, Vec::new())),
+            "reach guard: Ragemonger reduces {{3}}{{B}}{{R}} Minotaur to {{3}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 3. Negative control: non-Minotaur {2}{R} does not receive the reduction.
+        let (state, ritual, non_minotaur) =
+            ragemonger_board(vec!["Goblin"], cost(2, vec![ManaCostShard::Red]));
+        assert_eq!(
+            display_spell_cost(&state, P0, non_minotaur),
+            Some(cost(2, vec![ManaCostShard::Red])),
+            "reach guard: non-Minotaur keeps {{2}}{{R}}"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+    }
+
+    /// CR 601.2f: cost reductions on the ritual itself (Jet Medallion reducing
+    /// Cabal Ritual from `{1}{B}` to `{B}`) keep an untapped Island spare so
+    /// the colour veto stands down and expand reach from 3 to 4.
+    #[test]
+    fn ritual_cost_reduction_governs_colour_veto_and_reach() {
+        const JET_MEDALLION_ORACLE: &str = "Black spells you cast cost {1} less to cast.";
+        const SAPPHIRE_MEDALLION_ORACLE: &str = "Blue spells you cast cost {1} less to cast.";
+
+        let board =
+            |medallion: Option<(&str, &str)>, with_island: bool, follow_up_cost: ManaCost| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                scenario.add_basic_land(P0, ManaColor::Black);
+                if with_island {
+                    scenario.add_basic_land(P0, ManaColor::Blue);
+                }
+                if let Some((name, oracle)) = medallion {
+                    scenario.add_artifact_from_oracle(P0, name, oracle);
+                }
+                let ritual = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Cabal Ritual", true, CABAL_RITUAL_ORACLE)
+                    .with_mana_cost(cost(1, vec![ManaCostShard::Black]))
+                    .id();
+                let follow_up = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Follow Up", false, "Draw two cards.")
+                    .with_mana_cost(follow_up_cost)
+                    .id();
+                (scenario.build().state().clone(), ritual, follow_up)
+            };
+
+        // 1. Regression board: Jet Medallion + Swamp + Island + Cabal Ritual + Divination ({2}{U}).
+        let (state, ritual, _) = board(
+            Some(("Jet Medallion", JET_MEDALLION_ORACLE)),
+            true,
+            cost(2, vec![ManaCostShard::Blue]),
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, ritual),
+            Some(cost(0, vec![ManaCostShard::Black])),
+            "reach guard: Jet Medallion reduces Cabal Ritual to {{B}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let config = AiConfig::default();
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == ritual)
+                        && score.is_finite()
+                }),
+            "Jet Medallion keeps Cabal Ritual into Divination in the scored pool"
+        );
+
+        // 2. Reduced ritual cost expands reach: 2 sources - 1 + 3 = 4 buys a {4} spell.
+        let (state, ritual, four_drop) = board(
+            Some(("Jet Medallion", JET_MEDALLION_ORACLE)),
+            true,
+            cost(4, Vec::new()),
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, four_drop),
+            Some(cost(4, Vec::new())),
+            "reach guard: colourless follow-up is unreduced at {{4}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 3. Negative control: Jet Medallion with only 1 Swamp leaves no spare source.
+        let (state, ritual, _) = board(
+            Some(("Jet Medallion", JET_MEDALLION_ORACLE)),
+            false,
+            cost(2, vec![ManaCostShard::Blue]),
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 4. Negative control: Sapphire Medallion does not reduce Cabal Ritual.
+        let (state, ritual, _) = board(
+            Some(("Sapphire Medallion", SAPPHIRE_MEDALLION_ORACLE)),
+            true,
+            cost(2, vec![ManaCostShard::Blue]),
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, ritual),
+            Some(cost(1, vec![ManaCostShard::Black])),
+            "reach guard: Sapphire Medallion leaves Cabal Ritual at {{1}}{{B}}"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+    }
+
+    /// CR 601.2f + CR 602.2b: activation cost reductions (Training Grounds)
+    /// bring battlefield activations within a ritual's reach.
+    #[test]
+    fn activation_cost_reduction_keeps_ritual_sink() {
+        const TRAINING_GROUNDS_ORACLE: &str =
+            "Activated abilities of creatures you control cost {2} less to activate. This effect can't reduce the mana in that cost to less than one mana.";
+
+        let board = |with_grounds: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            if with_grounds {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Training Grounds",
+                    TRAINING_GROUNDS_ORACLE,
+                );
+            }
+            let creature = scenario
+                .add_creature_from_oracle(P0, "Mana Sink Adept", 2, 2, "{4}: Draw a card.")
+                .id();
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            (scenario.build().state().clone(), ritual, creature)
+        };
+
+        let (state, ritual, creature) = board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, creature, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(2),
+            "reach guard: Training Grounds reduces {{4}} activation to {{2}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_activation");
+
+        let (state, ritual, _) = board(false);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // Activation cost increase (Suppression Field) pushes a printed {2}
+        // ability to {4}, out of Dark Ritual's 3-mana reach.
+        const SUPPRESSION_FIELD_ORACLE: &str =
+            "Activated abilities cost {2} more to activate unless they're mana abilities.";
+        let tax_board = |with_tax: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            if with_tax {
+                scenario.add_enchantment_from_oracle(
+                    P1,
+                    "Suppression Field",
+                    SUPPRESSION_FIELD_ORACLE,
+                );
+            }
+            let creature = scenario
+                .add_creature_from_oracle(P0, "Taxed Adept", 2, 2, "{2}: Draw a card.")
+                .id();
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            (scenario.build().state().clone(), ritual, creature)
+        };
+        let (state, ritual, creature) = tax_board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, creature, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(4),
+            "reach guard: Suppression Field raises {{2}} activation to {{4}}"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        let (state, ritual, _) = tax_board(false);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_activation");
+    }
+
+    /// CR 601.2b + CR 702.37c + CR 708.4 + CR 702.160a + CR 715.3a: alternative
+    /// casting methods (Willbender face-down Morph {3}, Phyrexian Fleshgorger
+    /// Prototype {1}{B}{B}, instant Adventure {1}{R}) count as ritual sinks
+    /// when legal in this timing window and payable, while free pitch Evoke and
+    /// timing/tax-gated alternatives stay rejected.
+    #[test]
+    fn alternative_casting_methods_govern_ritual_sinks() {
+        use engine::game::game_object::BackFaceData;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::card::LayoutKind;
+
+        let db = crate::test_support::shared_integration_card_db();
+
+        // 1. Regression board: 1 Swamp, Dark Ritual, Willbender ({1}{U}, Morph {1}{U})
+        //    in AI's main phase.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario.add_real_card(P0, "Willbender", Zone::Hand, db);
+        let mut state = scenario.build().state().clone();
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let config = AiConfig::default();
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == ritual)
+                        && score.is_finite()
+                }),
+            "Willbender face-down cast keeps Dark Ritual in the scored pool"
+        );
+
+        // 2. Negative control (timing, CR 307.1 + CR 708.4): at opponent's end
+        //    step, face-down Willbender is sorcery-speed.
+        opponent_end_step(&mut state);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 3. Negative control (cost increase): 2 Swamps + Sphere of Resistance
+        //    raises Dark Ritual to {1}{B} (reach 3) and face-down Willbender to {4}.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        scenario.add_artifact_from_oracle(
+            P1,
+            "Sphere of Resistance",
+            "Spells cost {1} more to cast.",
+        );
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario.add_real_card(P0, "Willbender", Zone::Hand, db);
+        let state = scenario.build().state().clone();
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 4. Positive control (Prototype, CR 702.160a): 1 Swamp, Dark Ritual,
+        //    Phyrexian Fleshgorger ({7}, Prototype {1}{B}{B}) in main phase.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario.add_real_card(P0, "Phyrexian Fleshgorger", Zone::Hand, db);
+        let state = scenario.build().state().clone();
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 5. Positive control (instant Adventure, CR 715.3a): 2 Mountains,
+        //    Pyretic Ritual ({1}{R} -> {R}{R}{R}), creature with instant Adventure
+        //    {1}{R} at opponent's end step.
+        let adventure_board = |with_adventure_face: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..2 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pyretic Ritual", true, "Add {R}{R}{R}.")
+                .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+                .id();
+            let giant = scenario
+                .add_creature_to_hand(P0, "Giant Adventurer", 4, 3)
+                .with_mana_cost(cost(2, vec![ManaCostShard::Red]))
+                .id();
+            let mut state = scenario.build().state().clone();
+            opponent_end_step(&mut state);
+            if with_adventure_face {
+                let mut back = BackFaceData {
+                    name: "Stomp".to_string(),
+                    mana_cost: cost(1, vec![ManaCostShard::Red]),
+                    layout_kind: Some(LayoutKind::Adventure),
+                    ..BackFaceData::default()
+                };
+                back.card_types.core_types.push(CoreType::Instant);
+                back.card_types.subtypes.push("Adventure".to_string());
+                back.abilities.push(AbilityDefinition::new(
+                    AbilityKind::Spell,
+                    Effect::DealDamage {
+                        amount: QuantityExpr::Fixed { value: 2 },
+                        target: TargetFilter::Any,
+                        damage_source: None,
+                        excess: None,
+                    },
+                ));
+                state.objects.get_mut(&giant).unwrap().back_face = Some(back);
+            }
+            (state, ritual)
+        };
+        let (state, ritual) = adventure_board(true);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let (state, ritual) = adventure_board(false);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 6. Negative control (zero-mana pitch Evoke, CR 702.74a): Fury ({3}{R}{R},
+        //    Evoke — Exile a red card from your hand) spends no mana, both
+        //    without and with an unreachable red pitch card in hand.
+        for with_red_pitch in [false, true] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario.add_real_card(P0, "Fury", Zone::Hand, db);
+            if with_red_pitch {
+                scenario
+                    .add_creature_to_hand(P0, "Big Red Pitch", 5, 5)
+                    .with_mana_cost(cost(4, vec![ManaCostShard::Red, ManaCostShard::Red]));
+            }
+            let state = scenario.build().state().clone();
+            assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+        }
+
+        // 7. Morph land (Zoetic Cavern class, CR 702.37c + CR 708.4): a land in hand
+        //    with Morph is castable face down for {3} during own main phase, not
+        //    at an opponent's end step.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario
+            .add_land_to_hand(P0, "Morphing Cavern")
+            .from_oracle_text("Morph {2}");
+        let mut state = scenario.build().state().clone();
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        opponent_end_step(&mut state);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 8. Command-zone alternative cast + commander tax (CR 903.8): a Morph
+        //    commander in the command zone is castable face down for {3} on its
+        //    first cast, and moves out of reach at {3} + {2} after one prior cast.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.format_config.command_zone = true;
+        let cmd_card_id = CardId(state.next_object_id);
+        let cmd_id = create_object(
+            &mut state,
+            cmd_card_id,
+            P0,
+            "Morph Commander".to_string(),
+            Zone::Command,
+        );
+        let cmd_obj = state.objects.get_mut(&cmd_id).unwrap();
+        cmd_obj.card_types.core_types.push(CoreType::Creature);
+        cmd_obj.base_card_types = cmd_obj.card_types.clone();
+        cmd_obj.mana_cost = cost(4, vec![ManaCostShard::Blue, ManaCostShard::Blue]);
+        cmd_obj.base_mana_cost = cmd_obj.mana_cost.clone();
+        cmd_obj
+            .keywords
+            .push(Keyword::Morph(engine::types::keywords::MorphCost::Mana(
+                cost(0, vec![ManaCostShard::Blue]),
+            )));
+        cmd_obj.base_keywords = cmd_obj.keywords.clone();
+        cmd_obj.is_commander = true;
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_commander");
+        state.commander_cast_count.insert(cmd_id, 1);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 9. Split back face (CR 709.3): front {4}{U}{U} is unreachable, back {1}{B}{B}
+        //    is covered by 1 Swamp + Dark Ritual.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let split_card = scenario
+            .add_spell_to_hand_from_oracle(P0, "Half A", false, "Draw a card.")
+            .with_mana_cost(cost(4, vec![ManaCostShard::Blue, ManaCostShard::Blue]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        let mut split_back = BackFaceData {
+            name: "Half B".to_string(),
+            mana_cost: cost(1, vec![ManaCostShard::Black, ManaCostShard::Black]),
+            layout_kind: Some(LayoutKind::Split),
+            ..BackFaceData::default()
+        };
+        split_back.card_types.core_types.push(CoreType::Sorcery);
+        split_back.abilities.push(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::Draw {
+                count: QuantityExpr::Fixed { value: 1 },
+                target: TargetFilter::Controller,
+            },
+        ));
+        state.objects.get_mut(&split_card).unwrap().back_face = Some(split_back);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 10. Disguise (CR 702.168b): Printlifter Ooze ({1}{G}, Disguise) counts as
+        //     a face-down {3} sink in main phase.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario.add_real_card(P0, "Printlifter Ooze", Zone::Hand, db);
+        let state = scenario.build().state().clone();
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 11. Omen instant back face (CR 720.3a): creature with instant Omen {1}{R}
+        //     counts as a sink at opponent's end step with Pyretic Ritual.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Pyretic Ritual", true, "Add {R}{R}{R}.")
+            .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+            .id();
+        let dragon = scenario
+            .add_creature_to_hand(P0, "Omen Dragon", 5, 5)
+            .with_mana_cost(generic_cost(5))
+            .id();
+        let mut state = scenario.build().state().clone();
+        opponent_end_step(&mut state);
+        let mut omen_back = BackFaceData {
+            name: "Dragon Omen".to_string(),
+            mana_cost: cost(1, vec![ManaCostShard::Red]),
+            layout_kind: Some(LayoutKind::Omen),
+            ..BackFaceData::default()
+        };
+        omen_back.card_types.core_types.push(CoreType::Instant);
+        omen_back.card_types.subtypes.push("Omen".to_string());
+        omen_back.abilities.push(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::DealDamage {
+                amount: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Any,
+                damage_source: None,
+                excess: None,
+            },
+        ));
+        state.objects.get_mut(&dragon).unwrap().back_face = Some(omen_back);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
     }
 }

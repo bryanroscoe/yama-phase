@@ -18889,7 +18889,7 @@ fn quantity_ref_reads_chain_local_result(reference: &QuantityRef) -> bool {
         | QuantityRef::TimesCostPaidThisResolution
         | QuantityRef::ManaSpentToCast { .. }
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::CommanderCastFromCommandZoneCount { .. }
         | QuantityRef::CommanderManaValue { .. }
         | QuantityRef::DistinctColorsAmong { .. }
         | QuantityRef::DistinctCounterKindsAmong { .. }
@@ -28394,7 +28394,7 @@ fn parent_population_amount_is_plain(amount: &QuantityExpr) -> bool {
             | QuantityRef::TimesCostPaidThisResolution
             | QuantityRef::ManaSpentToCast { .. }
             | QuantityRef::ColorsInCommandersColorIdentity
-            | QuantityRef::CommanderCastFromCommandZoneCount
+            | QuantityRef::CommanderCastFromCommandZoneCount { .. }
             | QuantityRef::CommanderManaValue { .. }
             | QuantityRef::DistinctColorsAmong { .. }
             | QuantityRef::DistinctCounterKindsAmong { .. }
@@ -33438,6 +33438,20 @@ fn chain_has_prior_typed_referent(clauses: &[ClauseIr], skip_first_conditional: 
     let mut skipped_conditional = false;
     for (index, prev) in clauses.iter().enumerate().rev() {
         if let Some(cond) = prev.condition.as_ref() {
+            // CR 608.2c: a clause acting on the referent and gated on a test of
+            // that same referent ("Turn it face up if it's face down") neither
+            // introduces nor replaces the referent, so the walk carries on
+            // through it to the declaration.
+            let gates_on_the_referent = matches!(
+                cond,
+                AbilityCondition::TargetMatchesFilter {
+                    subject_slot: None,
+                    ..
+                }
+            ) && effect_acts_on_parent_target(&prev.parsed.effect);
+            if gates_on_the_referent {
+                continue;
+            }
             if skip_first_conditional && !skipped_conditional {
                 skipped_conditional = true;
             } else if !cond.has_when_you_do_marker()
@@ -33463,10 +33477,7 @@ fn chain_has_prior_typed_referent(clauses: &[ClauseIr], skip_first_conditional: 
         {
             return true;
         }
-        if matches!(
-            prev.parsed.effect.target_filter(),
-            Some(TargetFilter::ParentTarget)
-        ) {
+        if effect_acts_on_parent_target(&prev.parsed.effect) {
             continue;
         }
         // CR 701.23a + CR 701.24a: the search's closing shuffle names no card;
@@ -33534,6 +33545,41 @@ fn search_closed_by_shuffle(clauses: &[ClauseIr], index: usize) -> Option<usize>
         (Effect::SearchLibrary { .. }, ClauseDisposition::Emit { .. })
     )
     .then_some(search)
+}
+
+/// CR 608.2c + CR 608.2h: rebind the trigger-event object scope of every
+/// per-object quantity of `effect` to the ability's first object target. Only
+/// called outside triggered abilities, where no trigger event exists.
+fn bind_event_source_quantities_to_target(effect: &mut Effect) {
+    let mut rebind = |expr: &mut QuantityExpr| {
+        rebind_object_scope_amount(
+            expr,
+            ObjectScope::EventSource,
+            ObjectScope::Target,
+            SourceRefRebind::AllObjectRefs,
+        );
+    };
+    // `each_quantity_expr_mut` doesn't visit a token count.
+    if let Effect::Token { count, .. } = effect {
+        rebind(count);
+    }
+    each_quantity_expr_mut(effect, &mut rebind);
+}
+
+/// CR 608.2c: whether an instruction acts on the chain's referent ("it") —
+/// through its target slot, or, for the face-down actions that declare no slot
+/// (CR 708.2: "turn it face up"), through its `ParentTarget` subject.
+fn effect_acts_on_parent_target(effect: &Effect) -> bool {
+    matches!(effect.target_filter(), Some(TargetFilter::ParentTarget))
+        || matches!(
+            effect,
+            Effect::TurnFaceUp {
+                target: TargetFilter::ParentTarget
+            } | Effect::TurnFaceDown {
+                target: TargetFilter::ParentTarget,
+                ..
+            }
+        )
 }
 
 fn effect_is_parent_target_carrier(effect: &Effect) -> bool {
@@ -35791,6 +35837,21 @@ fn walk_declared_object_target_clauses(
     accepts_disjunction: impl Fn(&TargetFilter) -> bool,
 ) -> Option<(usize, &TargetFilter)> {
     for (index, prev) in clauses.iter().enumerate().rev() {
+        // CR 608.2c: an instruction that acts on the established anaphor ("put a
+        // +1/+1 counter on it if it's a creature") declares no new object, so a
+        // condition on it decides only whether IT happens — the antecedent of a
+        // later "it" is still the earlier declared target (Forge of Heroes). Walk
+        // past it before the condition check below, which guards instructions
+        // that would otherwise supply their own (possibly unchosen) antecedent.
+        if prev.condition.is_some()
+            && matches!(
+                prev.parsed.effect.target_filter(),
+                Some(TargetFilter::ParentTarget)
+            )
+            && prev.parsed.sub_ability.is_none()
+        {
+            continue;
+        }
         // CR 608.2c + CR 118.12 / CR 603.12 / CR 207.2c: an affirmative "if you do" / "when you do" gate
         // or whole-spell casting condition (Addendum / kicker) decides whether its
         // instruction happens, not what that instruction declared, so its declared
@@ -51707,6 +51768,76 @@ pub(crate) fn lower_ability_ir_with_provenance(
     lowered
 }
 
+/// CR 608.2c + CR 109.4: after "choose a player" / "choose an opponent", a
+/// later "that player" in a player-axis quantity ("If that player has more cards
+/// in hand than you, draw cards equal to the difference") names the player
+/// chosen this way, not the ability's controller. The quantity grammar has no
+/// chain context and reads that anaphor as `PlayerScope::ScopedPlayer`; outside
+/// a per-player iteration that scope has no player to read, so rebind it to the
+/// `index`th `Choose(Player|Opponent)` of this chain. A node with its own
+/// `player_scope` (and everything below it) keeps `ScopedPlayer`, which there
+/// names the iterated player.
+fn bind_player_anaphor_to_chosen_player(
+    node: &mut AbilityDefinition,
+    next_index: &mut u8,
+    chosen: Option<u8>,
+) {
+    if node.player_scope.is_some() {
+        return;
+    }
+    if let Some(index) = chosen {
+        let mut rebind = |qty: &mut QuantityRef| {
+            if let Some(player @ PlayerScope::ScopedPlayer) = qty.player_scope_mut() {
+                *player = PlayerScope::ChosenPlayer { index };
+            }
+        };
+        each_quantity_expr_mut(&mut node.effect, &mut |expr| expr.each_ref_mut(&mut rebind));
+        if let Some(condition) = node.condition.as_mut() {
+            rebind_chosen_player_in_condition(condition, &mut rebind);
+        }
+    }
+    let chosen = if matches!(
+        &*node.effect,
+        Effect::Choose {
+            choice_type: ChoiceType::Player { .. } | ChoiceType::Opponent { .. },
+            ..
+        }
+    ) {
+        let index = *next_index;
+        *next_index = next_index.saturating_add(1);
+        Some(index)
+    } else {
+        chosen
+    };
+    if let Some(sub) = node.sub_ability.as_deref_mut() {
+        bind_player_anaphor_to_chosen_player(sub, next_index, chosen);
+    }
+    if let Some(other) = node.else_ability.as_deref_mut() {
+        bind_player_anaphor_to_chosen_player(other, next_index, chosen);
+    }
+}
+
+/// The condition half of [`bind_player_anaphor_to_chosen_player`]: quantity
+/// comparisons and their boolean combinations.
+fn rebind_chosen_player_in_condition(
+    condition: &mut AbilityCondition,
+    rebind: &mut dyn FnMut(&mut QuantityRef),
+) {
+    match condition {
+        AbilityCondition::QuantityCheck { lhs, rhs, .. } => {
+            lhs.each_ref_mut(rebind);
+            rhs.each_ref_mut(rebind);
+        }
+        AbilityCondition::Not { condition } => rebind_chosen_player_in_condition(condition, rebind),
+        AbilityCondition::And { conditions } | AbilityCondition::Or { conditions } => {
+            for condition in conditions {
+                rebind_chosen_player_in_condition(condition, rebind);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// CR 602.1a + CR 605.1a: require the completed activation envelope before
 /// classifying this composition. Bare effect-body trial lowerings do not yet
 /// have their library-moving or loyalty costs and must not be refused early.
@@ -52520,6 +52651,7 @@ pub(crate) fn finalize_effect_chain(def: &mut AbilityDefinition) {
     fold_additional_combat_attacker_restriction(def);
     normalize_each_player_search_shuffle(def);
     normalize_optional_scoped_search_shuffle(def);
+    bind_player_anaphor_to_chosen_player(def, &mut 0, None);
 }
 
 /// CR 701.23i + CR 701.24a: When the affected players may each search their own
@@ -54013,6 +54145,68 @@ fn search_result_reveal_guard(
     is_search_result_delivery(&delivery).then_some((condition, body))
 }
 
+/// The "any number of target … controlled by different players" wording of a
+/// "For any number of opponents, <verb> target <thing> that player controls"
+/// instruction, or `None` for any other text. See `parse_effect_chain_ir_body`.
+fn for_any_number_of_opponents_equivalent(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let (_, (_, verb, _, thing, _, tail)) = (
+        tag::<_, _, OracleError<'_>>("for any number of opponents, "),
+        take_until(" target "),
+        tag(" target "),
+        take_until(" that player controls"),
+        tag(" that player controls"),
+        (opt(tag(".")), eof),
+    )
+        .parse(lower.as_str())
+        .ok()?;
+    let start = "for any number of opponents, ".len();
+    let verb = &text[start..start + verb.len()];
+    let thing_start = start + verb.len() + " target ".len();
+    let thing = &text[thing_start..thing_start + thing.len()];
+    let period = if tail.0.is_some() { "." } else { "" };
+    Some(format!(
+        "{verb} any number of target {thing} an opponent controls controlled by different players{period}"
+    ))
+}
+
+/// CR 115.1 + CR 601.2c + CR 608.2c: "For each opponent, you may put up to
+/// one target <card> from that player's graveyard <rest>" (Sepulchral
+/// Primordial) is up to one target from each opponent's graveyard: any number
+/// of targets from opponents' graveyards, no two owned by the same player (a
+/// card in a graveyard is controlled by its owner, CR 108.4a). Its equivalent
+/// wording, or `None` for any other text. See `parse_effect_chain_ir_body`.
+fn for_each_opponent_graveyard_target_equivalent(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let head = "for each opponent, ";
+    let (_, (_, may, verb, _, thing, _, rest)) = (
+        tag::<_, _, OracleError<'_>>(head),
+        opt(tag("you may ")),
+        take_until(" up to one target "),
+        tag(" up to one target "),
+        take_until(" from that player's graveyard"),
+        tag(" from that player's graveyard"),
+        nom::combinator::rest,
+    )
+        .parse(lower.as_str())
+        .ok()?;
+    // Only the put-onto-the-battlefield instruction: a per-opponent free cast
+    // ("you may cast up to one target … from that player's graveyard without
+    // paying its mana cost") keeps its own paired fan-out.
+    if verb != "put" {
+        return None;
+    }
+    let mut at = head.len() + may.map_or(0, str::len);
+    let verb_original = &text[at..at + verb.len()];
+    at += verb.len() + " up to one target ".len();
+    let thing_original = &text[at..at + thing.len()];
+    let rest_original = &text[text.len() - rest.len()..];
+    let may = if may.is_some() { "you may " } else { "" };
+    Some(format!(
+        "{may}{verb_original} any number of target {thing_original} from an opponent's graveyard controlled by different players{rest_original}"
+    ))
+}
+
 /// Parse an effect chain into its IR. A thin wrapper around
 /// [`parse_effect_chain_ir_body`] so every one of its return paths passes
 /// through the per-opponent choice tail rule
@@ -54479,6 +54673,27 @@ fn parse_effect_chain_ir_body(
     initial_pending_tracked_set: Option<PendingTrackedSet>,
     expand_chunks: impl FnOnce(Vec<ClauseChunk>, &ParseContext) -> Vec<ClauseChunk>,
 ) -> EffectChainIr {
+    // CR 115.1 + CR 601.2c + CR 608.2c: "For any number of opponents,
+    // <instruction> target <permanent> that player controls" (Windgrace's
+    // Judgment) chooses any number of opponents and, for each, one target that
+    // opponent controls. That is any number of targets opponents control, no
+    // two controlled by the same player: parse that equivalent wording, which
+    // the "any number of target" and "controlled by different players" grammar
+    // already lowers (an unbounded multi-target with
+    // `TargetSelectionConstraint::DifferentObjectControllers`).
+    if let Some(equivalent) = for_any_number_of_opponents_equivalent(text)
+        .or_else(|| for_each_opponent_graveyard_target_equivalent(text))
+    {
+        return parse_effect_chain_ir_body(
+            &equivalent,
+            kind,
+            ctx,
+            already_chosen_players,
+            enclosing_damage_context,
+            initial_pending_tracked_set,
+            expand_chunks,
+        );
+    }
     let enclosing_chain_prior_publishers = ctx.chain_prior_publishers;
     // CR 608.2c: the enclosing chain's player declaration, taken on entry so only
     // the one nested call that set it can read it.
@@ -59924,6 +60139,20 @@ fn parse_effect_chain_ir_body(
             clause.sub_ability = None;
             clause.multi_target = None;
             clause.distribute = None;
+        }
+        // CR 608.2c + CR 608.2h: outside a triggered ability there is no
+        // trigger event, so a quantity read off "that spell" names the object
+        // an earlier instruction of this ability targeted ("Counter target
+        // spell. Create X Treasure tokens, where X is that spell's mana value").
+        if !ctx.in_trigger
+            && builder.clauses().iter().any(|prev| {
+                prev.parsed
+                    .effect
+                    .target_filter()
+                    .is_some_and(|filter| !filter.is_context_ref())
+            })
+        {
+            bind_event_source_quantities_to_target(&mut clause.effect);
         }
         let player_anaphor = has_player_anaphoric_reference(&text_lower)
             || (ctx.prior_player_declaration && has_they_pronoun(&text_lower));

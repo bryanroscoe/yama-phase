@@ -165,6 +165,29 @@ pub(crate) fn is_intrinsic_mana_source(obj: &engine::game::game_object::GameObje
             .any(mana_abilities::is_renewable_mana_ability)
 }
 
+/// The mana `player` could spend on its next turn: one for each mana source it
+/// controls, tapped or not, since its permanents untap in its untap step
+/// (CR 502.3), plus its floating mana; or, if more, what its untapped sources
+/// and pool yield now ([`crate::reach::mana_capacity`]: a source that makes
+/// more than one mana counts all of it).
+pub(crate) fn mana_capacity(state: &GameState, player: PlayerId) -> u32 {
+    let sources = state
+        .battlefield
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .filter(|obj| {
+            obj.controller == player
+                && (obj.card_types.core_types.contains(&CoreType::Land)
+                    || obj
+                        .abilities
+                        .iter()
+                        .any(mana_abilities::is_mana_source_ability))
+        })
+        .count();
+    let pool = state.players[player.0 as usize].mana_pool.total();
+    ((sources + pool) as u32).max(crate::reach::mana_capacity(state, player))
+}
+
 /// Count untapped mana sources controlled by the player plus mana already in their pool.
 /// Includes lands and non-land permanents with mana abilities (dorks, mana rocks).
 /// CR 302.6: Creatures with summoning sickness cannot activate tap abilities,

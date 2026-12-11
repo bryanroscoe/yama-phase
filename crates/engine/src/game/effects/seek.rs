@@ -64,7 +64,8 @@ pub fn resolve(
     }
 
     // Randomly select from matching cards
-    matching.shuffle(state.rng.draw(RandomDraw::Outcome));
+    let choices = matching.len();
+    matching.shuffle(state.rng.draw_among(RandomDraw::Outcome, choices));
     let pick_count = count.min(matching.len());
 
     // CR 614.6: route every sought card through the zone-change pipeline

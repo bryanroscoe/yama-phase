@@ -9614,6 +9614,312 @@ pub fn display_spell_cost(
         .map(|candidate| candidate.prepared.mana_cost)
 }
 
+/// CR 601.2b + CR 601.2f: one display-priced alternative way to cast `object_id`
+/// from its current zone (an alternative casting method, an alternative spell
+/// face, or a face-down cast). Priced through the same characteristic
+/// transforms and `CastingMode::Display` cost-modifier pipeline as the real
+/// cast, without requiring the player's current mana pool to pay it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayAlternativeSpellCast {
+    pub mana_cost: crate::types::mana::ManaCost,
+    /// True when the transformed spell can be started outside sorcery timing
+    /// (Instant or effective Flash, CR 304.1 + CR 702.8a + CR 601.3).
+    pub instant_speed: bool,
+    /// CR 609.4b: any mana spend permission that applies to the transformed
+    /// spell characteristics (e.g. creature-only permissions apply to a
+    /// face-down 2/2 creature or Prototype creature, not an Instant Adventure).
+    pub spend_permission: Option<crate::types::ability::ManaSpendPermission>,
+}
+
+/// Collect display-priced alternative casts for `object_id` from its current
+/// zone using the engine's variant characteristic transforms and cost
+/// modification pipeline. Performs no state clone for ordinary single-method
+/// cards.
+pub fn display_alternative_spell_casts(
+    state: &GameState,
+    player: PlayerId,
+    object_id: ObjectId,
+) -> Vec<DisplayAlternativeSpellCast> {
+    let Some(obj) = state.objects.get(&object_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<DisplayAlternativeSpellCast>,
+                       entry: DisplayAlternativeSpellCast| {
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    };
+    let record = |out: &mut Vec<DisplayAlternativeSpellCast>,
+                  transformed_state: &GameState,
+                  variant: CastingVariant,
+                  mana_cost: crate::types::mana::ManaCost| {
+        let instant_speed =
+            !restrictions::spell_confined_to_sorcery_timing(transformed_state, player, object_id)
+                || !restrictions::open_flash_timing_routes(
+                    transformed_state,
+                    player,
+                    object_id,
+                    variant,
+                )
+                .is_empty();
+        let spend_permission =
+            super::static_abilities::player_mana_spend_permission_for_spell_object(
+                transformed_state,
+                player,
+                object_id,
+            );
+        push_unique(
+            out,
+            DisplayAlternativeSpellCast {
+                mana_cost,
+                instant_speed,
+                spend_permission,
+            },
+        );
+    };
+
+    // CR 702.37b-c + CR 702.168b + CR 708.4: face-down casts (Morph, Megamorph,
+    // Disguise) blank the card to a 2/2 face-down creature spell for {3}.
+    if object_has_effective_face_down_keyword(state, object_id) {
+        if let Ok(candidate) = prepare_casting_variant(
+            state,
+            player,
+            object_id,
+            CastingVariant::FaceDown,
+            CastingMode::Display,
+            None,
+            InstanceElection::Announced(None),
+        ) {
+            record(
+                &mut out,
+                &candidate.transformed_state,
+                CastingVariant::FaceDown,
+                candidate.prepared.mana_cost,
+            );
+        }
+    }
+
+    // CR 715.3a + CR 720.3a: Adventure / Omen alternative spell face.
+    if adventure_face_choice_offered_from_zone(state, player, obj) {
+        if obj.zone == Zone::Graveyard {
+            if let Ok(candidate) =
+                prepare_graveyard_adventure(state, player, object_id, CastingMode::Display)
+            {
+                record(
+                    &mut out,
+                    &candidate.transformed_state,
+                    candidate.prepared.casting_variant,
+                    candidate.prepared.mana_cost,
+                );
+            }
+        } else if let Some(layout) = alternative_spell_layout(obj) {
+            let variant = casting_variant_for_alternative_spell(layout);
+            let mut transformed_state = state.clone();
+            if let Some(target_obj) = transformed_state.objects.get_mut(&object_id) {
+                swap_to_alternative_spell_face(target_obj);
+            }
+            if let Ok(prepared) = prepare_spell_cast_announced(
+                &transformed_state,
+                player,
+                object_id,
+                Some(variant),
+                None,
+                None,
+                CastingMode::Display,
+                None,
+                InstanceElection::Announced(None),
+            ) {
+                record(&mut out, &transformed_state, variant, prepared.mana_cost);
+            }
+        }
+    }
+
+    // CR 709.3 + CR 712.11b: Split / Spell//Spell MDFC back face.
+    if cast_spell_face_choice_offered_from_zone(state, player, obj)
+        && (obj.zone != Zone::Library
+            || library_spell_face_is_granted(state, player, object_id, ModalCardFace::Back))
+    {
+        let mut transformed_state = state.clone();
+        if let Some(target_obj) = transformed_state.objects.get_mut(&object_id) {
+            simulate_chosen_split_spell_back_face(target_obj);
+        }
+        if let Ok(prepared) = prepare_spell_cast_for_display(&transformed_state, player, object_id)
+        {
+            record(
+                &mut out,
+                &transformed_state,
+                prepared.casting_variant,
+                prepared.mana_cost,
+            );
+        }
+    }
+
+    // Alternative casting methods & off-hand/permission routes.
+    for candidate in casting_candidates(state, player, object_id) {
+        if matches!(
+            candidate.variant,
+            CastingVariant::Normal | CastingVariant::Fuse | CastingVariant::FaceDown
+        ) {
+            continue;
+        }
+        let Ok(candidate) = prepare_casting_variant(
+            state,
+            player,
+            object_id,
+            candidate.variant,
+            CastingMode::Display,
+            candidate.announcement.as_ref(),
+            candidate.election(),
+        ) else {
+            continue;
+        };
+        let Ok(residual) = casting_costs::alternative_cost_residual(
+            &candidate.transformed_state,
+            player,
+            object_id,
+            candidate.prepared.casting_variant,
+            candidate.prepared.alternative_cost_keyword.as_ref(),
+        ) else {
+            continue;
+        };
+        if residual.is_some_and(|cost| {
+            !cost.is_payable_for_spell(&candidate.transformed_state, player, object_id)
+        }) {
+            continue;
+        }
+        match candidate.prepared.casting_variant {
+            CastingVariant::Escape
+                if !escape_instance_residual_payable(
+                    &candidate.transformed_state,
+                    player,
+                    &candidate.prepared,
+                ) =>
+            {
+                continue;
+            }
+            CastingVariant::Retrace
+                if !casting_costs::can_pay_retrace_additional_cost(
+                    &candidate.transformed_state,
+                    player,
+                    object_id,
+                ) =>
+            {
+                continue;
+            }
+            CastingVariant::JumpStart
+                if !casting_costs::can_pay_jumpstart_additional_cost(
+                    &candidate.transformed_state,
+                    player,
+                    object_id,
+                ) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        if candidate.prepared.casting_variant == CastingVariant::Emerge {
+            let Some(emerge_cost) =
+                effective_emerge_cost(&candidate.transformed_state, player, object_id)
+            else {
+                continue;
+            };
+            let targets = find_eligible_sacrifice_targets(
+                &candidate.transformed_state,
+                player,
+                object_id,
+                None,
+                &emerge_cost.sacrifice_filter,
+            );
+            // CR 702.119a + CR 601.2f: pass each eligible sacrifice's generic
+            // reduction through `apply_cost_modifiers_to_base_with` so increases,
+            // reductions, and minimum-cost floors (e.g. Trinisphere) apply in order.
+            for tid in targets {
+                let Some(sac_obj) = candidate.transformed_state.objects.get(&tid) else {
+                    continue;
+                };
+                let extra = vec![casting_costs::sacrifice_reduction_entry(
+                    sac_obj,
+                    ManaCost::generic(sac_obj.effective_mana_value()),
+                    SpellCostSource::Emerge,
+                )];
+                let ctx = CostFinalizeContext::with_extra(extra);
+                if let Some(priced) = apply_cost_modifiers_to_base_with(
+                    &candidate.transformed_state,
+                    player,
+                    object_id,
+                    emerge_cost.mana_cost.clone(),
+                    Some(CastingVariant::Emerge),
+                    candidate.prepared.casting_permission_index,
+                    &ctx,
+                ) {
+                    record(
+                        &mut out,
+                        &candidate.transformed_state,
+                        CastingVariant::Emerge,
+                        priced,
+                    );
+                }
+            }
+            continue;
+        }
+        record(
+            &mut out,
+            &candidate.transformed_state,
+            candidate.prepared.casting_variant,
+            candidate.prepared.mana_cost,
+        );
+    }
+
+    // CR 118.9: Printed or granted alternative spell costs (Fist of Suns,
+    // Jodah, Rooftop Storm, printed non-keyword alternatives).
+    if object_may_enter_cast_path(obj) {
+        for alt in
+            casting_costs::spell_alternative_costs_matching(state, player, object_id, None, |_| {
+                true
+            })
+        {
+            let (mana_opt, non_mana_opt) = split_alt_cost_components(&alt.cost);
+            if non_mana_opt.is_some_and(|cost| !cost.is_payable_for_spell(state, player, object_id))
+            {
+                continue;
+            }
+            let base_cost = mana_opt.unwrap_or_else(ManaCost::zero);
+            let mana_cost = apply_cost_modifiers_to_base_for_variant(
+                state,
+                player,
+                object_id,
+                base_cost.clone(),
+                Some(CastingVariant::Normal),
+                None,
+            )
+            .unwrap_or(base_cost);
+            push_unique(
+                &mut out,
+                DisplayAlternativeSpellCast {
+                    mana_cost,
+                    instant_speed: !restrictions::spell_confined_to_sorcery_timing(
+                        state, player, object_id,
+                    ) || !restrictions::open_flash_timing_routes(
+                        state,
+                        player,
+                        object_id,
+                        CastingVariant::Normal,
+                    )
+                    .is_empty()
+                        || alt.timing_permission == Some(CastTimingPermission::AsThoughHadFlash),
+                    spend_permission:
+                        super::static_abilities::player_mana_spend_permission_for_spell_object(
+                            state, player, object_id,
+                        ),
+                },
+            );
+        }
+    }
+
+    out
+}
+
 fn prepare_spell_cast(
     state: &GameState,
     player: PlayerId,
@@ -15208,7 +15514,7 @@ fn collect_self_spell_cost_modifiers(
 /// CR 601.2c + CR 601.2f: which targets the spell cost collectors read a
 /// target-gated modifier's `spell_filter` against.
 #[derive(Clone, Copy)]
-enum SpellCostTargets<'a> {
+pub(super) enum SpellCostTargets<'a> {
     /// Targets are not chosen yet, so target-gated modifiers are skipped.
     Unchosen,
     /// The targets chosen for this ability.
@@ -25187,6 +25493,7 @@ fn transient_preserves_cast_offer_targets(
             | AddAllCreatureTypes
             | AddAllBasicLandTypes
             | AddAllLandTypes
+            | AddAllNonbasicLandTypes
             | AddChosenSubtype { .. }
             | AddChosenColor { .. }
             | RemoveChosenKeyword
@@ -25961,7 +26268,7 @@ fn reduce_harmonize_cost_for_creature_power(cost: &ManaCost, power: u32) -> Mana
 /// so the affordability check runs against a simulated state with that
 /// creature already tapped rather than assuming the same creature can also pay
 /// the remaining mana cost.
-fn can_feasibly_pay_harmonize_mana_cost_with_probe(
+pub(super) fn can_feasibly_pay_harmonize_mana_cost_with_probe(
     state: &GameState,
     player: PlayerId,
     source_id: ObjectId,
@@ -25992,21 +26299,8 @@ fn can_feasibly_pay_harmonize_mana_cost_with_probe(
     state
         .objects
         .values()
-        .filter_map(|o| {
-            if o.controller == player
-                && o.zone == Zone::Battlefield
-                && !o.tapped
-                && o.card_types
-                    .core_types
-                    .contains(&crate::types::card_type::CoreType::Creature)
-                && o.power.is_some_and(|power| power > 0)
-                && !crate::game::restrictions::object_cant_tap(state, o.id)
-            {
-                Some((o.id, o.power.unwrap_or(0) as u32))
-            } else {
-                None
-            }
-        })
+        .filter(|o| harmonize_tap_eligible(state, o, player))
+        .map(|o| (o.id, o.power.unwrap_or(0).max(0) as u32))
         .any(|(creature_id, power)| {
             let reduced_cost = reduce_harmonize_cost_for_creature_power(cost, power);
             let mut simulated = state.clone();
@@ -26184,6 +26478,15 @@ fn granted_alternative_cost(
     )
 }
 
+/// CR 107.3: the smallest X a prepared spell may announce — its stated
+/// minimum ("X can't be 0"), or 0.
+fn prepared_spell_min_x(prepared: &PreparedSpellCast) -> u32 {
+    prepared
+        .ability_def
+        .as_ref()
+        .map_or(0, |def| def.min_x_value)
+}
+
 fn can_cast_prepared_now_with_probe(
     state: &GameState,
     player: PlayerId,
@@ -26198,6 +26501,35 @@ fn can_cast_prepared_now_with_probe(
     let state = terms_state.as_ref().unwrap_or(state);
     let Some(obj) = state.objects.get(&prepared.object_id) else {
         return false;
+    };
+    // CR 107.3 + CR 601.2b + CR 601.2f: a stated minimum ("X can't be 0")
+    // makes X = 0 an illegal announcement, so the cheapest legal total is the
+    // one with X at that minimum. It is priced as the X announcement prices
+    // every value: from the base cost with X fixed, then the cost increases
+    // and reductions, then the floors (Trinisphere), which read the concrete
+    // total. Pricing the already-reduced symbolic cost would apply a reducer
+    // to the wrong total and skip the floors.
+    let priced_at_minimum_x;
+    let min_x = prepared_spell_min_x(prepared);
+    // CR 107.3b: cast while paying neither its mana cost nor an alternative
+    // cost that includes {X} (Omniscience, "without paying its mana cost"),
+    // a spell with {X} in its mana cost has X = 0, which a stated minimum
+    // forbids. An X only in an optional additional cost (Kicker {X}) isn't
+    // in the mana cost and is unaffected.
+    if min_x > 0
+        && casting_costs::cost_has_x(&obj.mana_cost)
+        && !casting_costs::cost_has_x(&prepared.mana_cost)
+    {
+        return false;
+    }
+    let prepared = if min_x > 0 && casting_costs::cost_has_x(&prepared.mana_cost) {
+        let pending = prepared_declaration_pending(prepared, player);
+        let mut priced = prepared.clone();
+        priced.mana_cost = recompute_pending_mana_total(state, player, &pending, Some(min_x));
+        priced_at_minimum_x = priced;
+        &priced_at_minimum_x
+    } else {
+        prepared
     };
 
     // CR 118.6a: a hand or command-zone spell without a mana cost needs
@@ -26462,8 +26794,17 @@ fn can_cast_prepared_now_with_probe(
         // Rouser's graveyard exile beside Abhorrent Oculus, Skirge Familiar's
         // discard beside Thrill of Possibility), the two are judged together
         // by the declaration-time authority. The contention gate keeps every
-        // other spell, and every battlefield leg, on the checks above.
+        // other spell on the checks above and below.
+        // CR 118.3 + CR 601.2g-h + CR 701.21a: so is a sacrifice leg one of whose
+        // permanents a mana ability could also sacrifice (a Treasure, or a
+        // creature beside Ashnod's Altar): the kept permanent can tap for mana
+        // but not be sacrificed for it. The joint judgment prices the spell
+        // before its targets are chosen, so a cast a target-dependent discount
+        // makes payable (Fling sacrificing Killian, Ink Duelist) is left to the
+        // mana check below; its own declaration, after its targets, judges both.
         if casting_costs::cost_contends_with_mana_abilities(state, player, prepared.object_id, cost)
+            || (casting_costs::sacrifice_leg_contends(state, player, prepared.object_id, cost)
+                && !target_dependent_reduction_makes_payable(state, player, prepared, probe))
         {
             let pending = prepared_declaration_pending(prepared, player);
             // CR 118.9d: additional costs apply to an alternative cost, which
@@ -26499,7 +26840,12 @@ fn can_cast_prepared_now_with_probe(
         .get(&prepared.object_id)
         .and_then(|o| o.additional_cost.as_ref())
     {
-        let pending = prepared_declaration_pending(prepared, player);
+        let mut pending = prepared_declaration_pending(prepared, player);
+        // CR 107.3 + CR 601.2f: with a stated minimum, the branch is judged
+        // beside the cheapest legal X, as the main total is above.
+        if min_x > 0 && casting_costs::cost_has_x(&prepared.base_mana_cost) {
+            pending.ability.chosen_x = Some(min_x);
+        }
         let branch_is_offerable = |cost: &AbilityCost| {
             casting_costs::required_declaration_offerable(state, player, &pending, cost, None)
                 .unwrap_or(false)
@@ -26576,8 +26922,20 @@ fn can_cast_prepared_now_with_probe(
     // requires — for a modal spell, a legal mode selection (see
     // `spell_has_legal_targets_in_flushed_state`).
     let targets_ok = spell_has_legal_targets_with_probe(state, obj.id, player, probe);
-    let mana_payable = can_feasibly_pay_harmonize_mana_cost_with_probe(
+    // CR 119.4 + CR 601.2h: a required additional cost's life is paid beside
+    // the mana, so the mana is judged with that life spoken for: a Phyrexian
+    // symbol or K'rrik's permission can't spend it again.
+    let required_life = casting_costs::committed_life_besides_defiler(
         state,
+        player,
+        prepared.object_id,
+        None,
+        committed_required_cost(state, player, prepared, None).as_ref(),
+    );
+    let life_reserved =
+        reserved_payment_state(state, player, &PaymentReservation::life(required_life));
+    let mana_payable = can_feasibly_pay_harmonize_mana_cost_with_probe(
+        life_reserved.as_ref().unwrap_or(state),
         player,
         prepared.object_id,
         prepared.casting_variant,
@@ -26799,7 +27157,15 @@ fn target_dependent_reduction_makes_payable(
                 modifiers.with_target_dependent(target_dependent.0.clone()),
                 floors.with_target_dependent(target_dependent.1.clone()),
             );
-            recompute_pending_mana_total_using(&view, &pending, Some(0), ctx, &collected)
+            // CR 107.3 + CR 601.2f: the cheapest legal X (0 unless a minimum
+            // is stated), priced like every other X.
+            recompute_pending_mana_total_using(
+                &view,
+                &pending,
+                Some(prepared_spell_min_x(prepared)),
+                ctx,
+                &collected,
+            )
         };
         let payable_on = |state: &GameState, cost: &ManaCost| {
             can_feasibly_pay_harmonize_mana_cost_with_probe(
@@ -26837,11 +27203,30 @@ fn target_dependent_reduction_makes_payable(
         {
             return false;
         }
+        // CR 118.3 + CR 119.4 + CR 601.2f-h: the required costs an assignment
+        // commits the cast to (the object's own, those its casting permission
+        // imposes, and those its targets impose, as Terror of the Peaks' life)
+        // are paid beside its total, so the declaration authority
+        // (`required_declaration_offerable`) judges them with the total: their
+        // mana additions priced in, their life and kept permanents reserved, the
+        // spell's payment routes (Assist, harmonize) and the Defiler offer
+        // weighed as the declaration weighs them. The probe only enumerates
+        // assignments.
+        let min_x = prepared_spell_min_x(prepared);
+        let declaration_pending = |chosen: &ResolvedAbility| {
+            let mut pending = plain_cast.0.clone();
+            *pending.ability = chosen.clone();
+            stamp_prepared_graveyard_authority(prepared, &mut pending.ability);
+            if min_x > 0 {
+                pending.ability.chosen_x = Some(min_x);
+            }
+            pending
+        };
         // CR 700.2a + CR 601.2b-c: every chain's assignments share one budget,
         // so a modal spell prices no more assignments than a plain one.
         let mut budget = TARGET_DEPENDENT_PRICING_ASSIGNMENT_LIMIT;
         let mut overflowed = false;
-        let mut checked: Vec<(ManaCost, Option<ManaCost>)> = Vec::new();
+        let mut checked: Vec<(ManaCost, Option<ManaCost>, Option<AbilityCost>)> = Vec::new();
         let assignments = chains.iter().flat_map(|(chain, slots, constraints)| {
             build_target_assignments_for_ability_with_limit(
                 flushed,
@@ -26875,21 +27260,83 @@ fn target_dependent_reduction_makes_payable(
             let with_defiler = defiler_cast
                 .as_ref()
                 .map(|cast| price(cast, &chosen, &target_dependent));
-            // Payability depends only on the priced pair, so assignments that
-            // price identically are checked once.
-            if checked
-                .iter()
-                .any(|(plain, stacked)| *plain == priced && *stacked == with_defiler)
-            {
+            let committed = committed_required_cost(flushed, player, prepared, Some(&chosen));
+            // Payability depends only on the priced pair and the committed
+            // costs, so assignments alike in all three are checked once.
+            if checked.iter().any(|(plain, stacked, required)| {
+                *plain == priced && *stacked == with_defiler && *required == committed
+            }) {
                 continue;
             }
-            if payable(&priced) || with_defiler.as_ref().is_some_and(defiler_payable) {
+            let assignment_payable = match &committed {
+                Some(cost) => casting_costs::required_declaration_offerable(
+                    flushed,
+                    player,
+                    &declaration_pending(&chosen),
+                    cost,
+                    None,
+                )
+                .unwrap_or(false),
+                None => payable(&priced) || with_defiler.as_ref().is_some_and(defiler_payable),
+            };
+            if assignment_payable {
                 return true;
             }
-            checked.push((priced, with_defiler));
+            checked.push((priced, with_defiler, committed));
         }
+        // CR 601.2f-h: past the assignment budget the spell is judged against a
+        // lower bound on what any assignment costs: the best target-dependent
+        // discount, with every required cost no target imposes (the object's,
+        // the permission's, a waterbend addition, a Sphere of Resistance tax)
+        // priced and reserved by the declaration authority. Costs a target
+        // imposes (Terror of the Peaks) are judged only for exact assignments.
+        // A lower bound leans toward offering the cast: the gate must never
+        // refuse a legal one, and the payment decides.
         overflowed
+            && committed_required_cost(flushed, player, prepared, None)
+                .as_ref()
+                .is_none_or(|cost| {
+                    casting_costs::required_declaration_offerable_at_best_targets(
+                        flushed,
+                        player,
+                        &declaration_pending(&resolved),
+                        cost,
+                    )
+                })
     })
+}
+
+/// CR 601.2f + CR 601.2h: the required non-mana costs the prepared cast
+/// commits to, through `casting_costs::committed_required_cast_cost`: the
+/// object's own, those its casting permission imposes, and, given `chosen`
+/// (an assignment of its targets), those its targets impose.
+fn committed_required_cost(
+    state: &GameState,
+    player: PlayerId,
+    prepared: &PreparedSpellCast,
+    chosen: Option<&ResolvedAbility>,
+) -> Option<AbilityCost> {
+    let mut pricing = chosen.cloned().unwrap_or_else(|| {
+        ResolvedAbility::new(Effect::NoOp, Vec::new(), prepared.object_id, player)
+    });
+    stamp_prepared_graveyard_authority(prepared, &mut pricing);
+    casting_costs::committed_required_cast_cost(
+        state,
+        player,
+        prepared.object_id,
+        &pricing,
+        prepared.casting_variant,
+        prepared.casting_permission_index,
+    )
+}
+
+/// CR 601.2a + CR 609.4b: the graveyard permission a prepared cast is
+/// announced under, stamped on an ability that prices it, leaving its targets
+/// as they are.
+fn stamp_prepared_graveyard_authority(prepared: &PreparedSpellCast, ability: &mut ResolvedAbility) {
+    if let Some(GraveyardAuthorityResolution::Complete(authority)) = &prepared.graveyard_authority {
+        stamp_graveyard_authority(ability, authority);
+    }
 }
 
 /// CR 700.2a + CR 601.2b-c: the targeted spell-ability chains whose target
@@ -28392,8 +28839,10 @@ fn exact_cast_payment_mana_successors(
                 state.pending_cast = Some(pending_cast.clone());
             }
         }
-        WaitingFor::Priority { .. } => {}
-        _ => return exact_mana_ability_successors(state, player, selection),
+        WaitingFor::ManaPayment { .. } => {
+            return exact_mana_ability_successors(state, player, selection);
+        }
+        _ => {}
     }
     state.waiting_for = WaitingFor::ManaPayment {
         player,
@@ -30902,7 +31351,7 @@ fn resolve_mana_entry_counter_count(
     if matches!(
         count,
         QuantityExpr::Ref {
-            qty: QuantityRef::CommanderCastFromCommandZoneCount
+            qty: QuantityRef::CommanderCastFromCommandZoneCount { .. }
         }
     ) && cast_origin == Some(Zone::Command)
     {
@@ -32782,6 +33231,29 @@ pub(crate) fn find_eligible_remove_counter_for_cost_targets(
         .collect()
 }
 
+/// CR 702.180a + CR 302.6 + CR 601.2h: whether `obj` can be tapped to reduce a
+/// harmonize cast's generic mana: an untapped creature `player` controls with
+/// power above 0 that can be tapped, and not one the in-flight spell holds for
+/// another cost (`restrictions::payment_tap_reserved`, the Dalek Exterminate!'s
+/// replicate taps). The one eligibility the harmonize prompt offers and the
+/// affordability check counts, so neither counts a creature the other refuses.
+pub(crate) fn harmonize_tap_eligible(
+    state: &GameState,
+    obj: &crate::game::game_object::GameObject,
+    player: PlayerId,
+) -> bool {
+    obj.controller == player
+        && obj.zone == Zone::Battlefield
+        && !obj.tapped
+        && obj
+            .card_types
+            .core_types
+            .contains(&crate::types::card_type::CoreType::Creature)
+        && obj.power.is_some_and(|power| power > 0)
+        && !super::restrictions::object_cant_tap(state, obj.id)
+        && !super::restrictions::payment_tap_reserved(state, obj.id)
+}
+
 /// CR 702.51a + CR 702.126a + CR 701.67a + CR 601.2h: whether `obj` can be
 /// tapped to pay the in-flight spell's mana through `mode` (convoke, improvise,
 /// waterbend). The single tap-payment eligibility seam: the object's own shape
@@ -34573,6 +35045,29 @@ pub(crate) fn activation_verdict(
     if !activation_cost_rider_is_priceable(&ability_def) {
         return ActivationVerdict::Illegal;
     }
+    // CR 107.3 + CR 601.2b + CR 602.2b: X is announced before the total cost
+    // is determined (CR 601.2f), and a stated minimum ("X can't be 0") makes
+    // every smaller announcement illegal. The cheapest legal total therefore
+    // prices X at that minimum, not at 0; the X announcement refuses any
+    // activation whose minimum exceeds what the player can pay.
+    let announced_cost = ability_def.cost.clone();
+    let mut minimum_x_unpayable = false;
+    if ability_def.min_x_value > 0 {
+        if let Some(cost) = ability_def.cost.as_mut() {
+            // CR 107.3 + CR 118.3: the X legs that count objects or resources
+            // (sacrifice X artifacts) must be payable at the minimum, as the
+            // X announcement's own bound requires.
+            minimum_x_unpayable = !casting_costs::activation_x_legs_admit(
+                state,
+                player,
+                source_id,
+                activated_ability_granting_object(state, source_id, Some(ability_index)),
+                cost,
+                ability_def.min_x_value,
+            );
+            *cost = casting_costs::activation_cost_at_announced_x(cost, ability_def.min_x_value);
+        }
+    }
     // CR 601.2f: Apply self-referential cost reduction before affordability check.
     // CR 601.2c + CR 602.2b: a cost that may depend on the targets is judged
     // over the legal assignments; `proved_unpayable` means none is affordable.
@@ -34615,7 +35110,8 @@ pub(crate) fn activation_verdict(
     // CR 118.3: the resource-availability gate — the ONE evaluation.
     // CR 107.4f + CR 119.4: an automatic payment's Phyrexian life is also
     // judged in its payer's order, before any mana source is tapped.
-    let cost_not_payable = proved_unpayable
+    let cost_not_payable = minimum_x_unpayable
+        || proved_unpayable
         || affordability_cost.as_ref().is_some_and(|cost| {
             !can_pay_ability_cost_now(state, player, source_id, cost, Some(ability_index), &life)
                 || (matches!(life, ActivationLifeWindow::Current)
@@ -34693,7 +35189,8 @@ pub(crate) fn activation_verdict(
                     }
                 }
                 Ok(TargetSlotBuildOutcome::RequiresChosenX) => {
-                    ability_def.cost.as_ref().is_some_and(|cost| {
+                    // The printed cost: whether X is still to be announced.
+                    announced_cost.as_ref().is_some_and(|cost| {
                         casting_costs::extract_x_mana_cost(cost).is_some()
                             || find_non_self_sacrifice_cost(cost)
                                 .is_some_and(|c| c.requirement == SacrificeRequirement::Variable)
@@ -38803,6 +39300,7 @@ fn quantity_ref_reads_target_object(qty: &QuantityRef, read: TargetRead) -> bool
         | QuantityRef::LifeTotal { player }
         | QuantityRef::StartingLifeTotal { player }
         | QuantityRef::StartingDeckSize { player }
+        | QuantityRef::CommanderCastFromCommandZoneCount { player }
         | QuantityRef::GraveyardSize { player }
         | QuantityRef::LifeLost { player, .. }
         | QuantityRef::PartySize { player }
@@ -38928,7 +39426,6 @@ fn quantity_ref_reads_target_object(qty: &QuantityRef, read: TargetRead) -> bool
         | QuantityRef::ConvokedCreatureCount
         | QuantityRef::TimesCostPaidThisResolution
         | QuantityRef::ColorsInCommandersColorIdentity
-        | QuantityRef::CommanderCastFromCommandZoneCount
         | QuantityRef::VoteCount { .. } => false,
     }
 }
@@ -38970,6 +39467,7 @@ fn player_scope_reads_chosen_target(player: &PlayerScope, read: TargetRead) -> b
         | PlayerScope::RecipientController
         | PlayerScope::DefendingPlayer { .. }
         | PlayerScope::SourceChosenPlayer
+        | PlayerScope::ChosenPlayer { .. }
         | PlayerScope::AnyTurn
         | PlayerScope::SpecificPlayer { .. } => false,
     }

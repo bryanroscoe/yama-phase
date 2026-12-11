@@ -7,15 +7,11 @@
 //! Opts out for decks where `features.tokens_wide.commitment <= MULLIGAN_FLOOR`.
 
 use engine::types::card_type::CoreType;
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
 
 use crate::features::tokens_wide::MULLIGAN_FLOOR;
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{is_land_source, MulliganPolicy, MulliganScore, TurnOrder};
+use super::{is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 pub struct TokensWideKeepablesMulligan;
 
@@ -24,15 +20,13 @@ impl MulliganPolicy for TokensWideKeepablesMulligan {
         PolicyId::TokensWideMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: tokens opener scoring is card-composition only
-        _turn_order: TurnOrder, // input-unused: tokens opener scoring is card-composition only
-        _mulligans_taken: u8, // input-unused: tokens opener scoring is card-composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            ..
+        } = *inputs;
         let commitment = features.tokens_wide.commitment;
         if commitment <= MULLIGAN_FLOOR {
             return MulliganScore::Score {
@@ -140,6 +134,7 @@ mod tests {
     use crate::features::tokens_wide::TokensWideFeature;
     use crate::features::DeckFeatures;
     use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::zones::create_object;
     use engine::types::ability::{
         AbilityDefinition, AbilityKind, Effect, PtValue, QuantityExpr, TargetFilter,
@@ -295,14 +290,14 @@ mod tests {
             Card::CheapCreature,
             Card::CheapCreature,
         ]);
-        let score = TokensWideKeepablesMulligan.evaluate(
+        let score = TokensWideKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -325,14 +320,14 @@ mod tests {
             Card::ExpensiveSpell,
             Card::ExpensiveSpell,
         ]);
-        let score = TokensWideKeepablesMulligan.evaluate(
+        let score = TokensWideKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0, "ideal hand should be positive, got {delta}");
@@ -355,14 +350,14 @@ mod tests {
             Card::ExpensiveSpell,
             Card::ExpensiveSpell,
         ]);
-        let score = TokensWideKeepablesMulligan.evaluate(
+        let score = TokensWideKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(
@@ -388,14 +383,14 @@ mod tests {
             Card::ExpensiveSpell,
             Card::ExpensiveSpell,
         ]);
-        let score = TokensWideKeepablesMulligan.evaluate(
+        let score = TokensWideKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(

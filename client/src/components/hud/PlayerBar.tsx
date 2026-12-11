@@ -423,6 +423,7 @@ export function PlayerBar({
           >
             {avatar.src ? (
               <HudAvatar
+                attribution={avatarIdentity?.kind ?? "card"}
                 label={label}
                 avatarUrl={avatar.src}
                 seatColor={seatColor}

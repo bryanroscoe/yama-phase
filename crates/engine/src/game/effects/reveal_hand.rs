@@ -198,7 +198,8 @@ pub fn resolve(
 
     let mut hand = full_hand;
     if random {
-        hand.shuffle(state.rng.draw(RandomDraw::Outcome));
+        let choices = hand.len();
+        hand.shuffle(state.rng.draw_among(RandomDraw::Outcome, choices));
     }
     // CR 701.20a: If a count is specified, reveal only that many cards.
     if let Some(count_expr) = &count {

@@ -6429,6 +6429,16 @@ pub(super) fn parse_choose_ast(
             // The former parse_target wrapper discarded those diagnostics.
             // The fallback itself reports a remainder that
             // `continues_target_noun_phrase` recognizes.
+            //
+            // CR 115.1d + CR 603.3d: a triggered ability's bare "choose another
+            // target player", where the trigger's event names a player ("Whenever
+            // a player casts their first spell each turn, …" — The Lord of
+            // Pain), targets a player other than the one the event names: per the
+            // card's ruling, the caster can't be chosen. It targets a player,
+            // never an object (CR 115.2).
+            if let Some(ast) = try_parse_choose_another_target_player(rest_lower, ctx) {
+                return Some(ast);
+            }
             let diagnostic_count = ctx.diagnostics.len();
             let (target, remainder) = parse_target_with_ctx(rest, ctx);
             ctx.diagnostics.truncate(diagnostic_count);
@@ -14179,8 +14189,22 @@ pub(super) fn parse_exile_ast(
         }
     }
 
+    // CR 406.2 + CR 402.1: "exile all the cards from/in <zone>" names the
+    // whole zone, like "exile all cards from <zone>": the article there is not
+    // the anaphoric "the cards" of an earlier instruction, so it is consumed
+    // with the quantifier.
     if let Some((_, rest)) = nom_on_lower(text, lower, |input| {
-        value((), alt((tag("exile all "), tag("exile each ")))).parse(input)
+        value(
+            (),
+            (
+                alt((tag("exile all "), tag("exile each "))),
+                opt(terminated(
+                    tag("the "),
+                    peek(preceded(tag("cards "), alt((tag("from "), tag("in "))))),
+                )),
+            ),
+        )
+        .parse(input)
     }) {
         let rest_lower = &lower[lower.len() - rest.len()..];
         // CR 201.2a + CR 400.1 + CR 701.13a + CR 608.2c: "exile all cards with that
@@ -22125,6 +22149,46 @@ fn try_parse_bolster(lower: &str) -> Option<Effect> {
     Some(Effect::Bolster { count })
 }
 
+/// CR 115.1d + CR 603.3d: "another target player" as the whole of a "choose"
+/// clause in a triggered ability whose event names a player. "Another" refers
+/// to that player, so the target is any other player
+/// (`AllExcept { TriggeringPlayer }`). Declines outside a trigger, when the
+/// trigger names no player, and for any longer description.
+fn try_parse_choose_another_target_player(
+    rest_lower: &str,
+    ctx: &ParseContext,
+) -> Option<ChooseImperativeAst> {
+    if !ctx.in_trigger || !trigger_subject_names_a_player(ctx.subject.as_ref()) {
+        return None;
+    }
+    all_consuming((
+        tag::<_, _, OracleError<'_>>("another target player"),
+        opt(tag(".")),
+    ))
+    .parse(rest_lower.trim_end())
+    .ok()?;
+    Some(ChooseImperativeAst::TargetOnly {
+        target: TargetFilter::PlayerMatching {
+            player: Box::new(PlayerFilter::AllExcept {
+                exclude: Box::new(PlayerFilter::TriggeringPlayer),
+                relation: crate::types::ability::PlayerRelation::All,
+            }),
+        },
+    })
+}
+
+/// CR 603.2: whether a trigger's subject is a player ("a player", "you",
+/// "an opponent"), so its event names the player "another" contrasts with.
+fn trigger_subject_names_a_player(subject: Option<&TargetFilter>) -> bool {
+    match subject {
+        Some(TargetFilter::Player | TargetFilter::Controller | TargetFilter::Opponent) => true,
+        Some(TargetFilter::Typed(typed)) => {
+            typed.type_filters.is_empty() && typed.controller.is_some()
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24589,6 +24653,29 @@ mod tests {
         assert!(filter.properties.contains(&FilterProp::ManaValueParity {
             parity: ParitySource::LastNamedChoice,
         }));
+    }
+
+    /// CR 406.2 + CR 402.1: "Exile all the cards from your hand, then draw that
+    /// many cards." The article doesn't make "the cards" anaphoric here.
+    #[test]
+    fn parse_exile_all_the_cards_from_your_hand_is_the_whole_hand() {
+        let mut ctx = ParseContext::default();
+        let with_article = parse_exile_ast(
+            "Exile all the cards from your hand",
+            "exile all the cards from your hand",
+            &mut ctx,
+        );
+        let mut ctx = ParseContext::default();
+        let without = parse_exile_ast(
+            "Exile all cards from your hand",
+            "exile all cards from your hand",
+            &mut ctx,
+        );
+        assert!(matches!(
+            with_article,
+            Some(ZoneCounterImperativeAst::Exile { all: true, .. })
+        ));
+        assert_eq!(format!("{with_article:?}"), format!("{without:?}"));
     }
 
     #[test]

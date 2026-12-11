@@ -221,6 +221,7 @@ fn dynamic_power_value(modification: &ContinuousModification) -> Option<&Quantit
         | ContinuousModification::AddAllCreatureTypes
         | ContinuousModification::AddAllBasicLandTypes
         | ContinuousModification::AddAllLandTypes
+        | ContinuousModification::AddAllNonbasicLandTypes
         | ContinuousModification::AddChosenSubtype { .. }
         | ContinuousModification::AddChosenColor { .. }
         | ContinuousModification::RemoveChosenKeyword
@@ -23584,6 +23585,28 @@ fn lands_you_control_every_basic_land_type_prismatic_omen() {
     }
 }
 
+// --- CR 205.3i + CR 604.3: "~ is every nonbasic land type" ---
+
+#[test]
+fn self_ref_every_nonbasic_land_type_is_cda() {
+    // Planar Nexus. The self-reference grant defines the land's own subtypes,
+    // so it is a CDA that functions in all zones.
+    let def = parse_static_line("~ is every nonbasic land type.").unwrap();
+    assert_eq!(def.mode, StaticMode::Continuous);
+    assert!(def.characteristic_defining);
+    assert_eq!(
+        def.modifications,
+        vec![ContinuousModification::AddAllNonbasicLandTypes]
+    );
+    assert!(matches!(def.affected, Some(TargetFilter::SelfRef)));
+    // A trailing clause is outside the grant and must not be dropped.
+    assert!(
+        parse_static_line("~ is every nonbasic land type and is a creature.").is_none_or(|def| def
+            .modifications
+            != vec![ContinuousModification::AddAllNonbasicLandTypes])
+    );
+}
+
 // --- CR 702.73a + CR 205.3: "[subject] {is|are} every creature type" ---
 
 #[test]
@@ -23941,6 +23964,50 @@ fn self_animation_card_type_replacement_preserves_other_modifications() {
     assert_eq!(
         super::type_change::maybe_replace_card_types(non_types.clone(), "with hexproof"),
         non_types
+    );
+}
+
+/// CR 205.1a + CR 205.1b: "becomes a blue Frog with base power and toughness
+/// 1/1" (Turn to Frog, Snakeform, Polymorphist's Jest) sets the creature types
+/// but names no card type, so it must not replace card types: an artifact
+/// creature stays an artifact (the cards' rulings). A descriptor that names a
+/// core type ("becomes a 1/1 white Human creature") still replaces them.
+#[test]
+fn bare_becomes_creature_type_keeps_card_types() {
+    let modifications = |text: &str| {
+        let lower = text.to_lowercase();
+        super::type_change::parse_bare_becomes_type_replacement_modifications(
+            &crate::parser::oracle_util::TextPair::new(text, &lower),
+        )
+    };
+    let frog = modifications("becomes a blue Frog with base power and toughness 1/1");
+    assert!(
+        !frog
+            .iter()
+            .any(|m| matches!(m, ContinuousModification::SetCardTypes { .. })),
+        "a creature type alone must not set card types: {frog:?}"
+    );
+    let remove_at = frog.iter().position(|m| {
+        *m == ContinuousModification::RemoveAllSubtypes {
+            set: SubtypeSet::Creature,
+        }
+    });
+    let frog_at = frog.iter().position(|m| {
+        *m == ContinuousModification::AddSubtype {
+            subtype: "Frog".to_string(),
+        }
+    });
+    assert!(
+        matches!((remove_at, frog_at), (Some(r), Some(f)) if r < f),
+        "Frog replaces the creature types: {frog:?}"
+    );
+
+    let human = modifications("becomes a 1/1 white Human creature");
+    assert!(
+        human.contains(&ContinuousModification::SetCardTypes {
+            core_types: vec![CoreType::Creature]
+        }),
+        "a named core type sets card types: {human:?}"
     );
 }
 
@@ -46968,4 +47035,38 @@ fn mass_reanimation_riders_quoted_type_grant_preserves_original_case() {
         )),
         "{modifications:?}"
     );
+}
+
+/// CR 601.2f: a self cost reduction whose "for each" phrase nothing reads must
+/// not become a count of every object, and must not fall back to a flat
+/// reduction either.
+#[test]
+fn self_cost_reduction_never_counts_every_object() {
+    let text = "This spell costs {1} less to cast for each counter among players and permanents.";
+    let reduces = parse_static_line(text)
+        .is_some_and(|def| matches!(def.mode, StaticMode::ModifyCost { .. }));
+    assert!(!reduces, "{text}");
+    // Upstream now represents Blaster Hulk's energy count explicitly. It must
+    // neither become an object count nor be rejected as an unreadable count.
+    let energy = parse_static_line(
+        "This spell costs {1} less to cast for each {E} you've paid or lost this turn.",
+    )
+    .expect("energy paid or lost has a typed count");
+    assert!(matches!(
+        energy.mode,
+        StaticMode::ModifyCost {
+            dynamic_count: Some(QuantityRef::EnergyPaidOrLostThisTurn),
+            ..
+        }
+    ));
+    // A readable count still reduces per object.
+    let def = parse_static_line("This spell costs {1} less to cast for each creature you control.")
+        .expect("reads");
+    assert!(matches!(
+        def.mode,
+        StaticMode::ModifyCost {
+            dynamic_count: Some(_),
+            ..
+        }
+    ));
 }

@@ -379,3 +379,37 @@ fn effect_driven_full_unlock_fires_trigger() {
         "the FullyUnlock trigger's gain-life payoff must resolve"
     );
 }
+
+/// CR 709.5c + CR 201.2a: a Room on the battlefield has the names of its unlocked doors
+/// only (`filter::object_names`, read through the Room authority). With only the left door
+/// unlocked, the locked right door's name is not one of its names; once both are unlocked it
+/// is. Revert-failing: reading every half's name, as off the battlefield, includes "Right
+/// Door" while that door is locked.
+#[test]
+fn a_rooms_names_are_its_unlocked_doors() {
+    let mut state = GameState::new_two_player(42);
+    let left_only = make_room(&mut state, 1, true, true, false);
+    let names = engine::game::filter::object_names(&state.objects[&left_only]);
+    assert!(
+        !names.iter().any(|name| name == "Right Door"),
+        "a locked door gives no name: {names:?}"
+    );
+    assert!(
+        !names.is_empty(),
+        "reach: the unlocked left door names the Room"
+    );
+
+    let both = make_room(&mut state, 2, true, true, true);
+    // A fully unlocked Room shows both doors' names joined (CR 709.5c); the layer pass writes
+    // that display name, which this bare Room skips.
+    state.objects.get_mut(&both).unwrap().name = "Room 2 // Right Door".to_string();
+    let names = engine::game::filter::object_names(&state.objects[&both]);
+    assert!(
+        names.iter().any(|name| name == "Right Door"),
+        "a fully unlocked Room has its right door's name: {names:?}"
+    );
+    assert!(
+        names.iter().all(|name| !name.contains(" // ")),
+        "the joined display name is not a name: {names:?}"
+    );
+}

@@ -901,22 +901,21 @@ pub(crate) fn ability_contains_linked_exile_consumer(ability: &ResolvedAbility) 
 }
 
 /// CR 607.2a: True when at least two distinct cards exiled with `source_id`
-/// share a name (case-insensitive).
+/// share a name. CR 201.2a + CR 709.4a: two cards share a name when one of
+/// either's names is one of the other's (`filter::some_two_share_a_name`): a
+/// split card in exile has both halves' names, a double-faced card only its
+/// front face's (CR 712.8a).
 pub(crate) fn duplicate_name_among_exiled_by_source(
     state: &GameState,
     source_id: ObjectId,
 ) -> bool {
-    let mut names: Vec<&str> = state
+    let exiled: Vec<&crate::game::GameObject> = state
         .exile_links
         .iter()
         .filter(|link| link.source_id == source_id)
         .filter_map(|link| state.objects.get(&link.exiled_id))
-        .map(|obj| obj.name.as_str())
         .collect();
-    names.sort_unstable();
-    names
-        .windows(2)
-        .any(|pair| pair[0].eq_ignore_ascii_case(pair[1]))
+    crate::game::filter::some_two_share_a_name(&exiled)
 }
 
 /// CR 104.4b + CR 607.2a: snapshot every input the `UntilStopConditions` stop
@@ -1001,7 +1000,8 @@ pub(crate) fn shares_name_with_other_exiled_by_source(
         .iter()
         .filter(|link| link.source_id == source_id && link.exiled_id != card_id)
         .filter_map(|link| state.objects.get(&link.exiled_id))
-        .any(|other| other.name.eq_ignore_ascii_case(&card.name))
+        // CR 201.2a + CR 709.4a: the same name comparison as the duplicate stop.
+        .any(|other| crate::game::filter::objects_share_a_name(card, other))
 }
 
 fn source_contains_linked_exile_consumer(obj: &crate::game::GameObject) -> bool {

@@ -34,9 +34,9 @@ use crate::game::effects::token::materialize_token_ability_payload;
 use crate::game::mana_abilities::is_mana_ability;
 use crate::game::mana_payment::{shard_to_mana_type, ShardRequirement};
 use crate::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, ContinuousModification, DamageKindFilter, Effect,
-    ManaProduction, PlayerFilter, QuantityExpr, ReplacementDefinition, StaticDefinition,
-    TapStateChange, TargetFilter, TriggerDefinition, TypeFilter, VoteSubject,
+    AbilityCost, AbilityDefinition, AbilityKind, ContinuousModification, DamageKindFilter,
+    EachDamageRecipient, Effect, ManaProduction, PlayerFilter, QuantityExpr, ReplacementDefinition,
+    StaticDefinition, TapStateChange, TargetFilter, TriggerDefinition, TypeFilter, VoteSubject,
 };
 use crate::types::card::CardFace;
 use crate::types::card_type::{CardType, CoreType};
@@ -82,7 +82,9 @@ const COLORLESS_INDEX: usize = 5;
 /// [`AxisKey::Mana`] so any mana production intersects any mana cost; and
 /// **R3-LANDFALL-COLLAPSE** — both `LandfallTriggers` and
 /// `Trigger(Landfall)` fold to [`AxisKey::Landfall`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum AxisKey {
     /// CR 106.1: any mana, any color (R3-MANA-COLLAPSE — a single fungible key).
     Mana,
@@ -201,8 +203,25 @@ enum Projection {
         magnitudes: BTreeMap<AxisKey, AxisMagnitude>,
         produces: BTreeSet<AxisKey>,
         requires: BTreeSet<AxisKey>,
+        damage_reach: DamageReach,
     },
     Unmodeled,
+}
+
+/// CR 120.1 + CR 120.3a: whether the damage an ability deals can be dealt to an opponent,
+/// where it is life loss. The resource vector books every damage effect to the sentinel
+/// opponent (`Proj::add_damage`), whatever it is dealt to, so the graph's `Damage` axis stays
+/// what it was; this records apart from it who the damage can reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum DamageReach {
+    /// The ability deals no damage, or deals it only to objects or to its controller
+    /// ("deals 2 damage to it", "deals 2 damage to each creature").
+    #[default]
+    NoOpponent,
+    /// Some damage it deals may be dealt to an opponent: a player it chooses or names, a
+    /// player its context supplies, or each opponent. Where the recipient is decided only
+    /// in a game, it may be an opponent.
+    MayReachAnOpponent,
 }
 
 /// Accumulating builder for a [`Projection::Modeled`].
@@ -212,6 +231,7 @@ struct Proj {
     magnitudes: BTreeMap<AxisKey, AxisMagnitude>,
     produces: BTreeSet<AxisKey>,
     requires: BTreeSet<AxisKey>,
+    damage_reach: DamageReach,
 }
 
 impl Proj {
@@ -241,7 +261,8 @@ impl Proj {
             self.mark(AxisKey::Counter(class, obj), mag);
         }
     }
-    fn add_damage(&mut self, amount: i64, mag: AxisMagnitude) {
+    fn add_damage(&mut self, amount: i64, mag: AxisMagnitude, reach: DamageReach) {
+        self.damage_reach = self.damage_reach.max(reach);
         *self.vector.damage_dealt.entry(OPPONENT).or_insert(0) += amount;
         if amount > 0 {
             self.mark(AxisKey::Damage, mag);
@@ -329,6 +350,7 @@ impl Proj {
             magnitudes: self.magnitudes,
             produces: self.produces,
             requires: self.requires,
+            damage_reach: self.damage_reach,
         }
     }
 }
@@ -683,6 +705,103 @@ fn minted_mana_abilities(effect: &Effect) -> Vec<AbilityDefinition> {
     abilities
 }
 
+/// CR 120.1 + CR 115.1: whether damage dealt to `target` can be dealt to an opponent. A filter
+/// that names only objects (a creature, "it", the entering creature) or its controller does
+/// not; a player filter, "any target", and a recipient only the game decides (an earlier
+/// target, the triggering player, an enchanted player) may.
+fn recipient_reach(target: &TargetFilter) -> DamageReach {
+    match target {
+        TargetFilter::Or { filters } => filters
+            .iter()
+            .map(recipient_reach)
+            .max()
+            .unwrap_or_default(),
+        TargetFilter::And { filters } => filters
+            .iter()
+            .map(recipient_reach)
+            .min()
+            .unwrap_or_default(),
+        // CR 115.4: an unscoped filter with no card type is the player axis, or "any (other)
+        // target", which includes players.
+        TargetFilter::Typed(typed) if typed.type_filters.is_empty() => {
+            DamageReach::MayReachAnOpponent
+        }
+        TargetFilter::Typed(_) => DamageReach::NoOpponent,
+        TargetFilter::Any
+        | TargetFilter::Player
+        | TargetFilter::Opponent
+        | TargetFilter::AllPlayers
+        | TargetFilter::PlayerMatching { .. }
+        | TargetFilter::ScopedPlayer
+        | TargetFilter::SpecificPlayer { .. }
+        | TargetFilter::PlayerWhoChoseLabel { .. }
+        | TargetFilter::Neighbor { .. }
+        | TargetFilter::DeclaredPlayer { .. }
+        | TargetFilter::SourceChosenPlayer
+        | TargetFilter::DefendingPlayer { .. }
+        | TargetFilter::AttackedPlayerOrPlaneswalker
+        | TargetFilter::TriggeringPlayer
+        | TargetFilter::TriggeringSpellController
+        | TargetFilter::TriggeringSpellOwner
+        | TargetFilter::TriggeringSourceController
+        | TargetFilter::EventTarget
+        | TargetFilter::EventTargetController
+        | TargetFilter::ParentTarget
+        | TargetFilter::ParentTargetSlot { .. }
+        | TargetFilter::ParentTargetController
+        | TargetFilter::ParentTargetOwner
+        | TargetFilter::OriginalController
+        | TargetFilter::PostReplacementSourceController
+        | TargetFilter::PostReplacementDamageTarget
+        | TargetFilter::PostReplacementDamageTargetOwner
+        | TargetFilter::Owner
+        | TargetFilter::AffectedObjectOwner
+        | TargetFilter::ChoiceAssignment { .. }
+        // CR 303.4: an Aura with enchant player is attached to a player.
+        | TargetFilter::AttachedTo
+        | TargetFilter::Not { .. } => DamageReach::MayReachAnOpponent,
+        TargetFilter::None
+        | TargetFilter::Controller
+        | TargetFilter::SourceController
+        | TargetFilter::ControllerAndControlledPermanents { .. }
+        | TargetFilter::SelfRef
+        | TargetFilter::GrantingObject { .. }
+        | TargetFilter::SourceOrPaired
+        | TargetFilter::StackAbility { .. }
+        | TargetFilter::StackSpell
+        | TargetFilter::SpecificObject { .. }
+        | TargetFilter::LastCreated
+        | TargetFilter::LastRevealed
+        | TargetFilter::LastZoneChanged
+        | TargetFilter::CostPaidObject
+        | TargetFilter::AmassedArmy
+        | TargetFilter::ChosenCard
+        | TargetFilter::ChoiceResult
+        | TargetFilter::TrackedSet { .. }
+        | TargetFilter::TrackedSetFiltered { .. }
+        | TargetFilter::ExiledBySource
+        | TargetFilter::ExiledCardByIndex { .. }
+        | TargetFilter::TriggeringSource
+        | TargetFilter::CastingSpell
+        | TargetFilter::OriginalSource
+        | TargetFilter::PostReplacementDamageSource
+        | TargetFilter::HasChosenName
+        | TargetFilter::ChosenDamageSource { .. }
+        | TargetFilter::Named { .. } => DamageReach::NoOpponent,
+    }
+}
+
+/// CR 120.1 + CR 102.2 + CR 102.3: whether the players of a mass-damage effect's `player_filter` include
+/// an opponent: none without one (damage to each creature only), none when it names only the
+/// controller, and possibly one wherever the scope reaches past them.
+fn players_reach(player_filter: Option<&PlayerFilter>) -> DamageReach {
+    match player_filter.map(scoped_players) {
+        None => DamageReach::NoOpponent,
+        Some(Some(players)) if !players.contains(&OPPONENT) => DamageReach::NoOpponent,
+        Some(_) => DamageReach::MayReachAnOpponent,
+    }
+}
+
 /// The central deliverable: project a single [`Effect`] onto its static resource
 /// contribution. Exhaustive **no-wildcard** match over all 207 `Effect` variants
 /// — five priority families modeled (CR 106.1 / 122.1 / 120.1 / 701.26 / 601.2),
@@ -809,18 +928,46 @@ fn effect_projection(effect: &Effect) -> Projection {
                 .or_insert(0) += 1;
         }
         // ----- DAMAGE family (CR 120.1 / CR 704.5a) -----
-        Effect::DealDamage { amount, .. }
-        | Effect::DamageAll { amount, .. }
-        | Effect::DamageEachPlayer { amount, .. }
+        Effect::DealDamage { amount, target, .. } => {
+            let (a, mag) = count_seed(amount);
+            b.add_damage(a, mag, recipient_reach(target));
+        }
+        // CR 120.1: each object of `target` and each player of `player_filter` is dealt damage.
+        Effect::DamageAll {
+            amount,
+            player_filter,
+            ..
+        } => {
+            let (a, mag) = count_seed(amount);
+            b.add_damage(a, mag, players_reach(player_filter.as_ref()));
+        }
+        Effect::DamageEachPlayer {
+            amount,
+            player_filter,
+            ..
+        } => {
+            let (a, mag) = count_seed(amount);
+            b.add_damage(a, mag, players_reach(Some(player_filter)));
+        }
         // CR 120.1: filter-sourced fixed-amount damage — fixed magnitude seed
         // (distinct from the unbounded own-power `EachDealsDamageEqualToPower`).
-        | Effect::EachSourceDealsDamage { amount, .. } => {
+        Effect::EachSourceDealsDamage {
+            amount, recipient, ..
+        } => {
             let (a, mag) = count_seed(amount);
-            b.add_damage(a, mag);
+            let reach = match recipient {
+                EachDamageRecipient::Shared(target) => recipient_reach(target),
+                // CR 109.4 + CR 120.3a: a source an opponent controls deals it to them.
+                EachDamageRecipient::EachController => DamageReach::MayReachAnOpponent,
+                EachDamageRecipient::Itself | EachDamageRecipient::OtherBatchSource { .. } => {
+                    DamageReach::NoOpponent
+                }
+            };
+            b.add_damage(a, mag, reach);
         }
-        Effect::EachDealsDamageEqualToPower { .. } => {
+        Effect::EachDealsDamageEqualToPower { recipient, .. } => {
             // Damage equal to each source's power — dynamic, unbounded-up.
-            b.add_damage(1, AxisMagnitude::Unbounded);
+            b.add_damage(1, AxisMagnitude::Unbounded, recipient_reach(recipient));
         }
         // ----- TAP/UNTAP family (CR 701.26a/b) -----
         Effect::SetTapState { state, .. } => match state {
@@ -1689,6 +1836,25 @@ pub struct AbilityNode {
     pub requires: BTreeSet<AxisKey>,
     /// Whether every collected effect/cost projected, or ≥1 was `Unmodeled`.
     pub completeness: ModelCompleteness,
+    /// Whether the damage it deals can be dealt to an opponent ([`DamageReach`]).
+    pub damage_reach: DamageReach,
+}
+
+impl AbilityNode {
+    /// Whether this ability moves an opponent toward losing the game: it deals damage that can
+    /// be dealt to an opponent, where it is life loss (CR 120.3a, [`DamageReach`]), makes an
+    /// opponent lose life (CR 119.3 + CR 704.5a), or gives an opponent poison counters
+    /// (CR 704.5c). Milling an opponent is not counted: it costs them the game only at a later
+    /// draw (CR 704.5b).
+    pub fn presses_an_opponent(&self) -> bool {
+        let on_opponent = |by_player: &BTreeMap<PlayerId, i64>| {
+            by_player.get(&OPPONENT).copied().unwrap_or_default()
+        };
+        (self.damage_reach == DamageReach::MayReachAnOpponent
+            && on_opponent(&self.net.damage_dealt) > 0)
+            || on_opponent(&self.net.life) < 0
+            || on_opponent(&self.net.poison) > 0
+    }
 }
 
 /// Mutable accumulator while folding one node's effects and cost.
@@ -1701,6 +1867,7 @@ struct NodeAcc {
     /// Field-less required axes (`Tap`, `AnyCounter`) injected directly.
     requires: BTreeSet<AxisKey>,
     completeness: ModelCompleteness,
+    damage_reach: DamageReach,
 }
 
 /// Fold one effect's [`Projection`] into the node accumulator.
@@ -1711,7 +1878,9 @@ fn fold_projection(acc: &mut NodeAcc, proj: Projection) {
             magnitudes,
             produces,
             requires,
+            damage_reach,
         } => {
+            acc.damage_reach = acc.damage_reach.max(damage_reach);
             add_into(&mut acc.net, &vector);
             for (key, mag) in magnitudes {
                 if matches!(mag, AxisMagnitude::Unbounded) {
@@ -2179,6 +2348,7 @@ fn build_node_paying(
         produces,
         requires,
         completeness: acc.completeness,
+        damage_reach: acc.damage_reach,
     }
 }
 
@@ -2260,6 +2430,14 @@ fn build_nodes(sources: &[AbilitySource]) -> Vec<AbilityNode> {
     nodes
 }
 
+/// The graph's nodes for `sources`, one per ability ([`AbilityNode`]): what each spell,
+/// activated, triggered or replacement ability, and each ability a static grants, produces
+/// and requires. For a caller that reads cards' abilities one card at a time (which of a deck's
+/// cards can spend a resource) without building the graph.
+pub fn ability_nodes(sources: &[AbilitySource<'_>]) -> Vec<AbilityNode> {
+    build_nodes(sources)
+}
+
 // ---------------------------------------------------------------------------
 // Edge model + graph
 // ---------------------------------------------------------------------------
@@ -2278,7 +2456,7 @@ pub type AbilityGraph = DiGraph<AbilityNode, ResourceEdge>;
 /// requires-only [`AxisKey::AnyCounter`] wildcard matches any `Counter(_, _)`
 /// producer (R3-COUNTER-FUNGIBILITY). The mana/landfall collapses already
 /// happened in [`AxisKey::from`], so they need no special casing here.
-fn axis_matches(produced: &AxisKey, required: &AxisKey) -> bool {
+pub fn axis_matches(produced: &AxisKey, required: &AxisKey) -> bool {
     // CR 500.7 + CR 500.1 + CR 502.3: an extra turn's untap step untaps its player's permanents.
     if *produced == AxisKey::ExtraTurn && *required == AxisKey::Tap {
         return true;
@@ -2688,6 +2866,7 @@ mod tests {
             produces: BTreeSet::new(),
             requires: BTreeSet::new(),
             completeness: ModelCompleteness::FullyModeled,
+            damage_reach: DamageReach::NoOpponent,
         }
     }
     const P1P1: (CounterClass, ObjectClass) = (CounterClass::Plus1Plus1, ObjectClass::Creature);
@@ -3850,6 +4029,117 @@ mod tests {
         crate::test_support::shared_card_db()
             .get_face_by_name(name)
             .unwrap_or_else(|| panic!("{name} is in the card fixture"))
+    }
+
+    /// `name`'s nodes, read one card at a time as [`ability_nodes`] gives them to a caller.
+    fn card_nodes(name: &str) -> Vec<AbilityNode> {
+        ability_nodes(&[AbilitySource::from(face(name))])
+    }
+
+    /// CR 120.3a + CR 119.3: a death or entry trigger that drains or burns an opponent presses
+    /// them; one that only gains its controller life does not, and a vanilla creature has no
+    /// node at all.
+    #[test]
+    fn a_trigger_that_drains_or_burns_presses_an_opponent() {
+        let presses_on = |name: &str, axis: AxisKey| {
+            card_nodes(name)
+                .iter()
+                .any(|node| node.requires.contains(&axis) && node.presses_an_opponent())
+        };
+        assert!(presses_on("Blood Artist", AxisKey::Death));
+        assert!(presses_on("Zulaport Cutthroat", AxisKey::Death));
+        assert!(presses_on("Impact Tremors", AxisKey::Etb));
+        let warden = card_nodes("Soul Warden");
+        assert!(warden
+            .iter()
+            .any(|node| node.requires.contains(&AxisKey::Etb)));
+        assert!(!warden.iter().any(AbilityNode::presses_an_opponent));
+        assert!(card_nodes("Grizzly Bears").is_empty());
+    }
+
+    /// CR 602.1: Walking Ballista spends mana on a +1/+1 counter, and a counter on damage; only
+    /// the second presses an opponent.
+    #[test]
+    fn a_mana_sink_reaches_an_opponent_through_its_own_counters() {
+        let ballista = card_nodes("Walking Ballista");
+        let counter = AxisKey::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature);
+        let sink = ballista
+            .iter()
+            .find(|node| node.requires.contains(&AxisKey::Mana))
+            .expect("Ballista's {4} ability");
+        assert!(sink.produces.contains(&counter));
+        assert!(!sink.presses_an_opponent());
+        assert!(ballista.iter().any(|node| {
+            node.presses_an_opponent()
+                && node
+                    .requires
+                    .iter()
+                    .any(|required| axis_matches(&counter, required))
+        }));
+    }
+
+    /// Aether Flash, printed from its Oracle text through the card-data pipeline (it is not in
+    /// the fixture): "Whenever a creature enters, this enchantment deals 2 damage to it."
+    fn aether_flash() -> CardFace {
+        let card: crate::database::mtgjson::AtomicCard =
+            serde_json::from_value(serde_json::json!({
+                "name": "Aether Flash",
+                "manaCost": "{2}{R}{R}",
+                "colors": ["R"],
+                "colorIdentity": ["R"],
+                "text": "Whenever a creature enters, Aether Flash deals 2 damage to it.",
+                "layout": "normal",
+                "type": "Enchantment",
+                "types": ["Enchantment"],
+                "subtypes": [],
+                "supertypes": [],
+                "manaValue": 4.0,
+                "identifiers": {},
+                "isGameChanger": false,
+                "foreignData": [],
+                "relatedCards": {},
+            }))
+            .expect("an MTGJSON atomic card");
+        crate::database::synthesis::build_oracle_face(&card, None)
+    }
+
+    /// CR 120.1 + CR 120.3a: damage is life loss only when dealt to a player. Aether Flash deals
+    /// its damage to the entering creature and Fiery Cannonade to each non-Pirate creature, so
+    /// neither presses an opponent, though both still produce the damage axis; Lightning
+    /// Bolt's "any target" and Impact Tremors' "each opponent" do.
+    #[test]
+    fn damage_presses_an_opponent_only_where_it_can_reach_one() {
+        let flash = aether_flash();
+        let flash_nodes = ability_nodes(&[AbilitySource::from(&flash)]);
+        let trigger = flash_nodes
+            .iter()
+            .find(|node| node.requires.contains(&AxisKey::Etb))
+            .expect("Aether Flash's entry trigger");
+        assert!(trigger.produces.contains(&AxisKey::Damage));
+        assert_eq!(trigger.damage_reach, DamageReach::NoOpponent);
+        assert!(!trigger.presses_an_opponent());
+        let cannonade = card_nodes("Fiery Cannonade");
+        assert!(!cannonade.is_empty());
+        assert!(!cannonade.iter().any(AbilityNode::presses_an_opponent));
+        assert!(card_nodes("Lightning Bolt")
+            .iter()
+            .any(AbilityNode::presses_an_opponent));
+        assert!(card_nodes("Impact Tremors")
+            .iter()
+            .any(|node| node.damage_reach == DamageReach::MayReachAnOpponent));
+    }
+
+    #[test]
+    fn an_axis_key_round_trips_through_serde() {
+        for key in [
+            AxisKey::Mana,
+            AxisKey::Death,
+            AxisKey::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature),
+            AxisKey::Trigger(TriggerKind::Proliferate),
+        ] {
+            let text = serde_json::to_string(&key).expect("serializes");
+            assert_eq!(serde_json::from_str::<AxisKey>(&text).expect("parses"), key);
+        }
     }
 
     /// The node built from `name`'s first printed trigger.

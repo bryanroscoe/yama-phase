@@ -25,6 +25,7 @@ use std::time::Duration;
 use engine::game::ability_utils::build_resolved_from_def;
 use engine::game::effects::attach::attach_to;
 use engine::game::effects::resolve_ability_chain;
+use engine::game::game_object::BackFaceData;
 use engine::game::layers::evaluate_layers;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::zones::move_to_library_position;
@@ -34,6 +35,8 @@ use engine::types::ability::{
     QuantityExpr, QuantityRef, RepeatContinuation, ResolvedAbility, TargetFilter,
 };
 use engine::types::actions::GameAction;
+use engine::types::card::LayoutKind;
+use engine::types::card_type::CardType;
 use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{GameState, WaitingFor};
@@ -170,6 +173,98 @@ fn tainted_pact_stops_when_two_exiled_cards_share_a_name() {
     assert!(
         matches!(runner.state().waiting_for, WaitingFor::Priority { .. }),
         "duplicate-name stop must end the loop, got {:?}",
+        runner.state().waiting_for
+    );
+}
+
+/// Give `id` a second face named `name` of the given layout.
+fn with_second_face(runner: &mut GameRunner, id: ObjectId, name: &str, layout: LayoutKind) {
+    let object = runner.state_mut().objects.get_mut(&id).expect("object");
+    object.back_face = Some(BackFaceData {
+        is_swap_snapshot: false,
+        trigger_printed_origins: Vec::new(),
+        name: name.to_string(),
+        power: None,
+        toughness: None,
+        loyalty: None,
+        printed_loyalty: None,
+        defense: None,
+        card_types: CardType::default(),
+        mana_cost: ManaCost::default(),
+        keywords: Vec::new(),
+        abilities: Vec::new(),
+        trigger_definitions: Default::default(),
+        replacement_definitions: Default::default(),
+        static_definitions: Default::default(),
+        color: Vec::new(),
+        printed_ref: None,
+        modal: None,
+        additional_cost: None,
+        strive_cost: None,
+        casting_restrictions: Vec::new(),
+        casting_options: Vec::new(),
+        layout_kind: Some(layout),
+        parse_warnings: vec![],
+    });
+}
+
+/// A library of "Alpha", "Beta" and "Gamma", top first, where Alpha and Beta
+/// each have a second face named "Shared" of `layout`; the three cards' ids.
+fn two_cards_sharing_a_second_name(layout: LayoutKind) -> (GameRunner, [ObjectId; 3]) {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let gamma = scenario.add_spell_to_library_top(P0, "Gamma", true).id();
+    let beta = scenario.add_spell_to_library_top(P0, "Beta", true).id();
+    let alpha = scenario.add_spell_to_library_top(P0, "Alpha", true).id();
+    let mut runner = scenario.build();
+    put_library_top(&mut runner, alpha);
+    for id in [alpha, beta] {
+        with_second_face(&mut runner, id, "Shared", layout);
+    }
+    (runner, [alpha, beta, gamma])
+}
+
+/// CR 709.4 + CR 709.4a + CR 201.2a: outside the stack a split card has both
+/// halves' names, so two split cards whose second halves share a name have the
+/// same name. Tainted Pact offers the first, offers nothing for the second
+/// ("unless it has the same name as another card exiled this way") and stops
+/// ("you exile two cards with the same name").
+#[test]
+fn tainted_pact_stops_on_split_cards_that_share_a_second_name() {
+    let (mut runner, [_, beta, gamma]) = two_cards_sharing_a_second_name(LayoutKind::Split);
+
+    resolve_tainted_pact(&mut runner, ObjectId(900), &[false]);
+
+    assert_eq!(runner.state().objects[&beta].zone, Zone::Exile);
+    assert_eq!(
+        runner.state().objects[&gamma].zone,
+        Zone::Library,
+        "the shared second name must stop the process before Gamma"
+    );
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::Priority { .. }),
+        "the duplicate-name stop must end the loop, got {:?}",
+        runner.state().waiting_for
+    );
+}
+
+/// CR 712.8a: a modal double-faced card outside the battlefield and stack has
+/// only its front face's characteristics, so a back-face name shared in exile
+/// is no shared name: the Pact goes on to Gamma.
+#[test]
+fn tainted_pact_ignores_back_face_names_of_double_faced_cards() {
+    let (mut runner, [_, beta, gamma]) = two_cards_sharing_a_second_name(LayoutKind::Modal);
+
+    resolve_tainted_pact(&mut runner, ObjectId(900), &[false, false]);
+
+    assert_eq!(runner.state().objects[&beta].zone, Zone::Exile);
+    assert_eq!(runner.state().objects[&gamma].zone, Zone::Exile);
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::OptionalEffectChoice { .. }
+        ),
+        "Gamma is offered: no two cards share a name, got {:?}",
         runner.state().waiting_for
     );
 }

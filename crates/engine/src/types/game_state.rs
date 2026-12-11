@@ -133,6 +133,9 @@ pub struct GameRng {
     generator: ChaCha20Rng,
     /// Outcome draws made through this generator; not part of the game's identity.
     outcome_draws: u64,
+    /// Of those, the ones that could have come out more than one way; not part of the game's
+    /// identity.
+    uncertain_outcome_draws: u64,
 }
 
 impl GameRng {
@@ -140,18 +143,39 @@ impl GameRng {
         Self {
             generator: ChaCha20Rng::seed_from_u64(seed),
             outcome_draws: 0,
+            uncertain_outcome_draws: 0,
         }
     }
 
+    /// A draw over a fixed range of results (a coin, CR 705.1; a die, CR 706.1), every one of
+    /// them possible.
     pub fn draw(&mut self, kind: RandomDraw) -> &mut ChaCha20Rng {
+        self.draw_among(kind, usize::MAX)
+    }
+
+    /// A draw that picks among `choices` things: one of them, some of them, or their order (a
+    /// card discarded at random, a random target or mode, a hand revealed in random order). With
+    /// one choice or none, the draw cannot come out more than one way, so it is no uncertain
+    /// outcome. The generator advances exactly as [`Self::draw`] would have it, so the game's
+    /// random stream is the same whichever a site calls.
+    pub fn draw_among(&mut self, kind: RandomDraw, choices: usize) -> &mut ChaCha20Rng {
         if kind == RandomDraw::Outcome {
             self.outcome_draws += 1;
+            if choices > 1 {
+                self.uncertain_outcome_draws += 1;
+            }
         }
         &mut self.generator
     }
 
     pub fn outcome_draws(&self) -> u64 {
         self.outcome_draws
+    }
+
+    /// The outcome draws that could have come out more than one way ([`Self::draw_among`]): what
+    /// an analysis counts to tell whether a line rested on a random result no player could know.
+    pub fn uncertain_outcome_draws(&self) -> u64 {
+        self.uncertain_outcome_draws
     }
 
     pub fn get_word_pos(&self) -> u128 {
@@ -7047,10 +7071,12 @@ pub struct PendingEachPlayerCopyChosen {
 /// predicates read is unchanged.
 ///
 /// NOTE (safe asymmetry, do NOT "fix"): `duplicate_name_among_exiled_by_source`
-/// compares names with `eq_ignore_ascii_case`, while this type's derived `Eq`
-/// is case-sensitive — so the witness is strictly FINER than the predicate. A
-/// finer witness can only ever fail to stop (one extra iteration), never stop
-/// early; that is the safe direction.
+/// compares names case-insensitively (`filter::objects_share_a_name`), while
+/// this type's derived `Eq` is case-sensitive — so the witness is strictly FINER
+/// than the predicate. A finer witness can only ever fail to stop (one extra
+/// iteration), never stop early; that is the safe direction. The predicate also
+/// reads a split card's second name (CR 709.4a), which is printed: it changes
+/// only with the card's zone, which `zone` records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExiledStopInput {
     pub object_id: ObjectId,
@@ -25200,7 +25226,7 @@ impl GameState {
 
         crate::game::priority::reset_priority(self);
         let waiting_for = WaitingFor::Priority {
-            player: self.active_player,
+            player: self.priority_player,
         };
         crate::game::public_state::sync_waiting_for(self, &waiting_for);
         crate::game::sba::check_state_based_actions(self, &mut Vec::new());
@@ -35826,9 +35852,9 @@ declare_game_state! {
     /// persisting or not, and not resolution-scoped) and from the source's
     /// `ChosenAttribute::Color` history (which CR 607.2d readers own).
     ///
-    /// Written only on the exact-object binding path, so a `persist: false`
-    /// printed `Choose a color.` — the F1 class — still writes nothing and
-    /// still resolves to a no-op. That gate is what keeps F1 out of this change.
+    /// Compatibility record written only on the exact-object binding path.
+    /// Current-resolution color consumers use `named_color_this_resolution`,
+    /// which also records nonpersisting choices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_color_this_resolution: Option<crate::types::mana::ManaColor>,
 
@@ -35837,9 +35863,10 @@ declare_game_state! {
     /// of that color"). Unlike last_named_choice, a later choice of another
     /// kind (a number, a player) doesn't overwrite it, and a parked
     /// continuation doesn't clear it; unlike chosen_color_this_resolution,
-    /// a non-persisting chooser writes it, so its readers are only those that
-    /// name "that color" within the same resolution. Cleared at every
-    /// top-level resolution.
+    /// a non-persisting chooser writes it too. This is the current-resolution
+    /// authority for "that color" and transient chosen-color keyword snapshots.
+    /// Cleared at every top-level resolution; inline mana subresolutions save
+    /// and restore the outer answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_color_this_resolution: Option<crate::types::mana::ManaColor>,
 
@@ -45050,6 +45077,9 @@ impl GameState {
                 .objects
                 .get(&object_id)
                 .is_some_and(|object| object.is_delve_eligible(self, player))
+            // CR 601.2h + CR 118.3: a card held for another of the cast's costs
+            // can't also be exiled to delve.
+            && !crate::game::casting::is_held_by_payment_probe(self, object_id)
     }
 
     /// CR 702.66a: A graveyard card the caster may still select to pay generic
@@ -45060,10 +45090,12 @@ impl GameState {
                 self.is_delve_fuel_for(player, pending.object_id, object_id)
                     && !pending.delved_cards.contains(&object_id)
             }
-            None => self
-                .objects
-                .get(&object_id)
-                .is_some_and(|object| object.is_delve_eligible(self, player)),
+            None => {
+                self.objects
+                    .get(&object_id)
+                    .is_some_and(|object| object.is_delve_eligible(self, player))
+                    && !crate::game::casting::is_held_by_payment_probe(self, object_id)
+            }
         }
     }
 

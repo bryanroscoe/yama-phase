@@ -7,6 +7,7 @@ pub mod filter;
 mod payment_continuation;
 mod payment_surplus;
 mod prospective_mana;
+mod staging;
 mod swarm;
 mod targeted_exchange;
 
@@ -48,8 +49,10 @@ pub use crate::game::engine_replacement::find_copy_targets;
 pub(crate) use candidates::power_threshold_witness;
 pub(crate) use candidates::retarget_response_exists;
 pub use candidates::{
-    balanced_pile_partition, candidate_actions, candidate_actions_broad, candidate_actions_exact,
-    candidate_actions_with_probe, retarget_actions, ActionMetadata, CandidateAction, TacticalClass,
+    absent_card_name, balanced_pile_partition, candidate_actions, candidate_actions_broad,
+    candidate_actions_exact, candidate_actions_with_probe, name_reveals_own_library,
+    repeat_walks_own_library, retarget_actions, revealed_library_may_hold, visible_identity_test,
+    ActionMetadata, CandidateAction, TacticalClass,
 };
 pub use combat_withdrawal::{
     activation_may_yield_combat_withdrawal, combat_withdrawal_fact_for_current_target,
@@ -95,8 +98,10 @@ pub use prospective_mana::{
     is_pact_payment_cast, CertifiedFetchFollowUp, CertifiedFetchPrompt, CertifiedPactPlan,
     PactPlanState,
 };
+pub use staging::{known_position, practice_position, this_way_cause, PracticeSetup};
 pub use swarm::{
-    adversarial_swarm_witness, SwarmCombatWitness, SwarmWitnessIndeterminate, SwarmWitnessResult,
+    adversarial_swarm_witness, adversarial_swarm_witness_within, SwarmCombatWitness,
+    SwarmWitnessBudget, SwarmWitnessIndeterminate, SwarmWitnessResult,
     SWARM_WITNESS_MAX_DECLARATIONS,
 };
 #[cfg(feature = "test-support")]
@@ -116,6 +121,53 @@ pub fn activates_mana_ability(state: &GameState, action: &GameAction) -> bool {
         action,
         GameAction::TapLandForMana { .. } | GameAction::ActivateManaSource { .. }
     ) || casting::activates_mana_ability(state, action)
+}
+
+/// CR 601.2a: whether `player` may cast `object` from the zone it is in now, by
+/// the casting authority's admission (its card type, and a permission to cast
+/// it from that zone: a hand, Gravecrawler's "You may cast this card from your
+/// graveyard as long as you control a Zombie"), leaving timing (CR 117.1a) and
+/// payment (CR 601.2h) aside. An analysis question: whether a card a cost put
+/// into a graveyard or exile can come back by a cast.
+pub fn castable_from_its_zone(state: &GameState, object: ObjectId, player: PlayerId) -> bool {
+    state
+        .objects
+        .get(&object)
+        .is_some_and(|obj| casting::castable_from_current_zone(state, obj, player, None))
+}
+
+/// CR 400.2 + CR 401.2 + CR 402.3: a fingerprint of what no player may know
+/// ahead in `state`: every library in order, every hand, the cards anyone has
+/// privately looked at or seen revealed (with the knowledge recorded of them),
+/// and how far the game's random stream has run. A simulation whose result must
+/// not rest on hidden information compares it across what it plays: if the
+/// fingerprint is unchanged, nothing hidden was drawn, milled, shuffled,
+/// revealed, looked at, or decided at random on the way.
+pub fn hidden_information_footprint(state: &GameState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for seat in &state.players {
+        state
+            .library_of(seat.id)
+            .iter()
+            .for_each(|id| id.hash(&mut hasher));
+        seat.hand.len().hash(&mut hasher);
+        seat.hand.iter().for_each(|id| id.hash(&mut hasher));
+    }
+    state.private_look_ids.hash(&mut hasher);
+    let mut revealed: Vec<ObjectId> = state.revealed_cards.iter().copied().collect();
+    revealed.sort_unstable();
+    revealed.hash(&mut hasher);
+    let mut public: Vec<ObjectId> = state.public_revealed_cards.iter().copied().collect();
+    public.sort_unstable();
+    public.hash(&mut hasher);
+    state.product_knowledge_state.facts.len().hash(&mut hasher);
+    state
+        .product_knowledge_state
+        .library_epochs
+        .hash(&mut hasher);
+    state.rng.get_word_pos().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Filter `candidate_actions` down to the actions that are actually legal now.

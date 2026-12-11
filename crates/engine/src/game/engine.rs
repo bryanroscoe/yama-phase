@@ -6365,12 +6365,19 @@ fn shortcut_count_is_drivable(
 /// answered resolution prompt hands the resolution back, a step's own grant (`turns::active_player_priority`), the
 /// trigger-ordering completion, and the answer to a state-based choice. Priority passes to the next player in turn order still in
 /// the game — the
-/// active player if it is still in the game, otherwise the next living seat in turn order
+/// active player (or a living active-team representative), otherwise the next living seat in turn order
 /// (elimination does not advance `active_player` when a non-acting seat concedes during the
 /// APNAP window, so `active_player` may be a departed player).
 pub(super) fn living_priority_seat(state: &GameState) -> PlayerId {
     if crate::game::players::is_alive(state, state.active_player) {
-        state.active_player
+        return state.active_player;
+    }
+    // CR 117.6 + CR 805.5b: the active team receives priority after resolution,
+    // even when its previous representative has left. Choose its living
+    // representative before considering another team in turn order.
+    let active = super::topology::priority_pass_representative(state, state.active_player);
+    if crate::game::players::is_alive(state, active) {
+        active
     } else {
         crate::game::players::next_player_in_turn_order(state, state.active_player)
     }
@@ -12695,7 +12702,7 @@ fn emit_resolution_halt(state: &mut GameState, result: &mut ActionResult) {
 
     priority::reset_priority(state);
     let wf = WaitingFor::Priority {
-        player: state.active_player,
+        player: state.priority_player,
     };
     state.waiting_for = wf.clone();
     result.waiting_for = wf;
@@ -17757,7 +17764,7 @@ fn apply_non_priority_pass_action(
             let wf =
                 handle_tap_land_for_mana(state, player, &selection, resume.clone(), &mut events)?;
             // CR 605.1b + CR 605.4a: the manual land tap has no cursor wrapper
-            // of its own — `activate_mana_source_option`'s no-ability branch
+            // of its own — `activate_mana_source_option_with_output`'s no-ability branch
             // taps and produces directly — so this arm IS its completed mana
             // frame and runs the same typed empty-ledger preparation the cursor
             // path runs internally. It resolves the TapsForMana triggered mana
@@ -22568,7 +22575,16 @@ pub(super) fn handle_tap_land_for_mana(
     // is revalidated against live engine-authored options before any cost or
     // production is applied.
     let option = mana_sources::live_land_mana_option_for_selection(state, player, selection)?;
-    mana_sources::activate_mana_source_option(state, player, &option, events, resume)
+    // CR 605.3b: a deferred any-color selection keeps its color choice for
+    // the ability's resolution; a concrete one produces the color it names.
+    mana_sources::activate_mana_source_option_with_output(
+        state,
+        player,
+        &option,
+        selection.output,
+        events,
+        resume,
+    )
 }
 
 /// CR 605.3b: Reverse a manual land tap — untap source and remove its mana from pool.

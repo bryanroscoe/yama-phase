@@ -9,16 +9,11 @@
 //! tribal::MULLIGAN_FLOOR` (0.4) — below that threshold the baseline
 //! `KeepablesByLandCount` policy is the sole voice.
 
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
-
 use crate::features::tribal::{statics_are_lord_for, MULLIGAN_FLOOR};
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 use engine::parser::oracle_util::canonicalize_subtype_name;
 
-use super::{MulliganPolicy, MulliganScore, TurnOrder};
+use super::{MulliganInputs, MulliganPolicy, MulliganScore};
 
 pub struct TribalDensityMulligan;
 
@@ -27,15 +22,13 @@ impl MulliganPolicy for TribalDensityMulligan {
         PolicyId::TribalDensityMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: tribal opener scoring is card-composition only
-        _turn_order: TurnOrder, // input-unused: tribal opener scoring is card-composition only
-        _mulligans_taken: u8, // input-unused: tribal opener scoring is card-composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            ..
+        } = *inputs;
         let commitment = features.tribal.commitment;
         if commitment < MULLIGAN_FLOOR {
             return MulliganScore::Score {
@@ -106,10 +99,13 @@ impl MulliganPolicy for TribalDensityMulligan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::zones::create_object;
     use engine::types::card_type::{CardType, CoreType};
     use engine::types::game_state::GameState;
     use engine::types::identifiers::CardId;
+    use engine::types::identifiers::ObjectId;
     use engine::types::player::PlayerId;
     use engine::types::zones::Zone;
 
@@ -182,8 +178,14 @@ mod tests {
     fn opts_out_when_commitment_low() {
         let features = tribal_features(0.2, "Elf");
         let (state, hand) = make_hand(3, 4);
-        let score =
-            TribalDensityMulligan.evaluate(&hand, &state, &features, &plan(), TurnOrder::OnPlay, 0);
+        let score = TribalDensityMulligan.evaluate(&MulliganInputs::new(
+            &hand,
+            &state,
+            &features,
+            &plan(),
+            TurnOrder::OnPlay,
+            0,
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -198,8 +200,14 @@ mod tests {
         // 3 elves + 4 filler = density 3/7 ≈ 0.43 → dense
         let features = tribal_features(0.9, "Elf");
         let (state, hand) = make_hand(3, 4);
-        let score =
-            TribalDensityMulligan.evaluate(&hand, &state, &features, &plan(), TurnOrder::OnPlay, 0);
+        let score = TribalDensityMulligan.evaluate(&MulliganInputs::new(
+            &hand,
+            &state,
+            &features,
+            &plan(),
+            TurnOrder::OnPlay,
+            0,
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0, "expected positive delta, got {delta}");
@@ -214,8 +222,14 @@ mod tests {
         // 0 elves + 7 filler = density 0/7 = 0.0 < 0.15 → thin
         let features = tribal_features(0.9, "Elf");
         let (state, hand) = make_hand(0, 7);
-        let score =
-            TribalDensityMulligan.evaluate(&hand, &state, &features, &plan(), TurnOrder::OnPlay, 0);
+        let score = TribalDensityMulligan.evaluate(&MulliganInputs::new(
+            &hand,
+            &state,
+            &features,
+            &plan(),
+            TurnOrder::OnPlay,
+            0,
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta < 0.0, "expected negative delta, got {delta}");
@@ -230,8 +244,14 @@ mod tests {
         // 2 elves + 5 filler = density 2/7 ≈ 0.29 → defer
         let features = tribal_features(0.9, "Elf");
         let (state, hand) = make_hand(2, 5);
-        let score =
-            TribalDensityMulligan.evaluate(&hand, &state, &features, &plan(), TurnOrder::OnPlay, 0);
+        let score = TribalDensityMulligan.evaluate(&MulliganInputs::new(
+            &hand,
+            &state,
+            &features,
+            &plan(),
+            TurnOrder::OnPlay,
+            0,
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);

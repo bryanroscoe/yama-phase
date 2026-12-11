@@ -222,10 +222,15 @@ fn v8_card_name_candidates_come_from_the_registered_pool() {
                 _ => None,
             })
             .collect();
+        // The library's share comes before the chooser's visible cards. A shared pile's
+        // domain is the registered pool, in the pool's order. A per-seat library holds only
+        // the actor's own cards, named in sorted order so their order cannot show (CR 400.2).
+        // Predict's name feeds a mill, not a reveal of the actor's library until it, so no
+        // name the actor owns none of is added.
         let expected: &[&str] = if shared {
-            &["Memory Lapse", "Control Magic", "Island", "Brainstorm"]
+            &["Control Magic", "Island", "Brainstorm", "Memory Lapse"]
         } else {
-            &["Memory Lapse", "Island", "Brainstorm"]
+            &["Brainstorm", "Island", "Memory Lapse"]
         };
         assert_eq!(
             names,

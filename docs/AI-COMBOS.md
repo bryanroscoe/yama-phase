@@ -1,0 +1,848 @@
+# Combos and deck plans in phase-ai
+
+Status: started 2026-11-12. Built so far: the bench (step 1), the engine change and the
+certified line search (steps 3 and 4, first version), and a host-supplied catalog with its
+join against a deck (the first part of step 5). See "What is built" below.
+
+## Goal
+
+The built-in AI should know what its deck is for. Before the first turn it works out how
+the deck wins, which cards are the win conditions and which cards find or protect them.
+During the game it works toward that, and when the pieces are there it plays the line and
+wins. Infinite combos are the largest part of this, so they come first.
+
+This is for the heuristic AI in `crates/phase-ai`, not the LLM seat in `crates/phase-llm`.
+
+## What exists today
+
+Engine (upstream work, in `crates/engine/src/analysis` and `crates/engine/src/game`):
+
+- A loop detector. After a player plays one full repetition of a loop by hand, the engine
+  recognises it, replays it on copies to confirm it, and offers a shortcut
+  (`WaitingFor::LoopShortcut`, CR 732.2a). The player answers with a count, "until
+  lethal", or a decline.
+- It is off by default (`LoopDetectionMode::Off`). `On` resolves only mandatory lethal
+  loops. `Interactive` makes the offers.
+- A corpus of 62 named combos with hand-written drivers (`analysis/corpus.rs`,
+  `cargo combo-verify`). 24 are driven, the rest are gated on a card or deferred by class.
+
+AI (`crates/phase-ai`):
+
+- `policies/loop_shortcut.rs` answers an offer once the engine makes one. It takes a
+  winning shortcut and refuses a losing one.
+- `combo/` holds four hand-written, name-matched lines. `ComboLinePolicy` uses them only
+  for a deck declared cEDH, and only when every piece is already present and affordable.
+- `reach/` finds lethal burn: it proposes a set of sources, plays them on a copy of the
+  game, and commits only a line the engine confirmed. This is the model for step 4.
+- `DeckFeatures` detects 24 structural axes of a deck, and `PlanSnapshot` is a mana-curve
+  schedule built once per game. Nothing records how the deck wins or carries a goal from
+  one decision to the next.
+- Two caps stop runaway play: four activations of one ability per turn and three casts of
+  one card per turn (`search.rs`). They also stop a seat from playing the first repetition
+  of a real loop.
+
+## The bench
+
+`crates/phase-ai/tests/combo_execution.rs` puts an assembled combo of real cards in front of
+the AI with loop detection on and records whether it wins. It is the measure for every step
+below: a step is done when the cases it targets turn from lost to won without others
+regressing.
+
+```sh
+cargo +stable test --profile tool -p phase-ai --test combo_execution -- --ignored --nocapture
+```
+
+Baseline, 2026-11-12, fork main `273ad56c8`: see "Baseline" at the end of this file.
+
+## What is built
+
+- **Catalog** (`combo/catalog.rs`). `ComboCatalog` is a list of entries, each an id and
+  the names of the cards that combine. `AiSession::with_combo_catalog` keeps, per seat,
+  the entries whose cards are all in that seat's deck. `AiSession::with_combos` gives a
+  seat its entries directly.
+- **Certified lines** (`combo/certify.rs`). When every card of one of a seat's entries is
+  somewhere the seat can use it, and it is the seat's main phase with an empty stack, the
+  seat searches copies of the game for a line that wins. It tries the named cards' casts
+  and activations, mana abilities included. Once the line holds an unbounded resource it
+  tries the seat's other cards too, so the payoff need not be in the entry (a test finds
+  Walking Ballista and Fireball in hand behind an entry naming only Basalt Monolith and
+  Power Artifact). Only a line the reducer plays to a won game is kept. The seat then plays it one step per decision and drops it if the game
+  stops matching what the line expected.
+- **Engine** (`ai_support/context.rs`). The AI's decision contract admits two things the
+  candidate sample leaves out: a permanent's mana ability at priority (CR 605.3a), checked
+  against the engine's mana-source enumerator, and any repetition count from one to a
+  counted loop offer's capacity (CR 732.2a), under the checks the declare handler makes of
+  a count and with the engine's own suggested declaration. Neither is added to the
+  candidates the AI scores, so ordinary play is unchanged.
+
+A seat with no catalog, or a game without interactive loop detection, plays exactly as
+before. So does a seat at the lowest difficulty (no play lookahead), a preset that samples
+hidden zones, and a seat whose turn another player controls.
+
+A search is bounded by a work budget and, outside measurement mode, by the clock (two
+seconds, or the decision's own time budget if that is shorter). A seat starts at most three
+searches a turn, and one that ran out of budget waits three of the seat's turns.
+
+### With the combo catalogued
+
+The bench again, with each case's cards given to the seat as a catalog entry
+(`assembled_combos_played_by_the_ai_with_a_catalog`), four rows per case:
+
+| Case | No catalog | Catalogued | Search |
+|---|---|---|---|
+| Heliod + Walking Ballista | 0 of 4 | 4 of 4 | about 40 ms |
+| Basalt Monolith + Power Artifact, Ballista | 0 of 4 | 4 of 4 | about 340 ms |
+| Devoted Druid + Vizier of Remedies, Ballista | 0 of 4 | 4 of 4 | about 340 ms |
+| Food Chain + Eternal Scourge, Ballista | 0 of 4 | 4 of 4 | about 360 ms |
+| Kiki-Jiki + Felidar Guardian | 0 of 4 | 4 of 4 (since 2026-12-08; see "Token loops") | 4,001 work, then 75 for the attack trials |
+| Kiki-Jiki + Zealous Conscripts (added 2026-12-08) | 0 of 4 | 4 of 4 | 2,344 work, then 36 |
+| Kiki-Jiki + Restoration Angel in hand (added 2026-12-08) | 0 of 4 | 0 of 4 | the take leaves a trigger on the stack; the trial declines |
+| Kiki-Jiki + Deceiver Exarch (added 2026-12-08) | 0 of 4 | 4 of 4 | 2,025 work, then 53 |
+| Splinter Twin in hand + Pestermite (added 2026-12-08) | 0 of 4 | 4 of 4 | 840 work, then 37 |
+| Mikaeus + Triskelion | 0 of 4 | 0 of 4 | no lethal offer: an engine gap (see "Long laps" below) |
+| Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 4 of 4 (since 2026-12-07; see "Long laps") | 4,361 work in two passes |
+| Thassa's Oracle + Demonic Consultation | 0 of 4 | 4 of 4 (since 2026-12-06; see below) | a few ms |
+| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 0 of 4 | no line by rule: a Pact line rests on hidden library order (see "Long laps") |
+
+Times are one search on an M-series Mac, `tool` profile. A four-player game with Heliod and
+Ballista is also won: the line finishes one opponent and carries on to the next (222 ms).
+
+Eight tests in the same file are gates, not measurements: the damage loop at three
+difficulties, the three mana loops, an unnamed payoff, the four-player game, two controls
+(no catalog; loop detection off), and the two decision-contract rules on their own.
+
+### The deck plan: rehearse, then look for the pieces
+
+Added 2026-11-15 (`combo/plan.rs`). Until now a seat played a combo only once it held
+every card. It did nothing to get there, and nothing told it which of its combos it could
+play at all.
+
+- **Learning.** Once a turn, at its first decision in its own main phase, a seat rehearses
+  one combo it has not tried: on a copy of the game it puts the combo's cards out as though
+  earlier turns had played them, with up to fourteen of its own lands, and runs the same
+  search it runs in a real game. Permanents go onto the battlefield; instants, sorceries,
+  Auras and anything cast for X go into hand. If that makes nothing, the combo is tried
+  once more with every card in hand, for a combo that wins as a card is cast or enters. The copy is built by a new engine function,
+  `ai_support::practice_position`, through the zone-change pipeline. Up to four combos a
+  game are rehearsed, in the order the host listed them.
+- **Payoffs.** A combo that makes an unbounded resource and wins nothing is rehearsed once
+  more with the deck's X spells in hand (up to six). If that wins, the spell that did it is
+  kept as part of the goal (`with`).
+- **Payoffs on the battlefield (2026-12-08, goal 4 Parts A–B).** Then, after every search
+  above, the deck's permanents that may spend what the loop made are set out ahead of it,
+  one at a time: repeatable mana sinks, drains on deaths, damage on entries
+  (`combo/payoff.rs`, read off the engine's ability graph). This also happens for a loop the
+  engine offers only as a plain repeat, by the events its cards make. A game's rehearsal
+  tries two, a host's six; the first that wins is kept as the combo's `setup`, looked for
+  and kept like its cards but never held. Only what the seat knows is staged.
+- **Typed outcomes.** A rehearsal keeps what the loop made, as the engine's loop
+  certificates name it (`AxisKey`): `Wins { makes }`, and `Makes { makes }` for a loop no
+  payoff it tried turned into a win (it was `NoWin`).
+- **Looking.** For each combo a rehearsal won with, the cards the seat does not have yet
+  are what it looks for, as long as they are all still in its library. A search of the
+  library takes the last card a combo is missing over any other card; one of two missing
+  counts half, about level with the best card otherwise. A spell whose search could find
+  one is worth more to cast.
+- **Hosts.** `combo::rehearse` is public, and `AiSession::with_rehearsals` takes results a
+  host kept, so a deck need not be rehearsed in every game. `AiSession::rehearsals` reads
+  them back. `combo::combo_work_due` tells a host that shows the AI a copy of the game
+  with loop detection off when to hand over the game itself.
+
+A combo not rehearsed, or rehearsed and not won, is still played if the seat happens to
+hold all of it. It is only not looked for. So the seat no longer spends a tutor on a combo
+it cannot play.
+
+Gates: `a_rehearsal_shows_which_combos_a_seat_can_win_with` (the damage loop wins as it
+stands, the Basalt Monolith loop wins once Walking Ballista is tried and names it, the
+Oracle combo wins by naming a card the seat owns none of, and the game is untouched),
+`a_seat_rehearses_a_combo_at_its_first_main_phase_decision`, and in `policies/tutor.rs`
+`a_search_takes_the_card_a_rehearsed_combo_is_missing`.
+
+### Holding the payoff, and whole games (2026-11-16)
+
+A first whole-game measurement showed the seat fetching its pieces twice as often and
+winning no more. Traced games showed why: it fetched Walking Ballista, cast it for X=1 as a
+small creature and lost it, then assembled the mana loop with nothing to spend it on. Three
+changes followed:
+
+- **Hold the payoff** (`policies/combo_hold.rs`, `combo::plan::cards_to_hold`). While a seat
+  is putting together a combo it rehearsed and won with, or holds every card of it, it does
+  not cast the cards the rehearsal's winning line cast (`Rehearsal::Wins::cast`: an Aura, a
+  spell, a creature whose arrival is the combo) nor the payoff (`with`): the line casts them.
+  A rejection, not a score: at an ordinary root decision the search weighs a policy score at
+  a tenth of the position it leads to, so a strong-band penalty did not stop the cast (gate:
+  `a_seat_holds_its_payoff_until_the_combo_is_in_place`).
+- **A card in the graveyard or exile is gone.** It no longer counts as held when the seat
+  decides what it is missing, and a combo with such a card is not pursued.
+- **Rehearse with a clean hand.** `practice_position` now leaves the seat holding the staged
+  cards and nothing else it can put back (a commander stays), so a rehearsal no longer
+  answers differently with the hand the seat happens to hold. A library copy of a piece is
+  staged before one in the graveyard.
+
+`deck_knowledge_in_whole_games` (ignored; a measurement) plays whole two-player games at
+20 life, Medium AI on both seats, loop detection on: a blue-black list with Basalt Monolith,
+Power Artifact and Walking Ballista (one each), six open tutors and two Fabricate, against
+a red-green creature deck. The same 40 seeds for each kind of knowledge:
+
+| The seat was told | Wins | Combo assembled | Loop declared | Pieces tutored | AI s/game |
+|---|---|---|---|---|---|
+| Nothing | 1 | 3 | 2 | 18 | 1.0 |
+| The combo, rehearsal showed no win | 2 | 3 | 3 | 18 | 1.8 |
+| The combo, rehearsed in the game | 11 | 16 | 11 | 53 | 3.5 |
+
+Seed for seed against the second row, nine games turned into wins and none the other way.
+The list is weak against that opponent either way: most games are still lost. The rehearsal
+costs time in every game until a host keeps its results (Yama does, per list).
+
+Not done yet: mulligans (done 2026-12-10, below), holding a piece back from a block, and protecting the turn the
+combo goes off. Progress in the position score is counted since 2026-12-09 (below), which
+also keeps a piece through a discard the evaluator picks. A rehearsal costs up
+to three searches. A rehearsal is one position: a card an opponent has in play when it runs
+can decide the answer for the whole game. One the clock cuts short is not kept.
+
+What the four misses need:
+
+- **Kiki-Jiki + Felidar Guardian**: the search has to hand back to ordinary play after it
+  takes the tokens, so the seat attacks with them. Found since 2026-12-08 by finishing the line
+  in combat instead (see "Token loops" below).
+- **Mikaeus + Triskelion, Altar + Gravecrawler + Blood Artist**: the lap is long and has
+  many answers (which creature, which color, which target), and the search runs out of
+  budget. The Altar loop is found since 2026-12-07; Mikaeus waits on the engine (see "Long
+  laps" below).
+- **Thassa's Oracle + Demonic Consultation**: the AI had no answer to the card-name prompt.
+  Fixed 2026-12-06 (see "Card-name prompts" below).
+
+### Card-name prompts (2026-12-06)
+
+An open "choose a card name" prompt (CR 201.4) has every name in the Oracle card reference as
+its domain. Three gaps kept the Oracle line from being found:
+
+- The bench never seeded `GameState::all_card_names`, so the AI had no names at all. Every live
+  host seeds it; the bench now does too.
+- The engine's sample of names (24) filled up first-come with battlefield names, and nothing in
+  it was a name the chooser's library cannot hold. Other players' permanents now have a share
+  of twelve and the chooser's library one of eight (by sorted name, never library order); the
+  rest fills what is left, and only objects whose identity the chooser can see are read
+  (CR 406.3). `ai_support::absent_card_name` adds, beyond the cap, one name the chooser owns
+  no card of (CR 400.3).
+- The decision contract admitted only sampled names. It now admits any name the resolution
+  seam accepts (`filter::is_oracle_card_name`, one validator for both), so a line or a rule
+  can answer with a name the sample left out.
+
+In ordinary play `policies/reveal_until_name_choice.rs` scores the sample, as before: it looks
+for a hit when tutoring and a miss when an empty-library win is set up, and the absent name is
+now always there for the second case. A certified line (`name_choice::line_answers`) tries the
+absent name first, then the combo's cards still in the library, then the best library card,
+and lets the reducer decide. The absent name is tried, and offered by the engine's sample, only
+where the name feeds a reveal of the chooser's own library (`ai_support::name_reveals_own_library`).
+
+Bench, catalogued: Oracle + Consultation 0 of 4 before, 4 of 4 after. Tainted Pact ("may put
+that card into your hand", repeated until a card is taken) is a row of its own and still 0 of
+4: since 2026-12-07 no line through it is certified at all (see "Long laps").
+
+### Long laps (2026-12-07)
+
+A lap several choices long, where only one order of the answers closes it, ran the search out of
+budget. Everything here is move order in `combo/certify.rs`; legality and certification stay with
+the reducer and the engine's loop detector.
+
+- **What spent the work.** Each search pass logs its work by the kind of decision it answered
+  (`Ledger`, with prunes, offers and replays) at debug level. The bench prints it with
+  `RUST_LOG=phase_ai::combo=debug`.
+- **Reorder, never cut.** At a prompt the search tries five answers. Which five, and in which
+  rank, is still the first ranking's to decide (named pieces, an opponent's face, and so on).
+  The orders below only break ties within a rank, so a lethal answer is never cut or put behind
+  one they prefer. The one exception is a replay (below).
+- **A sacrifice the lap can undo first.** At a prompt that selects cards, each selection is
+  played on a copy, and one that takes a permanent off the battlefield to where the seat may
+  cast it again comes first in its rank (`ai_support::castable_from_its_zone`, the casting
+  authority's own admission, CR 601.2a). Phyrexian Altar sacrifices Gravecrawler, which a Zombie
+  lets it recast, before Blood Artist, which nothing brings back; Craw Wurm, a named piece, stays
+  ahead of cards Lurrus could recast. The plays ahead are billed to their own allowance (an eighth
+  of the search's work), never to the work the search explores with, and a play starts only if
+  its whole cost fits what the allowance has left; once it is spent the rest keep the ranking's
+  order. The search keeps the copies it played and visits them even once its work is spent.
+- **Put back what the stage began with.** At priority, a cast (or a graveyard ability) that
+  returns a permanent the stage began with comes first in its rank: a lap ends where it began.
+  Across ranks it would detour (Goblin Bombardment recasting Gravecrawler before sacrificing the
+  Zombie that kills).
+- **The color the pieces cost.** At a mana-color prompt, colors are tried by how many symbols of
+  each the named pieces' costs hold (CR 106.4: mana a lap makes is spent in that lap). Black
+  first for Gravecrawler; Food Chain with Eternal Scourge asks for none, so the order stands.
+- **Play the next lap as the last.** The answers the line gave are kept by a key for the position
+  that leaves out what a lap changes (life, activation counts, libraries), and tried first when
+  the line stands there again.
+- **Only what the seat can see.** The ranking and the lap key read an object's name only where
+  the seat can see it (`ai_support::visible_identity_test`, CR 406.3): a card an opponent exiled
+  face down is no piece and no color demand.
+- **No Tainted Pact lines.** In a "repeat this process until" exile of the seat's own library
+  (`ai_support::repeat_walks_own_library`), which card each repetition shows and how many it
+  exiles before it stops rest on the library's hidden order (CR 401.2), and a card taken there
+  can count toward a win without being named or moved (a hand-size count). No line through one
+  is certified. Certifying them waits for a knowledge-projected library.
+- **One reading of a card's names.** `filter::object_names` gives the names an object has where
+  it is: a split card outside the stack has both halves' names (CR 709.4a), a Room on the
+  battlefield its unlocked doors' names (the Room authority, CR 709.5c), a double-faced card only
+  its front face's outside the battlefield and stack (CR 712.8a). Tainted Pact's duplicate stop,
+  its "unless it has the same name" rider and "a card with the chosen name" among objects read
+  it: Demonic Consultation and Unmoored Ego naming Trouble find Toil // Trouble in a library. A
+  source's chosen name (protection, last-known names) and a spell being cast keep their own
+  readings (CR 709.3a: only the half being cast).
+
+Bench, catalogued: Altar + Gravecrawler + Blood Artist 0 of 4 before, 4 of 4 after. Without the
+selection order it runs out of budget again.
+
+Still missing:
+
+- **Mikaeus + Triskelion is an engine gap.** Driven by hand through the reducer
+  (`mikaeus_triskelion_lap_offer.rs`), undying returns Triskelion with its four +1/+1 counters
+  (CR 122.6 + CR 614.1c + CR 702.93a), but laps that end where they began are never offered as
+  a loop: over eight laps the engine offers only to shoot the opponent once more (the ignored
+  test records it). The corpus keeps the row `Deferred(ObjectReentry)`.
+- **Tainted Pact** waits for a knowledge-projected library (see above).
+
+### Token loops that win by attacking (2026-12-08)
+
+A loop that makes hasty tokens (Kiki-Jiki or Splinter Twin with an untapper or a blinker) wins
+in combat, which the search never reached: it never passed priority on an empty stack. Now the
+search keeps each offer of an unbounded resource it takes in its precombat main phase of a
+two-seat game, and if its own passes find no line, it tries an attack from those offers, in the
+order it took them (`Search::attack_trials_after` in `combo/certify.rs`):
+
+- **Last, and on its own budget.** The trials run only after the search's own passes found
+  nothing, with their own work (a quarter of the search's) and only in the time left before the
+  caller's deadline. Every trial apply checks both first, the first take at an offer included.
+  So the search keeps every line it finds without them, in the same work and time.
+- **Measure.** Takes of 4 and 8 repetitions on copies show what a repetition adds to the
+  seat's attack power (`combat_ai::attack_power`: creatures that could attack now, CR 508.1a +
+  CR 702.10b). The difference is used, not the total, so whatever the loop was in the middle of
+  when it was offered (Kiki-Jiki tapped or not) does not skew it. A take that adds nothing
+  (mana) ends the trial.
+- **Size.** Enough repetitions to reach the opponent's life plus, for each untapped creature
+  of theirs, the seat's strongest attacker (CR 509.1a: each blocker stops one attacker), at
+  most 120 and within the offer's capacity. Deceiver Exarch is 1/4, so against 40 life the take
+  is 35.
+- **A closed window.** The take must leave the seat its open precombat main phase, and from
+  there to the witness players only pass priority on an empty stack, which moves the game to
+  the declaration of attackers (CR 117.4). If anything would resolve there (a trigger at the
+  beginning of combat, a trigger the take's last lap left on the stack), if a prompt comes up,
+  or if what is hidden changes, the trial declines. The measuring takes and the take itself
+  must leave what is hidden as it was too. What is hidden is the engine's
+  `ai_support::hidden_information_footprint`: libraries in order, hands, private looks,
+  reveals and the random stream (CR 400.2, CR 401.2, CR 402.3). A parley (Phabine) or a random
+  counter (Crystalline Giant) at the beginning of combat cannot decide the line.
+- **Every block.** Before attacking, the engine's combat witness
+  (`ai_support::adversarial_swarm_witness_within`, CR 508.1 + CR 509.1 + CR 510.1) replays that
+  attack through every legal block and combat damage, and gives a typed verdict:
+  `GuaranteedAttackerWin` (every replay ends the game with the attacker the winner, CR 104.2a),
+  `Counterexample` (a block whose replay does not), or `Indeterminate`. Only a guaranteed win is
+  played. Life loss alone is not enough, since Platinum Angel keeps a player at 0 life in the
+  game (CR 101.2). The witness declines what it cannot replay exactly: trample, a creature that
+  can block more than one, a trigger or damage replacement on the way. It debits every reducer
+  apply it makes (`SwarmWitnessBudget`) and stops at the allowance or the deadline.
+- **The claim.** A win through every legal block if the opponent passes priority. Like every
+  certified line, it assumes the opponent passes (CR 117.3d): a Fog, a blocker cast with flash,
+  or any other response is outside it.
+
+Bench, catalogued, against main: Kiki-Jiki with Felidar Guardian, Zealous Conscripts or Deceiver
+Exarch, and Splinter Twin on Pestermite, 0 of 4 each before and 4 of 4 each after. Kiki-Jiki
+with Restoration Angel stays 0 of 4: every take of its loop leaves the last Angel trigger on
+the stack, so the window declines it. Felidar Guardian wins from a different offer, whose take
+leaves the stack empty. Every other row is unchanged (44 of 56). Since the trials run last, a
+row first spends the search's own work: Felidar 4,001 (all of it, about 18 s a row in a debug
+build) and then 75 for its trials; Conscripts 2,344 and 36; Exarch 2,025 and 53; Twin 840 and 37.
+
+Still missing:
+
+- **More than one blocker.** The witness enumerates blocks (up to 4,096), so two untapped
+  creatures against forty tokens is past its cap and past the trial's allowance. A bound on
+  what blocks can stop would certify these; the engine test
+  `swarm_witness_certifies_a_wide_attack_through_a_few_blockers` (ignored) records the gap.
+- **Several opponents.** The witness certifies an attack at one player in a two-seat game.
+- **Tokens without haste** (Midnight Guard + Presence of Gond) make no attack this turn, and
+  nothing keeps them for the next: the hand-back unit of the plan is not built.
+- **A take that ends mid-lap.** Restoration Angel's loop is offered with the last Angel trigger
+  still to resolve, so its take never leaves an empty stack. Finishing it needs the take's
+  own tail certified with the loop (an engine shortcut ending point after the lap), not a
+  resolution in the window.
+
+### Progress in the position score (2026-12-09)
+
+The search valued a line by life, board, cards and mana. A line that cast Demonic Tutor for the
+last card of a rehearsed combo and a line that cast a 2/2 differed only by the 2/2's body, and
+losing a piece cost only that card's scalar. Now a seat pursuing a combo it rehearsed and won
+with adds how close it stands (`combo/progress.rs`, `PlannerServices::combo_progress_term`):
+
+- **The curve.** For each pursued combo, the steps still to take: each card not in reach
+  (hand, command zone, the seat's battlefield) is one, a tutor in hand that can find it covers
+  it at half a step, and a tutor cast in the line that found a card covers it. The term is
+  `2^-steps` of `ASSEMBLED_COMBO_VALUE` (16) for the nearest combo, not the sum of them. A combo
+  with a card that can no longer be in the library is worth nothing, so a piece lost with no
+  other copy costs the whole share.
+- **What it reads.** Only what the seat knew where it began deciding (`RootSight`): the search
+  plays on the real game, so a simulated draw takes the real top card (CR 401.2). A card the
+  seat could not see there counts at a leaf by where it is, never by what it is: drawing the
+  missing piece and drawing a land score alike. A cast tutor is credited with the card it was
+  cast for when its own resolution moved a card the seat could not see out of its library into
+  the zone the tutor puts what it finds, and that card is in reach: read from the turn's moves
+  (`zone_changes_this_turn`, CR 400.7), between its cast in the line and its leaving the stack
+  (CR 608.2n), wherever it goes (Green Sun's Zenith shuffles itself into the library), never
+  from which card it was. A draw (CR 121.1), a fetched land, or a card another spell put into
+  the hand finds nothing for it, nor does a tutor discarded or countered. At a later turn, where
+  those moves are gone, every tutor the seat held counts as held: casting one never scores below
+  holding it. Other seats score no progress.
+- **Simulated tutors.** Quiescence answers the deciding seat's own prompts with its pursuit, so
+  a simulated Demonic Tutor takes the missing piece (it took the scalar-best card before). A
+  leaf where the seat owes its own prompt while a spell is still resolving (the library search
+  of a tutor whose stack entry is gone, CR 608.2c, CR 608.2n) is resolved before it is scored; before,
+  the deeper rungs valued the tutor as if it had found nothing.
+- **Unchanged for everyone else.** A seat with no catalog, or whose rehearsal showed no win,
+  scores exactly as before: every new path is gated on a pursued win. The combo search
+  (`combo/certify.rs`) does not read the evaluator.
+
+Whole games (`deck_knowledge_in_whole_games`, seeds 1000-1199, paired with main on the same
+seeds):
+
+| Opponent | Knowledge | Wins main → branch | Gained | Lost | Assembled |
+|---|---|---|---|---|---|
+| Fair | Rehearsed | 55 → 64 | 25 | 16 | 78 → 99 |
+| Fair | KnownBeforeGame | 55 → 66 | 27 | 16 | 81 → 103 |
+| Interactive | Rehearsed | 44 → 52 | 17 | 9 | 55 → 70 |
+| Interactive | KnownBeforeGame | 45 → 52 | 17 | 10 | 58 → 74 |
+
+Pooled, 86 games turned into wins and 51 into losses (sign test p = 0.004). The weight was
+chosen on seeds 1000-1079: 8 and 16 gained about the same and cannot be told apart over all
+200 seeds; 32 and 48 assembled more often but lost more of those games, and against the
+interactive opponent gave the gain back. 16 is the smallest of them at which a seat made to
+discard keeps a piece it has no other copy of.
+
+Known gaps (`combo/progress.rs`): a card the seat saw, shuffled back into its library by a line
+and drawn again, counts as itself (whether the line draws it rests on the shuffle); a tutor that
+puts the card on top of the library or into the graveyard (Vampiric Tutor, Entomb) finds nothing
+once cast; at a position in a later turn, where the turn's moves are cleared, a tutor counts as
+held whether it found its card or was discarded or countered; a tutor countered while an ability
+of the seat's (a landcycling, an enters-the-battlefield trigger, a fetchland) put a card it could
+not see into the zone the tutor delivers to is taken for one that found it, as no record says
+whether a spell left the stack resolved or countered (the engine's `resolved_rules_journal`,
+which keeps each move's cause, could close this); quiescence's answers to the
+seat's own search and discards read the leaf with no blinds, as main does at every decision; the
+seat still loses many of the games in which it assembled the combo (lost-assembled rises with
+the assembly count).
+
+### Protection and when to go off (2026-12-09)
+
+A certified line wins if every opponent passes (CR 117.3d). Two pieces now weigh the opponent
+who does not:
+
+- **Protection kept for the combo turn** (`policies/combo_protection.rs`,
+  `ComboProtectionReservePolicy`). While the deciding seat holds every card of a combo it
+  rehearsed and won with, and the cards of it still to be cast cost at most one mana more than
+  its mana sources make, tapped ones included (`PursuitView::complete_cards`,
+  `zone_eval::mana_capacity`; a `with` payoff with an X is left out, since it spends what the
+  combo makes), casting its protection is rejected: an instant-speed counterspell (CR 701.6a)
+  whose target may be a noncreature spell (CR 115.1a; Counterspell, Negate, Swan Song, not
+  Essence Scatter or Stifle, which cannot counter what the line casts), or an instant-speed
+  spell that gives its permanents hexproof, shroud, indestructible, protection, phasing or
+  damage prevention (CR 702.11b, CR 702.18a, CR 702.12b, CR 702.16a, CR 702.26a, CR 615.1a).
+  Preventing combat damage only (Fog) protects nothing from removal, so it is never kept.
+  Exceptions keep the rejection safe:
+  - an opponent's spell or ability on the stack that would take one of the combo's cards: by
+    target (counter, destroy, exile, bounce or damage it), or without one, by its filter:
+    destroy all (CR 701.8a, Wrath of God, Shatterstorm), exile or return all from the
+    battlefield (CR 406.1, Farewell, an overloaded Cyclonic Rift), damage to each creature
+    (CR 120.3, Blasphemous Act), or the seat sacrificing one of a kind (CR 701.21a, Diabolic
+    Edict; "each player" and "each opponent" edicts such as Innocent Blood and Liliana's
+    Triumph, read for the seat as the resolver repeats them for each player). Taking control
+    takes a piece too (CR 613.1b): a theft or exchange that targets it (Act of Treason,
+    Switcheroo), "gain control of each" of a kind (Subjugate the Hobbits), or an Aura spell
+    that gives its controller the permanent it enchants, aimed at it (CR 303.4a; Control Magic,
+    Steal Artifact). That is what the card is kept for.
+  - the seat losing without it: the opponents' damage and life loss on the stack adding up to
+    its life (CR 120.3a, CR 119.3, CR 104.3b), with X read as announced on casting (CR 601.2b;
+    Exsanguinate, Blaze) and an X not yet known taken as lethal; or a spell or ability that
+    makes it lose the game (CR 104.3e) or an opponent win (CR 104.2b, CR 104.1); or the
+    creatures attacking it dealing at least its life in combat damage (CR 510.1a), on an empty
+    stack as well: every attacker before blockers are declared, then the unblocked ones and the
+    blocked ones with trample (CR 509.1h, CR 702.19b), double strike counted twice
+    (CR 702.4b). Teferi's Protection is cast to survive a lethal attack, never held for a
+    combo the seat would not live to play.
+- **When to go off** (`combo/timing.rs`, called from `certify::next_line_action` for a new line
+  only, never one being played). The found line is replayed on a copy, the opponents passing
+  as the search assumed, to read what it exposes: the spells it casts that can be countered,
+  and the seat's permanents it targets or activates (CR 608.2b). For each opponent the chance
+  it answers now comes only from what the seat may know (CR 400.2, CR 402.3): no card in hand
+  or no untapped mana is no risk; otherwise each unseen card in its hand is an answer at the
+  rate of the cards it has shown (graveyard, battlefield, exile, a revealed card) that answer
+  this line and that its open mana can cast, pulled toward a deck-agnostic prior. Its hand,
+  library, deck list and the random stream are never read.
+  - **The prior is the table's.** Half an answer in ten cards, split among the opponents still
+    in the game: a pod of four is not taken to hold three times the answers before any of
+    them shows one. A two-player game reads the whole prior, as before.
+  - **Cover matches the threat.** A spell of the line is covered only by a counterspell the
+    seat can still pay for after that spell is cast (read on the replay) and that can counter
+    a noncreature spell (Essence Scatter covers nothing); a spell that
+    protects permanents, such as Heroic Intervention, does nothing for a spell on the stack.
+    A line that exposes only permanents is covered by a payable spell that protects them, or
+    by a payable counterspell while every answer the seat has seen can be countered.
+  - **Holding back.** The line is held back for the turn when that chance is at least
+    `WAIT_RISK` (0.25), the seat has no cover, and its opponents' creatures could not deal it
+    its life next turn (CR 508.1a). A seat holds back at most one turn a game. A held line is
+    searched again in the same phase (the search memo does not count it as a miss), so an
+    opponent tapping out later lets it go; the searches a turn stay capped at three.
+  - **Bounded.** The check shares the search's deadline and plays the line once it has
+    passed, as main does; the replay answers at most 32 prompts for the opponents per step.
+
+  While it waits, the payoff and the cards the line casts stay held (`combo_hold.rs`).
+
+A seat with no catalog decides as before: the policy finds no complete combo, and the gate
+runs only on a line the catalog search found.
+
+Whole games (`deck_knowledge_in_whole_games`, seeds 1000-1199, paired with main on the same
+seeds; `WAIT_RISK` chosen on seeds 1000-1079):
+
+| Opponent | Knowledge | Wins main → branch | Gained | Lost | Went off into an answer | Lost while assembled |
+|---|---|---|---|---|---|---|
+| Fair | Rehearsed | 64 → 64 | 0 | 0 | 0 → 0 | 36 → 36 |
+| Fair | KnownBeforeGame | 66 → 66 | 0 | 0 | 0 → 0 | 39 → 39 |
+| Interactive | Rehearsed | 52 → 53 | 1 | 0 | 7 → 5 | 18 → 19 |
+| Interactive | KnownBeforeGame | 52 → 53 | 1 | 0 | 7 → 5 | 19 → 20 |
+
+Two games turned into wins and none into losses (sign test p = 0.5); 14 of 800 rows changed.
+Rerun after the round-1 review fixes (threats without a target, lethal X and game loss, the
+imminence gate, cover matched to the threat, the prior split among opponents, a held line
+searched again in its phase): the same 800 rows, row for row. Rerun again after the round-2
+fixes (lethal combat, Fog left out, the counterspell's target read, theft, each-player
+edicts): again the same 800 rows, row for row, seed 1057 included. The bench has no lethal
+attacks into a held counterspell, no theft and no edicts at the combo seat, so none of them fires
+there; their tests cover them. The bench is two-player and its
+combo deck holds no protection, so of those only the re-search could have moved a game, and
+none did.
+The gain is one game, seed 1057, in both arms: the seat waited out a turn in which the
+opponent, with four lands open and three cards in hand, cast Essence Scatter on Walking
+Ballista on main. At 0.35 no game changed
+its winner. The seat that waits does not always gain: on seed 1084 it held its line, was not
+answered, and lost on the turn main lost after being countered (so one more game is lost
+while assembled), and on seed 1028 it ends a game main left undecided at the turn cap with a
+loss on turn 28. The bench's combo deck holds no protection, so Step 2 and the cover rule do
+not fire in it; their tests do. The combo bench (`assembled_combos_played_by_the_ai` and
+`_with_a_catalog`) is unchanged, row for row: its opponents hold no cards, so every gate reads
+no risk.
+
+Cost: the gate replays the found line once to read its exposure, and once more for cover
+when the risk is high enough. It runs only when the search finds a new line, at most once per
+position the search memo covers. In a debug build, under a loaded bench, a 48-step line took
+0.3-0.9 s (median 0.73 s over 114 gates in 480 games, about 0.2 s a game); a seat without a
+catalog never reaches it, and the policy returns at its first, card-local check for every cast
+that is not protection.
+
+Still missing:
+
+- **Next-turn cover.** The plan's rule "wait only if cover is likely next turn" is not built;
+  waiting buys only the chance that the opponent taps out or empties its hand. A seat that
+  could draw or tutor protection next turn does not weigh that.
+- **Free answers and abilities.** A counterspell cast for an alternative cost (CR 118.9), which
+  open mana does not limit, is outside the model, on both sides: the engine has no production
+  check of whether an alternative cost is payable (only a test-support probe), so neither the
+  opponents' free answers nor the seat's own free protection (Force of Will, Pact of Negation)
+  are counted. An opponent's activated ability on the battlefield is not modelled either.
+- **Several opponents.** The prior is split among them, but their risks are combined as if
+  independent, and the seat waits for the table, not for a window per opponent.
+- **Recording the exposure during the search.** The gate replays the line instead of reading
+  what the search saw on the way, which is what costs the time above.
+
+### Mulligans (2026-12-10)
+
+The keep decision (CR 103.5) now reads the seat's rehearsed combos.
+
+- **What the hand offers** (`PursuitView::hand_access`). For each live combo (a rehearsal
+  won with it, and every card it still lacks may be in the library), how many of its cards
+  and `with` payoff the hand is short once its pieces are counted and each tutor in hand
+  stands in for one missing card it can find (`ComboRoles::finds`). Tutors and missing cards
+  are paired by a maximum matching, so two tutors that can only find the same card count
+  once, and a tutor that is itself one of the combo's cards does not count as its own
+  finder. The best combo is the one fewest cards short.
+- **Scoring it** (`policies/mulligan/combo_access.rs`, `ComboAccessMulligan`).
+
+  | Hand | Exhibition, Core, Upgraded | Optimized, cEDH |
+  |---|---|---|
+  | Short 0 cards | +4 | +4 |
+  | Short 1 card | +2 | +2 |
+  | Short 2 or more, some access | 0 | 0 |
+  | No piece and no tutor for any live combo | 0 | −5 while the next mulligan is free (CR 103.5c), −2 on a two-player first hand, else 0 |
+
+  The policy never forces a keep or a mulligan: a combo hand with one land and no fast mana
+  is still mulliganed by the land checks. The plan's −2 for no access was too small to
+  turn down a sound cEDH hand (+3 for its lands and +1 for its staples), so a free mulligan
+  takes −5; a costly first mulligan keeps the plan's −2.
+- **One authority per combo.** `BracketKeepablesMulligan` no longer adds the hand-written
+  registry's +5 for a line whose cards a live catalogued combo also holds: the catalog
+  scores that combo. A registry line no live combo covers (Thassa's Oracle + Demonic
+  Consultation in hand while the live combo is another) still counts, so the no-access
+  markdown does not mulligan a win in hand. A hand the catalog calls complete still skips
+  the staple checks, as before.
+- **Bottoming.** The bottoming before the mulligan decision (Tiny Leaders, TL:R 906.6) reads
+  the seat's combo roles, as the bottoming after a mulligan already did, and answers from
+  the seat's own issued selections.
+- **Fast mana in a one-land hand** (`policies/mulligan/fast_mana.rs`). `KeepablesByLandCount`
+  (six- and seven-card hands) and `BracketKeepablesMulligan` at cEDH no longer force a
+  mulligan on a one-land hand that holds artifact mana it can put on the battlefield and
+  tap on its first turn, plus another spell those sources can cast early. Read from the
+  parsed cards, failing closed:
+  - the mana ability may cost only tapping or sacrificing the rock (CR 605.1a; Lion's Eye
+    Diamond is out; an artifact creature without haste cannot tap on turn one, CR 302.6) and
+    must have no spend restrictions (CR 106.6; Jeweled Lotus is out);
+  - activation restrictions are asked on the turn-one board (CR 602.1b; Mox Opal counts
+    with three artifacts, not one), and the ability must make mana there: a fixed positive
+    amount or a count that resolves above zero (Everflowing Chalice cast from the hand has
+    no charge counters);
+  - a rock must be cast for a payable cost (CR 118.6, CR 202.1b) with no {X} (CR 107.3):
+    Lotus Bloom, Sol Talisman and Astral Cornucopia are not counted, and duplicate
+    legendary rocks respect the legend rule (CR 704.5j);
+  - the land face (including modal DFC land back faces via `swap_object_faces`, CR 712.12)
+    must remain on the battlefield through both entry replacements (Lotus Vale and Lake of
+    the Dead sacrifice permanents on turn one that the hand lacks) and its own enters
+    triggers (CR 603.6a — Simic Growth Chamber, Coral Atoll, and Lotus Field leave the lone
+    land gone) and must have an unrestricted (CR 106.6), non-summoning-sick (CR 302.6 — Dryad
+    Arbor), conservatively payable (CR 119.4 `< life`), positive-yielding mana ability on
+    the turn-one board via the engine's `activatable_land_mana_options` (Dark Depths, Maze
+    of Ith, Temple of the False God, Cabal Coffers, an empty-board Gaea's Cradle, and lands
+    whose dynamic type set is empty like Reflecting Pool, Exotic Orchard, or Meteor Crater
+    leave the hand unread per CR 106.5 and CR 106.7; Wastes, Ancient Tomb, and Mana
+    Confluence count);
+  - a land whose enters-tapped replacement applies on turn one (CR 614.12 — Remote Isle,
+    Hagra Mauling // Hagra Broodpit, a checkland with no other lands, a Battlebond land with
+    one opponent, or a reveal land like Port Town without a matching card in hand per
+    CR 701.20b) pays for no one-cost rock, whereas an optional tap replacement (Echoing Deeps),
+    a shock land (Watery Grave) or bolt-land back face (Shatterskull Smashing //
+    Shatterskull, the Hammer Pass) with enough life (`< life`, CR 119.4), a fast land with
+    zero other lands (Blackcleave Cliffs), or a four-player Battlebond land does;
+  - a rock that enters by discarding a card instead needs a spare card its discard filter
+    accepts, other than the hand's one land (Mox Diamond does not count beside the only
+    land), and the card it discards is not the hand's spell;
+  - Chrome Mox takes the colors of a colored card nothing else spends;
+  - colors read from other permanents or the commander (Mox Amber, Arcane Signet, which
+    also costs two) are not counted.
+
+  Zero-land hands are unchanged.
+
+Measured 2026-12-10 on branch `ai/goal-1-combo-mulligans-20261210` (release build).
+`combo_mulligan_hands` (ignored; `MULLIGAN_HANDS`, `MULLIGAN_THREADS`) deals
+the same seeded opening hands to the combo seat twice, without and with its rehearsal, and
+plays the mulligan step through `deterministic_choice`. Two tables: the bench's 60-card deck,
+two players, and a 99-card Commander list of the three pieces, six tutors and U/B filler, four
+players with the free first mulligan. "Near" is a kept hand at most one card short of the
+combo; "access" is a kept hand with any piece or a tutor that finds one; the last two columns
+are combo pieces and tutors bottomed per 100 hands. 2000 hands per arm:
+
+| Table | Arm | keep@0 | keep@1 | keep@2 | near | access | pieces/100 | tutors/100 |
+|---|---|---|---|---|---|---|---|---|
+| Bench | without | 81.3% | 79.9% | 100% | 32.0% | 73.2% | 2.4 | 5.4 |
+| Bench | rehearsed | 81.3% | 79.9% | 100% | 34.9% | 76.5% | 0.0 | 0.2 |
+| Commander | without | 79.0% | 78.4% | 96.7% | 8.9% | 46.1% | 0.2 | 0.7 |
+| Commander | rehearsed | 79.0% | 78.4% | 96.7% | 9.4% | 46.5% | 0.0 | 0.0 |
+
+Seed for seed, the bench gains 58 near hands and 67 with access and loses none; the
+Commander table gains 11 and 8. The keep rate does not move at any depth: in these hands the
+land checks decide every mulligan, and what the rehearsal changes is which cards go to the
+bottom. Neither list holds fast mana, and the no-access markdown (Optimized and cEDH tables
+only) turns no keep into a mulligan here; the tests hold both.
+
+Whole games (`deck_knowledge_in_whole_games`, 40 games per arm and opponent) were measured
+row for row at the base and `25ce72828b`: KnownBeforeGame wins 11 of 40 against the fair
+deck and 8 of 40 against the interactive one, as before. Neither benchmark list holds fast
+mana, reveal lands, or creature/dynamic lands; paired-seed `cargo ai-gate` (30/30 games
+identical against base) and `cargo ai-perf-gate` (0 FAIL / 45 PASS, no baseline refreshed)
+passed locally at `25ce72828b`, and subsequent fail-closed `fast_mana.rs` tightenings are
+re-verified on every PR commit by the `AI gate/Paired-seed AI gate` and
+`AI gate/Decision-cost perf gate` CI workflows (no baseline refreshed).
+
+Still missing: the plan's mana-progression read of a hand (whether its lands and rocks cast
+the combo on curve), a protection count for the combo turn, and hands that need a second
+land drawn by turn two.
+
+## Design
+
+### 1. Deck plan
+
+Built once per game and seat, beside `DeckFeatures` in `AiSession::from_game`. It is a new
+type; the existing `plan::PlanSnapshot` is the curve schedule and keeps its name.
+
+- **Combos in this deck.** A join of the deck's cards against a combo catalog. Each entry
+  has its pieces, where each piece must be (battlefield, hand, graveyard, command zone), the
+  mana it needs, and what it produces.
+- **What each combo produces**, as a typed outcome: wins outright, unbounded damage,
+  unbounded mana (which colors, any restriction), unbounded tokens, unbounded enters or
+  dies triggers, unbounded draw or mill, a lock. An outcome that is not a win names the
+  payoffs in the deck that turn it into one (an X spell for unbounded mana, a drain trigger
+  for unbounded deaths).
+- **Card roles**: combo piece, payoff, tutor, protection, engine, ramp, removal. Detected
+  from the parsed card, as `DeckFeatures` does. No card names in code.
+- **Win routes**, ranked: each combo, then the deck's fair plans (commander damage, wide
+  board, drain, mill, alternate win cards).
+
+The catalog is data, not code. The host supplies it, the way it supplies card data. The
+format follows Commander Spellbook's bulk export (pieces by Oracle id, zones, mana,
+produced features). phase-ai defines the typed catalog and the join; it ships no list.
+
+### 2. A goal that lasts
+
+The seat keeps a current route (the nearest combo by missing pieces and mana, or a fair
+plan) in the session, and re-ranks when the board changes. The route feeds decisions the AI
+already makes:
+
+- tutors fetch the missing piece (replacing the registry lookup in `policies/tutor.rs`),
+- mulligans keep hands with pieces or tutors (2026-12-10),
+- pieces are not thrown away as blockers, discards or sacrifices,
+- protection is held for the turn the combo goes off,
+- the position score counts progress toward the route, so search sees it too.
+
+### 3. Recognising a loop the engine can shortcut
+
+Loop detection goes on for AI seats (`Interactive`). The two caps stop counting a repetition
+the engine is tracking as a candidate loop, so a seat can finish the first lap and receive
+the offer. A resource-only offer (unbounded mana, tokens, triggers) is accepted when the
+deck plan names a payoff the seat can then use, for a count that covers it.
+
+This needs an engine change as well. For an unbounded offer that names no winner, the
+engine gives the AI one candidate, the decline (`ai_support/candidates.rs`), so today an AI
+seat cannot accept an unbounded mana loop even when it wants to. Mana abilities on the
+battlefield and in the command zone are also left out of the AI's candidates at priority.
+
+### 4. Playing the line
+
+When a route's pieces are in place, the seat searches for the line on a copy of the game:
+
+1. Limit the moves to the route's pieces, mana, and the payoff.
+2. Play forward until the engine offers a shortcut, or the game is won.
+3. If the offer is a win, commit that exact line at the real decision, as `reach/` does.
+4. If the offer is a resource, take it and search again for the payoff.
+
+The engine certifies every step, so a combo the engine cannot yet run is never attempted in
+a real game. It shows up as a failed case instead, which is where the bug list comes from.
+
+### 5. Opponents
+
+A seat reads the same roles off the cards an opponent has shown. A visible combo piece or
+engine is a removal priority and raises that opponent's threat, replacing "attack whoever
+is easiest".
+
+## Where the data comes from
+
+- **Commander Spellbook** (about 115,000 variants in the October 2026 export): the catalog.
+  Its site and backend code are MIT. The combo data carries no stated licence that we have
+  found; ask before shipping it inside another project. Yama already uses it, with credit.
+- **phase's own corpus** (62 rows, MIT): the only source with lines a machine can run.
+- **Found by the engine**: `analysis::ability_graph::candidate_cycles` proposes candidate
+  cycles from the cards alone and the loop detector confirms them. Slow, but it needs no
+  outside data. Worth trying once step 4 exists, since it is the same search.
+- **Forge's combo lists** are GPL and are not used. Whoever has read Forge's source does
+  not write this code (see `YAMA.md`).
+
+## Sending it upstream
+
+Everything except the Spellbook file is general: the bench, the catalog type and join, the
+goal, the cap change, the certified line search. Each is written as an upstream candidate.
+The host passes the catalog in, so upstream can choose its own source. Upstream issue
+`#10041` (the AI declines a mana loop it needs) is step 3's first case. Nothing is sent
+without Bryan's go-ahead.
+
+## Steps
+
+1. **Bench and baseline.** Done 2026-11-12.
+2. **Loop detection on** for AI seats in Yama's lab, and the catalog passed in (a Yama
+   change). Live Yama games already run with loop detection on.
+3. **Finish and accept loops.** First version done 2026-11-13: a certified line is exempt
+   from the caps, and the decision contract admits its mana abilities and counts.
+4. **Certified line search** for an assembled route. First version done 2026-11-13; see
+   the misses above.
+5. **Deck plan**: catalog type and join done 2026-11-13; rehearsal and X-spell payoffs
+   done 2026-11-15; typed outcomes and payoffs on the battlefield done 2026-12-08 (goal 4
+   Parts A–B). Still to do: ranking a rehearsed payoff in the live search (Part C) and
+   Spellbook's `produces` as hints (Part D). In the October 2026 Spellbook export about 20% of
+   Commander-legal variants win by themselves; about 29% only make mana and about 51% only
+   make triggers, tokens or cards, so most entries need a payoff from the deck beside them.
+   The search now looks for one among the seat's other cards once it holds a resource
+   (2026-11-13); nothing yet ranks a likely payoff above the rest of the hand.
+6. **Goal**: tutors done 2026-11-15; keeping pieces (fork #26) and the score term (#29);
+   protection held for the combo turn and the choice of when to go off done 2026-12-09;
+   mulligans done 2026-12-10.
+7. **Roles and opponents.**
+8. **Per-deck report** in Yama: for each deck, which of its combos the AI can run, and the
+   engine gaps behind the ones it cannot.
+
+## Baseline
+
+2026-11-12, fork main `273ad56c8`, loop detection `Interactive`, one turn, opponent at 40
+life with an empty board, measurement mode, seed 7. Four rows per case: Easy, Medium, Hard,
+and cEDH with the deck declared cEDH so the combo policy is on.
+
+| Case | Shape | AI wins |
+|---|---|---|
+| Heliod + Walking Ballista | loop deals the damage | 0 of 4 |
+| Basalt Monolith + Power Artifact, Ballista in hand | mana loop and a payoff | 0 of 4 |
+| Devoted Druid + Vizier of Remedies, Ballista in hand | mana loop and a payoff | 0 of 4 |
+| Food Chain + Eternal Scourge, Ballista in hand | restricted mana loop and a payoff | 0 of 4 |
+| Kiki-Jiki + Felidar Guardian | new object each lap, then attack | 0 of 4 |
+| Mikaeus + Triskelion | piece dies and returns each lap | 0 of 4 |
+| Phyrexian Altar + Gravecrawler + Blood Artist | sacrifice loop with a drain | 0 of 4 |
+| Thassa's Oracle + Demonic Consultation | two-card win, no loop | 0 of 4 |
+| Exquisite Blood + Sanguine Bond (control) | mandatory once started | 4 of 4 |
+
+The AI wins none of the 32 games that need it to do anything. That includes the cEDH rows
+for the three combos the hand-written registry knows (Heliod, Kiki-Jiki, Thassa's Oracle).
+What the runs show:
+
+- **It never plays the first lap.** Each step of a loop looks bad alone (shoot your own
+  creature, sacrifice a creature, untap something for no reason), so it is never chosen,
+  and the engine has nothing to recognise. The only offers the engine made were to repeat
+  an ordinary ability a few more times.
+- **It cannot start a mana loop at all.** Mana abilities of permanents are left out of the
+  actions the AI is given at priority; they are used only to pay for something. Basalt Monolith, Devoted
+  Druid, Food Chain and Phyrexian Altar loops all begin with one.
+- **It spends the payoff early.** With Ballista in hand it casts it for X=1 or 2 first.
+- **Demonic Consultation stops the seat.** After casting it the AI returns no action
+  (`ChooseActionNone`); the card-name prompt has no answer the AI can give.
+- **The static ability graph sees little of this.** `candidate_cycles` names a cycle for
+  Basalt Monolith and fragments for three other cases, and nothing for the rest, so it
+  cannot be the only guide to which cards combine. A catalog is needed.
+
+### What a guided search finds
+
+The same file holds a prototype (`assembled_combos_found_by_a_plain_search`). It is told
+only the names of the combo's cards, tries their casts and activations on copies of the
+game (mana abilities included), answers prompts, and accepts what the engine offers. It
+knows nothing about what a card does.
+
+| Case | Prototype | Engine steps | What the engine offered |
+|---|---|---|---|
+| Heliod + Walking Ballista | certified win | 32 | a lethal count (39 repetitions) |
+| Basalt Monolith + Power Artifact, Ballista | certified win | 546 | unbounded colorless mana, then a lethal count |
+| Devoted Druid + Vizier of Remedies, Ballista | certified win | 582 | unbounded green mana, then a lethal count |
+| Food Chain + Eternal Scourge, Ballista | certified win | 1,013 | unbounded mana of each color, then a lethal count |
+| Kiki-Jiki + Felidar Guardian | no win | 172 | unbounded tokens; the win is an attack, which the prototype does not make |
+| Mikaeus + Triskelion | no win | 8,908 | short counts and an unbounded counter loop, no lethal offer |
+| Phyrexian Altar + Gravecrawler + Blood Artist | no win | 10,169 | short counts only |
+| Thassa's Oracle + Demonic Consultation | no win | 60 | nothing: the card-name prompt has no answer |
+| Exquisite Blood + Sanguine Bond (control) | no win | 0 | nothing: the prototype does not attack |
+
+Four of the eight real combos are found and certified from the card names alone. What this
+settles for the design:
+
+- The engine already certifies these loops once the laps are played, including the
+  two-stage ones (make the mana, then spend it). The AI's missing part is the search.
+- The search has to be allowed to activate mana abilities at priority.
+- A resource loop and its payoff are two searches. The second starts from the board the
+  first one reached. Without that split the prototype finished none of the three mana
+  cases.
+- After a token loop the right move is to hand back to ordinary play (attack), so taking an
+  unbounded resource has to be a result the search can return, not only a win.
+- Mikaeus + Triskelion and the Altar loop ran out of budget without a lethal offer. Each is
+  either a search-order problem or an engine gap; both go on the bug list until known.
+  (2026-12-07: the Altar loop was search order, Mikaeus is an engine gap; see "Long laps".)
+
+The prototype is test code. It keys visited states by serializing the game, which is slow
+and leaves out the loop detector's own history (those fields are not serialized), so two
+boards that differ only in that history count as one. Its lines repeat steps they do not
+need. `planner::quick_state_hash`
+was tried first and merged states that differ, so the production search needs its own key
+(the loop detector's normalized state is the candidate).

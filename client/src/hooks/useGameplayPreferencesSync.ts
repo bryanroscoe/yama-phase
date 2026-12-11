@@ -37,6 +37,14 @@ type LastSent = {
 // the generation but replaces the engine's state with a saved one whose
 // preferences may differ, so the engine claim is part of the key too.
 let lastSent: LastSent | null = null;
+// The accepted host preference envelope last hydrated into the stores. Kept
+// apart from `lastSent`, which a restore resets: a rewind re-sends the stores'
+// values but must not re-hydrate them over the player's later changes.
+let hydrated: {
+  adapter: EngineAdapter;
+  generation: number;
+  hostPreferences: NonNullable<EngineAdapter["initialGameplayPreferences"]>;
+} | null = null;
 let syncRequested = false;
 let syncInFlight = false;
 
@@ -47,7 +55,13 @@ function phaseStopsEqual(a: readonly PhaseStop[], b: readonly PhaseStop[]): bool
     );
 }
 
-function isCurrentSession(adapter: EngineAdapter, generation: number, claim: number, rewind: number): boolean {
+function isCurrentSession(
+  adapter: EngineAdapter,
+  generation: number,
+  claim: number,
+  rewind: number,
+  hostPreferences: EngineAdapter["initialGameplayPreferences"],
+): boolean {
   const game = useGameStore.getState();
   return (
     game.adapter === adapter
@@ -55,6 +69,7 @@ function isCurrentSession(adapter: EngineAdapter, generation: number, claim: num
     && currentEngineClaim() === claim
     && game.rewindCount === rewind
     && game.gameState !== null
+    && adapter.initialGameplayPreferences === hostPreferences
   );
 }
 
@@ -63,6 +78,34 @@ function successfulSendFor(adapter: EngineAdapter, generation: number, claim: nu
     return lastSent;
   }
   return { adapter, generation, claim, rewind };
+}
+
+function initializeServerPreferences(adapter: EngineAdapter, generation: number, claim: number, rewind: number): void {
+  const initial = adapter.initialGameplayPreferences;
+  if (initial == null) return;
+  if (hydrated?.adapter === adapter && hydrated.generation === generation && hydrated.hostPreferences === initial) return;
+  hydrated = { adapter, generation, hostPreferences: initial };
+
+  // Cache before hydrating: store subscriptions may request another drain.
+  // Neither attachment nor StrictMode remounts are player preference changes.
+  // Each accepted reconnect replaces the host object and must hydrate again.
+  const effectiveMode: PriorityPassingMode = initial.full_control
+    ? "FullControl"
+    : initial.priority_passing_mode;
+  lastSent = {
+    adapter,
+    generation,
+    claim,
+    rewind,
+    stops: initial.phase_stops.slice(),
+    mode: effectiveMode,
+    unCardActions: initial.un_card_actions_enabled ?? false,
+  };
+  usePreferencesStore.setState({
+    phaseStops: initial.phase_stops.slice(),
+    priorityPassingMode: effectiveMode,
+    unCardActionsEnabled: initial.un_card_actions_enabled ?? false,
+  });
 }
 
 async function drainGameplayPreferenceSync(): Promise<void> {
@@ -89,11 +132,14 @@ async function drainGameplayPreferenceSync(): Promise<void> {
       // The engine refuses preference changes while a shortcut offer is open; the commit that
       // closes it re-runs this sync.
       if (viewerInteraction?.waitingForKind.preferencesFrozen) continue;
+      if (adapter.initialGameplayPreferences === null) continue;
 
       // What this pass sends is recorded against the claim it began under: a
       // takeover while it awaits leaves the record unmatched, and the next
       // commit sends again.
       const claim = currentEngineClaim();
+      initializeServerPreferences(adapter, generation, claim, rewind);
+      const hostPreferences = adapter.initialGameplayPreferences;
       const stops = usePreferencesStore.getState().phaseStops;
       const mode = effectivePriorityPassingMode();
       const sent = successfulSendFor(adapter, generation, claim, rewind);
@@ -109,6 +155,7 @@ async function drainGameplayPreferenceSync(): Promise<void> {
         } catch {
           // dispatchAction reports engine failures. Leave this value unsent so
           // the next store notification can retry it.
+          if (!isCurrentSession(adapter, generation, claim, rewind, hostPreferences)) syncRequested = true;
           continue;
         }
         // Skipped (an undo or a recovery was running): not sent. The commit
@@ -119,7 +166,7 @@ async function drainGameplayPreferenceSync(): Promise<void> {
         // send was in flight: record what was applied, then reconcile with the
         // latest selection on the next pass. Skipping the record would let a
         // selection that returned to the cached value look already sent.
-        if (isCurrentSession(adapter, generation, claim, rewind)) {
+        if (isCurrentSession(adapter, generation, claim, rewind, hostPreferences)) {
           lastSent = {
             ...successfulSendFor(adapter, generation, claim, rewind),
             stops: stops.slice(),
@@ -134,7 +181,7 @@ async function drainGameplayPreferenceSync(): Promise<void> {
         }
       }
 
-      if (!isCurrentSession(adapter, generation, claim, rewind)) {
+      if (!isCurrentSession(adapter, generation, claim, rewind, hostPreferences)) {
         syncRequested = true;
         continue;
       }
@@ -156,13 +203,14 @@ async function drainGameplayPreferenceSync(): Promise<void> {
           );
         } catch {
           // As above, a rejected dispatch must remain retryable.
+          if (!isCurrentSession(adapter, generation, claim, rewind, hostPreferences)) syncRequested = true;
           continue;
         }
         if (!applied) continue;
 
         // As for the stops: the engine applied `mode`, so record it for this
         // session even when the selection has moved on, then reconcile.
-        if (isCurrentSession(adapter, generation, claim, rewind)) {
+        if (isCurrentSession(adapter, generation, claim, rewind, hostPreferences)) {
           lastSent = { ...successfulSendFor(adapter, generation, claim, rewind), mode };
           if (effectivePriorityPassingMode() !== mode) {
             syncRequested = true;
@@ -190,12 +238,13 @@ async function drainGameplayPreferenceSync(): Promise<void> {
           );
         } catch {
           // As above, a rejected dispatch must remain retryable.
+          if (!isCurrentSession(adapter, generation, claim, rewind, hostPreferences)) syncRequested = true;
           continue;
         }
         if (!applied) continue;
 
         if (
-          isCurrentSession(adapter, generation, claim, rewind)
+          isCurrentSession(adapter, generation, claim, rewind, hostPreferences)
           && usePreferencesStore.getState().unCardActionsEnabled === unCardActions
         ) {
           lastSent = { ...successfulSendFor(adapter, generation, claim, rewind), unCardActions };
@@ -217,8 +266,8 @@ function sendGameplayPreferences(): void {
   void drainGameplayPreferenceSync();
 }
 
-/** Push engine-owned gameplay preferences once per game lifecycle and whenever
- * either preference changes. Mount exactly once in `GameProvider`. */
+/** Initialize local engines from device preferences; adopt host preferences on
+ * attachments. Then push changes. Mount exactly once in `GameProvider`. */
 export function useGameplayPreferencesSync(): void {
   useEffect(() => {
     const unsubGame = useGameStore.subscribe(
