@@ -36,12 +36,9 @@ reproduction and absence of duplicate open upstream PRs before opening.
 
 | PR | Candidate commit(s) | Status | Notes / Pre-PR checks |
 |---|---|---|---|
-| 1 | `fix(parser): "exile all the cards from your hand" is the whole hand` | **opened** | Opened upstream as `phase-rs/phase#12026` — addressing review F1/F2 |
-| 3 | `fix(engine): losing all counters removes energy counters too` + `fix(engine): count energy paid or lost each turn` | **opened** | Opened upstream as `phase-rs/phase#12027` — approved, CI green (also updates energy log wording to `"loses N energy"`; Izzet Generatorium's first replacement line `"that many plus one {E} instead"` remains a separate pre-existing gap) |
-| 4 | `fix(engine): log a speed change as the player's speed` | **opened** | Opened upstream as `phase-rs/phase#12029` — approved, CI green |
-| 5 | `fix(engine): The Lord of Pain targets a player other than the caster` + `Preserve the all-player domain of retained another-player choices` | ready | `"choose another target player"` in player-subject triggers while keeping the full opponent/player domain |
-| 6 | 11 `fix(llm):` commits (`show eliminated players as eliminated in the position`, `say which stack entries are abilities, with their text`, `show summoning sickness only on creatures it restricts`, `describe a delve payment as delve, not convoke`, `name the spell, ability or trigger a decision belongs to`, `say which optional cost is offered and how often it was paid`, `show tokens, copies and the command zone in the position`, `print keywords, counters and type lines as a player reads them`, `name a granted activated ability by its keyword and cost`, `say what pending abilities will do and what they target`, `tell a token and a copy from their namesake card in option labels`) | work | Audit each against current upstream `crates/phase-llm/` and drop any already covered; check whether `is_copied_permanent` requires `Method: /engine-implementer` vs reading already-exposed `DerivedViews` |
-| 7 | `fix(engine): build the forge feature against the current types` | ready | Sacrifice-cost count `Sac<N/...>`; LOW: `i32::try_from`; verify `--features forge` actually fails on `upstream/main` |
+| 1 | `fix(parser): "exile all the cards from your hand" is the whole hand` | **approved** | Opened as `phase-rs/phase#12026` — approved at `a215d11f87` (merge-queue run failed on unrelated Frontend coverage timeout; awaiting re-enqueue) |
+| 5 | `fix(engine): The Lord of Pain targets a player other than the caster` + `Preserve the all-player domain of retained another-player choices` | **opened** | Opened as `phase-rs/phase#12073` (`Fix The Lord of Pain`, `80956129`), 22/22 CI green; addressing maintainer review F1 (retarget trigger-event context) & F2 (Cruel Entertainment two-target assertion + trigger-context guard) |
+| 6 | 11 `fix(llm):` commits (`show eliminated players as eliminated in the position`, `say which stack entries are abilities, with their text`, `show summoning sickness only on creatures it restricts`, `describe a delve payment as delve, not convoke`, `name the spell, ability or trigger a decision belongs to`, `say which optional cost is offered and how often it was paid`, `show tokens, copies and the command zone in the position`, `print keywords, counters and type lines as a player reads them`, `name a granted activated ability by its keyword and cost`, `say what pending abilities will do and what they target`, `tell a token and a copy from their namesake card in option labels`) | **in progress** | Running on `truemed-server`; auditing each against current upstream `crates/phase-llm/` and keeping changes inside `crates/phase-llm/` via `DerivedViews` |
 
 ### Wave 2 (PRs 8–12 — coherent engine subsystem bundles)
 
@@ -116,13 +113,18 @@ All four preserve behavior according to prior review. Each needs fresh benchmark
 
 - **Combo Awareness Project** (stays on `yama-phase`, not pushed upstream):
   - `feat(ai): register the Thespian's Stage + Dark Depths combo line`
-  - Combo catalog, certified line search, Tainted Pact proof & long-lap search, open card-name contract & sampling, combo rehearsal, tutor credit & matching, payoff projection/hold, combo protection timing, and combo-aware mulligans (PRs `#13`–`#17`, `#21`, `#23`–`#30`, plus open PRs `#31` & `#32`).
+  - Combo catalog, certified line search, Tainted Pact proof & long-lap search, open card-name contract & sampling, combo rehearsal, tutor credit & matching, payoff projection/hold, combo protection timing, and combo-aware mulligans & dead-cast/self-sabotage discipline (PRs `#13`–`#17`, `#21`, `#23`–`#32`; `#31` & `#32` merged onto `main` and replayed onto `sync/upstream-20261210`).
 - **Fork-only infrastructure**:
   - Stable Rust build (`fork: build on stable Rust`), `docs/YAMA.md`, `docs/UPSTREAM-QUEUE.md`, `fork:` parser rewrites, `fork:` free-for-all two-player attack scoring, hosted client (`PHASE_BASE_PATH`, `VITE_HOSTED_CARD_ART=1` art attribution & unmodified-illustration policy, `gameplay_preferences` reconnect envelope & un-card opt-in hydration), `sync-base/**` CI workflow trigger, and Yama perf baselines / acceptance docs.
 
 ---
 
 ## Merged upstream & dropped/reduced history
+
+### Merged upstream PRs from Wave 1 (Dec 11)
+
+- `#12027` — `fix(engine): energy counters are counters (CR 107.14) — Final Act/Suncleanser remove energy; Izzet Generatorium's paid-or-lost gate` (merged `2026-12-11`; also updates energy log wording to `"loses N energy"`, while Izzet Generatorium's first replacement line `"that many plus one {E} instead"` remains a separate pre-existing gap)
+- `#12029` — `fix(engine): log a speed change as the player's speed` (merged `2026-12-11`)
 
 ### Merged upstream PRs from earlier waves (Nov 3–17)
 
@@ -136,7 +138,9 @@ All four preserve behavior according to prior review. Each needs fresh benchmark
 - `#10804` — `fix(draft): break equal suggestion-color scores deterministically`
 - `#10811` — `Fix paused resolution cleanup after trusted match forfeits`
 
-### Dropped/reduced in the 2026-12-10 sync (onto `79f0411376`)
+### Dropped/skipped & reduced in the 2026-12-10 sync (onto `79f0411376`)
+
+- **Skipped:** `fix(engine): build the forge feature against the current types` (`Sac<N/...>`) — upstream issue `#9634` and open PR `#12064` remove the dead `forge` feature.
 
 - **Dropped/verified fixed upstream:** `fix(engine): tap a source before sacrificing it to its own activation` (Hashep Oasis non-X) — superseded by upstream `#10568` (`7674c4bda1`), confirmed passing on fresh `upstream/main` (`c719b8243b`).
 - **Reduced in reconciliation:** `fix(engine): probe mana payments within their enclosing announcement` + `Settle intrinsic mana probe frames through the completed-frame collector` — `exact_mana_ability_successors` and `settle_exact_mana_ability_prompts` were superseded by upstream `#11944` (`7c38619418`), keeping only `exact_cast_payment_mana_successors`'s transition from `CastOffer` / `ModeChoice` prompts on the witness clone.
