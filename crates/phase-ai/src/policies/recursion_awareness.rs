@@ -618,9 +618,8 @@ fn production_reads_cost_paid_mv(produced: &ManaProduction) -> bool {
         | ManaProduction::AnyCombination { count, .. }
         | ManaProduction::ChosenColor { count, .. }
         | ManaProduction::NotedType { count }
-        | ManaProduction::OpponentLandColors { count }
         | ManaProduction::AnyCombinationOfObjectColors { count, .. }
-        | ManaProduction::AnyTypeProduceableBy { count, .. }
+        | ManaProduction::AnyProduceableBy { count, .. }
         | ManaProduction::AnyInCommandersColorIdentity { count, .. }
         | ManaProduction::AnyOneColorAmongPermanents { count, .. } => is_paid_mv(count),
         _ => false,
@@ -665,9 +664,8 @@ fn mana_production_yield_with_paid(
             .unwrap_or(0),
         ManaProduction::ChosenColor { count, .. }
         | ManaProduction::NotedType { count }
-        | ManaProduction::OpponentLandColors { count }
         | ManaProduction::AnyCombinationOfObjectColors { count, .. }
-        | ManaProduction::AnyTypeProduceableBy { count, .. }
+        | ManaProduction::AnyProduceableBy { count, .. }
         | ManaProduction::AnyInCommandersColorIdentity { count, .. }
         | ManaProduction::AnyOneColorAmongPermanents { count, .. } => {
             resolve_mana_count_with_paid(state, count, player, source, paid)

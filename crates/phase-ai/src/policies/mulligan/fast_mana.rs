@@ -475,8 +475,7 @@ fn usable_production(
             }
             ManaProduction::ChosenColor { .. }
             | ManaProduction::NotedType { .. }
-            | ManaProduction::OpponentLandColors { .. }
-            | ManaProduction::AnyTypeProduceableBy { .. }
+            | ManaProduction::AnyProduceableBy { .. }
             | ManaProduction::AnyInCommandersColorIdentity { .. }
             | ManaProduction::DistinctColorsAmongPermanents { .. }
             | ManaProduction::AnyOneColorAmongPermanents { .. }
@@ -963,9 +962,8 @@ fn makes_mana(
             } => fixed_alternative.is_some(),
             ManaProduction::ChoiceAmongExiledColors { .. } => true,
             ManaProduction::NotedType { .. }
-            | ManaProduction::OpponentLandColors { .. }
             | ManaProduction::AnyCombinationOfObjectColors { .. }
-            | ManaProduction::AnyTypeProduceableBy { .. }
+            | ManaProduction::AnyProduceableBy { .. }
             | ManaProduction::AnyInCommandersColorIdentity { .. }
             | ManaProduction::AnyOneColorAmongPermanents { .. }
             | ManaProduction::DistinctColorsAmongPermanents { .. }
