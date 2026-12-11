@@ -112,7 +112,9 @@ describe("build manifest", () => {
     expect(JSON.parse(define.__CARD_DATA_URL__ as string)).toBe(`${hostBase}card-data.json`);
     expect(JSON.parse(define.__STATUS_URL__ as string)).toBe(`${hostBase}status.json`);
     expect(JSON.parse(define.__CARD_DATA_LOCALE_URL_TEMPLATE__ as string)).toBe(`${hostBase}card-data.{lng}.json`);
-    expect(JSON.parse(define.__SCRYFALL_IMAGES_LOCALE_URL_TEMPLATE__ as string)).toBe(`${hostBase}scryfall-images.v2.{lng}.json`);
+    expect(JSON.parse(define.__SCRYFALL_IMAGES_LOCALE_SHARD_URL_TEMPLATE__ as string)).toBe(
+      `${hostBase}scryfall-images.v2.{lng}.shard-{prefix}.json`,
+    );
     // Emitted filenames stay relative: Vite serves them under its base, alongside data.
     expect(emittedAssets(plugins.find((p) => p.name === "build-manifest")!)[0].fileName).toBe("build.json");
     expect(emittedAssets(plugins.find((p) => p.name === "offline-shell-marker")!)[0].fileName).toMatch(/^offline-shell-[^/]+\.json$/);
@@ -138,7 +140,10 @@ describe("build manifest", () => {
     expectManifestUrls(define, "/api/play/board-data/");
     expect(JSON.parse(define.__CARD_DATA_URL__ as string)).toBe("/api/play/board-data/card-data.json");
     expect(JSON.parse(define.__CARD_DATA_LOCALE_URL_TEMPLATE__ as string)).toBe("https://cdn.example/content/{lng}.json");
-    expect(JSON.parse(define.__SCRYFALL_IMAGES_LOCALE_URL_TEMPLATE__ as string)).toBe("/local-images/{lng}.json");
+    expect(JSON.parse(define.__SCRYFALL_IMAGES_LOCALE_SHARD_URL_TEMPLATE__ as string)).toBe(
+      "/api/play/board-data/scryfall-images.v2.{lng}.shard-{prefix}.json",
+    );
+    expect("__SCRYFALL_IMAGES_LOCALE_URL_TEMPLATE__" in define).toBe(false);
   });
 
   it("emits /build.json carrying the bundle's __BUILD_HASH__", async () => {

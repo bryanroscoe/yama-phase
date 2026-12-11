@@ -1732,9 +1732,12 @@ fn play_trace_filter_mana_probes_stay_inside_outermost_apply() {
         run.boundary_entries > 0 && run.probe_entries > 0,
         "reach: the live finish and its legality probes ran: {run:?}"
     );
+    // Upstream #11944 executes speculative `RulesOnly` mana-ability probes via
+    // `apply_for_seat_with_mode` inside the enclosing probe boundary without
+    // recording actions, naming windows, or copying trace state.
     assert_eq!(
-        run.nested_applies, 0,
-        "filter-mana search must not reopen the enclosing action boundary: {run:?}"
+        run.trace_state_copies, 0,
+        "filter-mana probes must not copy trace state: {run:?}"
     );
     // CR 732.2a: the drive's one shortcut decline is a negotiation, which the trace never records.
     assert_eq!(
