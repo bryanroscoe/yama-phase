@@ -1059,6 +1059,7 @@ struct GraveyardFuel {
 /// `reach` mana left and `returned_mana` produced per activation, returning
 /// `None` when activations are bounded only by the permanents available to
 /// sacrifice (e.g., free or self-funding repeatable sacrifice outlets).
+#[allow(clippy::too_many_arguments)]
 fn max_sacrifice_activations(
     ability: &AbilityDefinition,
     cost: &AbilityCost,
@@ -1067,6 +1068,7 @@ fn max_sacrifice_activations(
     reach: u32,
     life: i32,
     returned_mana: u32,
+    used_activations: usize,
 ) -> Option<usize> {
     let mut limit: Option<usize> = None;
     let cap = |limit: &mut Option<usize>, n: usize| {
@@ -1089,11 +1091,11 @@ fn max_sacrifice_activations(
                 | CostCategory::KeywordCost
         )
     }) {
-        cap(&mut limit, 1);
+        cap(&mut limit, 1usize.saturating_sub(used_activations));
     }
     cost.for_each_cost_node(&mut |node| match node {
         AbilityCost::Sacrifice(sacrifice) if matches!(sacrifice.target, TargetFilter::SelfRef) => {
-            cap(&mut limit, 1);
+            cap(&mut limit, 1usize.saturating_sub(used_activations));
         }
         AbilityCost::PayLife { amount } => match amount {
             // CR 119.4: life payment requires sufficient life; keep at least 1 life.
@@ -1101,7 +1103,7 @@ fn max_sacrifice_activations(
                 cap(&mut limit, ((life - 1).max(0) / *value) as usize);
             }
             QuantityExpr::Fixed { .. } => {}
-            _ => cap(&mut limit, 1),
+            _ => cap(&mut limit, 1usize.saturating_sub(used_activations)),
         },
         _ => {}
     });
@@ -1117,10 +1119,13 @@ fn max_sacrifice_activations(
     for restriction in &ability.activation_restrictions {
         match restriction {
             ActivationRestriction::OnlyOnceEachTurn | ActivationRestriction::OnlyOnce => {
-                cap(&mut limit, 1);
+                cap(&mut limit, 1usize.saturating_sub(used_activations));
             }
             ActivationRestriction::MaxTimesEachTurn { count } => {
-                cap(&mut limit, *count as usize);
+                cap(
+                    &mut limit,
+                    (*count as usize).saturating_sub(used_activations),
+                );
             }
             _ => {}
         }
@@ -1205,6 +1210,14 @@ fn eligible_sacrifice_permanents(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HandSacrificeCandidate {
+    cast_mv: u32,
+    triggers_filler: bool,
+    is_land: bool,
+    id: ObjectId,
+}
+
 struct HandSacrificeBudget<'a> {
     enabler_id: ObjectId,
     hand: &'a engine::im::Vector<ObjectId>,
@@ -1217,13 +1230,16 @@ struct HandSacrificeBudget<'a> {
     consumed_bf_objects: &'a mut Vec<ObjectId>,
     sacrificed_hand_objects: &'a mut Vec<ObjectId>,
     sacrifices_other: bool,
+    allow_self_fodder: bool,
     spare_hand_cards: usize,
+    found_sacrifice_filler: &'a mut bool,
+    self_sacrificed: &'a mut bool,
 }
 
 /// Scans `budget.hand` for permanent cards matching `filter` that could enter
-/// the battlefield this turn and be sacrificed by `source`: returns sorted
-/// `(cast_mv, is_land, id)` ordered cheapest first (prioritizing
-/// sacrifice-triggered graveyard fillers, then nonlands before lands).
+/// the battlefield this turn and be sacrificed by `source`: ordered cheapest
+/// first (prioritizing sacrifice-triggered graveyard fillers, then nonlands
+/// before lands).
 fn eligible_hand_sacrifice_permanents(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
@@ -1231,7 +1247,7 @@ fn eligible_hand_sacrifice_permanents(
     already_counted: &[ObjectId],
     yielded: &[ObjectId],
     budget: &HandSacrificeBudget<'_>,
-) -> Vec<(u32, bool, ObjectId)> {
+) -> Vec<HandSacrificeCandidate> {
     let card_filter = without_zone_prop(filter, Zone::Battlefield);
     let filter_context = FilterContext::from_source(ctx.state, source.id);
     let mut candidates = Vec::new();
@@ -1261,7 +1277,12 @@ fn eligible_hand_sacrifice_permanents(
                     true,
                     budget.spare_hand_cards.saturating_sub(1),
                 );
-                candidates.push((0, !triggers_filler, true, card.id));
+                candidates.push(HandSacrificeCandidate {
+                    cast_mv: 0,
+                    triggers_filler,
+                    is_land: true,
+                    id: card.id,
+                });
             }
             continue;
         }
@@ -1277,19 +1298,21 @@ fn eligible_hand_sacrifice_permanents(
                 true,
                 budget.spare_hand_cards.saturating_sub(1),
             );
-            candidates.push((cast_mv, !triggers_filler, false, card.id));
+            candidates.push(HandSacrificeCandidate {
+                cast_mv,
+                triggers_filler,
+                is_land: false,
+                id: card.id,
+            });
         }
     }
-    candidates.sort();
+    candidates.sort_by_key(|c| (c.cast_mv, !c.triggers_filler, c.is_land, c.id));
     candidates
-        .into_iter()
-        .map(|(cast_mv, _, is_land, id)| (cast_mv, is_land, id))
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn plan_affordable_hand_fodder(
-    hand_candidates: &[(u32, bool, ObjectId)],
+    hand_candidates: &[HandSacrificeCandidate],
     max_take: usize,
     mut avail: u32,
     mut deficit: u32,
@@ -1301,11 +1324,11 @@ fn plan_affordable_hand_fodder(
 ) -> (Vec<ObjectId>, u32, u32, bool) {
     let mut taken = Vec::new();
     let step_size = per_activation.max(1);
-    for &(cast_mv, is_land, id) in hand_candidates {
+    for &cand in hand_candidates {
         if taken.len() >= max_take {
             break;
         }
-        if is_land && !land_avail {
+        if cand.is_land && !land_avail {
             continue;
         }
         let completes_activation = (prior_bf_count + taken.len() + 1).is_multiple_of(step_size);
@@ -1314,45 +1337,187 @@ fn plan_affordable_hand_fodder(
         } else {
             0
         };
-        let step_cost = cast_mv.saturating_add(act_cost);
+        let step_cost = cand.cast_mv.saturating_add(act_cost);
         if step_cost <= avail {
             avail = avail.saturating_sub(step_cost);
             if completes_activation {
                 (avail, deficit) = apply_mana_gain(avail, deficit, returned_mana);
             }
-            if is_land {
+            if cand.is_land {
                 land_avail = false;
             }
-            taken.push(id);
+            taken.push(cand.id);
         }
     }
     (taken, avail, deficit, land_avail)
 }
 
-fn bf_refunded_reach(
+fn bf_net_reach(
     bf_total: usize,
     per_activation: usize,
     max_activations: Option<usize>,
     budget: &HandSacrificeBudget<'_>,
 ) -> (u32, u32) {
-    if bf_total < per_activation
-        || budget.returned_mana <= budget.activation_mana
-        || budget.activation_mana > *budget.remaining_reach
-    {
+    if bf_total < per_activation || budget.activation_mana > *budget.remaining_reach {
         return (*budget.remaining_reach, *budget.enabler_deficit);
     }
     let bf_acts = (bf_total / per_activation).min(max_activations.unwrap_or(usize::MAX));
-    let net_per_act = budget.returned_mana - budget.activation_mana;
-    apply_mana_gain(
+    if bf_acts == 0 {
+        return (*budget.remaining_reach, *budget.enabler_deficit);
+    }
+    if budget.returned_mana >= budget.activation_mana {
+        let net_per_act = budget.returned_mana - budget.activation_mana;
+        apply_mana_gain(
+            *budget.remaining_reach,
+            *budget.enabler_deficit,
+            net_per_act.saturating_mul(bf_acts as u32),
+        )
+    } else {
+        let net_cost = budget.activation_mana - budget.returned_mana;
+        (
+            budget
+                .remaining_reach
+                .saturating_sub(net_cost.saturating_mul(bf_acts as u32)),
+            *budget.enabler_deficit,
+        )
+    }
+}
+
+/// Checks whether any sacrifice-triggered graveyard filler in `hand_candidates`
+/// can actually be cast and sacrificed through this outlet even if cheaper
+/// non-filler fodder precedes it under a tight mana budget or single-use cap.
+fn can_sacrifice_hand_filler(
+    bf_total: usize,
+    has_self_fodder: bool,
+    hand_candidates: &[HandSacrificeCandidate],
+    required_per_act: usize,
+    max_activations: Option<usize>,
+    budget: &HandSacrificeBudget<'_>,
+) -> bool {
+    if max_activations == Some(0) || !hand_candidates.iter().any(|c| c.triggers_filler) {
+        return false;
+    }
+    let required = required_per_act.max(1);
+    let total_bf = bf_total + usize::from(has_self_fodder);
+    let try_fillers_at =
+        |avail: u32, deficit: u32, land_avail: bool, rem_bf: usize, used_ids: &[ObjectId]| {
+            if budget.activation_mana > avail {
+                return false;
+            }
+            let hand_extra = (required - 1).saturating_sub(rem_bf);
+            for &cand in hand_candidates {
+                if !cand.triggers_filler
+                    || used_ids.contains(&cand.id)
+                    || (cand.is_land && !land_avail)
+                {
+                    continue;
+                }
+                let mut cost = cand.cast_mv.saturating_add(budget.activation_mana);
+                if cost > avail {
+                    continue;
+                }
+                let mut rem_land = land_avail && !cand.is_land;
+                let mut picked_extra = 0usize;
+                if hand_extra > 0 {
+                    for &extra in hand_candidates {
+                        if extra.id == cand.id || used_ids.contains(&extra.id) {
+                            continue;
+                        }
+                        if extra.is_land && !rem_land {
+                            continue;
+                        }
+                        cost = cost.saturating_add(extra.cast_mv);
+                        if cost > avail {
+                            break;
+                        }
+                        if extra.is_land {
+                            rem_land = false;
+                        }
+                        picked_extra += 1;
+                        if picked_extra == hand_extra {
+                            break;
+                        }
+                    }
+                }
+                if picked_extra == hand_extra && cost <= avail {
+                    let (_, after_deficit) =
+                        apply_mana_gain(avail - cost, deficit, budget.returned_mana);
+                    if after_deficit == 0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+    if try_fillers_at(
         *budget.remaining_reach,
         *budget.enabler_deficit,
-        net_per_act.saturating_mul(bf_acts as u32),
-    )
+        *budget.land_drop_available,
+        total_bf,
+        &[],
+    ) {
+        return true;
+    }
+
+    if budget.returned_mana <= budget.activation_mana {
+        return false;
+    }
+
+    let max_bf_acts =
+        (bf_total / required).min(max_activations.map_or(usize::MAX, |cap| cap.saturating_sub(1)));
+    let (bf_act_counts, count_len) = if max_bf_acts > 1 && required > 1 {
+        ([max_bf_acts, max_bf_acts - 1], 2)
+    } else {
+        ([max_bf_acts, 0], 1)
+    };
+    for &prior_bf_acts in &bf_act_counts[..count_len] {
+        let (mut sim_avail, mut sim_deficit) =
+            bf_net_reach(bf_total, required, Some(prior_bf_acts), budget);
+        let rem_bf = total_bf.saturating_sub(prior_bf_acts * required);
+        let mut sim_land = *budget.land_drop_available;
+        let mut acts_left = max_activations.map(|cap| cap.saturating_sub(prior_bf_acts));
+        let mut used_ids = Vec::new();
+        if try_fillers_at(sim_avail, sim_deficit, sim_land, rem_bf, &used_ids) {
+            return true;
+        }
+        if required == 1 {
+            while acts_left.is_none_or(|rem| rem > 1) {
+                let find_step = |prefer_non_filler: bool| {
+                    hand_candidates.iter().copied().find(|cand| {
+                        (!prefer_non_filler || !cand.triggers_filler)
+                            && !used_ids.contains(&cand.id)
+                            && (!cand.is_land || sim_land)
+                            && cand.cast_mv.saturating_add(budget.activation_mana) <= sim_avail
+                            && budget.returned_mana
+                                > cand.cast_mv.saturating_add(budget.activation_mana)
+                    })
+                };
+                let Some(step) = find_step(true).or_else(|| find_step(false)) else {
+                    break;
+                };
+                let step_cost = step.cast_mv.saturating_add(budget.activation_mana);
+                (sim_avail, sim_deficit) =
+                    apply_mana_gain(sim_avail - step_cost, sim_deficit, budget.returned_mana);
+                if step.is_land {
+                    sim_land = false;
+                }
+                if let Some(rem) = acts_left.as_mut() {
+                    *rem = rem.saturating_sub(1);
+                }
+                used_ids.push(step.id);
+                if try_fillers_at(sim_avail, sim_deficit, sim_land, rem_bf, &used_ids) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
 fn count_affordable_hand_fodder(
-    hand_candidates: &[(u32, bool, ObjectId)],
+    hand_candidates: &[HandSacrificeCandidate],
     avail: u32,
     deficit: u32,
     land_avail: bool,
@@ -1376,7 +1541,7 @@ fn count_affordable_hand_fodder(
 }
 
 fn take_affordable_hand_fodder(
-    hand_candidates: &[(u32, bool, ObjectId)],
+    hand_candidates: &[HandSacrificeCandidate],
     max_take: usize,
     budget: &mut HandSacrificeBudget<'_>,
     per_activation: usize,
@@ -1407,17 +1572,18 @@ fn collect_sacrifice_yields(
     already_counted: &[ObjectId],
     hand_budget: &mut HandSacrificeBudget<'_>,
     yielded: &mut Vec<ObjectId>,
-) {
+) -> usize {
     if max_activations == Some(0) {
-        return;
+        return 0;
     }
     match cost {
         AbilityCost::Sacrifice(sacrifice) => match &sacrifice.target {
             TargetFilter::SelfRef => {
                 if hand_budget.consumed_bf_objects.contains(&source.id) {
-                    return;
+                    return 0;
                 }
                 push_unique_id(hand_budget.consumed_bf_objects, source.id);
+                *hand_budget.self_sacrificed = true;
                 if !source.is_token
                     && source.owner == ctx.ai_player
                     && !already_counted.contains(&source.id)
@@ -1426,16 +1592,23 @@ fn collect_sacrifice_yields(
                     yielded.push(source.id);
                 }
                 if !hand_budget.sacrifices_other
-                    && hand_budget.returned_mana > hand_budget.activation_mana
                     && hand_budget.activation_mana <= *hand_budget.remaining_reach
                 {
-                    let net = hand_budget.returned_mana - hand_budget.activation_mana;
-                    (*hand_budget.remaining_reach, *hand_budget.enabler_deficit) = apply_mana_gain(
-                        *hand_budget.remaining_reach,
-                        *hand_budget.enabler_deficit,
-                        net,
-                    );
+                    if hand_budget.returned_mana >= hand_budget.activation_mana {
+                        let net = hand_budget.returned_mana - hand_budget.activation_mana;
+                        (*hand_budget.remaining_reach, *hand_budget.enabler_deficit) =
+                            apply_mana_gain(
+                                *hand_budget.remaining_reach,
+                                *hand_budget.enabler_deficit,
+                                net,
+                            );
+                    } else {
+                        let net_cost = hand_budget.activation_mana - hand_budget.returned_mana;
+                        *hand_budget.remaining_reach =
+                            hand_budget.remaining_reach.saturating_sub(net_cost);
+                    }
                 }
+                1
             }
             filter => {
                 let EligibleSacrificePermanents {
@@ -1464,13 +1637,19 @@ fn collect_sacrifice_yields(
                         bounds: CostObjectCount::Exactly { count },
                     } => {
                         let per_activation = (*count).max(1) as usize;
-                        let prior_bf_remainder = bf_total % per_activation;
-                        let (preview_reach, preview_deficit) = bf_refunded_reach(
+                        if can_sacrifice_hand_filler(
                             bf_total,
+                            hand_budget.allow_self_fodder && self_eligible.is_some(),
+                            &hand_candidates,
                             per_activation,
                             max_activations,
                             hand_budget,
-                        );
+                        ) {
+                            *hand_budget.found_sacrifice_filler = true;
+                        }
+                        let prior_bf_remainder = bf_total % per_activation;
+                        let (preview_reach, preview_deficit) =
+                            bf_net_reach(bf_total, per_activation, max_activations, hand_budget);
                         let affordable_hand_count = count_affordable_hand_fodder(
                             &hand_candidates,
                             preview_reach,
@@ -1487,12 +1666,8 @@ fn collect_sacrifice_yields(
                         let total_needed = activations.saturating_mul(per_activation);
                         let bf_take = total_needed.min(bf_total);
                         let hand_needed = total_needed.saturating_sub(bf_take);
-                        let (next_reach, next_deficit) = bf_refunded_reach(
-                            bf_total,
-                            per_activation,
-                            Some(activations),
-                            hand_budget,
-                        );
+                        let (next_reach, next_deficit) =
+                            bf_net_reach(bf_total, per_activation, Some(activations), hand_budget);
                         *hand_budget.remaining_reach = next_reach;
                         *hand_budget.enabler_deficit = next_deficit;
                         let taken_hand = take_affordable_hand_fodder(
@@ -1502,6 +1677,7 @@ fn collect_sacrifice_yields(
                             per_activation,
                             prior_bf_remainder,
                         );
+                        let taken_hand_len = taken_hand.len();
                         for fodder in bf_eligible.iter().take(bf_take) {
                             push_unique_id(hand_budget.consumed_bf_objects, fodder.id);
                             if fodder.enters_graveyard {
@@ -1512,49 +1688,82 @@ fn collect_sacrifice_yields(
                             push_unique_id(hand_budget.sacrificed_hand_objects, id);
                             yielded.push(id);
                         }
+                        let mut performed = (bf_take + taken_hand_len) / per_activation;
                         // If the source itself also satisfies the sacrifice
                         // filter (e.g., Krark-Clan Ironworks), allow at most
-                        // one final activation after hand fodder is exhausted.
-                        if let Some(self_fodder) = self_eligible {
-                            let rem_bf = bf_total.saturating_sub(bf_take);
-                            let under_cap = max_activations.is_none_or(|cap| activations < cap);
-                            if under_cap
-                                && 1 + rem_bf >= per_activation
-                                && hand_budget.activation_mana <= *hand_budget.remaining_reach
-                            {
-                                let rem_needed = per_activation - 1;
-                                for fodder in bf_eligible.iter().skip(bf_take).take(rem_needed) {
-                                    push_unique_id(hand_budget.consumed_bf_objects, fodder.id);
-                                    if fodder.enters_graveyard {
-                                        yielded.push(fodder.id);
+                        // one final activation after hand and other fodder run out.
+                        if hand_budget.allow_self_fodder {
+                            if let Some(self_fodder) = self_eligible {
+                                let rem_bf = bf_total.saturating_sub(bf_take);
+                                let under_cap = max_activations.is_none_or(|cap| performed < cap);
+                                if under_cap
+                                    && 1 + rem_bf >= per_activation
+                                    && hand_budget.activation_mana <= *hand_budget.remaining_reach
+                                {
+                                    let rem_needed = per_activation - 1;
+                                    for fodder in bf_eligible.iter().skip(bf_take).take(rem_needed)
+                                    {
+                                        push_unique_id(hand_budget.consumed_bf_objects, fodder.id);
+                                        if fodder.enters_graveyard {
+                                            yielded.push(fodder.id);
+                                        }
                                     }
-                                }
-                                push_unique_id(hand_budget.consumed_bf_objects, self_fodder.id);
-                                if self_fodder.enters_graveyard {
-                                    yielded.push(self_fodder.id);
-                                }
-                                if hand_budget.returned_mana > hand_budget.activation_mana {
-                                    let net =
-                                        hand_budget.returned_mana - hand_budget.activation_mana;
-                                    (*hand_budget.remaining_reach, *hand_budget.enabler_deficit) =
-                                        apply_mana_gain(
+                                    push_unique_id(hand_budget.consumed_bf_objects, self_fodder.id);
+                                    *hand_budget.self_sacrificed = true;
+                                    if self_fodder.enters_graveyard {
+                                        yielded.push(self_fodder.id);
+                                    }
+                                    if hand_budget.returned_mana >= hand_budget.activation_mana {
+                                        let net =
+                                            hand_budget.returned_mana - hand_budget.activation_mana;
+                                        (
+                                            *hand_budget.remaining_reach,
+                                            *hand_budget.enabler_deficit,
+                                        ) = apply_mana_gain(
                                             *hand_budget.remaining_reach,
                                             *hand_budget.enabler_deficit,
                                             net,
                                         );
+                                    } else {
+                                        let net_cost =
+                                            hand_budget.activation_mana - hand_budget.returned_mana;
+                                        *hand_budget.remaining_reach =
+                                            hand_budget.remaining_reach.saturating_sub(net_cost);
+                                    }
+                                    performed += 1;
                                 }
                             }
                         }
+                        performed
                     }
                     SacrificeRequirement::ObjectCount {
                         bounds: CostObjectCount::AtLeast { count },
                     } => {
-                        if let Some(self_entry) = self_eligible {
-                            bf_eligible.push(self_entry);
+                        let has_self = hand_budget.allow_self_fodder && self_eligible.is_some();
+                        if can_sacrifice_hand_filler(
+                            bf_eligible.len(),
+                            has_self,
+                            &hand_candidates,
+                            (*count).max(1) as usize,
+                            max_activations,
+                            hand_budget,
+                        ) {
+                            *hand_budget.found_sacrifice_filler = true;
+                        }
+                        if has_self {
+                            if let Some(self_entry) = self_eligible {
+                                bf_eligible.push(self_entry);
+                            }
                         }
                         let bf_total = bf_eligible.len();
+                        let bf_act_cap = if hand_budget.returned_mana < hand_budget.activation_mana
+                        {
+                            Some(max_activations.map_or(1, |m| m.min(1)))
+                        } else {
+                            max_activations
+                        };
                         let (preview_reach, preview_deficit) =
-                            bf_refunded_reach(bf_total, 1, max_activations, hand_budget);
+                            bf_net_reach(bf_total, 1, bf_act_cap, hand_budget);
                         let affordable_hand_count = count_affordable_hand_fodder(
                             &hand_candidates,
                             preview_reach,
@@ -1576,27 +1785,54 @@ fn collect_sacrifice_yields(
                                 1,
                                 0,
                             );
+                            let total_sacrificed = bf_eligible.len() + taken_hand.len();
                             for fodder in bf_eligible {
                                 push_unique_id(hand_budget.consumed_bf_objects, fodder.id);
                                 if fodder.enters_graveyard {
                                     yielded.push(fodder.id);
                                 }
                             }
+                            if has_self {
+                                *hand_budget.self_sacrificed = true;
+                            }
                             for id in taken_hand {
                                 push_unique_id(hand_budget.sacrificed_hand_objects, id);
                                 yielded.push(id);
                             }
+                            let acts = (total_sacrificed / (*count).max(1) as usize).max(1);
+                            max_activations.map_or(acts, |cap| cap.min(acts))
+                        } else {
+                            0
                         }
                     }
                     SacrificeRequirement::Variable
                     | SacrificeRequirement::All
                     | SacrificeRequirement::Aggregate { .. } => {
-                        if let Some(self_entry) = self_eligible {
-                            bf_eligible.push(self_entry);
+                        let has_self = hand_budget.allow_self_fodder && self_eligible.is_some();
+                        if can_sacrifice_hand_filler(
+                            bf_eligible.len(),
+                            has_self,
+                            &hand_candidates,
+                            1,
+                            max_activations,
+                            hand_budget,
+                        ) {
+                            *hand_budget.found_sacrifice_filler = true;
+                        }
+                        if has_self {
+                            if let Some(self_entry) = self_eligible {
+                                bf_eligible.push(self_entry);
+                            }
                         }
                         let bf_total = bf_eligible.len();
+                        let bf_act_cap = if hand_budget.returned_mana < hand_budget.activation_mana
+                        {
+                            Some(max_activations.map_or(1, |m| m.min(1)))
+                        } else {
+                            max_activations
+                        };
                         let (preview_reach, preview_deficit) =
-                            bf_refunded_reach(bf_total, 1, max_activations, hand_budget);
+                            bf_net_reach(bf_total, 1, bf_act_cap, hand_budget);
                         let affordable_hand_count = count_affordable_hand_fodder(
                             &hand_candidates,
                             preview_reach,
@@ -1624,10 +1860,16 @@ fn collect_sacrifice_yields(
                                     yielded.push(fodder.id);
                                 }
                             }
+                            if has_self {
+                                *hand_budget.self_sacrificed = true;
+                            }
                             for id in taken_hand {
                                 push_unique_id(hand_budget.sacrificed_hand_objects, id);
                                 yielded.push(id);
                             }
+                            1
+                        } else {
+                            0
                         }
                     }
                 }
@@ -1651,8 +1893,10 @@ fn collect_sacrifice_yields(
                                 yielded,
                                 hand_budget.spare_hand_cards,
                             );
-                            let bf_total =
-                                eligible.others.len() + usize::from(eligible.self_entry.is_some());
+                            let bf_total = eligible.others.len()
+                                + usize::from(
+                                    hand_budget.allow_self_fodder && eligible.self_entry.is_some(),
+                                );
                             let hand_candidates = eligible_hand_sacrifice_permanents(
                                 ctx,
                                 source,
@@ -1668,7 +1912,7 @@ fn collect_sacrifice_yields(
                                 _ => 1,
                             };
                             let (preview_reach, preview_deficit) =
-                                bf_refunded_reach(bf_total, per_act, max_activations, hand_budget);
+                                bf_net_reach(bf_total, per_act, max_activations, hand_budget);
                             let total_matching = bf_total
                                 + count_affordable_hand_fodder(
                                     &hand_candidates,
@@ -1711,9 +1955,10 @@ fn collect_sacrifice_yields(
                     }
                 }
             }
+            let mut performed = 0usize;
             if composite_cap != Some(0) {
                 for child in costs {
-                    collect_sacrifice_yields(
+                    performed = performed.max(collect_sacrifice_yields(
                         ctx,
                         source,
                         child,
@@ -1721,13 +1966,15 @@ fn collect_sacrifice_yields(
                         already_counted,
                         hand_budget,
                         yielded,
-                    );
+                    ));
                 }
             }
+            performed
         }
         AbilityCost::OneOf { costs } => {
+            let mut performed = 0usize;
             for child in costs {
-                collect_sacrifice_yields(
+                performed = performed.max(collect_sacrifice_yields(
                     ctx,
                     source,
                     child,
@@ -1735,29 +1982,29 @@ fn collect_sacrifice_yields(
                     already_counted,
                     hand_budget,
                     yielded,
-                );
+                ));
             }
+            performed
         }
-        AbilityCost::PerCounter { base, .. } => {
-            collect_sacrifice_yields(
-                ctx,
-                source,
-                base,
-                max_activations,
-                already_counted,
-                hand_budget,
-                yielded,
-            );
-        }
-        _ => {}
+        AbilityCost::PerCounter { base, .. } => collect_sacrifice_yields(
+            ctx,
+            source,
+            base,
+            max_activations,
+            already_counted,
+            hand_budget,
+            yielded,
+        ),
+        _ => 0,
     }
 }
 
 /// Returns non-token permanents owned and controlled by `ctx.ai_player` (and
 /// affordable matching permanents in hand) that reach the graveyard when
 /// sacrificed to pay `cost` across up to `max_activations` activations this turn
-/// (CR 701.21a). Tokens vanish rather than becoming graveyard cards (CR 111.7 /
-/// CR 704.5d), and stolen permanents go to their owner's graveyard.
+/// (CR 701.21a), paired with the number of activations performed. Tokens vanish
+/// rather than becoming graveyard cards (CR 111.7 / CR 704.5d), and stolen
+/// permanents go to their owner's graveyard.
 fn sacrifice_cost_yield_candidates(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
@@ -1765,9 +2012,9 @@ fn sacrifice_cost_yield_candidates(
     max_activations: Option<usize>,
     already_counted: &[ObjectId],
     hand_budget: &mut HandSacrificeBudget<'_>,
-) -> Vec<ObjectId> {
+) -> (Vec<ObjectId>, usize) {
     let mut yielded = Vec::new();
-    collect_sacrifice_yields(
+    let performed = collect_sacrifice_yields(
         ctx,
         source,
         cost,
@@ -1776,7 +2023,7 @@ fn sacrifice_cost_yield_candidates(
         hand_budget,
         &mut yielded,
     );
-    yielded
+    (yielded, performed)
 }
 
 /// Whether `cost` includes a sacrifice cost node that can sacrifice `card`
@@ -1975,7 +2222,7 @@ struct HandGraveyardRoute {
     sacrificed_permanent: bool,
 }
 
-struct BfManaOutlet<'a> {
+struct BfSacrificeOutlet<'a> {
     object: &'a GameObject,
     ability: &'a AbilityDefinition,
     categories: Vec<CostCategory>,
@@ -1983,6 +2230,116 @@ struct BfManaOutlet<'a> {
     returned_mana: u32,
     sacrifices_other: bool,
     tap_base_overlap: u32,
+    life_cost: Option<i32>,
+    used_activations: usize,
+    self_sacrificed: bool,
+}
+
+struct FuelSimState {
+    fuel: GraveyardFuel,
+    remaining_reach: u32,
+    remaining_life: i32,
+    enabler_deficit: u32,
+    land_drop_available: bool,
+    consumed_bf_objects: Vec<ObjectId>,
+    sacrificed_hand_objects: Vec<ObjectId>,
+    tapped_bf_objects: Vec<ObjectId>,
+    found_sacrifice_filler: bool,
+}
+
+fn run_bf_sacrifice_outlet(
+    ctx: &PolicyContext<'_>,
+    hand: &engine::im::Vector<ObjectId>,
+    enabler_id: ObjectId,
+    outlet: &mut BfSacrificeOutlet<'_>,
+    allow_self_fodder: bool,
+    sim: &mut FuelSimState,
+) -> bool {
+    if outlet.self_sacrificed
+        || (outlet.categories.contains(&CostCategory::TapsSelf)
+            && sim.tapped_bf_objects.contains(&outlet.object.id))
+    {
+        return false;
+    }
+    let Some(cost) = outlet.ability.cost.as_ref() else {
+        return false;
+    };
+    if outlet.mana > sim.remaining_reach.saturating_sub(outlet.tap_base_overlap) {
+        return false;
+    }
+    let max_activations = max_sacrifice_activations(
+        outlet.ability,
+        cost,
+        &outlet.categories,
+        outlet.mana,
+        sim.remaining_reach,
+        sim.remaining_life,
+        outlet.returned_mana,
+        outlet.used_activations,
+    );
+    if max_activations == Some(0) {
+        return false;
+    }
+    let spare_hand_cards = hand
+        .iter()
+        .filter(|&&id| id != enabler_id && !sim.fuel.consumed_hand_cards.contains(&id))
+        .count();
+    let consumed_bf_before = sim.consumed_bf_objects.len();
+    let consumed_hand_before = sim.fuel.consumed_hand_cards.len();
+    let mut found_filler = false;
+    let mut self_sacrificed = false;
+    let (candidates, activations_performed) = {
+        let mut hand_budget = HandSacrificeBudget {
+            enabler_id,
+            hand,
+            remaining_reach: &mut sim.remaining_reach,
+            enabler_deficit: &mut sim.enabler_deficit,
+            land_drop_available: &mut sim.land_drop_available,
+            activation_mana: outlet.mana,
+            returned_mana: outlet.returned_mana,
+            consumed_hand_cards: &sim.fuel.consumed_hand_cards,
+            consumed_bf_objects: &mut sim.consumed_bf_objects,
+            sacrificed_hand_objects: &mut sim.sacrificed_hand_objects,
+            sacrifices_other: outlet.sacrifices_other,
+            allow_self_fodder,
+            spare_hand_cards,
+            found_sacrifice_filler: &mut found_filler,
+            self_sacrificed: &mut self_sacrificed,
+        };
+        sacrifice_cost_yield_candidates(
+            ctx,
+            outlet.object,
+            cost,
+            max_activations,
+            &sim.fuel.arriving_cards,
+            &mut hand_budget,
+        )
+    };
+    if found_filler {
+        sim.found_sacrifice_filler = true;
+    }
+    if self_sacrificed {
+        outlet.self_sacrificed = true;
+    }
+    for id in candidates {
+        push_unique_id(&mut sim.fuel.arriving_cards, id);
+        push_unique_id(&mut sim.fuel.consumed_hand_cards, id);
+    }
+    if activations_performed > 0 {
+        outlet.used_activations = outlet
+            .used_activations
+            .saturating_add(activations_performed);
+        if outlet.categories.contains(&CostCategory::TapsSelf) {
+            push_unique_id(&mut sim.tapped_bf_objects, outlet.object.id);
+        }
+        if let Some(lc) = outlet.life_cost {
+            if lc > 0 {
+                sim.remaining_life -= lc.saturating_mul(activations_performed as i32);
+            }
+        }
+    }
+    sim.consumed_bf_objects.len() > consumed_bf_before
+        || sim.fuel.consumed_hand_cards.len() > consumed_hand_before
 }
 
 fn push_unique_id(list: &mut Vec<ObjectId>, id: ObjectId) {
@@ -2114,7 +2471,7 @@ fn graveyard_fuel_in_reach_inner(
     enabler_deficit: u32,
     allow_hand_exile_mana: bool,
 ) -> (GraveyardFuel, bool) {
-    let mut fuel = GraveyardFuel::default();
+    let fuel = GraveyardFuel::default();
     let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
         return (fuel, false);
     };
@@ -2249,8 +2606,16 @@ fn graveyard_fuel_in_reach_inner(
                     continue;
                 };
                 if cost_can_sacrifice_self(ctx.state, card, cost, ctx.ai_player)
-                    && max_sacrifice_activations(ability, cost, &categories, 0, 0, player.life, 0)
-                        != Some(0)
+                    && max_sacrifice_activations(
+                        ability,
+                        cost,
+                        &categories,
+                        0,
+                        0,
+                        player.life,
+                        0,
+                        0,
+                    ) != Some(0)
                 {
                     let returned_mana =
                         ability_mana_yield(ctx.state, ctx.ai_player, card.id, ability);
@@ -2326,6 +2691,7 @@ fn graveyard_fuel_in_reach_inner(
                             0,
                             player.life,
                             0,
+                            0,
                         ) != Some(0)
                 })
             {
@@ -2356,59 +2722,63 @@ fn graveyard_fuel_in_reach_inner(
             opt.card_id,
         )
     });
-    let mut remaining_reach = reach;
-    let mut remaining_life = player.life;
-    let mut enabler_deficit = enabler_deficit;
-    let mut land_drop_available = player.lands_played_this_turn == 0;
-    let mut consumed_bf_objects: Vec<ObjectId> = Vec::new();
-    let mut sacrificed_hand_objects: Vec<ObjectId> = Vec::new();
+    let mut sim = FuelSimState {
+        fuel,
+        remaining_reach: reach,
+        remaining_life: player.life,
+        enabler_deficit,
+        land_drop_available: player.lands_played_this_turn == 0,
+        consumed_bf_objects: Vec::new(),
+        sacrificed_hand_objects: Vec::new(),
+        tapped_bf_objects: Vec::new(),
+        found_sacrifice_filler: false,
+    };
     let hand_filler_ready = |&(card_id, cost, life): &(ObjectId, u32, i32),
                              avail: u32,
                              life_left: i32,
                              consumed: &[ObjectId]| {
         !consumed.contains(&card_id) && cost <= avail && life_cost_affordable(life, life_left)
     };
-    if enabler_deficit == 0
+    if sim.enabler_deficit == 0
         && hand_fillers.iter().any(|entry| {
             hand_filler_ready(
                 entry,
-                remaining_reach,
-                remaining_life,
-                &fuel.consumed_hand_cards,
+                sim.remaining_reach,
+                sim.remaining_life,
+                &sim.fuel.consumed_hand_cards,
             )
         })
     {
-        fuel.unbounded = true;
-        return (fuel, saw_hand_exile_mana);
+        sim.fuel.unbounded = true;
+        return (sim.fuel, saw_hand_exile_mana);
     }
     apply_phase1_hand(
         &nonland_phase1,
         &land_phase1,
-        &mut remaining_reach,
-        &mut remaining_life,
-        &mut enabler_deficit,
-        &mut land_drop_available,
-        &mut fuel,
-        &mut sacrificed_hand_objects,
+        &mut sim.remaining_reach,
+        &mut sim.remaining_life,
+        &mut sim.enabler_deficit,
+        &mut sim.land_drop_available,
+        &mut sim.fuel,
+        &mut sim.sacrificed_hand_objects,
     );
-    if enabler_deficit == 0
+    if sim.enabler_deficit == 0
         && hand_fillers.iter().any(|entry| {
             hand_filler_ready(
                 entry,
-                remaining_reach,
-                remaining_life,
-                &fuel.consumed_hand_cards,
+                sim.remaining_reach,
+                sim.remaining_life,
+                &sim.fuel.consumed_hand_cards,
             )
         })
     {
-        fuel.unbounded = true;
-        return (fuel, saw_hand_exile_mana);
+        sim.fuel.unbounded = true;
+        return (sim.fuel, saw_hand_exile_mana);
     }
 
     let mut bf_fillers: Vec<(u32, i32)> = Vec::new();
-    let mut bf_mana_outlets: Vec<BfManaOutlet<'_>> = Vec::new();
-    let mut bf_other_outlets: Vec<(&GameObject, &AbilityDefinition, Vec<CostCategory>, u32)> =
-        Vec::new();
+    let mut bf_mana_outlets: Vec<BfSacrificeOutlet<'_>> = Vec::new();
+    let mut bf_other_outlets: Vec<BfSacrificeOutlet<'_>> = Vec::new();
     for object in ctx
         .state
         .battlefield
@@ -2442,12 +2812,12 @@ fn graveyard_fuel_in_reach_inner(
                 || effects_fill_own_graveyard(ability, other_cards_in_hand);
             if is_bf_filler {
                 if let Some(life_cost) = ability.cost.as_ref().map_or(Some(0), fixed_life_cost) {
-                    if enabler_deficit == 0
-                        && mana <= remaining_reach
-                        && life_cost_affordable(life_cost, remaining_life)
+                    if sim.enabler_deficit == 0
+                        && mana <= sim.remaining_reach
+                        && life_cost_affordable(life_cost, sim.remaining_life)
                     {
-                        fuel.unbounded = true;
-                        return (fuel, saw_hand_exile_mana);
+                        sim.fuel.unbounded = true;
+                        return (sim.fuel, saw_hand_exile_mana);
                     }
                     bf_fillers.push((mana, life_cost));
                 }
@@ -2455,26 +2825,39 @@ fn graveyard_fuel_in_reach_inner(
             if categories.contains(&CostCategory::SacrificesPermanent) && ability.cost.is_some() {
                 let raw_returned_mana =
                     ability_mana_yield(ctx.state, ctx.ai_player, object.id, ability);
-                if raw_returned_mana > 0 {
-                    let sacrifices_other = ability.cost.as_ref().is_some_and(cost_sacrifices_other);
-                    let tap_base_overlap = if categories.contains(&CostCategory::TapsSelf) {
-                        non_sac_object_mana(ctx.state, ctx.ai_player, object)
-                    } else {
-                        0
-                    };
-                    let effective_returned_mana =
-                        raw_returned_mana.saturating_sub(tap_base_overlap);
-                    bf_mana_outlets.push(BfManaOutlet {
-                        object,
-                        ability,
-                        categories,
-                        mana,
-                        returned_mana: effective_returned_mana,
-                        sacrifices_other,
-                        tap_base_overlap,
-                    });
+                let sacrifices_other = ability.cost.as_ref().is_some_and(cost_sacrifices_other);
+                let tap_base_overlap = if categories.contains(&CostCategory::TapsSelf) {
+                    non_sac_object_mana(ctx.state, ctx.ai_player, object)
                 } else {
-                    bf_other_outlets.push((object, ability, categories, mana));
+                    0
+                };
+                let (effective_mana, effective_returned_mana, gate_overlap) =
+                    if raw_returned_mana >= tap_base_overlap {
+                        (mana, raw_returned_mana - tap_base_overlap, tap_base_overlap)
+                    } else {
+                        (
+                            mana.saturating_add(tap_base_overlap - raw_returned_mana),
+                            0,
+                            0,
+                        )
+                    };
+                let life_cost = ability.cost.as_ref().and_then(fixed_life_cost);
+                let outlet = BfSacrificeOutlet {
+                    object,
+                    ability,
+                    categories,
+                    mana: effective_mana,
+                    returned_mana: effective_returned_mana,
+                    sacrifices_other,
+                    tap_base_overlap: gate_overlap,
+                    life_cost,
+                    used_activations: 0,
+                    self_sacrificed: false,
+                };
+                if effective_returned_mana > 0 && effective_returned_mana >= effective_mana {
+                    bf_mana_outlets.push(outlet);
+                } else {
+                    bf_other_outlets.push(outlet);
                 }
             }
         }
@@ -2487,97 +2870,75 @@ fn graveyard_fuel_in_reach_inner(
             outlet.sacrifices_other,
         )
     });
-    for BfManaOutlet {
-        object,
-        ability,
-        categories,
-        mana,
-        returned_mana,
-        sacrifices_other,
-        tap_base_overlap,
-    } in bf_mana_outlets
-    {
-        let Some(cost) = ability.cost.as_ref() else {
-            continue;
-        };
-        if mana > remaining_reach.saturating_sub(tap_base_overlap) {
-            continue;
+    let after_outlet_gain = |reach_before: u32, deficit_before: u32, sim: &mut FuelSimState| {
+        if sim.remaining_reach <= reach_before && !(deficit_before > 0 && sim.enabler_deficit == 0)
+        {
+            return false;
         }
-        let reach_before = remaining_reach;
-        let deficit_before = enabler_deficit;
-        let max_activations = max_sacrifice_activations(
-            ability,
-            cost,
-            &categories,
-            mana,
-            remaining_reach,
-            remaining_life,
-            returned_mana,
+        apply_phase1_hand(
+            &nonland_phase1,
+            &land_phase1,
+            &mut sim.remaining_reach,
+            &mut sim.remaining_life,
+            &mut sim.enabler_deficit,
+            &mut sim.land_drop_available,
+            &mut sim.fuel,
+            &mut sim.sacrificed_hand_objects,
         );
-        let spare_hand_cards = player
-            .hand
-            .iter()
-            .filter(|&&id| id != enabler_id && !fuel.consumed_hand_cards.contains(&id))
-            .count();
-        let candidates = {
-            let mut hand_budget = HandSacrificeBudget {
-                enabler_id,
-                hand: &player.hand,
-                remaining_reach: &mut remaining_reach,
-                enabler_deficit: &mut enabler_deficit,
-                land_drop_available: &mut land_drop_available,
-                activation_mana: mana,
-                returned_mana,
-                consumed_hand_cards: &fuel.consumed_hand_cards,
-                consumed_bf_objects: &mut consumed_bf_objects,
-                sacrificed_hand_objects: &mut sacrificed_hand_objects,
-                sacrifices_other,
-                spare_hand_cards,
-            };
-            sacrifice_cost_yield_candidates(
-                ctx,
-                object,
-                cost,
-                max_activations,
-                &fuel.arriving_cards,
-                &mut hand_budget,
-            )
+        let bf_filler_ready = |&(cost, life): &(u32, i32)| {
+            cost <= sim.remaining_reach && life_cost_affordable(life, sim.remaining_life)
         };
-        for id in candidates {
-            push_unique_id(&mut fuel.arriving_cards, id);
-            push_unique_id(&mut fuel.consumed_hand_cards, id);
+        if sim.enabler_deficit == 0
+            && (hand_fillers.iter().any(|entry| {
+                hand_filler_ready(
+                    entry,
+                    sim.remaining_reach,
+                    sim.remaining_life,
+                    &sim.fuel.consumed_hand_cards,
+                )
+            }) || bf_fillers.iter().any(bf_filler_ready))
+        {
+            sim.fuel.unbounded = true;
+            return true;
         }
-        if remaining_reach > reach_before || (deficit_before > 0 && enabler_deficit == 0) {
-            apply_phase1_hand(
-                &nonland_phase1,
-                &land_phase1,
-                &mut remaining_reach,
-                &mut remaining_life,
-                &mut enabler_deficit,
-                &mut land_drop_available,
-                &mut fuel,
-                &mut sacrificed_hand_objects,
-            );
-            let bf_filler_ready = |&(cost, life): &(u32, i32)| {
-                cost <= remaining_reach && life_cost_affordable(life, remaining_life)
-            };
-            if enabler_deficit == 0
-                && (hand_fillers.iter().any(|entry| {
-                    hand_filler_ready(
-                        entry,
-                        remaining_reach,
-                        remaining_life,
-                        &fuel.consumed_hand_cards,
-                    )
-                }) || bf_fillers.iter().any(bf_filler_ready))
-            {
-                fuel.unbounded = true;
-                return (fuel, saw_hand_exile_mana);
+        false
+    };
+    loop {
+        let mut progressed = false;
+        for outlet in &mut bf_mana_outlets {
+            let reach_before = sim.remaining_reach;
+            let deficit_before = sim.enabler_deficit;
+            if run_bf_sacrifice_outlet(ctx, &player.hand, enabler_id, outlet, false, &mut sim) {
+                progressed = true;
+                if after_outlet_gain(reach_before, deficit_before, &mut sim) {
+                    return (sim.fuel, saw_hand_exile_mana);
+                }
             }
+        }
+        if progressed {
+            continue;
+        }
+        let mut self_progressed = false;
+        for outlet in &mut bf_mana_outlets {
+            if !outlet.sacrifices_other {
+                continue;
+            }
+            let reach_before = sim.remaining_reach;
+            let deficit_before = sim.enabler_deficit;
+            if run_bf_sacrifice_outlet(ctx, &player.hand, enabler_id, outlet, true, &mut sim) {
+                if after_outlet_gain(reach_before, deficit_before, &mut sim) {
+                    return (sim.fuel, saw_hand_exile_mana);
+                }
+                self_progressed = true;
+                break;
+            }
+        }
+        if !self_progressed {
+            break;
         }
     }
 
-    if enabler_deficit > 0 {
+    if sim.enabler_deficit > 0 {
         return (GraveyardFuel::default(), saw_hand_exile_mana);
     }
 
@@ -2593,100 +2954,53 @@ fn graveyard_fuel_in_reach_inner(
         )
     });
     for opt in phase2 {
-        if opt.is_land_drop && !land_drop_available {
+        if opt.is_land_drop && !sim.land_drop_available {
             continue;
         }
-        if !fuel.consumed_hand_cards.contains(&opt.card_id)
-            && opt.total_mana <= remaining_reach
-            && life_cost_affordable(opt.life_cost, remaining_life)
+        if !sim.fuel.consumed_hand_cards.contains(&opt.card_id)
+            && opt.total_mana <= sim.remaining_reach
+            && life_cost_affordable(opt.life_cost, sim.remaining_life)
         {
-            remaining_reach = remaining_reach
+            sim.remaining_reach = sim
+                .remaining_reach
                 .saturating_sub(opt.total_mana)
                 .saturating_add(opt.returned_mana);
-            remaining_life -= opt.life_cost;
+            sim.remaining_life -= opt.life_cost;
             if opt.is_land_drop {
-                land_drop_available = false;
+                sim.land_drop_available = false;
             }
-            fuel.consumed_hand_cards.push(opt.card_id);
+            sim.fuel.consumed_hand_cards.push(opt.card_id);
             if opt.sacrificed_permanent {
-                push_unique_id(&mut sacrificed_hand_objects, opt.card_id);
+                push_unique_id(&mut sim.sacrificed_hand_objects, opt.card_id);
             }
             if opt.enters_graveyard {
-                push_unique_id(&mut fuel.arriving_cards, opt.card_id);
+                push_unique_id(&mut sim.fuel.arriving_cards, opt.card_id);
             }
         }
     }
 
-    for (object, ability, categories, mana) in bf_other_outlets {
-        let Some(cost) = ability.cost.as_ref() else {
-            continue;
-        };
-        if mana > remaining_reach {
-            continue;
-        }
-        let max_activations = max_sacrifice_activations(
-            ability,
-            cost,
-            &categories,
-            mana,
-            remaining_reach,
-            remaining_life,
-            0,
-        );
-        let sacrifices_other = cost_sacrifices_other(cost);
-        let spare_hand_cards = player
-            .hand
-            .iter()
-            .filter(|&&id| id != enabler_id && !fuel.consumed_hand_cards.contains(&id))
-            .count();
-        let candidates = {
-            let mut hand_budget = HandSacrificeBudget {
-                enabler_id,
-                hand: &player.hand,
-                remaining_reach: &mut remaining_reach,
-                enabler_deficit: &mut enabler_deficit,
-                land_drop_available: &mut land_drop_available,
-                activation_mana: mana,
-                returned_mana: 0,
-                consumed_hand_cards: &fuel.consumed_hand_cards,
-                consumed_bf_objects: &mut consumed_bf_objects,
-                sacrificed_hand_objects: &mut sacrificed_hand_objects,
-                sacrifices_other,
-                spare_hand_cards,
-            };
-            sacrifice_cost_yield_candidates(
-                ctx,
-                object,
-                cost,
-                max_activations,
-                &fuel.arriving_cards,
-                &mut hand_budget,
-            )
-        };
-        for id in candidates {
-            push_unique_id(&mut fuel.arriving_cards, id);
-            push_unique_id(&mut fuel.consumed_hand_cards, id);
-        }
+    for outlet in &mut bf_other_outlets {
+        run_bf_sacrifice_outlet(ctx, &player.hand, enabler_id, outlet, true, &mut sim);
     }
 
     let spare_hand_cards = player
         .hand
         .iter()
-        .filter(|&&id| id != enabler_id && !fuel.consumed_hand_cards.contains(&id))
+        .filter(|&&id| id != enabler_id && !sim.fuel.consumed_hand_cards.contains(&id))
         .count();
-    let sacrificed_filler = consumed_bf_objects.iter().any(|id| {
+    let sacrificed_filler = sim.consumed_bf_objects.iter().any(|id| {
         ctx.state.objects.get(id).is_some_and(|obj| {
             object_triggers_sacrifice_graveyard_filler(ctx, obj, false, spare_hand_cards)
         })
-    }) || sacrificed_hand_objects.iter().any(|id| {
+    }) || sim.sacrificed_hand_objects.iter().any(|id| {
         ctx.state.objects.get(id).is_some_and(|obj| {
             object_triggers_sacrifice_graveyard_filler(ctx, obj, true, spare_hand_cards)
         })
     });
-    if sacrificed_filler {
-        fuel.unbounded = true;
+    if sim.found_sacrifice_filler || sacrificed_filler {
+        sim.fuel.unbounded = true;
     }
-    (fuel, saw_hand_exile_mana)
+    (sim.fuel, saw_hand_exile_mana)
 }
 
 /// Check if a creature has triggers that fire when it leaves the battlefield
@@ -4512,6 +4826,122 @@ mod tests {
             "graveyard_enabler_unusable"
         );
 
+        // 5f. Non-matching self-sacrificers unlock higher-yield outlets across
+        //     passes, and self-matching outlets defer sacrificing themselves:
+        //     - 2 Mountains + Ashnod's Altar + Lotus Petal + {1} creature in hand
+        //       + Bolt/land in GY => Petal pays for creature, Altar sacrifices it.
+        //     - Treasure token + Ashnod's Altar => Treasure pays {1} creature
+        //       which pays {2} creature (two activations -> 2 hand cards).
+        //     - KCI + Eldrazi Spawn token + {1} & {2} artifacts in hand => Spawn
+        //       pays {1} artifact, KCI stays on board for {2} artifact, then
+        //       sacrifices itself last (never before hand fodder).
+        let petal_altar_board =
+            |hand_cost: ManaCost, use_treasure_token: bool, extra: &[ManaCost]| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                for _ in 0..2 {
+                    scenario.add_basic_land(P0, ManaColor::Red);
+                }
+                scenario.add_artifact_from_oracle(
+                    P0,
+                    "Ashnod's Altar",
+                    "Sacrifice a creature: Add {C}{C}.",
+                );
+                let mana_rock = if use_treasure_token {
+                    scenario
+                        .add_artifact_from_oracle(
+                            P0,
+                            "Treasure",
+                            "{T}, Sacrifice this artifact: Add one mana of any color.",
+                        )
+                        .id()
+                } else {
+                    scenario
+                        .add_artifact_from_oracle(P0, "Lotus Petal", PETAL_ORACLE)
+                        .id()
+                };
+                let breach = add_breach(&mut scenario);
+                scenario
+                    .add_creature_to_hand(P0, "Fodder Creature", 0, 2)
+                    .with_mana_cost(hand_cost);
+                for cost in extra {
+                    scenario
+                        .add_creature_to_hand(P0, "Second Creature", 0, 2)
+                        .with_mana_cost(cost.clone());
+                }
+                scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+                scenario.add_land_to_graveyard(P0, "Spent Mountain");
+                let mut state = scenario.build().state().clone();
+                if use_treasure_token {
+                    state.objects.get_mut(&mana_rock).unwrap().is_token = true;
+                }
+                (state, breach)
+            };
+        let (state, breach) = petal_altar_board(one_generic(), false, &[]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(scored_cast(&state, breach));
+        let (state, breach) = petal_altar_board(two_generic(), false, &[]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, breach) = petal_altar_board(one_generic(), true, &[two_generic()]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        let (state, breach) = petal_altar_board(two_generic(), true, &[]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        let kci_spawn_board = |hand_costs: &[ManaCost]| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..2 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            scenario.add_artifact_from_oracle(
+                P0,
+                "Krark-Clan Ironworks",
+                "Sacrifice an artifact: Add {C}{C}.",
+            );
+            let spawn = scenario
+                .add_creature_from_oracle(
+                    P0,
+                    "Eldrazi Spawn",
+                    0,
+                    1,
+                    "Sacrifice this creature: Add {C}.",
+                )
+                .id();
+            let breach = add_breach(&mut scenario);
+            for cost in hand_costs {
+                scenario
+                    .add_artifact_to_hand_from_oracle(P0, "Fodder Artifact", "")
+                    .with_mana_cost(cost.clone());
+            }
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            let mut state = scenario.build().state().clone();
+            state.objects.get_mut(&spawn).unwrap().is_token = true;
+            (state, breach)
+        };
+        let (state, breach) = kci_spawn_board(&[one_generic(), two_generic()]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        let (state, breach) = kci_spawn_board(&[three_generic()]);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
         // 6. CR 106.6: commander-restricted mana (Jeweled Lotus) does NOT
         //    refund non-commander casts in hand.
         let mut scenario = GameScenario::new();
@@ -5351,6 +5781,135 @@ mod tests {
         assert_eq!(
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_unusable"
+        );
+
+        // 5. Cheaper non-filler fodder never masks an affordable sacrifice-filler
+        //    candidate (tight mana budget, single-activation outlet cap, and
+        //    snowballing mana through an Altar into a filler).
+        let one_generic = || ManaCost::Cost {
+            shards: Vec::new(),
+            generic: 1,
+        };
+        let tight_filler_board = |mountains: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            scenario.add_creature_from_oracle(
+                P0,
+                "Viscera Seer",
+                1,
+                1,
+                "Sacrifice a creature: Scry 1.",
+            );
+            let breach = add_breach(&mut scenario);
+            scenario
+                .add_creature_to_hand(P0, "Cheap Nonfiller", 1, 1)
+                .with_mana_cost(one_generic());
+            scenario
+                .add_creature_to_hand_from_oracle(
+                    P0,
+                    "Dies Mill",
+                    2,
+                    2,
+                    "When this creature dies, mill four cards.",
+                )
+                .with_mana_cost(two_generic());
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            (scenario.build().state().clone(), breach)
+        };
+        let (state, breach) = tight_filler_board(4);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+        assert!(scored_cast(&state, breach));
+        let (state, breach) = tight_filler_board(3);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        let (state, breach) = tight_filler_board(2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        let bounded_tap_filler_board = |with_bf_bears: bool, with_zero_nonfiller: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..4 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            scenario.add_artifact_from_oracle(
+                P0,
+                "Tap Outlet",
+                "{T}, Sacrifice a creature: You gain 1 life.",
+            );
+            if with_bf_bears {
+                scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+            }
+            let breach = add_breach(&mut scenario);
+            if with_zero_nonfiller {
+                scenario
+                    .add_creature_to_hand(P0, "Free Nonfiller", 0, 1)
+                    .with_mana_cost(ManaCost::zero());
+            }
+            scenario
+                .add_creature_to_hand_from_oracle(
+                    P0,
+                    "Dies Mill",
+                    2,
+                    2,
+                    "When this creature dies, mill four cards.",
+                )
+                .with_mana_cost(two_generic());
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            (scenario.build().state().clone(), breach)
+        };
+        let (state, breach) = bounded_tap_filler_board(false, true);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+        let (state, breach) = bounded_tap_filler_board(true, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
+        );
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        scenario.add_artifact_from_oracle(
+            P0,
+            "Ashnod's Altar",
+            "Sacrifice a creature: Add {C}{C}.",
+        );
+        let breach = add_breach(&mut scenario);
+        scenario
+            .add_creature_to_hand(P0, "Free Nonfiller", 0, 1)
+            .with_mana_cost(ManaCost::zero());
+        scenario
+            .add_creature_to_hand_from_oracle(
+                P0,
+                "Dies Mill",
+                2,
+                2,
+                "When this creature dies, mill four cards.",
+            )
+            .with_mana_cost(two_generic());
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_filler"
         );
     }
 }
