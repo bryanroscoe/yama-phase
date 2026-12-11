@@ -8,17 +8,13 @@
 //! the baseline `KeepablesByLandCount` policy is the sole voice for those decks.
 
 use engine::types::card_type::CoreType;
-use engine::types::game_state::GameState;
-use engine::types::identifiers::ObjectId;
 
 use crate::features::aggro_pressure::{
     is_burn_spell_parts, is_evasion_creature_parts, is_low_curve_creature_parts, MULLIGAN_FLOOR,
 };
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{is_land_only_source, is_land_source, MulliganPolicy, MulliganScore, TurnOrder};
+use super::{is_land_only_source, is_land_source, MulliganInputs, MulliganPolicy, MulliganScore};
 
 pub struct AggroKeepablesMulligan;
 
@@ -27,15 +23,13 @@ impl MulliganPolicy for AggroKeepablesMulligan {
         PolicyId::AggroKeepablesMulligan
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        features: &DeckFeatures,
-        _plan: &PlanSnapshot, // input-unused: aggro opener scoring is card-composition only
-        _turn_order: TurnOrder, // input-unused: aggro opener scoring is card-composition only
-        _mulligans_taken: u8, // input-unused: aggro opener scoring is card-composition only
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            features,
+            ..
+        } = *inputs;
         let commitment = features.aggro_pressure.commitment;
         if commitment <= MULLIGAN_FLOOR {
             return MulliganScore::Score {
@@ -141,6 +135,7 @@ mod tests {
     use crate::features::aggro_pressure::AggroPressureFeature;
     use crate::features::DeckFeatures;
     use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
     use engine::game::printed_cards::snapshot_object_face;
     use engine::game::zones::create_object;
     use engine::types::ability::{
@@ -295,14 +290,14 @@ mod tests {
             Card::EarlyDrop,
             Card::EarlyDrop,
         ]);
-        let score = AggroKeepablesMulligan.evaluate(
+        let score = AggroKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert_eq!(delta, 0.0);
@@ -324,14 +319,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = AggroKeepablesMulligan.evaluate(
+        let score = AggroKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta > 0.0, "ideal hand should score positive, got {delta}");
@@ -353,14 +348,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = AggroKeepablesMulligan.evaluate(
+        let score = AggroKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(delta < 0.0, "slow hand should score negative, got {delta}");
@@ -382,14 +377,14 @@ mod tests {
             Card::EarlyDrop,
             Card::EarlyDrop,
         ]);
-        let score = AggroKeepablesMulligan.evaluate(
+        let score = AggroKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 assert!(
@@ -418,14 +413,14 @@ mod tests {
             add_modal_spell_face(&mut state, modal);
         }
 
-        let score = AggroKeepablesMulligan.evaluate(
+        let score = AggroKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         assert!(matches!(
             score,
             MulliganScore::Score { reason, .. } if reason.kind == "aggro_opener_workable"
@@ -445,14 +440,14 @@ mod tests {
             Card::ExpensiveCreature,
             Card::ExpensiveCreature,
         ]);
-        let score = AggroKeepablesMulligan.evaluate(
+        let score = AggroKeepablesMulligan.evaluate(&MulliganInputs::new(
             &hand,
             &state,
             &features,
             &plan(),
             TurnOrder::OnPlay,
             0,
-        );
+        ));
         match score {
             MulliganScore::Score { delta, reason } => {
                 // ≥2 early drops + ≥2 lands but no evasion/burn → workable

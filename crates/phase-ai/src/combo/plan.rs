@@ -66,12 +66,18 @@
 //! other card ([`PieceRole`]). The order is only ever a choice among the
 //! answers the engine offers.
 //!
+//! The keep decision (CR 103.5) asks [`PursuitView::hand_access`] what an
+//! opening hand offers toward a live combo: how many of its cards are still
+//! short once the hand's pieces and the tutors that can find a missing card
+//! are counted ([`HandAccess`]). `policies/mulligan/combo_access.rs` scores
+//! the hand by it.
+//!
 //! ## What it does not do yet
 //!
-//! - It does not shape the mulligan keep decision, or keep a piece out of a
-//!   block or an attack. The position score counts progress toward a pursued
-//!   combo ([`super::progress`]), so a discard the evaluator chooses keeps a
-//!   piece; a piece is not otherwise held back.
+//! - It does not keep a piece out of a block or an attack. The position score
+//!   counts progress toward a pursued combo ([`super::progress`]), so a
+//!   discard the evaluator chooses keeps a piece; a piece is not otherwise
+//!   held back.
 //! - The payoffs it looks for are X spells in hand and permanents that spend a
 //!   resource by themselves. A payoff that needs a third card (a sacrifice
 //!   outlet for tokens) or a land is not tried.
@@ -1335,6 +1341,78 @@ impl PursuitView {
         cards
     }
 
+    /// What the deciding seat's opening `hand` offers toward its live combos,
+    /// for the keep decision (CR 103.5). A combo counts while it is live (a
+    /// rehearsal won with it and every card it is missing may still be in the
+    /// library, [`Reach::missing`]). Each tutor in `hand` stands in for at
+    /// most one missing card, one its library search can find
+    /// ([`ComboRoles::finds`]): two tutors that can only find the same card
+    /// count once. Empty when the seat pursues nothing.
+    pub(crate) fn hand_access(&self, state: &GameState, hand: &[ObjectId]) -> HandAccess {
+        let Some(roles) = self.roles(state) else {
+            return HandAccess::default();
+        };
+        let Some(reach) = Reach::new(state, self.player, None) else {
+            return HandAccess::default();
+        };
+        // The missing cards each card of the hand can find, for the hand's
+        // own cards only (CR 402.3: its hand is what the seat sees).
+        let finders: Vec<(&GameObject, Vec<&str>)> = hand
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|card| card.zone == Zone::Hand && card.owner == self.player)
+            .map(|card| (card, roles.finds(card)))
+            .filter(|(_, found)| !found.is_empty())
+            .collect();
+        let mut access = HandAccess::default();
+        for combo in &self.combos {
+            let Some(missing) = reach.missing(combo) else {
+                continue;
+            };
+            let mut cards: Vec<&str> = Vec::new();
+            for card in combo.cards() {
+                if !cards.iter().any(|known| known.eq_ignore_ascii_case(card)) {
+                    cards.push(card);
+                }
+            }
+            let mut short: Vec<&str> = Vec::new();
+            for card in missing {
+                if !short.iter().any(|known| known.eq_ignore_ascii_case(card)) {
+                    short.push(card);
+                }
+            }
+            // A card of the combo itself is a piece, never its tutor.
+            let tutors: Vec<Vec<usize>> = finders
+                .iter()
+                .filter(|(card, _)| {
+                    !cards
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&card.name))
+                })
+                .map(|(_, found)| {
+                    short
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, name)| found.iter().any(|f| f.eq_ignore_ascii_case(name)))
+                        .map(|(index, _)| index)
+                        .collect()
+                })
+                .collect();
+            let tutored = max_matching(&tutors, short.len());
+            access
+                .live
+                .push(cards.iter().map(|card| card.to_string()).collect());
+            let entry = ComboAccess {
+                short: (short.len() - tutored) as u8,
+                size: cards.len() as u8,
+                pieces_in_hand: (cards.len() - short.len()) as u8,
+                tutors_in_hand: tutored as u8,
+            };
+            access.add(entry);
+        }
+        access
+    }
+
     /// How much `player` wants the card it wants most among those a library
     /// search by `source` with one of `filters` could find (CR 701.23a); zero
     /// when it wants none of them.
@@ -1358,6 +1436,114 @@ impl PursuitView {
             .map(|(_, weight)| *weight)
             .fold(0.0, f64::max)
     }
+}
+
+/// What an opening hand offers toward the deciding seat's live combos
+/// ([`PursuitView::hand_access`]). Default: the seat pursues no live combo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HandAccess {
+    /// The live combo the hand is closest to: the smallest
+    /// [`ComboAccess::short`], ties to the most of its cards in reach.
+    best: Option<ComboAccess>,
+    /// Whether the hand has a card of some live combo, or a tutor that can
+    /// find one of its missing cards.
+    any: bool,
+    /// The cards of each live combo, its `with` payoff included.
+    live: Vec<Vec<String>>,
+}
+
+impl HandAccess {
+    /// The seat pursues no live combo.
+    pub(crate) const NONE: Self = Self {
+        best: None,
+        any: false,
+        live: Vec::new(),
+    };
+
+    /// [`Self::NONE`], for a borrow that outlives any one caller.
+    pub(crate) fn none() -> &'static Self {
+        static NONE: HandAccess = HandAccess::NONE;
+        &NONE
+    }
+
+    /// Whether some live combo holds every card of `cards`: the catalog then
+    /// speaks for a combo of those cards, and no other list of combos need.
+    pub(crate) fn covers(&self, cards: &[&str]) -> bool {
+        !cards.is_empty()
+            && self.live.iter().any(|combo| {
+                cards
+                    .iter()
+                    .all(|card| combo.iter().any(|known| known.eq_ignore_ascii_case(card)))
+            })
+    }
+
+    /// The live combo the hand is closest to; `None` when the seat pursues no
+    /// live combo.
+    pub(crate) fn best(&self) -> Option<ComboAccess> {
+        self.best
+    }
+
+    /// Whether the seat pursues a live combo and the hand offers nothing
+    /// toward any of them: no card of one, and no tutor that can find one.
+    pub(crate) fn has_no_access(&self) -> bool {
+        self.best.is_some() && !self.any
+    }
+
+    fn add(&mut self, entry: ComboAccess) {
+        self.any |= entry.pieces_in_hand > 0 || entry.tutors_in_hand > 0;
+        let closer = |best: &ComboAccess| {
+            (entry.short, std::cmp::Reverse(entry.pieces_in_hand))
+                < (best.short, std::cmp::Reverse(best.pieces_in_hand))
+        };
+        if self.best.as_ref().is_none_or(closer) {
+            self.best = Some(entry);
+        }
+    }
+}
+
+/// What an opening hand offers toward one live combo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComboAccess {
+    /// Cards of the combo and of what its rehearsed win needed with it that
+    /// the seat does not have in reach, less the ones a tutor in the hand
+    /// stands in for (each tutor once).
+    pub(crate) short: u8,
+    /// Cards of the combo and of what its win needed with it.
+    pub(crate) size: u8,
+    /// Of those, the ones in reach: in hand, or in the command zone.
+    pub(crate) pieces_in_hand: u8,
+    /// Tutors in the hand counted against a missing card.
+    pub(crate) tutors_in_hand: u8,
+}
+
+/// The size of a largest matching between the tutors (each listing the
+/// indices of the `cards` missing cards it can find) and those cards: how many
+/// missing cards the tutors can stand in for, each tutor and each card used
+/// once. Augmenting paths (Kuhn's algorithm); an opening hand has a handful of
+/// tutors at most.
+fn max_matching(tutors: &[Vec<usize>], cards: usize) -> usize {
+    fn augment(
+        tutor: usize,
+        tutors: &[Vec<usize>],
+        seen: &mut [bool],
+        card_of: &mut [Option<usize>],
+    ) -> bool {
+        for &card in &tutors[tutor] {
+            if seen[card] {
+                continue;
+            }
+            seen[card] = true;
+            if card_of[card].is_none_or(|other| augment(other, tutors, seen, card_of)) {
+                card_of[card] = Some(tutor);
+                return true;
+            }
+        }
+        false
+    }
+    let mut card_of = vec![None; cards];
+    (0..tutors.len())
+        .filter(|&tutor| augment(tutor, tutors, &mut vec![false; cards], &mut card_of))
+        .count()
 }
 
 /// What a card is to a combo the deciding seat is putting together. `Ord` is
@@ -3247,5 +3433,125 @@ mod tests {
 
         // The state the view was built from still answers as before.
         assert_eq!(view.wanted(&state, P0), wanted);
+    }
+
+    /// P0's opening hand of the real `hand` cards, with `library` in its library and its deck
+    /// list registered, and what that hand offers toward its rehearsed Basalt Monolith + Power
+    /// Artifact win with Walking Ballista.
+    fn mana_combo_hand_access(hand: &[&str], library: &[&str]) -> HandAccess {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        let cards: Vec<ObjectId> = hand
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Hand, db))
+            .collect();
+        for name in library {
+            scenario.add_real_card(P0, name, Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        let session = mana_combo_session(&state);
+        PursuitView::of(&session, P0).hand_access(&state, &cards)
+    }
+
+    /// Basalt Monolith in hand and Demonic Tutor ("Search your library for a card, put that
+    /// card into your hand, then shuffle."), which can find either missing card: of the three
+    /// cards the win needs, one is in hand, and the tutor stands in for one of the other two.
+    #[test]
+    fn a_tutor_stands_in_for_one_missing_card() {
+        let access = mana_combo_hand_access(
+            &["Basalt Monolith", "Demonic Tutor", "Swamp"],
+            &["Power Artifact", "Walking Ballista", "Swamp"],
+        );
+        assert_eq!(
+            access.best(),
+            Some(ComboAccess {
+                short: 1,
+                size: 3,
+                pieces_in_hand: 1,
+                tutors_in_hand: 1,
+            })
+        );
+        assert!(!access.has_no_access());
+    }
+
+    /// Two Fabricates ("Search your library for an artifact card, reveal it, put it into your
+    /// hand, then shuffle.") can each find Walking Ballista, an artifact, and neither can find
+    /// Power Artifact, an enchantment: together they stand in for one card, not two.
+    #[test]
+    fn two_tutors_that_find_only_the_same_card_count_once() {
+        let access = mana_combo_hand_access(
+            &["Basalt Monolith", "Fabricate", "Fabricate", "Island"],
+            &["Power Artifact", "Walking Ballista", "Island"],
+        );
+        assert_eq!(
+            access.best(),
+            Some(ComboAccess {
+                short: 1,
+                size: 3,
+                pieces_in_hand: 1,
+                tutors_in_hand: 1,
+            })
+        );
+    }
+
+    /// With Basalt Monolith and Walking Ballista in hand, Power Artifact is the one missing
+    /// card, and Fabricate cannot find an enchantment: it counts for nothing.
+    #[test]
+    fn a_tutor_that_cannot_find_the_missing_card_counts_for_nothing() {
+        let access = mana_combo_hand_access(
+            &["Basalt Monolith", "Walking Ballista", "Fabricate", "Island"],
+            &["Power Artifact", "Island"],
+        );
+        assert_eq!(
+            access.best(),
+            Some(ComboAccess {
+                short: 1,
+                size: 3,
+                pieces_in_hand: 2,
+                tutors_in_hand: 0,
+            })
+        );
+    }
+
+    /// A hand with no card of the combo and only Mystical Tutor ("Search your library for an
+    /// instant or sorcery card, reveal it, then shuffle and put that card on top.") has no
+    /// access to it; without a rehearsed win the access is empty.
+    #[test]
+    fn a_hand_with_no_piece_and_no_tutor_that_finds_one_has_no_access() {
+        let access = mana_combo_hand_access(
+            &["Mystical Tutor", "Island", "Island"],
+            &["Basalt Monolith", "Power Artifact", "Walking Ballista"],
+        );
+        assert!(access.has_no_access());
+        assert_eq!(access.best().map(|best| best.short), Some(3));
+        assert_eq!(
+            access.best().map(|best| best.tutors_in_hand),
+            Some(0),
+            "Mystical Tutor finds instants and sorceries"
+        );
+
+        let mut state = GameState::new_two_player(42);
+        let hand = [card(&mut state, 1, P0, "Basalt Monolith", Zone::Hand)];
+        crate::test_support::register_deck_lists(&mut state, None);
+        let unrehearsed = AiSession::from_game(&state).with_combos(
+            P0,
+            vec![combo("mana", &["Basalt Monolith", "Power Artifact"])],
+        );
+        assert_eq!(
+            PursuitView::of(&unrehearsed, P0).hand_access(&state, &hand),
+            HandAccess::NONE
+        );
+    }
+
+    #[test]
+    fn the_matching_counts_each_tutor_and_each_card_once() {
+        // Tutor 0 finds cards 0 and 1, tutor 1 only card 0: both stand in, 0 for 1 and 1 for 0.
+        assert_eq!(max_matching(&[vec![0, 1], vec![0]], 2), 2);
+        assert_eq!(max_matching(&[vec![0], vec![0]], 2), 1);
+        assert_eq!(max_matching(&[vec![], vec![1]], 2), 1);
+        assert_eq!(max_matching(&[], 3), 0);
     }
 }

@@ -131,6 +131,9 @@ pub enum PolicyId {
     ComboLineProgress,
     BracketKeepablesMulligan,
     FixedDeckKeepMulligan,
+    /// Opening hands scored by what they offer toward the seat's rehearsed
+    /// combos — see `policies::mulligan::combo_access`.
+    ComboAccessMulligan,
     /// Universal mulligan card-count floor — see `policies::mulligan::card_floor`.
     MulliganCardFloor,
     PlaneswalkerLoyalty,

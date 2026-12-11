@@ -32,19 +32,20 @@ use engine::analysis::loop_check::ShortcutResponse;
 use engine::analysis::{CounterClass, ObjectClass};
 use engine::analysis::{IterationCount, WinKind};
 use engine::database::CardDatabase;
-use engine::game::bracket_estimate::CommanderBracketTier;
+use engine::game::bracket_estimate::{effective_tier, CommanderBracketTier};
 use engine::game::deck_loading::DeckEntry;
 use engine::game::game_object::GameObject;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::{ChoiceType, TargetRef};
-use engine::types::actions::GameAction;
+use engine::types::actions::{GameAction, MulliganChoice};
 use engine::types::card::CardFace;
 use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{
-    CastPaymentMode, GameState, LoopDetectionMode, MulliganDecisionEntry, MulliganDecisionPhase,
-    PendingMulliganAction, PlayerDeckPool, WaitingFor,
+    CastPaymentMode, GameState, LoopDetectionMode, MulliganBottomEntry, MulliganDecisionEntry,
+    MulliganDecisionPhase, OpeningHandBottomReason, PendingMulliganAction, PlayerDeckPool,
+    WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
 use engine::types::phase::Phase;
@@ -54,6 +55,7 @@ use phase_ai::auto_play::run_ai_action;
 use phase_ai::choose_action_with_issued_contract;
 use phase_ai::combo::{combo_work_due, rehearse, CatalogCombo, Rehearsal};
 use phase_ai::config::{create_config_for_players, AiDifficulty, Platform};
+use phase_ai::features::DeckFeatures;
 use phase_ai::session::AiSession;
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -1960,6 +1962,218 @@ fn a_seat_keeps_its_combo_cards_when_it_bottoms_after_a_mulligan() {
     );
 }
 
+/// CR 103.5 + TL:R 906.6: the opening-hand bottoming that comes before any mulligan decision
+/// (a Tiny Leaders seat with a multi-card commander puts cards on the bottom first). P0 holds
+/// the hand of the bottoming test above and owes one card: a seat putting the combo together
+/// keeps Power Artifact and Demonic Tutor and bottoms the Corpse; the scalar bottoms one of the
+/// two.
+#[test]
+fn a_seat_keeps_its_combo_cards_when_it_bottoms_its_opening_hand() {
+    let db = integration_card_db();
+    let mut board = Board::new(&db);
+    for card in [
+        "Power Artifact",
+        "Demonic Tutor",
+        "Walking Corpse",
+        "Gifted Aetherborn",
+        "Barony Vampire",
+        "Swamp",
+        "Island",
+    ] {
+        board.hand(card);
+    }
+    board.library("Basalt Monolith");
+    board.library("Walking Ballista");
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.waiting_for = WaitingFor::OpeningHandBottomCards {
+        pending: vec![MulliganBottomEntry {
+            player: P0,
+            count: 1,
+        }],
+        reason: OpeningHandBottomReason::TinyLeadersMultiCommander,
+    };
+    let (pursuing, control) = selected_with_and_without(&state);
+    assert_eq!(pursuing, vec!["Walking Corpse".to_string()]);
+    assert_eq!(control.len(), 1);
+    assert!(
+        ["Power Artifact", "Demonic Tutor"].contains(&control[0].as_str()),
+        "{control:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The keep decision (CR 103.5): a hand is scored by what it offers toward a rehearsed combo.
+// ---------------------------------------------------------------------------------------------
+
+/// A board of `players` seats with P0 to declare whether it keeps (CR 103.5) the real cards
+/// `hand`, `library` in its library and its deck list registered. In a multiplayer game the
+/// first mulligan is free (CR 103.5c).
+fn opening_hand(players: u8, hand: &[&str], library: &[&str]) -> GameState {
+    let db = integration_card_db();
+    let mut board = Board::with_p0_library(&db, players, &[]);
+    for card in hand {
+        board.hand(card);
+    }
+    for card in library {
+        board.library(card);
+    }
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.waiting_for = WaitingFor::MulliganDecision {
+        pending: vec![MulliganDecisionEntry {
+            free_reveals_taken: 0,
+            player: P0,
+            mulligan_count: 0,
+            phase: MulliganDecisionPhase::Declare,
+        }],
+        free_first_mulligan: players > 2,
+        declared: Vec::new(),
+    };
+    state
+}
+
+/// P0's session for the keep tests: the Basalt Monolith + Power Artifact combo, rehearsed to
+/// its win with `rehearsed` and unrehearsed without (the seat cannot tell yet whether it can
+/// play it), with `features` as P0's deck features.
+fn keep_session(state: &GameState, rehearsed: bool, features: DeckFeatures) -> Arc<AiSession> {
+    let entry = mana_combo();
+    let mut session = AiSession::from_game(state).with_combos(P0, vec![entry.clone()]);
+    if rehearsed {
+        session = session.with_rehearsals(P0, [(entry.id.clone(), mana_combo_wins())]);
+    }
+    session.features.insert(P0, features);
+    Arc::new(session)
+}
+
+/// Whether P0 keeps at `state` (CR 103.5), through the issued-contract chooser with
+/// `session`, at a table of `players`.
+fn p0_keeps(state: &GameState, session: &Arc<AiSession>, players: u8) -> bool {
+    let config = create_config_for_players(AiDifficulty::Medium, Platform::Native, players)
+        .into_measurement(SEED);
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    let contract = AiDecisionContract::issue(state, P0);
+    assert_eq!(contract.authorized_actor, P0, "fixture premise: P0 decides");
+    match choose_action_with_issued_contract(state, &config, &mut rng, session, &contract) {
+        Some(GameAction::MulliganDecision {
+            choice: MulliganChoice::Keep,
+        }) => true,
+        Some(GameAction::MulliganDecision {
+            choice: MulliganChoice::Mulligan,
+        }) => false,
+        other => panic!("expected a keep or a mulligan, got {other:?}"),
+    }
+}
+
+fn features_at(tier: CommanderBracketTier) -> DeckFeatures {
+    DeckFeatures {
+        effective_bracket_tier: effective_tier(Some(tier), None),
+        ..DeckFeatures::default()
+    }
+}
+
+/// A deck committed to landfall, aristocrats and go-wide tokens marks a hand with none of their
+/// cards down far enough that the hand is mulliganed on the summed score. Holding Basalt
+/// Monolith and Demonic Tutor, the hand is one card short of the rehearsed combo and is kept;
+/// with the combo unrehearsed it is mulliganed as before.
+#[test]
+fn a_seat_keeps_a_hand_one_card_short_of_its_rehearsed_combo() {
+    let state = opening_hand(
+        2,
+        &[
+            "Basalt Monolith",
+            "Demonic Tutor",
+            "Walking Corpse",
+            "Gifted Aetherborn",
+            "Swamp",
+            "Swamp",
+            "Swamp",
+        ],
+        &["Power Artifact", "Walking Ballista", "Swamp"],
+    );
+    let mut features = features_at(CommanderBracketTier::Core);
+    features.landfall.commitment = 0.9;
+    features.aristocrats.commitment = 0.9;
+    features.tokens_wide.commitment = 0.9;
+    assert!(p0_keeps(
+        &state,
+        &keep_session(&state, true, features.clone()),
+        2
+    ));
+    assert!(!p0_keeps(&state, &keep_session(&state, false, features), 2));
+}
+
+/// The combo's cards and a tutor in a one-land hand: mulliganed whether or not the seat knows
+/// its combo wins. The land check's veto stands.
+#[test]
+fn a_seat_mulligans_a_one_land_hand_that_holds_its_combo() {
+    let state = opening_hand(
+        2,
+        &[
+            "Basalt Monolith",
+            "Power Artifact",
+            "Walking Ballista",
+            "Demonic Tutor",
+            "Walking Corpse",
+            "Gifted Aetherborn",
+            "Swamp",
+        ],
+        &["Swamp", "Island"],
+    );
+    let features = features_at(CommanderBracketTier::Core);
+    assert!(!p0_keeps(
+        &state,
+        &keep_session(&state, true, features.clone()),
+        2
+    ));
+    assert!(!p0_keeps(&state, &keep_session(&state, false, features), 2));
+}
+
+/// cEDH, four players, P0's first mulligan free (CR 103.5c): a sound hand with no card of the
+/// rehearsed combo and only Mystical Tutor ("Search your library for an instant or sorcery
+/// card, ..."), which cannot find one, is mulliganed. The same hand is kept at a Core table,
+/// and at cEDH without the rehearsal. With Demonic Tutor ("Search your library for a card,
+/// ...") in its place the hand has access and is kept.
+#[test]
+fn a_cedh_seat_takes_a_free_mulligan_for_a_hand_without_combo_access() {
+    let hand = |tutor: &'static str| {
+        opening_hand(
+            4,
+            &[
+                tutor,
+                "Counterspell",
+                "Brainstorm",
+                "Grizzly Bears",
+                "Island",
+                "Island",
+                "Forest",
+            ],
+            &[
+                "Basalt Monolith",
+                "Power Artifact",
+                "Walking Ballista",
+                "Swamp",
+            ],
+        )
+    };
+    let cedh = features_at(CommanderBracketTier::Cedh);
+    let core = features_at(CommanderBracketTier::Core);
+    let blind = hand("Mystical Tutor");
+    assert!(!p0_keeps(
+        &blind,
+        &keep_session(&blind, true, cedh.clone()),
+        4
+    ));
+    assert!(p0_keeps(&blind, &keep_session(&blind, true, core), 4));
+    assert!(p0_keeps(
+        &blind,
+        &keep_session(&blind, false, cedh.clone()),
+        4
+    ));
+    let tutored = hand("Demonic Tutor");
+    assert!(p0_keeps(&tutored, &keep_session(&tutored, true, cedh), 4));
+}
+
 // ---------------------------------------------------------------------------------------------
 // When to go off: a found line is played now, or held back a turn while an answer is likely.
 // ---------------------------------------------------------------------------------------------
@@ -3424,6 +3638,366 @@ fn deck_knowledge_in_whole_games() {
                 row.2, row.3.rehearsals
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Opening hands (CR 103.5): what the keep decision and its bottoming do with combo access.
+// ---------------------------------------------------------------------------------------------
+
+/// The tutors of the mulligan bench's lists and what each can find of the combo's three cards:
+/// Fabricate ("Search your library for an artifact card, ...") finds the two artifacts; the
+/// rest find any card. Measurement bookkeeping, not a decision input.
+const MULLIGAN_TUTORS: [(&str, &[&str]); 6] = [
+    ("Demonic Tutor", &KNOWLEDGE_PIECES),
+    ("Vampiric Tutor", &KNOWLEDGE_PIECES),
+    ("Grim Tutor", &KNOWLEDGE_PIECES),
+    ("Imperial Seal", &KNOWLEDGE_PIECES),
+    ("Beseech the Mirror", &KNOWLEDGE_PIECES),
+    ("Fabricate", &["Basalt Monolith", "Walking Ballista"]),
+];
+
+/// A Commander-shaped list for the four-player arm of the mulligan bench: 99 cards, singleton
+/// but for basic lands, holding the combo's three cards and six tutors.
+fn commander_combo_list() -> Vec<String> {
+    let mut deck: Vec<String> = KNOWLEDGE_PIECES
+        .iter()
+        .map(|card| card.to_string())
+        .collect();
+    deck.extend(MULLIGAN_TUTORS.iter().map(|(tutor, _)| tutor.to_string()));
+    for card in [
+        "Counterspell",
+        "Negate",
+        "Essence Scatter",
+        "Mana Leak",
+        "Cancel",
+        "Swan Song",
+        "Doom Blade",
+        "Go for the Throat",
+        "Murder",
+        "Hero's Downfall",
+        "Dismember",
+        "Fatal Push",
+        "Snuff Out",
+        "Heartless Act",
+        "Bloodchief's Thirst",
+        "Disfigure",
+        "Divination",
+        "Opt",
+        "Ponder",
+        "Preordain",
+        "Brainstorm",
+        "Consider",
+        "Sign in Blood",
+        "Fact or Fiction",
+        "Deep Analysis",
+        "Think Twice",
+        "Impulse",
+        "Careful Study",
+        "Mulldrifter",
+        "Wind Drake",
+        "Air Elemental",
+        "Man-o'-War",
+        "Phantom Monster",
+        "Walking Corpse",
+        "Gifted Aetherborn",
+        "Barony Vampire",
+        "Vampire Nighthawk",
+        "Gravedigger",
+        "Grave Titan",
+        "Frost Titan",
+        "Typhoid Rats",
+        "Vampire Lacerator",
+        "Nightmare",
+        "Sengir Vampire",
+        "Dark Confidant",
+        "Plaguecrafter",
+        "Mind Stone",
+        "Arcane Signet",
+        "Sol Ring",
+        "Dimir Signet",
+        "Fellwar Stone",
+        "Rhystic Study",
+        "Phyrexian Arena",
+        "Unsummon",
+    ] {
+        deck.push(card.to_string());
+    }
+    deck.extend(std::iter::repeat_n("Island".to_string(), 18));
+    deck.extend(std::iter::repeat_n("Swamp".to_string(), 18));
+    assert_eq!(deck.len(), 99, "a Commander list's 99");
+    deck
+}
+
+/// One of the mulligan bench's tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MulliganTable {
+    /// The whole-game bench's 60-card list against the fair deck, two players.
+    Bench,
+    /// [`commander_combo_list`] against three fair decks, four players (CR 103.5c: the first
+    /// mulligan is free).
+    Commander,
+}
+
+/// What the combo seat did with one opening hand.
+#[derive(Debug, Default, Clone, Copy)]
+struct OpeningHand {
+    /// Mulligans taken before the keep.
+    mulligans: u8,
+    /// The kept hand is at most one card short of the combo, a tutor standing in for a card it
+    /// can find.
+    near: bool,
+    /// The kept hand holds a card of the combo or a tutor that can find one.
+    access: bool,
+    /// Cards of the combo put on the bottom.
+    pieces_bottomed: usize,
+    /// Tutors put on the bottom.
+    tutors_bottomed: usize,
+}
+
+/// How many of the combo's cards the seat's `hand` (by name) is still short, a tutor standing
+/// in for one card it can find, each tutor once; and whether it has any access at all.
+fn bench_hand_access(hand: &[String]) -> (usize, bool) {
+    let mut missing: Vec<&str> = KNOWLEDGE_PIECES
+        .iter()
+        .copied()
+        .filter(|piece| !hand.iter().any(|card| card == piece))
+        .collect();
+    let pieces = KNOWLEDGE_PIECES.len() - missing.len();
+    let mut tutors: Vec<&[&str]> = hand
+        .iter()
+        .filter_map(|card| {
+            MULLIGAN_TUTORS
+                .iter()
+                .find(|(tutor, _)| tutor == card)
+                .map(|(_, finds)| *finds)
+        })
+        .collect();
+    // The narrowest tutor takes its card first: enough for these lists' tutors.
+    tutors.sort_by_key(|finds| finds.len());
+    let mut tutored = 0;
+    for finds in tutors {
+        if let Some(index) = missing.iter().position(|card| finds.contains(card)) {
+            missing.remove(index);
+            tutored += 1;
+        }
+    }
+    (missing.len(), pieces + tutored > 0)
+}
+
+/// Deals the combo seat's opening hand at `table` for `seed` and plays every seat's mulligan
+/// decisions (CR 103.5) through the AI; the combo seat holds the combo catalogued, rehearsed
+/// before the game to `known` when given.
+fn opening_hand_at(
+    db: &CardDatabase,
+    table: MulliganTable,
+    seed: u64,
+    known: Option<&[(String, Rehearsal)]>,
+) -> OpeningHand {
+    use engine::game::deck_loading::{
+        load_and_hydrate_decks, resolve_deck_list, DeckList, PlayerDeckList,
+    };
+    let (players, combo_list) = match table {
+        MulliganTable::Bench => (2u8, knowledge_combo_deck()),
+        MulliganTable::Commander => (4u8, commander_combo_list()),
+    };
+    let deck = |main_deck: Vec<String>| PlayerDeckList {
+        main_deck,
+        ..Default::default()
+    };
+    let payload = resolve_deck_list(
+        db,
+        &engine::database::ComboTable::default(),
+        &DeckList {
+            player: deck(combo_list),
+            opponent: deck(knowledge_fair_deck()),
+            ai_decks: (2..players).map(|_| deck(knowledge_fair_deck())).collect(),
+            ..Default::default()
+        },
+    );
+    let mut state = if players == 2 {
+        GameState::new_two_player(seed)
+    } else {
+        GameState::new(
+            engine::types::format::FormatConfig::standard(),
+            players,
+            seed,
+        )
+    };
+    load_and_hydrate_decks(&mut state, &payload, Some(db));
+    let first = PlayerId((seed % u64::from(players)) as u8);
+    engine::game::engine::start_game_with_starting_player(&mut state, first);
+
+    let combo = knowledge_combo();
+    let mut session = AiSession::from_game(&state).with_combos(P0, vec![combo]);
+    if let Some(known) = known {
+        session = session.with_rehearsals(P0, known.iter().cloned());
+    }
+    let session = Arc::new(session);
+    let config = create_config_for_players(AiDifficulty::Medium, Platform::Native, players)
+        .into_measurement(seed);
+    let seats: Vec<PlayerId> = (0..players).map(PlayerId).collect();
+    let ai_players: HashSet<PlayerId> = seats.iter().copied().collect();
+    let ai_configs: HashMap<PlayerId, _> =
+        seats.iter().map(|seat| (*seat, config.clone())).collect();
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let tutor = |name: &str| MULLIGAN_TUTORS.iter().any(|(tutor, _)| *tutor == name);
+
+    let mut hand = OpeningHand::default();
+    for _ in 0..200 {
+        if !matches!(
+            state.waiting_for,
+            WaitingFor::MulliganDecision { .. } | WaitingFor::OpeningHandBottomCards { .. }
+        ) {
+            break;
+        }
+        let Some((owner, _)) = phase_ai::auto_play::eligible_ai_decision(&state, &ai_players)
+        else {
+            break;
+        };
+        let before = state.clone();
+        let ControlFlow::Continue(result) =
+            run_ai_action(&mut state, &ai_players, &ai_configs, &mut rng, &session)
+        else {
+            break;
+        };
+        if owner != P0 {
+            continue;
+        }
+        match &result.action {
+            GameAction::MulliganDecision {
+                choice: MulliganChoice::Mulligan,
+            } => hand.mulligans += 1,
+            GameAction::SelectCards { cards } => {
+                for card in cards {
+                    let name = object_name(&before, *card);
+                    hand.pieces_bottomed += usize::from(KNOWLEDGE_PIECES.contains(&name.as_str()));
+                    hand.tutors_bottomed += usize::from(tutor(&name));
+                }
+            }
+            _ => {}
+        }
+    }
+    let kept: Vec<String> = state.players[0]
+        .hand
+        .iter()
+        .map(|card| object_name(&state, *card))
+        .collect();
+    let (short, access) = bench_hand_access(&kept);
+    hand.near = short <= 1;
+    hand.access = access;
+    hand
+}
+
+/// Seeded opening hands through the real mulligan decision, for the whole-game bench's list
+/// (two players) and a Commander-shaped list (four players), each with the combo catalogued
+/// and unrehearsed (the seat cannot tell yet whether it can play it: the AI before this
+/// change) and rehearsed before the game as a host does. Prints, per table and arm, the keep
+/// rate at each mulligan depth, the share of kept hands one card from the combo or nearer and
+/// with any access, and the pieces and tutors bottomed per 100 hands; then the paired view.
+///
+/// `MULLIGAN_HANDS` sets the hands per table and arm (default 2000), `MULLIGAN_THREADS` the
+/// threads (default 4).
+#[test]
+#[ignore = "measurement, not a gate: deals opening hands and prints a table"]
+fn combo_mulligan_hands() {
+    let hands: u64 = std::env::var("MULLIGAN_HANDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2000);
+    let threads: usize = std::env::var("MULLIGAN_THREADS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4);
+    let db = integration_card_db();
+    let known = rehearse_before_game(&db);
+    let tables = [MulliganTable::Bench, MulliganTable::Commander];
+    let arms = [false, true];
+    let jobs: Vec<(MulliganTable, bool, u64)> = tables
+        .iter()
+        .flat_map(|table| arms.iter().map(move |arm| (*table, *arm)))
+        .flat_map(|(table, arm)| (0..hands).map(move |seed| (table, arm, seed)))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(HashMap::<(MulliganTable, bool, u64), OpeningHand>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((table, arm, seed)) = jobs.get(index).copied() else {
+                    break;
+                };
+                let hand = opening_hand_at(&db, table, seed, arm.then_some(known.as_slice()));
+                results.lock().unwrap().insert((table, arm, seed), hand);
+            });
+        }
+    });
+    let results = results.into_inner().unwrap();
+    for table in tables {
+        println!(
+            "\n{table:?}\n{:<12} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>10}",
+            "arm",
+            "hands",
+            "keep@0",
+            "keep@1",
+            "keep@2",
+            "keep@3+",
+            "near",
+            "access",
+            "pieces/100",
+            "tutors/100"
+        );
+        for arm in arms {
+            let rows: Vec<&OpeningHand> = (0..hands)
+                .map(|seed| &results[&(table, arm, seed)])
+                .collect();
+            let keep_at = |depth: u8| {
+                let reached = rows.iter().filter(|hand| hand.mulligans >= depth).count();
+                let kept = rows.iter().filter(|hand| hand.mulligans == depth).count();
+                format!("{:.1}%", 100.0 * kept as f64 / reached.max(1) as f64)
+            };
+            let deeper = rows.iter().filter(|hand| hand.mulligans >= 3).count();
+            let share = |pick: fn(&OpeningHand) -> bool| {
+                format!(
+                    "{:.1}%",
+                    100.0 * rows.iter().filter(|hand| pick(hand)).count() as f64
+                        / rows.len() as f64
+                )
+            };
+            let per_100 = |pick: fn(&OpeningHand) -> usize| {
+                100.0 * rows.iter().map(|hand| pick(hand)).sum::<usize>() as f64 / rows.len() as f64
+            };
+            println!(
+                "{:<12} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10.1} {:>10.1}",
+                if arm { "rehearsed" } else { "unrehearsed" },
+                rows.len(),
+                keep_at(0),
+                keep_at(1),
+                keep_at(2),
+                deeper,
+                share(|hand| hand.near),
+                share(|hand| hand.access),
+                per_100(|hand| hand.pieces_bottomed),
+                per_100(|hand| hand.tutors_bottomed),
+            );
+        }
+        let paired = |pick: fn(&OpeningHand) -> bool| {
+            let (mut gained, mut lost) = (0, 0);
+            for seed in 0..hands {
+                let (before, after) = (
+                    pick(&results[&(table, false, seed)]),
+                    pick(&results[&(table, true, seed)]),
+                );
+                gained += usize::from(after && !before);
+                lost += usize::from(before && !after);
+            }
+            (gained, lost)
+        };
+        let (near_gained, near_lost) = paired(|hand| hand.near);
+        let (access_gained, access_lost) = paired(|hand| hand.access);
+        println!(
+            "same seeds, rehearsed against unrehearsed: near {near_gained} gained / {near_lost} lost; access {access_gained} gained / {access_lost} lost"
+        );
     }
 }
 

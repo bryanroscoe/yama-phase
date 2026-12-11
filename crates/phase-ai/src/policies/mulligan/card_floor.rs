@@ -21,14 +21,11 @@
 //! action. A certified dead landless hand is the deliberate exception: it keeps
 //! the existing force-mulligan path instead of receiving a floor override.
 
-use engine::types::game_state::{GameState, WaitingFor};
-use engine::types::identifiers::ObjectId;
+use engine::types::game_state::WaitingFor;
 
-use crate::features::DeckFeatures;
-use crate::plan::PlanSnapshot;
 use crate::policies::registry::{PolicyId, PolicyReason};
 
-use super::{MulliganPolicy, MulliganScore, TurnOrder};
+use super::{MulliganInputs, MulliganPolicy, MulliganScore};
 
 /// Minimum kept-hand size the AI will accept. A hand smaller than this cannot
 /// realistically execute any deck's game plan, so no mulligan that would leave
@@ -45,15 +42,13 @@ impl MulliganPolicy for MulliganCardFloor {
         PolicyId::MulliganCardFloor
     }
 
-    fn evaluate(
-        &self,
-        hand: &[ObjectId],
-        state: &GameState,
-        _features: &DeckFeatures, // input-unused: the floor is universal, not archetype-scoped
-        _plan: &PlanSnapshot, // input-unused: the floor is a card-count bound, not a curve judgement
-        _turn_order: TurnOrder, // input-unused: play/draw does not change the minimum viable hand size
-        mulligans_taken: u8,
-    ) -> MulliganScore {
+    fn evaluate(&self, inputs: &MulliganInputs<'_>) -> MulliganScore {
+        let MulliganInputs {
+            hand,
+            state,
+            mulligans_taken,
+            ..
+        } = *inputs;
         // CR 103.5c: the free-first discount is carried on the mulligan step
         // itself. Evaluated outside that step (projection, direct unit calls)
         // there is no mulligan to bound, so abstain rather than guess.
@@ -112,13 +107,16 @@ mod tests {
         AbilityDefinition, AbilityKind, Effect, QuantityExpr, TargetFilter,
     };
     use engine::types::card_type::{CardType, CoreType};
-    use engine::types::game_state::{MulliganDecisionEntry, MulliganDecisionPhase};
+    use engine::types::game_state::{GameState, MulliganDecisionEntry, MulliganDecisionPhase};
     use engine::types::identifiers::CardId;
     use engine::types::mana::ManaCost;
     use engine::types::player::PlayerId;
     use engine::types::zones::Zone;
 
     use super::*;
+    use crate::features::DeckFeatures;
+    use crate::plan::PlanSnapshot;
+    use crate::policies::mulligan::TurnOrder;
 
     /// A `GameState` sitting on the mulligan step, with the given free-first
     /// regime and no pending entries. Every test that expects the floor to
@@ -175,14 +173,14 @@ mod tests {
             .iter()
             .copied()
             .collect();
-        MulliganCardFloor.evaluate(
+        MulliganCardFloor.evaluate(&MulliganInputs::new(
             &hand,
             state,
             &DeckFeatures::default(),
             &PlanSnapshot::default(),
             TurnOrder::OnPlay,
             mulligans_taken,
-        )
+        ))
     }
 
     /// V1 — the floor force-keeps below the threshold. At `mulligans_taken = 4`
