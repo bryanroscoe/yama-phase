@@ -42,7 +42,8 @@
 //!   expression — is never vetoed at all, because its output is not knowable
 //!   card-locally.
 //! * Colour is checked only when paying for the ritual can use up every mana
-//!   source the reach counts (`available_mana <= ritual mana value`): the mana
+//!   source the reach counts (`available_mana <=` effective casting cost from
+//!   `display_spell_cost`, CR 601.2f): the mana left is then the ritual's own
 //!   left is then the ritual's own fixed output plus anything floating, so a
 //!   follow-up's coloured pips must come out of it (Cabal Ritual's {B}{B}{B}
 //!   does not cast a {U}{U} spell). With a source to spare, that source might
@@ -165,11 +166,15 @@ impl TacticalPolicy for RitualSinkPolicy {
         }
 
         // 3. What the pool can reach once the ritual has been paid for and has
-        //    resolved. `saturating_sub` because `available_mana` counts sources
-        //    rather than solving payment, so it can read below the ritual's own
-        //    mana value in states where the cast is nonetheless legal.
+        //    resolved, using the engine's cost-modification authority
+        //    (`display_spell_cost`, CR 601.2f) so cost reductions set both
+        //    remaining reach and whether payment exhausts every counted source.
+        //    `saturating_sub` handles `available_mana` counting sources rather
+        //    than solving payment, so it can read below `ritual_cost` when the
+        //    cast is nonetheless legal.
         let available = available_mana(ctx.state, ctx.ai_player);
-        let ritual_cost = ritual.mana_cost.mana_value();
+        let ritual_cost = display_spell_cost(ctx.state, ctx.ai_player, ritual.id)
+            .map_or_else(|| ritual.mana_cost.mana_value(), |cost| cost.mana_value());
         let reach = available
             .saturating_sub(ritual_cost)
             .saturating_add(produced);
@@ -1743,6 +1748,94 @@ You can spend mana of any type to cast creature spells.";
             display_spell_cost(&state, P0, non_minotaur),
             Some(cost(2, vec![ManaCostShard::Red])),
             "reach guard: non-Minotaur keeps {{2}}{{R}}"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+    }
+
+    /// CR 601.2f: cost reductions on the ritual itself (Jet Medallion reducing
+    /// Cabal Ritual from `{1}{B}` to `{B}`) keep an untapped Island spare so
+    /// the colour veto stands down and expand reach from 3 to 4.
+    #[test]
+    fn ritual_cost_reduction_governs_colour_veto_and_reach() {
+        const JET_MEDALLION_ORACLE: &str = "Black spells you cast cost {1} less to cast.";
+        const SAPPHIRE_MEDALLION_ORACLE: &str = "Blue spells you cast cost {1} less to cast.";
+
+        let board =
+            |medallion: Option<(&str, &str)>, with_island: bool, follow_up_cost: ManaCost| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                scenario.add_basic_land(P0, ManaColor::Black);
+                if with_island {
+                    scenario.add_basic_land(P0, ManaColor::Blue);
+                }
+                if let Some((name, oracle)) = medallion {
+                    scenario.add_artifact_from_oracle(P0, name, oracle);
+                }
+                let ritual = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Cabal Ritual", true, CABAL_RITUAL_ORACLE)
+                    .with_mana_cost(cost(1, vec![ManaCostShard::Black]))
+                    .id();
+                let follow_up = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Follow Up", false, "Draw two cards.")
+                    .with_mana_cost(follow_up_cost)
+                    .id();
+                (scenario.build().state().clone(), ritual, follow_up)
+            };
+
+        // 1. Regression board: Jet Medallion + Swamp + Island + Cabal Ritual + Divination ({2}{U}).
+        let (state, ritual, _) = board(
+            Some(("Jet Medallion", JET_MEDALLION_ORACLE)),
+            true,
+            cost(2, vec![ManaCostShard::Blue]),
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, ritual),
+            Some(cost(0, vec![ManaCostShard::Black])),
+            "reach guard: Jet Medallion reduces Cabal Ritual to {{B}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let config = AiConfig::default();
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == ritual)
+                        && score.is_finite()
+                }),
+            "Jet Medallion keeps Cabal Ritual into Divination in the scored pool"
+        );
+
+        // 2. Reduced ritual cost expands reach: 2 sources - 1 + 3 = 4 buys a {4} spell.
+        let (state, ritual, four_drop) = board(
+            Some(("Jet Medallion", JET_MEDALLION_ORACLE)),
+            true,
+            cost(4, Vec::new()),
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, four_drop),
+            Some(cost(4, Vec::new())),
+            "reach guard: colourless follow-up is unreduced at {{4}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 3. Negative control: Jet Medallion with only 1 Swamp leaves no spare source.
+        let (state, ritual, _) = board(
+            Some(("Jet Medallion", JET_MEDALLION_ORACLE)),
+            false,
+            cost(2, vec![ManaCostShard::Blue]),
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 4. Negative control: Sapphire Medallion does not reduce Cabal Ritual.
+        let (state, ritual, _) = board(
+            Some(("Sapphire Medallion", SAPPHIRE_MEDALLION_ORACLE)),
+            true,
+            cost(2, vec![ManaCostShard::Blue]),
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, ritual),
+            Some(cost(1, vec![ManaCostShard::Black])),
+            "reach guard: Sapphire Medallion leaves Cabal Ritual at {{1}}{{B}}"
         );
         assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
     }
