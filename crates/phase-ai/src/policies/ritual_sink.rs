@@ -44,11 +44,11 @@
 //! * Colour is checked only when paying for the ritual can use up every mana
 //!   source the reach counts (`available_mana <=` effective casting cost from
 //!   `display_spell_cost`, CR 601.2f): the mana left is then the ritual's own
-//!   left is then the ritual's own fixed output plus anything floating, so a
-//!   follow-up's coloured pips must come out of it (Cabal Ritual's {B}{B}{B}
-//!   does not cast a {U}{U} spell). With a source to spare, that source might
-//!   make the missing colour, so the check stays count-only. The pip match is
-//!   card-local (`ManaSupply::covers_pips`), never a payment solve.
+//!   fixed output plus anything floating, so a follow-up's coloured pips must
+//!   come out of it (Cabal Ritual's {B}{B}{B} does not cast a {U}{U} spell).
+//!   With a source to spare, that source might make the missing colour, so the
+//!   check stays count-only. The pip match is card-local
+//!   (`ManaSupply::covers_pips`), never a payment solve.
 //! * A temporary mana-ability grant (Rain of Filth: "Until end of turn, lands
 //!   you control gain 'Sacrifice this land: Add {B}.'") is a ritual whose
 //!   output is one activation per permanent it grants to. It is recognised
@@ -666,7 +666,14 @@ fn activation_is_sink(
             .as_ref()
             .and_then(activation_mana_value)
     } else {
-        activation_mana_value(cost)
+        let printed = activation_mana_value(cost);
+        if printed.is_some_and(|mv| mv >= 1 && mv <= reach) {
+            printed
+        } else {
+            activation_cost_before_target_selection(ctx.state, ctx.ai_player, source, index)
+                .as_ref()
+                .and_then(activation_mana_value)
+        }
     };
     amount.is_some_and(|mana_value| mana_value >= 1 && mana_value <= reach)
 }
@@ -1837,6 +1844,48 @@ You can spend mana of any type to cast creature spells.";
             Some(cost(1, vec![ManaCostShard::Black])),
             "reach guard: Sapphire Medallion leaves Cabal Ritual at {{1}}{{B}}"
         );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+    }
+
+    /// CR 601.2f + CR 602.2b: activation cost reductions (Training Grounds)
+    /// bring battlefield activations within a ritual's reach.
+    #[test]
+    fn activation_cost_reduction_keeps_ritual_sink() {
+        const TRAINING_GROUNDS_ORACLE: &str =
+            "Activated abilities of creatures you control cost {2} less to activate. This effect can't reduce the mana in that cost to less than one mana.";
+
+        let board = |with_grounds: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            if with_grounds {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Training Grounds",
+                    TRAINING_GROUNDS_ORACLE,
+                );
+            }
+            let creature = scenario
+                .add_creature_from_oracle(P0, "Arcanis", 2, 2, "{4}: Draw a card.")
+                .id();
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            (scenario.build().state().clone(), ritual, creature)
+        };
+
+        let (state, ritual, creature) = board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, creature, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(2),
+            "reach guard: Training Grounds reduces {{4}} activation to {{2}}"
+        );
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_activation");
+
+        let (state, ritual, _) = board(false);
         assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
     }
 }

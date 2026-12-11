@@ -1,5 +1,7 @@
 use engine::ai_support::current_target_selection_targets;
-use engine::game::casting::{display_spell_cost, spell_objects_available_to_cast};
+use engine::game::casting::{
+    activation_cost_before_target_selection, display_spell_cost, spell_objects_available_to_cast,
+};
 use engine::game::combat::has_summoning_sickness;
 use engine::game::combat::{
     attacker_blockability_in_maximum_free_declaration, attacker_declaration_pending_for,
@@ -18,6 +20,7 @@ use engine::types::ability::{
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, StackEntry, WaitingFor};
+use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -358,11 +361,9 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         {
             return neutral("cast_prohibition_covers_attack");
         }
-        if object
-            .abilities
-            .iter()
-            .any(|ability| activation_fits(ability, reach, main_phase))
-        {
+        if object.abilities.iter().enumerate().any(|(index, ability)| {
+            activation_fits(ctx, object.id, index, ability, reach, main_phase)
+        }) {
             return neutral("cast_prohibition_follow_up");
         }
         if object_pays_off_casts(object) {
@@ -376,8 +377,17 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
 
 /// A non-mana activated ability (CR 605.1a) whose mana cost fits in `reach`
 /// and which may be activated in this window (CR 602.5d: "activate only as a
-/// sorcery" needs a main phase of the AI's own turn).
-fn activation_fits(ability: &AbilityDefinition, reach: u32, main_phase: bool) -> bool {
+/// sorcery" needs a main phase of the AI's own turn), consulting
+/// `activation_cost_before_target_selection` (CR 601.2f + CR 602.2b) when the
+/// printed cost alone exceeds `reach`.
+fn activation_fits(
+    ctx: &PolicyContext<'_>,
+    source_id: ObjectId,
+    index: usize,
+    ability: &AbilityDefinition,
+    reach: u32,
+    main_phase: bool,
+) -> bool {
     if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
         return false;
     }
@@ -389,12 +399,16 @@ fn activation_fits(ability: &AbilityDefinition, reach: u32, main_phase: bool) ->
     {
         return false;
     }
-    ability
+    let printed = ability
         .cost
         .as_ref()
         .and_then(activation_mana_value)
-        .unwrap_or(0)
-        <= reach
+        .unwrap_or(0);
+    if printed <= reach {
+        return true;
+    }
+    activation_cost_before_target_selection(ctx.state, ctx.ai_player, source_id, index)
+        .is_some_and(|cost| activation_mana_value(&cost).unwrap_or(0) <= reach)
 }
 
 /// Scores only an ordinary, one-slot activated ability that grants its creature
@@ -5004,6 +5018,49 @@ mod cast_prohibition_tests {
         assert_eq!(
             kind(&verdict(&state, silence)),
             "cast_prohibition_follow_up"
+        );
+
+        // 4. Battlefield activation cost reduction (Training Grounds) keeps Silence
+        //    live when a reduced activation fits in `reach`.
+        let grounds_board = |with_grounds: bool| {
+            const TRAINING_GROUNDS_ORACLE: &str =
+                "Activated abilities of creatures you control cost {2} less to activate. This effect can't reduce the mana in that cost to less than one mana.";
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            if with_grounds {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Training Grounds",
+                    TRAINING_GROUNDS_ORACLE,
+                );
+            }
+            let creature = scenario
+                .add_creature_from_oracle(P0, "Frost Mage", 2, 2, "{3}: Draw a card.")
+                .id();
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            (scenario.build().state().clone(), silence, creature)
+        };
+        let (state, silence, creature) = grounds_board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, creature, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(1),
+            "reach guard: Training Grounds reduces {{3}} activation to {{1}}"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let (state, silence, _) = grounds_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
         );
     }
 }
