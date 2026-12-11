@@ -225,16 +225,18 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 /// * the AI's own turn (`turn_decision_maker`) and an empty stack — on an
 ///   opponent's turn or in response, the prohibition stops a real play;
 /// * no affordable follow-up in this window: no other nonland, non-prohibition
-///   hand card with mana value within what is left after this cast and
-///   castable now (CR 307.1: sorcery speed only in a main phase of the AI's
-///   own turn; CR 304.1 + CR 702.8a: instants and flash anytime), and no
-///   non-mana activated ability on the AI's battlefield whose mana cost fits;
-/// * no attack still to come this turn that the prohibition would protect
-///   (before combat, with a creature that can attack: CR 302.6);
+///   spell in hand, the command zone (`commander_tax`), or another castable
+///   zone (`spell_objects_available_to_cast`) whose effective cost fits within
+///   what `mana_capacity` leaves after `display_spell_cost` and whose timing is
+///   castable now (CR 307.1, CR 304.1, CR 702.8a), and no non-mana activated
+///   ability on the AI's battlefield whose mana cost fits;
+/// * no attack in progress (`DeclareAttackers` / `DeclareBlockers`) or still to
+///   come before combat (with an untapped creature that can attack: CR 302.6);
 /// * no cast payoff on the AI's battlefield.
 ///
-/// Card-local class check first; then counts over the hand and one walk of
-/// the AI's battlefield. No target or mana-capacity sweep.
+/// Card-local class check first; then reads `mana_capacity` and
+/// `display_spell_cost`, checks hand, command-zone, and castable other-zone
+/// follow-ups, and walks the AI's battlefield once (no target sweep).
 fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<PolicyVerdict> {
     let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
         return None;

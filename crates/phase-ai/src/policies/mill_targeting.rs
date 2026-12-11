@@ -900,7 +900,7 @@ mod storm_mill_tests {
                 })
         };
 
-        // 1. Exact Codex scenario: Goblin Electromancer reduces Brain Freeze
+        // 1. Regression scenario: Goblin Electromancer reduces Brain Freeze
         //    ({1}{U} -> {U}) and Grapeshot ({1}{R} -> {R}) with Island + Mountain.
         let electromancer_storm_board = |with_electromancer: bool, add_mountain: bool| {
             let mut scenario = GameScenario::new();
