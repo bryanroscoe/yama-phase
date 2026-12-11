@@ -576,7 +576,7 @@ fn resolve_mana_count_with_paid(
                 QuantityRef::ObjectManaValue {
                     scope: ObjectScope::CostPaidObject,
                 },
-        } => paid.map_or(0, |obj| obj.mana_cost.mana_value()),
+        } => paid.map_or(0, GameObject::effective_mana_value),
         other => resolve_mana_count(state, other, player, source),
     }
 }
@@ -1111,8 +1111,9 @@ fn spell_mana_reads_cost_paid_object_mv(card: &GameObject) -> bool {
         })
 }
 
-/// CR 601.2c: whether `card` passes casting restrictions and has legal targets
-/// for its spell abilities (all non-modal abilities, or at least one modal arm).
+/// CR 601.3 + CR 601.2c: whether `card` passes casting restrictions and has
+/// legal targets for its spell abilities (all non-modal abilities, or at least
+/// one modal arm).
 fn spell_has_legal_targets(state: &GameState, player: PlayerId, card: &GameObject) -> bool {
     if !card.casting_restrictions.is_empty() {
         return false;
@@ -1319,10 +1320,10 @@ fn eligible_sacrifice_permanents(
             if candidate.card_types.core_types.contains(&CoreType::Land) {
                 lands.push(fodder);
             } else {
-                nonlands.push((Reverse(candidate.mana_cost.mana_value()), fodder));
+                nonlands.push((Reverse(candidate.effective_mana_value()), fodder));
             }
         } else {
-            other.push((Reverse(candidate.mana_cost.mana_value()), fodder));
+            other.push((Reverse(candidate.effective_mana_value()), fodder));
         }
     }
     nonlands.sort_by_key(|(mv, fodder)| (*mv, fodder.id));
@@ -2200,7 +2201,7 @@ fn fixed_life_cost(cost: &AbilityCost) -> Option<i32> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct HandZoneCostAcc {
     mana: u32,
     life: i32,
@@ -2245,6 +2246,31 @@ fn collect_hand_zone_cost(cost: &AbilityCost, acc: &mut HandZoneCostAcc) -> bool
         }
         AbilityCost::Composite { costs } => {
             costs.iter().all(|child| collect_hand_zone_cost(child, acc))
+        }
+        AbilityCost::OneOf { costs } => {
+            let mut best: Option<HandZoneCostAcc> = None;
+            for branch in costs {
+                let mut branch_acc = acc.clone();
+                if !collect_hand_zone_cost(branch, &mut branch_acc) {
+                    continue;
+                }
+                if branch_acc.discards_self && branch_acc.exiles_self_from_hand {
+                    continue;
+                }
+                let take = best.as_ref().is_none_or(|cur| {
+                    (branch_acc.mana, branch_acc.life, !branch_acc.discards_self)
+                        < (cur.mana, cur.life, !cur.discards_self)
+                });
+                if take {
+                    best = Some(branch_acc);
+                }
+            }
+            if let Some(chosen) = best {
+                *acc = chosen;
+                true
+            } else {
+                false
+            }
         }
         _ => false,
     }
@@ -2546,6 +2572,9 @@ enum SpellAdditionalCostKind<'a> {
     },
 }
 
+/// CR 118.8: classifies a required or chosen spell additional cost into the
+/// resource shape (`ManaOrLife`, `Sacrifice`, or `Discard`) tracked by
+/// `graveyard_fuel_in_reach`.
 fn classify_spell_additional_cost(cost: &AbilityCost) -> Option<SpellAdditionalCostKind<'_>> {
     struct Acc<'a> {
         extra_mana: u32,
@@ -2657,6 +2686,8 @@ struct HandSpellRoutes<'r, 'a> {
     hand_discard_spells: &'r mut Vec<HandDiscardSpell<'a>>,
 }
 
+/// CR 118.8 + CR 601.3 + CR 601.2c: routes spells with required or choice
+/// additional costs into hand-fuel schedules once legal targets exist.
 fn record_additional_cost_spell<'a>(
     ctx: &PolicyContext<'_>,
     card: &'a GameObject,
@@ -5877,17 +5908,82 @@ mod tests {
             if with_grounds {
                 scenario.add_real_card(P0, "Training Grounds", Zone::Battlefield, db);
             }
-            scenario.add_creature_from_oracle(P0, "Mill Adept", 1, 1, "{2}: Mill three cards.");
+            let adept = scenario
+                .add_creature_from_oracle(P0, "Mill Adept", 1, 1, "{2}: Mill three cards.")
+                .id();
             let breach = add_breach(&mut scenario);
             scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
-            (scenario.build().state().clone(), breach)
+            (scenario.build().state().clone(), breach, adept)
         };
-        let (state, breach) = training_grounds_board(true);
+        let (state, breach, adept) = training_grounds_board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, adept, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(1),
+            "reach guard: Training Grounds reduces Mill Adept activation to {{1}}"
+        );
         assert_eq!(
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_filler"
         );
-        let (state, breach) = training_grounds_board(false);
+        let (state, breach, _) = training_grounds_board(false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 9. CR 702.29a + CR 602.2b: alternative cycling cost (New Perspectives)
+        //    lowers cycling to {0} via `AbilityCost::OneOf` while 7+ cards stay
+        //    in hand, keeping Capital City reachable as graveyard fuel.
+        let new_perspectives_board = |extra_lands: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            scenario.add_real_card(P0, "New Perspectives", Zone::Battlefield, db);
+            let breach = add_breach(&mut scenario);
+            let city = scenario.add_real_card(P0, "Capital City", Zone::Hand, db);
+            for _ in 0..extra_lands {
+                scenario.add_real_card(P0, "Mountain", Zone::Hand, db);
+            }
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            scenario.add_land_to_graveyard(P0, "Spent Island");
+            let mut state = scenario.build().state().clone();
+            state.lands_played_this_turn = 1;
+            state.players[0].lands_played_this_turn = 1;
+            (state, breach, city)
+        };
+        let (state, breach, city) = new_perspectives_board(6);
+        let cycling_idx = activated_ability_definitions(&state, city)
+            .into_iter()
+            .find(|(_, a)| a.activation_zone == Some(Zone::Hand))
+            .map(|(idx, _)| idx)
+            .expect("Capital City has hand cycling");
+        let effective_cycling =
+            activation_cost_before_target_selection(&state, P0, city, cycling_idx)
+                .expect("Capital City has prepared cycling cost");
+        let mut saw_one_of = false;
+        effective_cycling.for_each_cost_node(&mut |node| {
+            saw_one_of |= matches!(node, AbilityCost::OneOf { .. });
+        });
+        assert!(
+            saw_one_of,
+            "reach guard: New Perspectives offers alternative cycling cost"
+        );
+        assert_eq!(
+            classify_hand_zone_cost(&effective_cycling).map(|c| c.mana),
+            Some(0),
+            "reach guard: New Perspectives reduces Capital City cycling to {{0}}"
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(scored_cast(&state, breach));
+        let (state, breach, _) = new_perspectives_board(4);
         assert_eq!(
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_unusable"
@@ -6753,6 +6849,63 @@ mod tests {
             "graveyard_enabler_usable"
         );
         let (state, breach) = discard_spell_board(false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 6. CR 202.3b + CR 608.2k: transformed double-faced sacrifice fodder
+        //    credits and ranks by `effective_mana_value()` (front face MV 2),
+        //    beating a 1-MV creature and unlocking `{2}` Shock to reach 4 cards.
+        let dfc_sacrifice_board = |with_dfc: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..2 {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            scenario.add_basic_land(P0, ManaColor::Red);
+            scenario
+                .add_creature(P0, "Small Probe", 1, 1)
+                .with_mana_cost(one_generic());
+            let dfc_id = with_dfc.then(|| {
+                let mut builder = scenario.add_creature(P0, "Transformed Wolf", 3, 2);
+                builder.with_mana_cost(two_generic());
+                builder.id()
+            });
+            let breach = add_breach(&mut scenario);
+            scenario.add_real_card(P0, "Sacrifice", Zone::Hand, db);
+            scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Shock",
+                    true,
+                    "Shock deals 2 damage to any target.",
+                )
+                .with_mana_cost(two_generic());
+            scenario.add_real_card(P0, "Sign in Blood", Zone::Graveyard, db);
+            let mut state = scenario.build().state().clone();
+            if let Some(id) = dfc_id {
+                let front = {
+                    let obj = state.objects.get(&id).expect("DFC creature exists");
+                    engine::game::printed_cards::snapshot_object_face(obj)
+                };
+                let obj = state.objects.get_mut(&id).expect("DFC creature exists");
+                obj.back_face = Some(front);
+                obj.mana_cost = ManaCost::NoCost;
+                obj.base_mana_cost = ManaCost::NoCost;
+                obj.transformed = true;
+            }
+            (state, breach, dfc_id)
+        };
+        let (state, breach, dfc_id) = dfc_sacrifice_board(true);
+        let dfc_id = dfc_id.expect("DFC present");
+        assert_eq!(state.objects[&dfc_id].mana_cost.mana_value(), 0);
+        assert_eq!(state.objects[&dfc_id].effective_mana_value(), 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        let (state, breach, _) = dfc_sacrifice_board(false);
         assert_eq!(
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_unusable"

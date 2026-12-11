@@ -375,11 +375,10 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     )))
 }
 
-/// A non-mana activated ability (CR 605.1a) whose mana cost fits in `reach`
-/// and which may be activated in this window (CR 602.5d: "activate only as a
-/// sorcery" needs a main phase of the AI's own turn), consulting
-/// `activation_cost_before_target_selection` (CR 601.2f + CR 602.2b) when the
-/// printed cost alone exceeds `reach`.
+/// A non-mana activated ability (CR 605.1a) whose effective mana cost from
+/// `activation_cost_before_target_selection` (CR 601.2f + CR 602.2b) fits in
+/// `reach` and which may be activated in this window (CR 602.5d: "activate only
+/// as a sorcery" needs a main phase of the AI's own turn).
 fn activation_fits(
     ctx: &PolicyContext<'_>,
     source_id: ObjectId,
@@ -399,16 +398,17 @@ fn activation_fits(
     {
         return false;
     }
-    let printed = ability
-        .cost
-        .as_ref()
-        .and_then(activation_mana_value)
-        .unwrap_or(0);
-    if printed <= reach {
-        return true;
-    }
-    activation_cost_before_target_selection(ctx.state, ctx.ai_player, source_id, index)
-        .is_some_and(|cost| activation_mana_value(&cost).unwrap_or(0) <= reach)
+    let effective_mana = if ability.cost.is_some() {
+        let Some(cost) =
+            activation_cost_before_target_selection(ctx.state, ctx.ai_player, source_id, index)
+        else {
+            return false;
+        };
+        activation_mana_value(&cost).unwrap_or(0)
+    } else {
+        0
+    };
+    effective_mana <= reach
 }
 
 /// Scores only an ordinary, one-slot activated ability that grants its creature
@@ -5061,6 +5061,49 @@ mod cast_prohibition_tests {
         assert_eq!(
             kind(&verdict(&state, silence)),
             "cast_prohibition_empty_turn"
+        );
+
+        // 5. Battlefield activation cost increase (Suppression Field) pushes a
+        //    printed {1} follow-up out of Silence's remaining 1-mana reach.
+        let tax_board = |with_tax: bool| {
+            const SUPPRESSION_FIELD_ORACLE: &str =
+                "Activated abilities cost {2} more to activate unless they're mana abilities.";
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            if with_tax {
+                scenario.add_enchantment_from_oracle(
+                    P1,
+                    "Suppression Field",
+                    SUPPRESSION_FIELD_ORACLE,
+                );
+            }
+            let creature = scenario
+                .add_creature_from_oracle(P0, "Taxed Probe", 2, 2, "{1}: Draw a card.")
+                .id();
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            (scenario.build().state().clone(), silence, creature)
+        };
+        let (state, silence, creature) = tax_board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, creature, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(3),
+            "reach guard: Suppression Field raises {{1}} activation to {{3}}"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        let (state, silence, _) = tax_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
         );
     }
 }

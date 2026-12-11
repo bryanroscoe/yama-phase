@@ -648,33 +648,12 @@ fn activation_is_sink(
     if sorcery_speed && !main_phase {
         return false;
     }
-    let Some(cost) = &ability.cost else {
+    if ability.cost.is_none() {
         return false;
-    };
-    let mut has_defined_x = false;
-    cost.for_each_cost_node(&mut |leg| {
-        has_defined_x |= matches!(
-            leg,
-            AbilityCost::ManaDynamic {
-                printed: Some(_),
-                ..
-            }
-        );
-    });
-    let amount = if has_defined_x {
-        activation_cost_before_target_selection(ctx.state, ctx.ai_player, source, index)
-            .as_ref()
-            .and_then(activation_mana_value)
-    } else {
-        let printed = activation_mana_value(cost);
-        if printed.is_some_and(|mv| mv >= 1 && mv <= reach) {
-            printed
-        } else {
-            activation_cost_before_target_selection(ctx.state, ctx.ai_player, source, index)
-                .as_ref()
-                .and_then(activation_mana_value)
-        }
-    };
+    }
+    let amount = activation_cost_before_target_selection(ctx.state, ctx.ai_player, source, index)
+        .as_ref()
+        .and_then(activation_mana_value);
     amount.is_some_and(|mana_value| mana_value >= 1 && mana_value <= reach)
 }
 
@@ -1291,7 +1270,7 @@ mod tests {
 
     // ---- Colour-aware sinks and temporary mana-ability grants ----
 
-    use engine::game::scenario::{GameScenario, P0};
+    use engine::game::scenario::{GameScenario, P0, P1};
     use engine::types::mana::ManaCostShard;
 
     const CABAL_RITUAL_ORACLE: &str =
@@ -1866,7 +1845,7 @@ You can spend mana of any type to cast creature spells.";
                 );
             }
             let creature = scenario
-                .add_creature_from_oracle(P0, "Arcanis", 2, 2, "{4}: Draw a card.")
+                .add_creature_from_oracle(P0, "Mana Sink Adept", 2, 2, "{4}: Draw a card.")
                 .id();
             let ritual = scenario
                 .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
@@ -1887,5 +1866,42 @@ You can spend mana of any type to cast creature spells.";
 
         let (state, ritual, _) = board(false);
         assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // Activation cost increase (Suppression Field) pushes a printed {2}
+        // ability to {4}, out of Dark Ritual's 3-mana reach.
+        const SUPPRESSION_FIELD_ORACLE: &str =
+            "Activated abilities cost {2} more to activate unless they're mana abilities.";
+        let tax_board = |with_tax: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            if with_tax {
+                scenario.add_enchantment_from_oracle(
+                    P1,
+                    "Suppression Field",
+                    SUPPRESSION_FIELD_ORACLE,
+                );
+            }
+            let creature = scenario
+                .add_creature_from_oracle(P0, "Taxed Adept", 2, 2, "{2}: Draw a card.")
+                .id();
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            (scenario.build().state().clone(), ritual, creature)
+        };
+        let (state, ritual, creature) = tax_board(true);
+        assert_eq!(
+            activation_cost_before_target_selection(&state, P0, creature, 0)
+                .as_ref()
+                .and_then(activation_mana_value),
+            Some(4),
+            "reach guard: Suppression Field raises {{2}} activation to {{4}}"
+        );
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        let (state, ritual, _) = tax_board(false);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_activation");
     }
 }

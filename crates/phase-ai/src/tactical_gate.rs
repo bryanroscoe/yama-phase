@@ -40,8 +40,9 @@ use engine::game::triggers::{
 };
 use engine::types::ability::{
     AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, CostCategory, Effect, ObjectScope, PtValue, ResolvedAbility,
-    TargetFilter, TargetRef, TargetSelectionMode, TypeFilter, TypedFilter,
+    ContinuousModification, ControllerRef, CostCategory, Effect, ObjectScope, PtValue,
+    ResolvedAbility, TargetFilter, TargetRef, TargetSelectionMode, TriggerConstraint,
+    TriggerDefinition, TriggerDefinitionRef, TriggerLimitSpend, TypeFilter, TypedFilter,
 };
 use engine::types::ability_visit::visit_ability_def;
 use engine::types::actions::GameAction;
@@ -1977,24 +1978,387 @@ fn resolved_target_gate(ability: &ResolvedAbility) -> Option<&TargetFilter> {
     )
 }
 
+fn trigger_constraint_allows_firing(
+    state: &GameState,
+    controller: PlayerId,
+    trigger: &TriggerDefinition,
+    definition_ref: &TriggerDefinitionRef,
+) -> bool {
+    match &trigger.constraint {
+        None => true,
+        Some(TriggerConstraint::OncePerTurn {
+            spent_by: TriggerLimitSpend::Triggering,
+        }) => !state
+            .triggers_fired_this_turn
+            .contains(definition_ref.limit_ledger_ref(trigger).as_ref()),
+        Some(TriggerConstraint::OncePerGame) => !state
+            .triggers_fired_this_game
+            .contains(definition_ref.limit_ledger_ref(trigger).as_ref()),
+        Some(TriggerConstraint::OnlyDuringYourTurn) => {
+            engine::game::players::is_turn_player(state, controller)
+        }
+        Some(TriggerConstraint::OnlyDuringOpponentsTurn) => {
+            engine::game::players::is_opponents_turn(state, controller)
+        }
+        Some(TriggerConstraint::OnlyDuringYourMainPhase) => {
+            engine::game::players::is_turn_player(state, controller)
+                && matches!(state.phase, Phase::PreCombatMain | Phase::PostCombatMain)
+        }
+        Some(_) => true,
+    }
+}
+
+fn controller_ref_matches_player(
+    state: &GameState,
+    viewer: PlayerId,
+    actor: PlayerId,
+    ctrl_ref: Option<&ControllerRef>,
+) -> bool {
+    match ctrl_ref {
+        None => true,
+        Some(ControllerRef::You) => viewer == actor,
+        Some(ControllerRef::Opponent) => engine::game::players::is_opponent(state, viewer, actor),
+        Some(_) => true,
+    }
+}
+
+fn becomes_target_source_matches(
+    state: &GameState,
+    watcher_controller: PlayerId,
+    ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
+    filter: Option<&TargetFilter>,
+) -> bool {
+    match filter {
+        None => true,
+        Some(TargetFilter::StackSpell) => is_spell,
+        Some(TargetFilter::StackAbility { controller, .. }) => {
+            !is_spell
+                && controller_ref_matches_player(state, watcher_controller, ai, controller.as_ref())
+        }
+        Some(TargetFilter::Typed(typed)) => {
+            controller_ref_matches_player(state, watcher_controller, ai, typed.controller.as_ref())
+                && (typed.type_filters.is_empty()
+                    || (is_spell
+                        && state.objects.get(&source_id).is_some_and(|spell| {
+                            !typed_filter_is_proven_disjoint_from_spell(typed, spell)
+                        })))
+        }
+        Some(TargetFilter::And { filters }) => filters.iter().all(|inner| {
+            becomes_target_source_matches(
+                state,
+                watcher_controller,
+                ai,
+                source_id,
+                is_spell,
+                Some(inner),
+            )
+        }),
+        Some(TargetFilter::Or { filters }) => {
+            !filters.is_empty()
+                && filters.iter().any(|inner| {
+                    becomes_target_source_matches(
+                        state,
+                        watcher_controller,
+                        ai,
+                        source_id,
+                        is_spell,
+                        Some(inner),
+                    )
+                })
+        }
+        Some(_) => true,
+    }
+}
+
+fn filter_targets_stack_subject(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::StackSpell | TargetFilter::StackAbility { .. } => true,
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => {
+            filters.iter().any(filter_targets_stack_subject)
+        }
+        TargetFilter::Not { filter } => filter_targets_stack_subject(filter),
+        _ => false,
+    }
+}
+
+fn becomes_target_subject_matches(
+    state: &GameState,
+    watcher: &engine::game::game_object::GameObject,
+    trigger: &TriggerDefinition,
+    target: &TargetRef,
+) -> bool {
+    match target {
+        TargetRef::Object(target_id) => {
+            if let Some(filter) = &trigger.valid_card {
+                // CR 109.2: a zone-less subject filter ("a creature") matches
+                // permanents on the battlefield, never spells on the stack.
+                if filter.population_zones().is_empty()
+                    && !filter_targets_stack_subject(filter)
+                    && state
+                        .objects
+                        .get(target_id)
+                        .is_none_or(|obj| obj.zone != Zone::Battlefield)
+                {
+                    return false;
+                }
+                let filter_ctx = engine::game::filter::FilterContext::from_source_with_controller(
+                    watcher.id,
+                    watcher.controller,
+                );
+                engine::game::filter::matches_target_filter(state, *target_id, filter, &filter_ctx)
+            } else {
+                *target_id == watcher.id
+            }
+        }
+        TargetRef::Player(_) => {
+            (trigger.valid_card.is_none() && trigger.valid_target.is_some())
+                || trigger.valid_subject_player.is_some()
+        }
+    }
+}
+
+fn has_battlefield_return_in_chain(ability: &AbilityDefinition) -> bool {
+    let mut cursor = ability.sub_ability.as_deref();
+    while let Some(node) = cursor {
+        if matches!(
+            &*node.effect,
+            Effect::ChangeZone {
+                destination: Zone::Battlefield,
+                ..
+            }
+        ) {
+            return true;
+        }
+        cursor = node.sub_ability.as_deref();
+    }
+    false
+}
+
+fn becomes_target_trigger_harms_ai(
+    state: &GameState,
+    exec: &AbilityDefinition,
+    ai: PlayerId,
+    target: &TargetRef,
+) -> bool {
+    let target_is_own_object = matches!(
+        target,
+        TargetRef::Object(id) if state.objects.get(id).is_some_and(|obj| obj.controller == ai)
+    );
+    let affects_self_or_own_target = |eff_target: &TargetFilter| {
+        matches!(eff_target, TargetFilter::SelfRef)
+            || (matches!(eff_target, TargetFilter::EventTarget) && target_is_own_object)
+    };
+    let targets_ai_caster = |eff_target: &TargetFilter| {
+        matches!(
+            eff_target,
+            TargetFilter::TriggeringSpellController
+                | TargetFilter::TriggeringPlayer
+                | TargetFilter::Controller
+        )
+    };
+    match &*exec.effect {
+        Effect::Counter { .. } => true,
+        Effect::DealDamage {
+            target: eff_target, ..
+        } => targets_ai_caster(eff_target) || affects_self_or_own_target(eff_target),
+        Effect::LoseLife { target, .. } => target.as_ref().is_none_or(targets_ai_caster),
+        Effect::Sacrifice {
+            target: eff_target, ..
+        }
+        | Effect::Destroy {
+            target: eff_target, ..
+        }
+        | Effect::Bounce {
+            target: eff_target, ..
+        }
+        | Effect::PhaseOut {
+            target: eff_target, ..
+        } => affects_self_or_own_target(eff_target),
+        Effect::ChangeZone {
+            target: eff_target,
+            destination: Zone::Exile | Zone::Graveyard | Zone::Hand | Zone::Library,
+            ..
+        } => affects_self_or_own_target(eff_target),
+        _ => false,
+    }
+}
+
+fn becomes_target_trigger_benefits_ai(
+    state: &GameState,
+    watcher: &engine::game::game_object::GameObject,
+    trigger: &TriggerDefinition,
+    ai: PlayerId,
+    target: &TargetRef,
+) -> bool {
+    let Some(exec) = trigger.execute.as_deref() else {
+        return false;
+    };
+    if watcher.controller == ai {
+        return !becomes_target_trigger_harms_ai(state, exec, ai, target);
+    }
+    if trigger.optional || !engine::game::players::is_opponent(state, ai, watcher.controller) {
+        return false;
+    }
+    let affects_opp_perm = |eff_target: &TargetFilter| {
+        matches!(eff_target, TargetFilter::SelfRef)
+            || (matches!(eff_target, TargetFilter::EventTarget)
+                && matches!(
+                    target,
+                    TargetRef::Object(id)
+                        if state.objects.get(id).is_some_and(|obj| {
+                            engine::game::players::is_opponent(state, ai, obj.controller)
+                        })
+                ))
+    };
+    match &*exec.effect {
+        Effect::Sacrifice {
+            target: eff_target, ..
+        }
+        | Effect::Destroy {
+            target: eff_target, ..
+        }
+        | Effect::Bounce {
+            target: eff_target, ..
+        }
+        | Effect::PhaseOut {
+            target: eff_target, ..
+        } => affects_opp_perm(eff_target),
+        Effect::ChangeZone {
+            target: eff_target,
+            destination: Zone::Exile | Zone::Graveyard | Zone::Hand | Zone::Library,
+            ..
+        } => affects_opp_perm(eff_target) && !has_battlefield_return_in_chain(exec),
+        Effect::GiveControl { .. } => matches!(
+            target,
+            TargetRef::Object(id) if state.objects.get(id).is_some_and(|obj| obj.controller != ai)
+        ),
+        Effect::AbandonScheme => true,
+        _ => false,
+    }
+}
+
+/// CR 700.13: whether targeting `target` commits a crime for `ai`.
+fn target_commits_crime(state: &GameState, ai: PlayerId, target: &TargetRef) -> bool {
+    match target {
+        TargetRef::Player(player) => engine::game::players::is_opponent(state, ai, *player),
+        TargetRef::Object(object_id) => {
+            let stack_target_is_opponent = state.stack.iter().any(|entry| {
+                entry.id == *object_id
+                    && engine::game::players::is_opponent(
+                        state,
+                        ai,
+                        stack_object_controller(state, entry),
+                    )
+            });
+            stack_target_is_opponent
+                || state
+                    .objects
+                    .get(object_id)
+                    .is_some_and(|object| match object.zone {
+                        Zone::Battlefield | Zone::Stack => {
+                            engine::game::players::is_opponent(state, ai, object.controller)
+                        }
+                        Zone::Graveyard => {
+                            engine::game::players::is_opponent(state, ai, object.owner)
+                        }
+                        Zone::Library | Zone::Hand | Zone::Exile | Zone::Command => false,
+                    })
+        }
+    }
+}
+
+/// CR 601.2c + CR 603.2 + CR 603.3 + CR 700.13: whether targeting `target` with
+/// `source_id` fires an active `BecomesTarget` / `BecomesTargetOnce` or
+/// `CommitCrime` trigger that benefits `ai` regardless of whether the cast's
+/// resolution condition is later met.
+fn targeting_has_useful_trigger(
+    state: &GameState,
+    ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
+    target: &TargetRef,
+) -> bool {
+    if battlefield_active_triggers(state).any(|(watcher, active)| {
+        let trigger = active.definition;
+        matches!(
+            trigger.mode,
+            TriggerMode::BecomesTarget | TriggerMode::BecomesTargetOnce
+        ) && trigger_constraint_allows_firing(
+            state,
+            watcher.controller,
+            trigger,
+            &active.definition_ref,
+        ) && becomes_target_source_matches(
+            state,
+            watcher.controller,
+            ai,
+            source_id,
+            is_spell,
+            trigger.valid_source.as_ref(),
+        ) && becomes_target_subject_matches(state, watcher, trigger, target)
+            && becomes_target_trigger_benefits_ai(state, watcher, trigger, ai, target)
+    }) {
+        return true;
+    }
+
+    if !target_commits_crime(state, ai, target) {
+        return false;
+    }
+
+    let crime_matches =
+        |active: &engine::game::functioning_abilities::ActiveTriggerDefinition<'_>| {
+            let trigger = active.definition;
+            trigger.mode == TriggerMode::CommitCrime
+                && matches!(
+                    trigger.valid_target,
+                    None | Some(TargetFilter::Controller | TargetFilter::Player)
+                )
+                && trigger_constraint_allows_firing(state, ai, trigger, &active.definition_ref)
+        };
+    battlefield_active_triggers(state)
+        .any(|(watcher, active)| watcher.controller == ai && crime_matches(&active))
+        || state
+            .players
+            .get(ai.0 as usize)
+            .into_iter()
+            .flat_map(|p| p.graveyard.iter())
+            .filter_map(|id| state.objects.get(id))
+            .any(|object| {
+                active_trigger_definitions(state, object).any(|active| {
+                    trigger_definition_functions_in_zone(active.definition, Zone::Graveyard)
+                        && crime_matches(&active)
+                })
+            })
+}
+
 /// Whether `target` is a target the gated instruction does something useful
-/// to: it satisfies the gate (CR 608.2c) and sits on the side the effect is
-/// meant for. A harmful payload (destroy, counter, bounce) is useful only
-/// against an object the AI does not control, a beneficial one only on its
-/// own; a contextual one on either. A player target never satisfies an object
-/// gate: the engine's referent for `TargetMatchesFilter` is an object.
+/// to: either it fires a beneficial targeting/crime trigger (CR 601.2c, CR 603.2,
+/// CR 700.13) regardless of resolution, or it satisfies the gate (CR 608.2c)
+/// and sits on the side the effect is meant for. A harmful payload (destroy,
+/// counter, bounce) is useful only against an object the AI does not control,
+/// a beneficial one only on its own; a contextual one on either. A player
+/// target never satisfies an object gate: the engine's referent for
+/// `TargetMatchesFilter` is an object.
 ///
 /// CR 613.1b: a control-changing effect (Commandeer) can move a spell, so its
 /// controller is read from the live stack object, as `is_own_stack_spell`
 /// does.
+#[allow(clippy::too_many_arguments)]
 fn gated_target_is_useful(
     state: &GameState,
     ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
     target: &TargetRef,
     gate: &TargetFilter,
     filter_context: &engine::game::filter::FilterContext<'_>,
     polarity: EffectPolarity,
 ) -> bool {
+    if targeting_has_useful_trigger(state, ai, source_id, is_spell, target) {
+        return true;
+    }
     let TargetRef::Object(id) = target else {
         return false;
     };
@@ -2019,12 +2383,12 @@ fn gated_target_is_useful(
 }
 
 /// Target choice for a whole-ability target gate (see
-/// [`whole_ability_target_gate`]): a target that fails the gate, or that the
-/// gated effect would only hurt the AI with, is rejected while another legal
-/// target in the same slot would make the ability do its work. The
-/// alternative requirement is what keeps the choice pool non-empty: when no
-/// useful target is legal, every choice is equally a no-op and the gate does
-/// not pick among them.
+/// [`whole_ability_target_gate`]): a target that fails the gate (and triggers
+/// no beneficial targeting/crime hook), or that the gated effect would only
+/// hurt the AI with, is rejected while another legal target in the same slot
+/// would make the ability do its work. The alternative requirement is what keeps
+/// the choice pool non-empty: when no useful target is legal, every choice is
+/// equally a no-op and the gate does not pick among them.
 fn reject_unmet_target_gate(ctx: &PolicyContext<'_>, target: &TargetRef) -> Option<GateDecision> {
     let WaitingFor::TargetSelection {
         pending_cast,
@@ -2041,10 +2405,13 @@ fn reject_unmet_target_gate(ctx: &PolicyContext<'_>, target: &TargetRef) -> Opti
     let gate = resolved_target_gate(ability)?;
     let filter_context = engine::game::filter::FilterContext::from_ability(ability);
     let polarity = effect_polarity(&ability.effect);
+    let is_spell = pending_cast.activation_ability_index.is_none();
     let useful = |candidate: &TargetRef| {
         gated_target_is_useful(
             ctx.state,
             ctx.ai_player,
+            pending_cast.object_id,
+            is_spell,
             candidate,
             gate,
             &filter_context,
@@ -2062,13 +2429,15 @@ fn reject_unmet_target_gate(ctx: &PolicyContext<'_>, target: &TargetRef) -> Opti
 
 /// Whether a spell or ability definition is a whole-ability target gate (see
 /// [`whole_ability_target_gate`]) with no legal target it would do anything
-/// useful to: every legal target fails the gate or is on the wrong side for
-/// its effect. Unbound X in the target filter is never a proof (CR 107.3a +
-/// CR 601.2b: X is announced before targets).
+/// useful to: every legal target fails the gate (or is on the wrong side for
+/// its effect) and fires no beneficial targeting/crime trigger. Unbound X in the
+/// target filter is never a proof (CR 107.3a + CR 601.2b: X is announced before
+/// targets).
 fn definition_target_gate_is_futile(
     state: &GameState,
     ai: PlayerId,
     source_id: ObjectId,
+    is_spell: bool,
     definition: &AbilityDefinition,
 ) -> bool {
     let Some(gate) = definition_target_gate(definition) else {
@@ -2085,7 +2454,18 @@ fn definition_target_gate_is_futile(
     let polarity = effect_polarity(&definition.effect);
     !find_legal_targets(state, target_filter, ai, source_id)
         .iter()
-        .any(|target| gated_target_is_useful(state, ai, target, gate, &filter_context, polarity))
+        .any(|target| {
+            gated_target_is_useful(
+                state,
+                ai,
+                source_id,
+                is_spell,
+                target,
+                gate,
+                &filter_context,
+                polarity,
+            )
+        })
 }
 
 /// Whether every mode the candidate can still resolve is a futile whole-ability
@@ -2118,7 +2498,7 @@ fn candidate_target_gates_are_futile(ctx: &PolicyContext<'_>) -> bool {
                 && modal_spell_mode_ability_refs(object)
                     .all(|definition| definition_target_gate(definition).is_some())
                 && modal_spell_mode_ability_refs(object).all(|definition| {
-                    definition_target_gate_is_futile(ctx.state, ai, *object_id, definition)
+                    definition_target_gate_is_futile(ctx.state, ai, *object_id, true, definition)
                 })
         }
         GameAction::SelectModes { indices } => {
@@ -2126,12 +2506,13 @@ fn candidate_target_gates_are_futile(ctx: &PolicyContext<'_>) -> bool {
             let Some(source_id) = ctx.source_object().map(|object| object.id) else {
                 return false;
             };
+            let is_spell = matches!(ctx.decision.waiting_for, WaitingFor::ModeChoice { .. });
             !modes.is_empty()
                 && modes
                     .iter()
                     .all(|definition| definition_target_gate(definition).is_some())
                 && modes.iter().all(|definition| {
-                    definition_target_gate_is_futile(ctx.state, ai, source_id, definition)
+                    definition_target_gate_is_futile(ctx.state, ai, source_id, is_spell, definition)
                 })
         }
         _ => false,
@@ -13311,6 +13692,198 @@ mod tests {
         assert!(
             gated.contains(&choose(creatures[0])) && gated.contains(&choose(creatures[1])),
             "with no target the gate holds for, the choice is not narrowed"
+        );
+    }
+
+    /// CR 601.2c + CR 603.2 + CR 603.3 + CR 700.13: targeting/crime triggers
+    /// fire at target declaration regardless of whether a resolution condition
+    /// succeeds, so targets that trigger opponent-harming removal or AI payoffs
+    /// preserve the cast, mode, and target choice while punishing/defensive
+    /// opponent triggers remain rejected.
+    #[test]
+    fn target_gate_accounts_for_becomes_target_and_crime_triggers() {
+        let db = crate::test_support::shared_integration_card_db();
+        let empty_stack_pyroblast = |build: &mut dyn FnMut(&mut GameScenario)| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            let pyroblast = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pyroblast", true, PYROBLAST_ORACLE)
+                .with_mana_cost(ManaCost::Cost {
+                    generic: 0,
+                    shards: vec![ManaCostShard::Red],
+                })
+                .id();
+            scenario.with_mana_pool(P0, pooled_mana(ManaType::Red, 1));
+            build(&mut scenario);
+            let mut runner = scenario.build();
+            set_priority_window(runner.state_mut(), Phase::PreCombatMain, P0);
+            (runner, pyroblast)
+        };
+
+        // 1. Opponent Skulking Ghost + red creature, empty stack, no blue permanents:
+        //    CastSpell kept, counter mode pruned at ModeChoice, and non-triggering red
+        //    creature pruned in favor of Skulking Ghost at TargetSelection.
+        let mut ghost_id = ObjectId(0);
+        let mut red_id = ObjectId(0);
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            ghost_id = scenario.add_real_card(P1, "Skulking Ghost", Zone::Battlefield, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        let cast = cast_action(runner.state(), pyroblast);
+        let (issued, gated) = issued_and_gated(runner.state());
+        assert!(
+            issued.contains(&cast),
+            "reach guard: the engine issues Pyroblast"
+        );
+        assert!(
+            gated.contains(&cast),
+            "targeting Skulking Ghost preserves Pyroblast on an empty non-blue board"
+        );
+        runner.act(cast).expect("the engine announces Pyroblast");
+        assert!(
+            matches!(runner.state().waiting_for, WaitingFor::ModeChoice { .. }),
+            "reach guard: mode choice, got {:?}",
+            runner.state().waiting_for
+        );
+        let counter_mode = GameAction::SelectModes { indices: vec![0] };
+        let destroy_mode = GameAction::SelectModes { indices: vec![1] };
+        let (issued_modes, gated_modes) = issued_and_gated(runner.state());
+        assert!(
+            !issued_modes.contains(&counter_mode) && issued_modes.contains(&destroy_mode),
+            "reach guard: empty stack offers only destroy mode (CR 700.2a)"
+        );
+        assert!(
+            gated_modes.contains(&destroy_mode),
+            "destroy mode reaches Skulking Ghost and stays live"
+        );
+        runner.act(destroy_mode).expect("destroy mode chosen");
+        assert!(
+            matches!(
+                runner.state().waiting_for,
+                WaitingFor::TargetSelection { .. }
+            ),
+            "reach guard: target selection, got {:?}",
+            runner.state().waiting_for
+        );
+        let choose = |id: ObjectId| GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(id)),
+        };
+        let (_, gated_targets) = issued_and_gated(runner.state());
+        assert!(
+            gated_targets.contains(&choose(ghost_id)),
+            "Skulking Ghost triggers sacrifice on target declaration and stays kept"
+        );
+        assert!(
+            !gated_targets.contains(&choose(red_id)),
+            "ordinary non-blue creature does nothing and is pruned when Ghost is legal"
+        );
+
+        // 2. Negative controls: punishing/optional-draw opponent triggers (Ashenmoor
+        //    Liege, Shapers' Sanctuary, Bonecrusher Giant) and AI's own Skulking
+        //    Ghost stay rejected.
+        for card in ["Ashenmoor Liege", "Shapers' Sanctuary", "Bonecrusher Giant"] {
+            let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+                scenario.add_real_card(P1, card, Zone::Battlefield, db);
+            });
+            assert_eq!(
+                gate_cast(runner.state_mut(), pyroblast),
+                GateDecision::Reject,
+                "opponent {card} should not justify a futile Pyroblast"
+            );
+        }
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Skulking Ghost", Zone::Battlefield, db);
+        });
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "AI's own Skulking Ghost should stay rejected"
+        );
+
+        // 3. Global Horobi watcher: keeps cast against opponent creatures, stays
+        //    rejected when AI controls Horobi and no opponent permanent exists.
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P1, "Horobi, Death's Wail", Zone::Battlefield, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "opponent Horobi turns Pyroblast into creature removal"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Horobi, Death's Wail", Zone::Battlefield, db);
+        });
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "AI Horobi with only own creature stays rejected"
+        );
+
+        // 4. AI beneficial BecomesTarget triggers: Goldspan Dragon always triggers;
+        //    Heartfire Hero (Valiant) keeps Pyroblast until its OncePerTurn limit
+        //    has already fired.
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Goldspan Dragon", Zone::Battlefield, db);
+        });
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "targeting own Goldspan Dragon generates a Treasure"
+        );
+        let mut hero_id = ObjectId(0);
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            hero_id = scenario.add_real_card(P0, "Heartfire Hero", Zone::Battlefield, db);
+        });
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "unspent Valiant keeps Pyroblast live"
+        );
+        let hero_ledger_ref =
+            active_trigger_definitions(runner.state(), &runner.state().objects[&hero_id])
+                .find(|active| active.definition.mode == TriggerMode::BecomesTarget)
+                .map(|active| {
+                    active
+                        .definition_ref
+                        .limit_ledger_ref(active.definition)
+                        .into_owned()
+                })
+                .expect("Heartfire Hero has BecomesTarget trigger");
+        runner
+            .state_mut()
+            .triggers_fired_this_turn
+            .insert(hero_ledger_ref);
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "spent OncePerTurn Valiant leaves Pyroblast futile"
+        );
+
+        // 5. AI CommitCrime payoff (CR 700.13): Gisa, the Hellraiser keeps Pyroblast
+        //    when an opponent permanent can be targeted, and rejects with only own.
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Gisa, the Hellraiser", Zone::Battlefield, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "targeting opponent permanent commits a crime for Gisa"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Gisa, the Hellraiser", Zone::Battlefield, db);
+        });
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "targeting own permanent is not a crime"
         );
     }
 
