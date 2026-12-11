@@ -86,6 +86,7 @@ mod disjunctive_state_change_head_coverage_honesty;
 mod dismantle;
 mod disorder_in_the_court_5955;
 mod displacer_kitten_firesinger_loop;
+mod display_alternative_spell_casts;
 mod display_identity_serde;
 mod display_of_power_copies_each_target;
 mod disturbing_conversion;

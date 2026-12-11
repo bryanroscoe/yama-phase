@@ -11,7 +11,7 @@ use engine::game::ability_utils::{
 };
 use engine::game::casting::{
     activated_ability_definitions, activation_source_and_activator_are_structurally_eligible,
-    cast_spell_face_choice_available, effective_spell_cost,
+    cast_spell_face_choice_available, display_spell_cost, effective_spell_cost,
     for_each_structurally_selectable_alternate_spell_payload,
     has_potentially_authorizing_object_cast_permission, spell_cost_is_payable_from_pool,
     spell_has_effective_keywords, spell_objects_available_to_cast,
@@ -40,8 +40,9 @@ use engine::game::triggers::{
 };
 use engine::types::ability::{
     AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, CostCategory, Effect, PtValue, ResolvedAbility, TargetFilter,
-    TargetRef, TargetSelectionMode, TypeFilter, TypedFilter,
+    ContinuousModification, ControllerRef, CostCategory, Effect, ObjectScope, PtValue,
+    QuantityExpr, ResolvedAbility, TargetFilter, TargetRef, TargetSelectionMode, TriggerConstraint,
+    TriggerDefinition, TriggerDefinitionRef, TriggerLimitSpend, TypeFilter, TypedFilter,
 };
 use engine::types::ability_visit::visit_ability_def;
 use engine::types::actions::GameAction;
@@ -63,9 +64,10 @@ use crate::cast_facts::{collect_definition_effects_with, CastCostMode, ModeWalk}
 use crate::combat_ai::is_lethal_attack_available;
 use crate::config::AiConfig;
 use crate::context::AiContext;
+use crate::features::spellslinger_prowess::{has_prowess_parts, is_cast_payoff_parts};
 use crate::planner::PreparedCandidate;
 use crate::policies::context::{
-    collect_ability_effects, collect_resolved_abilities, PolicyContext,
+    collect_ability_effects, collect_resolved_abilities, selected_mode_abilities, PolicyContext,
 };
 use crate::policies::effect_classify::{
     ability_is_temporary_combat_modifier, effect_polarity, extract_target_filter,
@@ -221,6 +223,7 @@ pub(crate) fn gate_prepared_candidates(
 fn assess_candidate(ctx: &PolicyContext<'_>) -> GateDecision {
     match &ctx.candidate.action {
         GameAction::CastSpell { .. } | GameAction::ActivateAbility { .. } => assess_pre_cast(ctx),
+        GameAction::SelectModes { .. } if reject_futile_target_gate(ctx) => GateDecision::Reject,
         GameAction::ChooseX { .. } | GameAction::SelectModes { .. } => {
             assess_counter_announcement(ctx).unwrap_or(GateDecision::Allow)
         }
@@ -443,6 +446,12 @@ fn assess_pre_cast(ctx: &PolicyContext<'_>) -> GateDecision {
     if counter_reaches_nothing_foreign(ctx)
         || assess_counter_announcement(ctx) == Some(GateDecision::Reject)
     {
+        return GateDecision::Reject;
+    }
+
+    // CR 608.2c: every mode is "do X to target … if it's [quality]" and no
+    // legal target is one the gate holds for.
+    if reject_futile_target_gate(ctx) {
         return GateDecision::Reject;
     }
 
@@ -1269,6 +1278,11 @@ fn type_filter_is_proven_disjoint_from_spell(
 /// Hard-reject targets that are provably futile (e.g., destroy vs indestructible).
 /// Called before `target_choice_penalty` so these never reach scoring.
 fn reject_futile_target(ctx: &PolicyContext<'_>, target: &TargetRef) -> Option<GateDecision> {
+    // CR 608.2c: "Destroy target permanent if it's blue" on a target that is
+    // not blue does nothing; prefer a target the gate holds for.
+    if let Some(rejection) = reject_unmet_target_gate(ctx, target) {
+        return Some(rejection);
+    }
     let TargetRef::Object(object_id) = target else {
         return None;
     };
@@ -1277,11 +1291,14 @@ fn reject_futile_target(ctx: &PolicyContext<'_>, target: &TargetRef) -> Option<G
     // CR 701.6a: with several legal targets the choice reaches this gate
     // (see `counter_reaches_nothing_foreign` for the single-target case).
     // Choosing the AI's own SPELL with a plain counter only throws away two of
-    // its cards. Narrower than the cast-time check on purpose: here a foreign
-    // target exists, so only the choice is wrong — and countering its own
-    // ability (Stifle on an upkeep cost) or redirecting its own spell (Memory
-    // Lapse) stays a judgment call.
-    if is_pure_counter_payload(&effects) && is_own_stack_spell(ctx.state, ctx.ai_player, *object_id)
+    // its cards, and a counter-rooted rider (Swan Song's Bird, Arcane Denial's
+    // draws) does not buy that back. Narrower than the cast-time check on
+    // purpose: here a foreign target exists, so only the choice is wrong — and
+    // countering its own ability (Stifle on an upkeep cost) or redirecting its
+    // own spell (Memory Lapse) stays a judgment call.
+    if (is_pure_counter_payload(&effects)
+        || pending_single_slot_counter_root(&ctx.decision.waiting_for))
+        && is_own_stack_spell(ctx.state, ctx.ai_player, *object_id)
     {
         return Some(GateDecision::Reject);
     }
@@ -1320,7 +1337,10 @@ fn reject_futile_target(ctx: &PolicyContext<'_>, target: &TargetRef) -> Option<G
 }
 
 /// A plain counter that can only hit the AI's own spells costs it both spells
-/// (CR 701.6a). Own abilities, redirects, and additional payloads can be useful.
+/// (CR 701.6a), and so does a non-modal counter-rooted rider chain
+/// ([`is_counter_rooted_definition`]: Swan Song, An Offer You Can't Refuse,
+/// Arcane Denial, Mana Drain). Own abilities, redirects, and payloads whose
+/// root is not the counter can be useful.
 ///
 /// The stack-wide check — empty, or every entry the AI's — was the whole test
 /// before. It misses the case where the opponent's entries are on the stack but
@@ -1375,7 +1395,15 @@ fn counter_reaches_nothing_foreign(ctx: &PolicyContext<'_>) -> bool {
         .iter()
         .flat_map(|definition| collect_definition_effects_with(definition, modes))
         .collect::<Vec<_>>();
-    if !is_pure_counter_payload(&effects) {
+    // CR 601.2b: a modal spell's mode is not chosen yet, so a rider-bearing
+    // counter is proven only when it is not modal; a modal one is decided at
+    // its mode choice and target choice.
+    let counter_rooted = modes == ModeWalk::RootOnly
+        && !definitions.is_empty()
+        && definitions
+            .iter()
+            .all(|definition| is_counter_rooted_definition(definition));
+    if !is_pure_counter_payload(&effects) && !counter_rooted {
         return false;
     }
     let ai = ctx.ai_player;
@@ -1812,6 +1840,82 @@ fn is_pure_counter_payload(effects: &[&Effect]) -> bool {
         })
 }
 
+/// A counter whose mandatory root instruction is a plain `Counter` and whose
+/// remaining instructions are riders (Swan Song's Bird, An Offer You Can't
+/// Refuse's Treasures, Arcane Denial's draws, Mana Drain's mana, a cantrip).
+///
+/// CR 701.6a: countering the AI's own spell puts it into its owner's graveyard,
+/// so the AI loses both cards. This is a tactical heuristic, not a rules
+/// proof: a rider addressed to "its controller" (the Bird, the Treasures, the
+/// draws) does go to the AI when the countered spell is its own, and a combo
+/// can use exactly that — but a certified lethal line is admitted before this
+/// gate runs (`root_action_is_admitted`), so in ordinary play the rider is
+/// treated as not buying back the two lost cards. The shape is narrowed so the
+/// root itself always counters what it targets: it has no condition, is not
+/// optional, does not make its target optional and offers no "unless pays"
+/// (Condescend: with X = 0 the AI keeps its spell and takes the rider). Any
+/// `Counter` in the chain with a destination redirect (Remand, Memory Lapse:
+/// `countered_spell_zone: Some(_)`) keeps the countered card and leaves the
+/// whole chain outside the proof.
+fn is_counter_rooted_definition(definition: &AbilityDefinition) -> bool {
+    matches!(
+        *definition.effect,
+        Effect::Counter {
+            countered_spell_zone: None,
+            ..
+        }
+    ) && definition.condition.is_none()
+        && definition.unless_pay.is_none()
+        && !definition.optional
+        && !definition.optional_targeting
+        && definition.optional_for.is_none()
+        && !has_redirecting_counter(&collect_definition_effects_with(
+            definition,
+            ModeWalk::RootOnly,
+        ))
+}
+
+/// [`is_counter_rooted_definition`] for a pending, already-built ability.
+fn is_counter_rooted_resolved(ability: &ResolvedAbility) -> bool {
+    matches!(
+        ability.effect,
+        Effect::Counter {
+            countered_spell_zone: None,
+            ..
+        }
+    ) && ability.condition.is_none()
+        && ability.unless_pay.is_none()
+        && !ability.optional
+        && !ability.optional_targeting
+        && ability.optional_for.is_none()
+        && !has_redirecting_counter(&collect_ability_effects(ability))
+}
+
+fn has_redirecting_counter(effects: &[&Effect]) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Counter {
+                countered_spell_zone: Some(_),
+                ..
+            }
+        )
+    })
+}
+
+/// The pending single-slot target choice of a counter-rooted ability
+/// ([`is_counter_rooted_resolved`]): the slot is the root counter's own.
+fn pending_single_slot_counter_root(waiting_for: &WaitingFor) -> bool {
+    match waiting_for {
+        WaitingFor::TargetSelection {
+            pending_cast,
+            target_slots,
+            ..
+        } => target_slots.len() == 1 && is_counter_rooted_resolved(&pending_cast.ability),
+        _ => false,
+    }
+}
+
 /// Whether `id` is a spell on the stack controlled by `ai_player`.
 ///
 /// CR 112.2 + CR 613.1b: the caster controls a spell only by default; a
@@ -1823,6 +1927,816 @@ fn is_own_stack_spell(state: &GameState, ai_player: PlayerId, id: ObjectId) -> b
             && stack_object_controller(state, entry) == ai_player
             && matches!(entry.kind, StackEntryKind::Spell { .. })
     })
+}
+
+/// The whole-ability "if it's [quality]" gate on an ability's own target
+/// (Pyroblast / Hydroblast: "Destroy target permanent if it's blue."), or
+/// `None` for any other shape.
+///
+/// CR 608.2c: the ability checks, as it resolves, whether its target matches
+/// `filter`; a target that does not leaves the instruction a no-op. The class
+/// is narrowed to the shape where that no-op is the WHOLE ability:
+///
+/// * the condition reads the ability's own target in the present tense
+///   (`use_lki: false`, default subject, no declared slot), so the current
+///   board answers it; and
+/// * the ability has no sub-ability, else branch or coin branch. The engine
+///   still resolves an independent sequential sibling when the root's gate is
+///   false (`resolve_effect_chain`), so any further instruction may carry value
+///   of its own and leaves the ability outside the proof.
+fn whole_ability_target_gate(
+    condition: Option<&AbilityCondition>,
+    has_branches: bool,
+) -> Option<&TargetFilter> {
+    if has_branches {
+        return None;
+    }
+    match condition? {
+        AbilityCondition::TargetMatchesFilter {
+            filter,
+            use_lki: false,
+            subject_slot: None,
+            subject: ObjectScope::Target,
+        } => Some(filter),
+        _ => None,
+    }
+}
+
+fn definition_target_gate(definition: &AbilityDefinition) -> Option<&TargetFilter> {
+    whole_ability_target_gate(
+        definition.condition.as_ref(),
+        definition.sub_ability.is_some() || definition.else_ability.is_some(),
+    )
+}
+
+fn resolved_target_gate(ability: &ResolvedAbility) -> Option<&TargetFilter> {
+    whole_ability_target_gate(
+        ability.condition.as_ref(),
+        ability.sub_ability.is_some()
+            || ability.else_ability.is_some()
+            || ability.coin_branches.is_some(),
+    )
+}
+
+fn trigger_constraint_allows_firing(
+    state: &GameState,
+    controller: PlayerId,
+    trigger: &TriggerDefinition,
+    definition_ref: &TriggerDefinitionRef,
+) -> bool {
+    match &trigger.constraint {
+        None => true,
+        Some(TriggerConstraint::OncePerTurn {
+            spent_by: TriggerLimitSpend::Triggering,
+        }) => !state
+            .triggers_fired_this_turn
+            .contains(definition_ref.limit_ledger_ref(trigger).as_ref()),
+        Some(TriggerConstraint::OncePerGame) => !state
+            .triggers_fired_this_game
+            .contains(definition_ref.limit_ledger_ref(trigger).as_ref()),
+        Some(TriggerConstraint::OnlyDuringYourTurn) => {
+            engine::game::players::is_turn_player(state, controller)
+        }
+        Some(TriggerConstraint::OnlyDuringOpponentsTurn) => {
+            engine::game::players::is_opponents_turn(state, controller)
+        }
+        Some(TriggerConstraint::OnlyDuringYourMainPhase) => {
+            engine::game::players::is_turn_player(state, controller)
+                && matches!(state.phase, Phase::PreCombatMain | Phase::PostCombatMain)
+        }
+        Some(_) => true,
+    }
+}
+
+fn controller_ref_matches_player(
+    state: &GameState,
+    viewer: PlayerId,
+    actor: PlayerId,
+    ctrl_ref: Option<&ControllerRef>,
+) -> bool {
+    match ctrl_ref {
+        None => true,
+        Some(ControllerRef::You) => viewer == actor,
+        Some(ControllerRef::Opponent) => engine::game::players::is_opponent(state, viewer, actor),
+        Some(_) => true,
+    }
+}
+
+fn becomes_target_source_matches(
+    state: &GameState,
+    watcher_controller: PlayerId,
+    ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
+    filter: Option<&TargetFilter>,
+) -> bool {
+    match filter {
+        None => true,
+        Some(TargetFilter::StackSpell) => is_spell,
+        Some(TargetFilter::StackAbility { controller, .. }) => {
+            !is_spell
+                && controller_ref_matches_player(state, watcher_controller, ai, controller.as_ref())
+        }
+        Some(TargetFilter::Typed(typed)) => {
+            controller_ref_matches_player(state, watcher_controller, ai, typed.controller.as_ref())
+                && (typed.type_filters.is_empty()
+                    || (is_spell
+                        && state.objects.get(&source_id).is_some_and(|spell| {
+                            !typed_filter_is_proven_disjoint_from_spell(typed, spell)
+                        })))
+        }
+        Some(TargetFilter::And { filters }) => filters.iter().all(|inner| {
+            becomes_target_source_matches(
+                state,
+                watcher_controller,
+                ai,
+                source_id,
+                is_spell,
+                Some(inner),
+            )
+        }),
+        Some(TargetFilter::Or { filters }) => {
+            !filters.is_empty()
+                && filters.iter().any(|inner| {
+                    becomes_target_source_matches(
+                        state,
+                        watcher_controller,
+                        ai,
+                        source_id,
+                        is_spell,
+                        Some(inner),
+                    )
+                })
+        }
+        Some(_) => true,
+    }
+}
+
+fn filter_targets_stack_subject(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::StackSpell | TargetFilter::StackAbility { .. } => true,
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => {
+            filters.iter().any(filter_targets_stack_subject)
+        }
+        TargetFilter::Not { filter } => filter_targets_stack_subject(filter),
+        _ => false,
+    }
+}
+
+fn player_target_filter_eval(
+    state: &GameState,
+    filter: &TargetFilter,
+    trigger_controller: PlayerId,
+    target_player: PlayerId,
+) -> Option<bool> {
+    match filter {
+        TargetFilter::Player | TargetFilter::AllPlayers => Some(true),
+        TargetFilter::Controller => Some(trigger_controller == target_player),
+        TargetFilter::Opponent => Some(engine::game::players::is_opponent(
+            state,
+            trigger_controller,
+            target_player,
+        )),
+        TargetFilter::Typed(typed) => {
+            (typed.type_filters.is_empty() && typed.properties.is_empty()).then(|| {
+                controller_ref_matches_player(
+                    state,
+                    trigger_controller,
+                    target_player,
+                    typed.controller.as_ref(),
+                )
+            })
+        }
+        TargetFilter::And { filters } => {
+            let mut all_known = true;
+            for inner in filters {
+                match player_target_filter_eval(state, inner, trigger_controller, target_player) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => all_known = false,
+                }
+            }
+            all_known.then_some(true)
+        }
+        TargetFilter::Or { filters } => {
+            if filters.is_empty() {
+                return Some(false);
+            }
+            let mut all_known = true;
+            for inner in filters {
+                match player_target_filter_eval(state, inner, trigger_controller, target_player) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => all_known = false,
+                }
+            }
+            all_known.then_some(false)
+        }
+        TargetFilter::Not { filter } => {
+            player_target_filter_eval(state, filter, trigger_controller, target_player)
+                .map(|matched| !matched)
+        }
+        _ => None,
+    }
+}
+
+fn player_target_filter_matches(
+    state: &GameState,
+    filter: &TargetFilter,
+    trigger_controller: PlayerId,
+    target_player: PlayerId,
+) -> bool {
+    player_target_filter_eval(state, filter, trigger_controller, target_player).unwrap_or(false)
+}
+
+fn becomes_target_subject_matches(
+    state: &GameState,
+    watcher: &engine::game::game_object::GameObject,
+    trigger: &TriggerDefinition,
+    target: &TargetRef,
+) -> bool {
+    match target {
+        TargetRef::Object(target_id) => {
+            if let Some(filter) = &trigger.valid_card {
+                // CR 109.2: a zone-less subject filter ("a creature") matches
+                // permanents on the battlefield, never spells on the stack.
+                if filter.population_zones().is_empty()
+                    && !filter_targets_stack_subject(filter)
+                    && state
+                        .objects
+                        .get(target_id)
+                        .is_none_or(|obj| obj.zone != Zone::Battlefield)
+                {
+                    return false;
+                }
+                let filter_ctx = engine::game::filter::FilterContext::from_source_with_controller(
+                    watcher.id,
+                    watcher.controller,
+                );
+                engine::game::filter::matches_target_filter(state, *target_id, filter, &filter_ctx)
+            } else {
+                *target_id == watcher.id
+            }
+        }
+        TargetRef::Player(player_id) => {
+            (trigger.valid_card.is_none()
+                && trigger.valid_target.as_ref().is_some_and(|filter| {
+                    player_target_filter_matches(state, filter, watcher.controller, *player_id)
+                }))
+                || trigger.valid_subject_player.as_ref().is_some_and(|filter| {
+                    player_target_filter_matches(state, filter, watcher.controller, *player_id)
+                })
+        }
+    }
+}
+
+fn has_battlefield_return_in_chain(ability: &AbilityDefinition) -> bool {
+    let mut cursor = ability.sub_ability.as_deref();
+    while let Some(node) = cursor {
+        if matches!(
+            &*node.effect,
+            Effect::ChangeZone {
+                destination: Zone::Battlefield,
+                ..
+            }
+        ) {
+            return true;
+        }
+        cursor = node.sub_ability.as_deref();
+    }
+    false
+}
+
+fn give_control_benefits_ai(
+    state: &GameState,
+    watcher: &engine::game::game_object::GameObject,
+    recipient: &TargetFilter,
+    ai: PlayerId,
+    target: &TargetRef,
+) -> bool {
+    let recipient_is_ai = match recipient {
+        TargetFilter::TriggeringSpellController | TargetFilter::TriggeringPlayer => true,
+        TargetFilter::Controller => watcher.controller == ai,
+        _ => false,
+    };
+    recipient_is_ai
+        && matches!(
+            target,
+            TargetRef::Object(id) if state.objects.get(id).is_some_and(|obj| obj.controller != ai)
+        )
+}
+
+fn becomes_target_trigger_harms_ai(
+    state: &GameState,
+    exec: &AbilityDefinition,
+    ai: PlayerId,
+    target: &TargetRef,
+) -> bool {
+    let target_is_own_object = matches!(
+        target,
+        TargetRef::Object(id) if state.objects.get(id).is_some_and(|obj| obj.controller == ai)
+    );
+    let affects_self_or_own_target = |eff_target: &TargetFilter| {
+        matches!(eff_target, TargetFilter::SelfRef)
+            || (matches!(eff_target, TargetFilter::EventTarget) && target_is_own_object)
+    };
+    let targets_ai_caster = |eff_target: &TargetFilter| {
+        matches!(
+            eff_target,
+            TargetFilter::TriggeringSpellController
+                | TargetFilter::TriggeringPlayer
+                | TargetFilter::Controller
+        )
+    };
+    let affects_ai_permanent = |eff_target: &TargetFilter| {
+        affects_self_or_own_target(eff_target)
+            || targets_ai_caster(eff_target)
+            || matches!(
+                eff_target,
+                TargetFilter::Typed(typed)
+                    if matches!(
+                        typed.controller,
+                        None | Some(
+                            ControllerRef::You
+                                | ControllerRef::ParentTargetController
+                                | ControllerRef::EventTargetController
+                        )
+                    )
+            )
+    };
+    match &*exec.effect {
+        Effect::Counter { .. } => true,
+        Effect::DealDamage {
+            target: eff_target, ..
+        } => targets_ai_caster(eff_target) || affects_self_or_own_target(eff_target),
+        Effect::LoseLife { target, .. } => target.as_ref().is_none_or(targets_ai_caster),
+        Effect::Discard {
+            target: eff_target, ..
+        }
+        | Effect::DiscardCard {
+            target: eff_target, ..
+        } => targets_ai_caster(eff_target),
+        Effect::Sacrifice {
+            target: eff_target, ..
+        }
+        | Effect::Destroy {
+            target: eff_target, ..
+        }
+        | Effect::Bounce {
+            target: eff_target, ..
+        }
+        | Effect::PhaseOut {
+            target: eff_target, ..
+        } => affects_ai_permanent(eff_target),
+        Effect::ChangeZone {
+            target: eff_target,
+            destination: Zone::Exile | Zone::Graveyard | Zone::Hand | Zone::Library,
+            ..
+        } => affects_ai_permanent(eff_target),
+        _ => false,
+    }
+}
+
+fn becomes_target_trigger_benefits_ai(
+    state: &GameState,
+    watcher: &engine::game::game_object::GameObject,
+    trigger: &TriggerDefinition,
+    ai: PlayerId,
+    target: &TargetRef,
+) -> bool {
+    let Some(exec) = trigger.execute.as_deref() else {
+        return false;
+    };
+    if watcher.controller == ai {
+        if let Effect::GiveControl { recipient, .. } = &*exec.effect {
+            return give_control_benefits_ai(state, watcher, recipient, ai, target);
+        }
+        return !becomes_target_trigger_harms_ai(state, exec, ai, target);
+    }
+    if trigger.optional || !engine::game::players::is_opponent(state, ai, watcher.controller) {
+        return false;
+    }
+    let affects_opp_perm = |eff_target: &TargetFilter| {
+        matches!(eff_target, TargetFilter::SelfRef)
+            || (matches!(eff_target, TargetFilter::EventTarget)
+                && matches!(
+                    target,
+                    TargetRef::Object(id)
+                        if state.objects.get(id).is_some_and(|obj| {
+                            engine::game::players::is_opponent(state, ai, obj.controller)
+                        })
+                ))
+    };
+    match &*exec.effect {
+        Effect::Sacrifice {
+            target: eff_target, ..
+        }
+        | Effect::Destroy {
+            target: eff_target, ..
+        }
+        | Effect::Bounce {
+            target: eff_target, ..
+        }
+        | Effect::PhaseOut {
+            target: eff_target, ..
+        } => affects_opp_perm(eff_target),
+        Effect::ChangeZone {
+            target: eff_target,
+            destination: Zone::Exile | Zone::Graveyard | Zone::Hand | Zone::Library,
+            ..
+        } => affects_opp_perm(eff_target) && !has_battlefield_return_in_chain(exec),
+        Effect::GiveControl { recipient, .. } => {
+            give_control_benefits_ai(state, watcher, recipient, ai, target)
+        }
+        Effect::AbandonScheme => true,
+        _ => false,
+    }
+}
+
+/// CR 700.13: whether targeting `target` commits a crime for `ai`.
+fn target_commits_crime(state: &GameState, ai: PlayerId, target: &TargetRef) -> bool {
+    match target {
+        TargetRef::Player(player) => engine::game::players::is_opponent(state, ai, *player),
+        TargetRef::Object(object_id) => {
+            let stack_target_is_opponent = state.stack.iter().any(|entry| {
+                entry.id == *object_id
+                    && engine::game::players::is_opponent(
+                        state,
+                        ai,
+                        stack_object_controller(state, entry),
+                    )
+            });
+            stack_target_is_opponent
+                || state
+                    .objects
+                    .get(object_id)
+                    .is_some_and(|object| match object.zone {
+                        Zone::Battlefield | Zone::Stack => {
+                            engine::game::players::is_opponent(state, ai, object.controller)
+                        }
+                        Zone::Graveyard => {
+                            engine::game::players::is_opponent(state, ai, object.owner)
+                        }
+                        Zone::Library | Zone::Hand | Zone::Exile | Zone::Command => false,
+                    })
+        }
+    }
+}
+
+/// Checks whether a root `Effect::PayCost` trigger action (such as Forsaken
+/// Miner's "you may pay {B}") is affordable after spending `source_id`'s cast.
+fn trigger_pay_cost_affordable(
+    state: &GameState,
+    ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
+    trigger: &TriggerDefinition,
+) -> bool {
+    let Some(exec) = trigger.execute.as_deref() else {
+        return true;
+    };
+    let Effect::PayCost { cost, .. } = &*exec.effect else {
+        return true;
+    };
+    match cost {
+        AbilityCost::Mana { cost: mana_cost } => {
+            let self_cost = if is_spell {
+                display_spell_cost(state, ai, source_id).map_or_else(
+                    || {
+                        state
+                            .objects
+                            .get(&source_id)
+                            .map_or(0, |obj| obj.mana_cost.mana_value())
+                    },
+                    |cost| cost.mana_value(),
+                )
+            } else {
+                0
+            };
+            let remaining = crate::reach::mana_capacity(state, ai).saturating_sub(self_cost);
+            matches!(mana_cost, engine::types::mana::ManaCost::Cost { .. })
+                && mana_cost.mana_value() <= remaining
+        }
+        AbilityCost::PayLife {
+            amount: QuantityExpr::Fixed { value },
+        } => {
+            *value <= 0
+                || state
+                    .players
+                    .get(ai.0 as usize)
+                    .is_some_and(|player| *value < player.life)
+        }
+        _ => true,
+    }
+}
+
+/// CR 601.2c + CR 603.2 + CR 603.3 + CR 700.13: whether targeting `target` with
+/// `source_id` fires an active `BecomesTarget` / `BecomesTargetOnce` or
+/// `CommitCrime` trigger that benefits `ai` regardless of whether the cast's
+/// resolution condition is later met.
+fn targeting_has_useful_trigger(
+    state: &GameState,
+    ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
+    target: &TargetRef,
+) -> bool {
+    if battlefield_active_triggers(state).any(|(watcher, active)| {
+        let trigger = active.definition;
+        matches!(
+            trigger.mode,
+            TriggerMode::BecomesTarget | TriggerMode::BecomesTargetOnce
+        ) && trigger_constraint_allows_firing(
+            state,
+            watcher.controller,
+            trigger,
+            &active.definition_ref,
+        ) && becomes_target_source_matches(
+            state,
+            watcher.controller,
+            ai,
+            source_id,
+            is_spell,
+            trigger.valid_source.as_ref(),
+        ) && becomes_target_subject_matches(state, watcher, trigger, target)
+            && becomes_target_trigger_benefits_ai(state, watcher, trigger, ai, target)
+    }) {
+        return true;
+    }
+
+    if !target_commits_crime(state, ai, target) {
+        return false;
+    }
+
+    let crime_matches =
+        |active: &engine::game::functioning_abilities::ActiveTriggerDefinition<'_>| {
+            let trigger = active.definition;
+            trigger.mode == TriggerMode::CommitCrime
+                && matches!(
+                    trigger.valid_target,
+                    None | Some(TargetFilter::Controller | TargetFilter::Player)
+                )
+                && trigger_constraint_allows_firing(state, ai, trigger, &active.definition_ref)
+                && trigger_pay_cost_affordable(state, ai, source_id, is_spell, trigger)
+        };
+    battlefield_active_triggers(state)
+        .any(|(watcher, active)| watcher.controller == ai && crime_matches(&active))
+        || state
+            .players
+            .get(ai.0 as usize)
+            .into_iter()
+            .flat_map(|p| p.graveyard.iter())
+            .filter_map(|id| state.objects.get(id))
+            .any(|object| {
+                active_trigger_definitions(state, object).any(|active| {
+                    trigger_definition_functions_in_zone(active.definition, Zone::Graveyard)
+                        && crime_matches(&active)
+                })
+            })
+}
+
+/// Whether `target` is a target the gated instruction does something useful
+/// to: either it fires a beneficial targeting/crime trigger (CR 601.2c, CR 603.2,
+/// CR 700.13) regardless of resolution, or it satisfies the gate (CR 608.2c)
+/// and sits on the side the effect is meant for. A harmful payload (destroy,
+/// counter, bounce) is useful only against an object the AI does not control,
+/// a beneficial one only on its own; a contextual one on either. A player
+/// target never satisfies an object gate: the engine's referent for
+/// `TargetMatchesFilter` is an object.
+///
+/// CR 613.1b: a control-changing effect (Commandeer) can move a spell, so its
+/// controller is read from the live stack object, as `is_own_stack_spell`
+/// does.
+#[allow(clippy::too_many_arguments)]
+fn gated_target_is_useful(
+    state: &GameState,
+    ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
+    target: &TargetRef,
+    gate: &TargetFilter,
+    filter_context: &engine::game::filter::FilterContext<'_>,
+    polarity: EffectPolarity,
+) -> bool {
+    if targeting_has_useful_trigger(state, ai, source_id, is_spell, target) {
+        return true;
+    }
+    let TargetRef::Object(id) = target else {
+        return false;
+    };
+    let Some(object) = state.objects.get(id) else {
+        return false;
+    };
+    if !engine::game::filter::matches_target_filter(state, *id, gate, filter_context) {
+        return false;
+    }
+    let controller = state
+        .stack
+        .iter()
+        .find(|entry| entry.id == *id)
+        .map_or(object.controller, |entry| {
+            stack_object_controller(state, entry)
+        });
+    match polarity {
+        EffectPolarity::Harmful => controller != ai,
+        EffectPolarity::Beneficial => controller == ai,
+        EffectPolarity::Contextual => true,
+    }
+}
+
+/// Target choice for a whole-ability target gate (see
+/// [`whole_ability_target_gate`]): a target that fails the gate (and triggers
+/// no beneficial targeting/crime hook), or that the gated effect would only
+/// hurt the AI with, is rejected while another legal target in the same slot
+/// would make the ability do its work. The alternative requirement is what keeps
+/// the choice pool non-empty: when no useful target is legal, every choice is
+/// equally a no-op and the gate does not pick among them.
+fn reject_unmet_target_gate(ctx: &PolicyContext<'_>, target: &TargetRef) -> Option<GateDecision> {
+    let WaitingFor::TargetSelection {
+        pending_cast,
+        target_slots,
+        ..
+    } = &ctx.decision.waiting_for
+    else {
+        return None;
+    };
+    let [slot] = target_slots.as_slice() else {
+        return None;
+    };
+    let ability = &pending_cast.ability;
+    let gate = resolved_target_gate(ability)?;
+    let filter_context = engine::game::filter::FilterContext::from_ability(ability);
+    let polarity = effect_polarity(&ability.effect);
+    let is_spell = pending_cast.activation_ability_index.is_none();
+    let useful = |candidate: &TargetRef| {
+        gated_target_is_useful(
+            ctx.state,
+            ctx.ai_player,
+            pending_cast.object_id,
+            is_spell,
+            candidate,
+            gate,
+            &filter_context,
+            polarity,
+        )
+    };
+    if useful(target) {
+        return None;
+    }
+    slot.legal_targets
+        .iter()
+        .any(useful)
+        .then_some(GateDecision::Reject)
+}
+
+/// Whether a spell or ability definition is a whole-ability target gate (see
+/// [`whole_ability_target_gate`]) with no legal target it would do anything
+/// useful to: every legal target fails the gate (or is on the wrong side for
+/// its effect) and fires no beneficial targeting/crime trigger. Unbound X in the
+/// target filter is never a proof (CR 107.3a + CR 601.2b: X is announced before
+/// targets).
+fn definition_target_gate_is_futile(
+    state: &GameState,
+    ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
+    definition: &AbilityDefinition,
+) -> bool {
+    let Some(gate) = definition_target_gate(definition) else {
+        return false;
+    };
+    let Some(target_filter) = definition.effect.target_filter() else {
+        return false;
+    };
+    let resolved = build_resolved_from_def(definition, source_id, ai);
+    if ability_target_legality_needs_chosen_x(&resolved, definition.distribute.as_ref()) {
+        return false;
+    }
+    let filter_context = engine::game::filter::FilterContext::from_ability(&resolved);
+    let polarity = effect_polarity(&definition.effect);
+    !find_legal_targets(state, target_filter, ai, source_id)
+        .iter()
+        .any(|target| {
+            gated_target_is_useful(
+                state,
+                ai,
+                source_id,
+                is_spell,
+                target,
+                gate,
+                &filter_context,
+                polarity,
+            )
+        })
+}
+
+/// Whether every mode the candidate can still resolve is a futile whole-ability
+/// target gate ([`definition_target_gate_is_futile`]).
+///
+/// * `CastSpell` — every spell ability (every mode of a modal spell, CR 601.2b:
+///   none is chosen yet) must be futile; one live mode keeps the cast.
+/// * `SelectModes` — the modes the candidate commits to (CR 700.2a), which also
+///   covers a modal activated ability at its `AbilityModeChoice`.
+///
+/// A plain activation is not read here: resolving its effective definition
+/// clones it per candidate. Its target choice is still covered by
+/// [`reject_unmet_target_gate`].
+///
+/// The card-local shape test runs before any legal-target walk, so only a
+/// member of the class pays for `find_legal_targets`.
+fn candidate_target_gates_are_futile(ctx: &PolicyContext<'_>) -> bool {
+    let ai = ctx.ai_player;
+    match &ctx.candidate.action {
+        GameAction::CastSpell {
+            object_id, card_id, ..
+        } => {
+            let Some(object) = ctx.state.objects.get(object_id) else {
+                return false;
+            };
+            if object.card_id != *card_id {
+                return false;
+            }
+            modal_spell_mode_ability_refs(object).next().is_some()
+                && modal_spell_mode_ability_refs(object)
+                    .all(|definition| definition_target_gate(definition).is_some())
+                && modal_spell_mode_ability_refs(object).all(|definition| {
+                    definition_target_gate_is_futile(ctx.state, ai, *object_id, true, definition)
+                })
+        }
+        GameAction::SelectModes { indices } => {
+            let modes = selected_mode_abilities(ctx.state, &ctx.decision.waiting_for, indices);
+            let Some(source_id) = ctx.source_object().map(|object| object.id) else {
+                return false;
+            };
+            let is_spell = matches!(ctx.decision.waiting_for, WaitingFor::ModeChoice { .. });
+            !modes.is_empty()
+                && modes
+                    .iter()
+                    .all(|definition| definition_target_gate(definition).is_some())
+                && modes.iter().all(|definition| {
+                    definition_target_gate_is_futile(ctx.state, ai, source_id, is_spell, definition)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// A cast, activation or mode choice whose only payload is a target gate no
+/// legal target satisfies resolves to nothing (CR 608.2c). It is rejected
+/// unless the cast itself is the value: a cast payoff on the AI's battlefield
+/// (`own_cast_payoff_on_battlefield`). At a mode choice the rejection applies
+/// only while another issued mode choice is not futile, so the forced choice
+/// keeps at least one option.
+fn reject_futile_target_gate(ctx: &PolicyContext<'_>) -> bool {
+    if !candidate_target_gates_are_futile(ctx) {
+        return false;
+    }
+    if own_cast_payoff_on_battlefield(ctx.state, ctx.ai_player) {
+        return false;
+    }
+    if !matches!(ctx.candidate.action, GameAction::SelectModes { .. }) {
+        return true;
+    }
+    ctx.decision.candidates.iter().any(|sibling| {
+        matches!(sibling.action, GameAction::SelectModes { .. })
+            && sibling.action != ctx.candidate.action
+            && !candidate_target_gates_are_futile(&PolicyContext {
+                state: ctx.state,
+                decision: ctx.decision,
+                candidate: sibling,
+                ai_player: ctx.ai_player,
+                config: ctx.config,
+                context: ctx.context,
+                cast_facts: None,
+                search_depth: ctx.search_depth,
+            })
+    })
+}
+
+/// Whether a permanent the AI controls pays off the cast of a spell itself:
+/// prowess (CR 702.108a) or a caster-scoped spell-cast trigger (CR 601.2i +
+/// CR 603.2, the Guttersnipe / Aetherflux Reservoir / magecraft shapes). A
+/// cast that does nothing else is still worth that trigger, so the dead-cast
+/// vetoes stand down for it. One walk of the battlefield, no target or mana
+/// sweep.
+pub(crate) fn own_cast_payoff_on_battlefield(state: &GameState, ai: PlayerId) -> bool {
+    state
+        .battlefield
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .filter(|object| object.controller == ai)
+        .any(object_pays_off_casts)
+}
+
+/// Card-local half of [`own_cast_payoff_on_battlefield`].
+pub(crate) fn object_pays_off_casts(object: &engine::game::game_object::GameObject) -> bool {
+    has_prowess_parts(&object.keywords)
+        || is_cast_payoff_parts(
+            object
+                .trigger_definitions
+                .iter_unchecked()
+                .map(|entry| &entry.definition),
+        )
 }
 
 /// Whether any effect deals damage (fixed or variable).
@@ -9790,20 +10704,25 @@ mod tests {
         );
     }
 
-    /// The announcement gate must retain useful counters before target selection.
+    /// The announcement gate must retain useful counters before target selection:
+    /// countering the AI's own ability, and redirecting its own spell (with or
+    /// without a rider). A counter-rooted cantrip ("Counter target noncreature
+    /// spell. Draw a card.") aimed only at its own spell is no longer one: CR
+    /// 701.6a puts both cards in the graveyard for one card drawn
+    /// (`rider_counter_aimed_only_at_own_spells_is_rejected`).
     #[test]
     fn useful_self_counter_casts_remain_in_the_engine_issued_pool() {
         let config = create_config(AiDifficulty::VeryHard, Platform::Wasm);
         for (name, oracle, targets_ability) in [
             ("Stifle", "Counter target activated or triggered ability.", true),
             (
-                "Mixed Counter Probe",
-                "Counter target noncreature spell. Draw a card.",
+                "Memory Lapse",
+                "Counter target spell. If that spell is countered this way, put it on top of its owner's library instead of into that player's graveyard.",
                 false,
             ),
             (
-                "Memory Lapse",
-                "Counter target spell. If that spell is countered this way, put it on top of its owner's library instead of into that player's graveyard.",
+                "Remand",
+                "Counter target spell. If that spell is countered this way, put it into its owner's hand instead of into that player's graveyard.\nDraw a card.",
                 false,
             ),
         ] {
@@ -9837,7 +10756,7 @@ mod tests {
             } else {
                 push_stack_spell(runner.state_mut(), P0, "Counterspell", CoreType::Instant);
             }
-            if name != "Memory Lapse" {
+            if !matches!(name, "Memory Lapse" | "Remand") {
                 push_stack_spell(runner.state_mut(), P1, "Makindi Sliderunner", CoreType::Creature);
             }
             let state = runner.state_mut();
@@ -12677,6 +13596,810 @@ mod tests {
                 "lethal {lethal}"
             );
         }
+    }
+
+    // ---- Shared production-path helpers for the dead-cast gates ----
+
+    use engine::types::mana::ManaColor;
+
+    /// The engine-issued pool at `state` and what survives the gate, as actions.
+    fn issued_and_gated(state: &GameState) -> (Vec<GameAction>, Vec<GameAction>) {
+        let config = create_config(AiDifficulty::VeryHard, Platform::Wasm);
+        let issued = engine::ai_support::candidate_actions(state);
+        let decision = AiDecisionContext {
+            waiting_for: state.waiting_for.clone(),
+            candidates: issued.clone(),
+        };
+        let gated = gate_candidates(
+            state,
+            &decision,
+            issued.clone(),
+            P0,
+            &config,
+            &AiContext::empty(&config.weights),
+        );
+        (
+            issued
+                .into_iter()
+                .map(|candidate| candidate.action)
+                .collect(),
+            gated
+                .into_iter()
+                .map(|candidate| candidate.candidate.action)
+                .collect(),
+        )
+    }
+
+    fn cast_action(state: &GameState, spell: ObjectId) -> GameAction {
+        GameAction::CastSpell {
+            object_id: spell,
+            card_id: state.objects[&spell].card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Auto,
+        }
+    }
+
+    fn paint(state: &mut GameState, id: ObjectId, color: ManaColor) {
+        let object = state.objects.get_mut(&id).unwrap();
+        object.color = vec![color];
+        object.base_color = vec![color];
+    }
+
+    // ---- CR 608.2c: whole-ability "if it's [quality]" target gates ----
+
+    const PYROBLAST_ORACLE: &str =
+        "Choose one —\n• Counter target spell if it's blue.\n• Destroy target permanent if it's blue.";
+    const GUTTERSNIPE_ORACLE: &str =
+        "Whenever you cast an instant or sorcery spell, this creature deals 2 damage to each opponent.";
+
+    /// Pyroblast in P0's hand with {R} floating and P1's red instant on the
+    /// stack, priority to P0 on P1's turn. `permanents` are (controller,
+    /// colour) creatures put onto the battlefield first.
+    fn pyroblast_board(
+        permanents: &[(PlayerId, ManaColor)],
+        payoff: bool,
+    ) -> (GameRunner, ObjectId, Vec<ObjectId>) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let pyroblast = scenario
+            .add_spell_to_hand_from_oracle(P0, "Pyroblast", true, PYROBLAST_ORACLE)
+            .with_mana_cost(ManaCost::Cost {
+                generic: 0,
+                shards: vec![ManaCostShard::Red],
+            })
+            .id();
+        scenario.with_mana_pool(P0, pooled_mana(ManaType::Red, 1));
+        let creatures = permanents
+            .iter()
+            .map(|(controller, color)| {
+                scenario
+                    .add_creature(*controller, "Gate Probe", 2, 2)
+                    .with_color(vec![*color])
+                    .id()
+            })
+            .collect::<Vec<_>>();
+        if payoff {
+            scenario.add_creature_from_oracle(P0, "Guttersnipe", 2, 2, GUTTERSNIPE_ORACLE);
+        }
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        let red = push_stack_spell(state, P1, "Lightning Bolt", CoreType::Instant);
+        paint(state, red, ManaColor::Red);
+        set_priority_window(state, Phase::PreCombatMain, P1);
+        (runner, pyroblast, creatures)
+    }
+
+    /// Reach guard: the parser lowers both Pyroblast modes to the whole-ability
+    /// target gate the proof reads.
+    fn assert_pyroblast_shape(state: &GameState, pyroblast: ObjectId) {
+        let object = &state.objects[&pyroblast];
+        assert!(object.modal.is_some(), "reach guard: Pyroblast is modal");
+        let modes = modal_spell_mode_ability_refs(object).collect::<Vec<_>>();
+        assert_eq!(modes.len(), 2);
+        assert!(
+            modes
+                .iter()
+                .all(|mode| definition_target_gate(mode).is_some()),
+            "reach guard: both modes are whole-ability target gates: {modes:#?}"
+        );
+    }
+
+    /// Nothing blue anywhere: both modes resolve to nothing.
+    #[test]
+    fn target_gate_cast_with_no_matching_target_is_rejected() {
+        let (mut runner, pyroblast, _) = pyroblast_board(&[(P1, ManaColor::Red)], false);
+        assert_pyroblast_shape(runner.state(), pyroblast);
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject
+        );
+    }
+
+    /// Non-vacuity: an opponent's blue permanent is a live destroy target.
+    #[test]
+    fn target_gate_cast_with_a_matching_opponent_target_is_allowed() {
+        let (mut runner, pyroblast, _) = pyroblast_board(&[(P1, ManaColor::Blue)], false);
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject
+        );
+    }
+
+    /// A blue permanent the AI controls satisfies the gate but the payload
+    /// would only destroy the AI's own card: still nothing worth casting for.
+    #[test]
+    fn target_gate_cast_whose_only_match_is_the_ais_own_is_rejected() {
+        let (mut runner, pyroblast, _) = pyroblast_board(&[(P0, ManaColor::Blue)], false);
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject
+        );
+    }
+
+    /// A cast payoff on the AI's battlefield makes the cast itself the value.
+    #[test]
+    fn target_gate_cast_with_a_cast_payoff_stands_down() {
+        let (mut runner, pyroblast, _) = pyroblast_board(&[(P1, ManaColor::Red)], true);
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject
+        );
+    }
+
+    /// Production path: the engine issues the futile cast, the gate removes it,
+    /// and an opponent's blue permanent brings it back.
+    #[test]
+    fn target_gate_cast_is_gated_from_the_engine_issued_pool() {
+        let (runner, pyroblast, _) = pyroblast_board(&[(P1, ManaColor::Red)], false);
+        let cast = cast_action(runner.state(), pyroblast);
+        let (issued, gated) = issued_and_gated(runner.state());
+        assert!(
+            issued.contains(&cast),
+            "reach guard: the engine issues the cast"
+        );
+        assert!(!gated.contains(&cast), "the futile cast must be gated");
+
+        let (runner, pyroblast, _) = pyroblast_board(&[(P1, ManaColor::Blue)], false);
+        let cast = cast_action(runner.state(), pyroblast);
+        let (_, gated) = issued_and_gated(runner.state());
+        assert!(
+            gated.contains(&cast),
+            "a live destroy target keeps the cast"
+        );
+    }
+
+    /// CR 700.2a: at the mode choice the counter mode has no blue spell to
+    /// counter while the destroy mode has a blue opponent permanent: the futile
+    /// mode is pruned and the live one kept.
+    #[test]
+    fn target_gate_prunes_the_futile_mode_and_keeps_the_live_one() {
+        let (mut runner, pyroblast, _) = pyroblast_board(&[(P1, ManaColor::Blue)], false);
+        let cast = cast_action(runner.state(), pyroblast);
+        runner.act(cast).expect("the engine announces Pyroblast");
+        assert!(
+            matches!(runner.state().waiting_for, WaitingFor::ModeChoice { .. }),
+            "reach guard: mode choice, got {:?}",
+            runner.state().waiting_for
+        );
+        let counter = GameAction::SelectModes { indices: vec![0] };
+        let destroy = GameAction::SelectModes { indices: vec![1] };
+        let (issued, gated) = issued_and_gated(runner.state());
+        assert!(issued.contains(&counter) && issued.contains(&destroy));
+        assert!(
+            !gated.contains(&counter),
+            "the futile counter mode is pruned"
+        );
+        assert!(gated.contains(&destroy), "the live destroy mode is kept");
+    }
+
+    /// Forced-choice safety: when every mode is futile (the cast was taken
+    /// anyway), the mode choice is not emptied.
+    #[test]
+    fn target_gate_never_empties_an_all_futile_mode_choice() {
+        let (mut runner, pyroblast, _) = pyroblast_board(&[(P1, ManaColor::Red)], false);
+        let cast = cast_action(runner.state(), pyroblast);
+        runner.act(cast).expect("the engine announces Pyroblast");
+        let (issued, gated) = issued_and_gated(runner.state());
+        let modes = |actions: &[GameAction]| {
+            actions
+                .iter()
+                .filter(|action| matches!(action, GameAction::SelectModes { .. }))
+                .count()
+        };
+        assert!(modes(&issued) >= 2, "reach guard: both modes issued");
+        assert_eq!(modes(&gated), modes(&issued), "no mode is pruned");
+    }
+
+    /// Target choice inside the destroy mode: the red creature fails the gate,
+    /// the blue one holds it; with no blue creature at all nothing is pruned.
+    #[test]
+    fn target_gate_target_choice_prefers_a_target_the_gate_holds_for() {
+        let (mut runner, pyroblast, creatures) =
+            pyroblast_board(&[(P1, ManaColor::Red), (P1, ManaColor::Blue)], false);
+        let cast = cast_action(runner.state(), pyroblast);
+        runner.act(cast).expect("the engine announces Pyroblast");
+        runner
+            .act(GameAction::SelectModes { indices: vec![1] })
+            .expect("destroy mode");
+        assert!(
+            matches!(
+                runner.state().waiting_for,
+                WaitingFor::TargetSelection { .. }
+            ),
+            "reach guard: target selection, got {:?}",
+            runner.state().waiting_for
+        );
+        let choose = |id: ObjectId| GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(id)),
+        };
+        let (issued, gated) = issued_and_gated(runner.state());
+        assert!(issued.contains(&choose(creatures[0])) && issued.contains(&choose(creatures[1])));
+        assert!(
+            !gated.contains(&choose(creatures[0])),
+            "the red creature is a no-op target"
+        );
+        assert!(
+            gated.contains(&choose(creatures[1])),
+            "the blue creature is kept"
+        );
+
+        let (mut runner, pyroblast, creatures) =
+            pyroblast_board(&[(P1, ManaColor::Red), (P1, ManaColor::Green)], false);
+        let cast = cast_action(runner.state(), pyroblast);
+        runner.act(cast).expect("the engine announces Pyroblast");
+        runner
+            .act(GameAction::SelectModes { indices: vec![1] })
+            .expect("destroy mode");
+        let (_, gated) = issued_and_gated(runner.state());
+        assert!(
+            gated.contains(&choose(creatures[0])) && gated.contains(&choose(creatures[1])),
+            "with no target the gate holds for, the choice is not narrowed"
+        );
+    }
+
+    /// CR 601.2c + CR 603.2 + CR 603.3 + CR 700.13: targeting/crime triggers
+    /// fire at target declaration regardless of whether a resolution condition
+    /// succeeds, so targets that trigger opponent-harming removal or AI payoffs
+    /// preserve the cast, mode, and target choice while punishing/defensive
+    /// opponent triggers remain rejected.
+    #[test]
+    fn target_gate_accounts_for_becomes_target_and_crime_triggers() {
+        let db = crate::test_support::shared_integration_card_db();
+        let empty_stack_pyroblast = |build: &mut dyn FnMut(&mut GameScenario)| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            let pyroblast = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pyroblast", true, PYROBLAST_ORACLE)
+                .with_mana_cost(ManaCost::Cost {
+                    generic: 0,
+                    shards: vec![ManaCostShard::Red],
+                })
+                .id();
+            scenario.with_mana_pool(P0, pooled_mana(ManaType::Red, 1));
+            build(&mut scenario);
+            let mut runner = scenario.build();
+            set_priority_window(runner.state_mut(), Phase::PreCombatMain, P0);
+            (runner, pyroblast)
+        };
+
+        // 1. Opponent Skulking Ghost + red creature, empty stack, no blue permanents:
+        //    CastSpell kept, counter mode pruned at ModeChoice, and non-triggering red
+        //    creature pruned in favor of Skulking Ghost at TargetSelection.
+        let mut ghost_id = ObjectId(0);
+        let mut red_id = ObjectId(0);
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            ghost_id = scenario.add_real_card(P1, "Skulking Ghost", Zone::Battlefield, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        let cast = cast_action(runner.state(), pyroblast);
+        let (issued, gated) = issued_and_gated(runner.state());
+        assert!(
+            issued.contains(&cast),
+            "reach guard: the engine issues Pyroblast"
+        );
+        assert!(
+            gated.contains(&cast),
+            "targeting Skulking Ghost preserves Pyroblast on an empty non-blue board"
+        );
+        runner.act(cast).expect("the engine announces Pyroblast");
+        assert!(
+            matches!(runner.state().waiting_for, WaitingFor::ModeChoice { .. }),
+            "reach guard: mode choice, got {:?}",
+            runner.state().waiting_for
+        );
+        let counter_mode = GameAction::SelectModes { indices: vec![0] };
+        let destroy_mode = GameAction::SelectModes { indices: vec![1] };
+        let (issued_modes, gated_modes) = issued_and_gated(runner.state());
+        assert!(
+            !issued_modes.contains(&counter_mode) && issued_modes.contains(&destroy_mode),
+            "reach guard: empty stack offers only destroy mode (CR 700.2a)"
+        );
+        assert!(
+            gated_modes.contains(&destroy_mode),
+            "destroy mode reaches Skulking Ghost and stays live"
+        );
+        runner.act(destroy_mode).expect("destroy mode chosen");
+        assert!(
+            matches!(
+                runner.state().waiting_for,
+                WaitingFor::TargetSelection { .. }
+            ),
+            "reach guard: target selection, got {:?}",
+            runner.state().waiting_for
+        );
+        let choose = |id: ObjectId| GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(id)),
+        };
+        let (_, gated_targets) = issued_and_gated(runner.state());
+        assert!(
+            gated_targets.contains(&choose(ghost_id)),
+            "Skulking Ghost triggers sacrifice on target declaration and stays kept"
+        );
+        assert!(
+            !gated_targets.contains(&choose(red_id)),
+            "ordinary non-blue creature does nothing and is pruned when Ghost is legal"
+        );
+
+        // 2. Negative controls: punishing or opponent draw triggers (Ashenmoor
+        //    Liege, Shapers' Sanctuary, Bonecrusher Giant), optional opponent
+        //    self-sacrifice (`Optional Phantom` exercising `trigger.optional`),
+        //    and AI's own Skulking Ghost or Lava Runner stay rejected.
+        for card in ["Ashenmoor Liege", "Shapers' Sanctuary", "Bonecrusher Giant"] {
+            let mut p1_creature = ObjectId(0);
+            let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+                scenario.add_real_card(P1, card, Zone::Battlefield, db);
+                if card == "Shapers' Sanctuary" {
+                    p1_creature = scenario.add_creature(P1, "Red Probe", 2, 2).id();
+                }
+            });
+            if p1_creature != ObjectId(0) {
+                paint(runner.state_mut(), p1_creature, ManaColor::Red);
+            }
+            assert_eq!(
+                gate_cast(runner.state_mut(), pyroblast),
+                GateDecision::Reject,
+                "opponent {card} should not justify a futile Pyroblast"
+            );
+        }
+        let mut opt_id = ObjectId(0);
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            opt_id = scenario
+                .add_creature_from_oracle(
+                    P1,
+                    "Optional Phantom",
+                    2,
+                    2,
+                    "Whenever this creature becomes the target of a spell or ability, you may sacrifice it.",
+                )
+                .id();
+        });
+        assert!(
+            active_trigger_definitions(runner.state(), &runner.state().objects[&opt_id]).any(
+                |active| {
+                    active.definition.mode == TriggerMode::BecomesTarget
+                        && active.definition.optional
+                        && active.definition.execute.as_deref().is_some_and(|exec| {
+                            matches!(
+                                &*exec.effect,
+                                Effect::Sacrifice {
+                                    target: TargetFilter::SelfRef,
+                                    ..
+                                }
+                            )
+                        })
+                }
+            ),
+            "reach guard: Optional Phantom has optional self-sacrifice trigger"
+        );
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "optional opponent self-sacrifice trigger must stay rejected"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Skulking Ghost", Zone::Battlefield, db);
+        });
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "AI's own Skulking Ghost should stay rejected"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Lava Runner", Zone::Battlefield, db);
+            scenario.add_basic_land(P0, ManaColor::Red);
+        });
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "AI's own Lava Runner forces AI to sacrifice a land and stays rejected"
+        );
+
+        // 2b. Fractured Loyalty: keeps Pyroblast when enchanting an opponent's
+        //     creature (under either player's control of the Aura), and rejects
+        //     when enchanting the AI's own creature (under either player's control).
+        for (aura_owner, creature_owner, expect_kept) in [
+            (P1, P1, true),
+            (P0, P1, true),
+            (P0, P0, false),
+            (P1, P0, false),
+        ] {
+            let mut loyalty_id = ObjectId(0);
+            let mut host_id = ObjectId(0);
+            let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+                // CR 303.4f: add the host creature first so Fractured Loyalty's
+                // battlefield entry automatically attaches to its sole legal host.
+                host_id = scenario
+                    .add_creature(creature_owner, "Red Probe", 2, 2)
+                    .id();
+                loyalty_id =
+                    scenario.add_real_card(aura_owner, "Fractured Loyalty", Zone::Battlefield, db);
+            });
+            paint(runner.state_mut(), host_id, ManaColor::Red);
+            assert_eq!(
+                runner.state().objects[&loyalty_id].zone,
+                Zone::Battlefield,
+                "reach guard: Fractured Loyalty entered the battlefield"
+            );
+            assert_eq!(
+                runner.state().objects[&loyalty_id].attached_to,
+                Some(engine::game::game_object::AttachTarget::Object(host_id)),
+                "reach guard: Fractured Loyalty is attached to the host creature"
+            );
+            if expect_kept {
+                assert_ne!(
+                    gate_cast(runner.state_mut(), pyroblast),
+                    GateDecision::Reject,
+                    "Fractured Loyalty steals opponent creature ({aura_owner:?}, {creature_owner:?})"
+                );
+            } else {
+                assert_eq!(
+                    gate_cast(runner.state_mut(), pyroblast),
+                    GateDecision::Reject,
+                    "Fractured Loyalty on AI's own creature changes control to nobody new ({aura_owner:?}, {creature_owner:?})"
+                );
+            }
+        }
+
+        // 3. Global Horobi watcher: keeps cast against opponent creatures, stays
+        //    rejected when AI controls Horobi and no opponent permanent exists.
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P1, "Horobi, Death's Wail", Zone::Battlefield, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "opponent Horobi turns Pyroblast into creature removal"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Horobi, Death's Wail", Zone::Battlefield, db);
+        });
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "AI Horobi with only own creature stays rejected"
+        );
+
+        // 4. AI beneficial BecomesTarget triggers: Goldspan Dragon always triggers;
+        //    Heartfire Hero (Valiant) keeps Pyroblast until its OncePerTurn limit
+        //    has already fired.
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Goldspan Dragon", Zone::Battlefield, db);
+        });
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "targeting own Goldspan Dragon generates a Treasure"
+        );
+        let mut hero_id = ObjectId(0);
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            hero_id = scenario.add_real_card(P0, "Heartfire Hero", Zone::Battlefield, db);
+        });
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "unspent Valiant keeps Pyroblast live"
+        );
+        let hero_ledger_ref =
+            active_trigger_definitions(runner.state(), &runner.state().objects[&hero_id])
+                .find(|active| active.definition.mode == TriggerMode::BecomesTarget)
+                .map(|active| {
+                    active
+                        .definition_ref
+                        .limit_ledger_ref(active.definition)
+                        .into_owned()
+                })
+                .expect("Heartfire Hero has BecomesTarget trigger");
+        runner
+            .state_mut()
+            .triggers_fired_this_turn
+            .insert(hero_ledger_ref);
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "spent OncePerTurn Valiant leaves Pyroblast futile"
+        );
+
+        // 5. AI CommitCrime payoff (CR 700.13): Gisa, the Hellraiser keeps Pyroblast
+        //    when an opponent permanent can be targeted, and rejects with only own.
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Gisa, the Hellraiser", Zone::Battlefield, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "targeting opponent permanent commits a crime for Gisa"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Gisa, the Hellraiser", Zone::Battlefield, db);
+        });
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "targeting own permanent is not a crime"
+        );
+
+        // 5b. Graveyard CommitCrime trigger (CR 700.13): Forsaken Miner in P0's
+        //     graveyard keeps Pyroblast when an opponent permanent can be
+        //     targeted AND its {B} return cost is affordable after Pyroblast,
+        //     and rejects without {B} or when only P0 permanents exist.
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Forsaken Miner", Zone::Graveyard, db);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "graveyard Forsaken Miner with {{B}} available triggers on targeting opponent permanent"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Forsaken Miner", Zone::Graveyard, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "graveyard Forsaken Miner without {{B}} to pay cannot return and stays rejected"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Forsaken Miner", Zone::Graveyard, db);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let own = scenario.add_creature(P0, "Own Probe", 2, 2);
+            red_id = own.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "graveyard Forsaken Miner does not trigger when targeting own permanent"
+        );
+    }
+
+    // ---- CR 701.6a: counter-rooted rider chains aimed only at own spells ----
+
+    const SWAN_SONG_ORACLE: &str = "Counter target enchantment, instant, or sorcery spell. Its controller creates a 2/2 blue Bird creature token with flying.";
+    const OFFER_ORACLE: &str = "Counter target noncreature spell. Its controller creates two Treasure tokens. (They're artifacts with \"{T}, Sacrifice this token: Add one mana of any color.\")";
+    const ARCANE_DENIAL_ORACLE: &str = "Counter target spell. Its controller may draw up to two cards at the beginning of the next turn's upkeep.\nYou draw a card at the beginning of the next turn's upkeep.";
+    const MANA_DRAIN_ORACLE: &str = "Counter target spell. At the beginning of your next main phase, add an amount of {C} equal to that spell's mana value.";
+
+    const RIDER_COUNTERS: [(&str, &str); 5] = [
+        ("Swan Song", SWAN_SONG_ORACLE),
+        ("An Offer You Can't Refuse", OFFER_ORACLE),
+        ("Arcane Denial", ARCANE_DENIAL_ORACLE),
+        ("Mana Drain", MANA_DRAIN_ORACLE),
+        // The plain cantrip counter that
+        // `useful_self_counter_casts_remain_in_the_engine_issued_pool` used to keep.
+        (
+            "Cantrip Counter Probe",
+            "Counter target noncreature spell. Draw a card.",
+        ),
+    ];
+
+    /// `name` in P0's hand with {U} floating and `stack` pushed bottom to top
+    /// as (controller, type) spells; priority to P0 on P1's turn.
+    fn rider_counter_board(
+        name: &str,
+        oracle: &str,
+        stack: &[(PlayerId, CoreType)],
+    ) -> (GameRunner, ObjectId, Vec<ObjectId>) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let counter = scenario
+            .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+            .with_mana_cost(ManaCost::Cost {
+                generic: 0,
+                shards: vec![ManaCostShard::Blue],
+            })
+            .id();
+        scenario.with_mana_pool(P0, pooled_mana(ManaType::Blue, 1));
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        let spells = stack
+            .iter()
+            .map(|(controller, core_type)| {
+                push_stack_spell(state, *controller, "Stack Probe", *core_type)
+            })
+            .collect();
+        set_priority_window(state, Phase::PreCombatMain, P1);
+        (runner, counter, spells)
+    }
+
+    fn assert_rider_counter_shape(state: &GameState, counter: ObjectId, name: &str) {
+        let object = &state.objects[&counter];
+        let definitions = modal_spell_mode_ability_refs(object).collect::<Vec<_>>();
+        assert!(object.modal.is_none(), "reach guard: {name} is not modal");
+        assert!(
+            definitions
+                .iter()
+                .all(|definition| is_counter_rooted_definition(definition)),
+            "reach guard: {name} is counter-rooted: {definitions:#?}"
+        );
+        assert!(
+            !is_pure_counter_payload(
+                &definitions
+                    .iter()
+                    .flat_map(|definition| collect_definition_effects_with(
+                        definition,
+                        ModeWalk::RootOnly
+                    ))
+                    .collect::<Vec<_>>()
+            ),
+            "reach guard: {name} carries a rider, so the old pure-counter proof missed it"
+        );
+    }
+
+    /// Every rider counter whose only legal targets are the AI's own spells is
+    /// rejected at the cast, and one opponent spell in reach keeps it.
+    #[test]
+    fn rider_counter_aimed_only_at_own_spells_is_rejected() {
+        for (name, oracle) in RIDER_COUNTERS {
+            let (mut runner, counter, _) = rider_counter_board(
+                name,
+                oracle,
+                &[(P1, CoreType::Creature), (P0, CoreType::Instant)],
+            );
+            assert_rider_counter_shape(runner.state(), counter, name);
+            // Swan Song and the Offer can't reach a creature spell; the other
+            // two can, so their foreign creature spell keeps the cast.
+            let reaches_creature = matches!(name, "Arcane Denial" | "Mana Drain");
+            assert_eq!(
+                gate_cast(runner.state_mut(), counter) == GateDecision::Reject,
+                !reaches_creature,
+                "{name} with an opponent creature spell and its own instant"
+            );
+
+            let (mut runner, counter, _) =
+                rider_counter_board(name, oracle, &[(P0, CoreType::Instant)]);
+            assert_eq!(
+                gate_cast(runner.state_mut(), counter),
+                GateDecision::Reject,
+                "{name} over only its own instant"
+            );
+
+            let (mut runner, counter, _) = rider_counter_board(
+                name,
+                oracle,
+                &[(P1, CoreType::Instant), (P0, CoreType::Instant)],
+            );
+            assert_ne!(
+                gate_cast(runner.state_mut(), counter),
+                GateDecision::Reject,
+                "{name} with an opponent instant in reach"
+            );
+        }
+    }
+
+    /// Production path: the engine issues the Offer cast, the gate removes it;
+    /// an opponent noncreature spell keeps it.
+    #[test]
+    fn rider_counter_is_gated_from_the_engine_issued_pool() {
+        let (runner, offer, _) = rider_counter_board(
+            "An Offer You Can't Refuse",
+            OFFER_ORACLE,
+            &[(P1, CoreType::Creature), (P0, CoreType::Instant)],
+        );
+        let cast = cast_action(runner.state(), offer);
+        let (issued, gated) = issued_and_gated(runner.state());
+        assert!(
+            issued.contains(&cast),
+            "reach guard: the engine issues the cast"
+        );
+        assert!(!gated.contains(&cast), "the self-counter must be gated");
+
+        let (runner, offer, _) = rider_counter_board(
+            "An Offer You Can't Refuse",
+            OFFER_ORACLE,
+            &[(P1, CoreType::Instant), (P0, CoreType::Instant)],
+        );
+        let cast = cast_action(runner.state(), offer);
+        let (_, gated) = issued_and_gated(runner.state());
+        assert!(gated.contains(&cast), "a foreign target keeps the cast");
+    }
+
+    /// Target choice: with the opponent's instant and the AI's own both legal,
+    /// Swan Song's own-spell choice is pruned and the foreign one kept.
+    #[test]
+    fn rider_counter_target_choice_prunes_the_ais_own_spell() {
+        let (mut runner, swan_song, spells) = rider_counter_board(
+            "Swan Song",
+            SWAN_SONG_ORACLE,
+            &[(P1, CoreType::Instant), (P0, CoreType::Instant)],
+        );
+        let cast = cast_action(runner.state(), swan_song);
+        runner.act(cast).expect("the engine announces Swan Song");
+        assert!(
+            matches!(
+                runner.state().waiting_for,
+                WaitingFor::TargetSelection { .. }
+            ),
+            "reach guard: target selection, got {:?}",
+            runner.state().waiting_for
+        );
+        let choose = |id: ObjectId| GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(id)),
+        };
+        let (issued, gated) = issued_and_gated(runner.state());
+        assert!(issued.contains(&choose(spells[0])) && issued.contains(&choose(spells[1])));
+        assert!(
+            gated.contains(&choose(spells[0])),
+            "the opponent's spell is kept"
+        );
+        assert!(
+            !gated.contains(&choose(spells[1])),
+            "the AI's own spell is pruned"
+        );
+    }
+
+    /// Boundary: an "unless pays" counter is not a self-counter.
+    #[test]
+    fn counter_with_an_unless_pay_is_outside_the_proof() {
+        // Condescend: "unless its controller pays {X}" lets the AI keep its own
+        // spell (X = 0) and still scry, so the cast is not a self-counter.
+        let (mut runner, counter, _) = rider_counter_board(
+            "Unless Pay Probe",
+            "Counter target spell unless its controller pays {X}. Scry 2.",
+            &[(P0, CoreType::Instant)],
+        );
+        let definitions =
+            modal_spell_mode_ability_refs(&runner.state().objects[&counter]).collect::<Vec<_>>();
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| definition.unless_pay.is_some()),
+            "reach guard: the parsed counter carries its unless-pay: {definitions:#?}"
+        );
+        assert!(
+            !definitions
+                .iter()
+                .any(|definition| is_counter_rooted_definition(definition)),
+            "an unless-pay counter is not counter-rooted"
+        );
+        assert_ne!(gate_cast(runner.state_mut(), counter), GateDecision::Reject);
+    }
+
+    /// Boundary: a modal counter with a non-counter mode is decided at its mode
+    /// choice, never at the cast.
+    #[test]
+    fn modal_counter_with_a_non_counter_mode_is_not_rejected_at_the_cast() {
+        let (mut runner, counter, _) = rider_counter_board(
+            "Modal Rider Probe",
+            "Choose one —\n• Counter target spell. Its controller creates a Treasure token.\n• Draw a card.",
+            &[(P0, CoreType::Instant)],
+        );
+        assert!(runner.state().objects[&counter].modal.is_some());
+        assert_ne!(gate_cast(runner.state_mut(), counter), GateDecision::Reject);
     }
 }
 

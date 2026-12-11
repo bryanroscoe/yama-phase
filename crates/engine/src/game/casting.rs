@@ -9385,6 +9385,312 @@ pub fn display_spell_cost(
         .map(|candidate| candidate.prepared.mana_cost)
 }
 
+/// CR 601.2b + CR 601.2f: one display-priced alternative way to cast `object_id`
+/// from its current zone (an alternative casting method, an alternative spell
+/// face, or a face-down cast). Priced through the same characteristic
+/// transforms and `CastingMode::Display` cost-modifier pipeline as the real
+/// cast, without requiring the player's current mana pool to pay it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayAlternativeSpellCast {
+    pub mana_cost: crate::types::mana::ManaCost,
+    /// True when the transformed spell can be started outside sorcery timing
+    /// (Instant or effective Flash, CR 304.1 + CR 702.8a + CR 601.3).
+    pub instant_speed: bool,
+    /// CR 609.4b: any mana spend permission that applies to the transformed
+    /// spell characteristics (e.g. creature-only permissions apply to a
+    /// face-down 2/2 creature or Prototype creature, not an Instant Adventure).
+    pub spend_permission: Option<crate::types::ability::ManaSpendPermission>,
+}
+
+/// Collect display-priced alternative casts for `object_id` from its current
+/// zone using the engine's variant characteristic transforms and cost
+/// modification pipeline. Performs no state clone for ordinary single-method
+/// cards.
+pub fn display_alternative_spell_casts(
+    state: &GameState,
+    player: PlayerId,
+    object_id: ObjectId,
+) -> Vec<DisplayAlternativeSpellCast> {
+    let Some(obj) = state.objects.get(&object_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<DisplayAlternativeSpellCast>,
+                       entry: DisplayAlternativeSpellCast| {
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    };
+    let record = |out: &mut Vec<DisplayAlternativeSpellCast>,
+                  transformed_state: &GameState,
+                  variant: CastingVariant,
+                  mana_cost: crate::types::mana::ManaCost| {
+        let instant_speed =
+            !restrictions::spell_confined_to_sorcery_timing(transformed_state, player, object_id)
+                || !restrictions::open_flash_timing_routes(
+                    transformed_state,
+                    player,
+                    object_id,
+                    variant,
+                )
+                .is_empty();
+        let spend_permission =
+            super::static_abilities::player_mana_spend_permission_for_spell_object(
+                transformed_state,
+                player,
+                object_id,
+            );
+        push_unique(
+            out,
+            DisplayAlternativeSpellCast {
+                mana_cost,
+                instant_speed,
+                spend_permission,
+            },
+        );
+    };
+
+    // CR 702.37b-c + CR 702.168b + CR 708.4: face-down casts (Morph, Megamorph,
+    // Disguise) blank the card to a 2/2 face-down creature spell for {3}.
+    if object_has_effective_face_down_keyword(state, object_id) {
+        if let Ok(candidate) = prepare_casting_variant(
+            state,
+            player,
+            object_id,
+            CastingVariant::FaceDown,
+            CastingMode::Display,
+            None,
+            InstanceElection::Announced(None),
+        ) {
+            record(
+                &mut out,
+                &candidate.transformed_state,
+                CastingVariant::FaceDown,
+                candidate.prepared.mana_cost,
+            );
+        }
+    }
+
+    // CR 715.3a + CR 720.3a: Adventure / Omen alternative spell face.
+    if adventure_face_choice_offered_from_zone(state, player, obj) {
+        if obj.zone == Zone::Graveyard {
+            if let Ok(candidate) =
+                prepare_graveyard_adventure(state, player, object_id, CastingMode::Display)
+            {
+                record(
+                    &mut out,
+                    &candidate.transformed_state,
+                    candidate.prepared.casting_variant,
+                    candidate.prepared.mana_cost,
+                );
+            }
+        } else if let Some(layout) = alternative_spell_layout(obj) {
+            let variant = casting_variant_for_alternative_spell(layout);
+            let mut transformed_state = state.clone();
+            if let Some(target_obj) = transformed_state.objects.get_mut(&object_id) {
+                swap_to_alternative_spell_face(target_obj);
+            }
+            if let Ok(prepared) = prepare_spell_cast_announced(
+                &transformed_state,
+                player,
+                object_id,
+                Some(variant),
+                None,
+                None,
+                CastingMode::Display,
+                None,
+                InstanceElection::Announced(None),
+            ) {
+                record(&mut out, &transformed_state, variant, prepared.mana_cost);
+            }
+        }
+    }
+
+    // CR 709.3 + CR 712.11b: Split / Spell//Spell MDFC back face.
+    if cast_spell_face_choice_offered_from_zone(state, player, obj)
+        && (obj.zone != Zone::Library
+            || library_spell_face_is_granted(state, player, object_id, ModalCardFace::Back))
+    {
+        let mut transformed_state = state.clone();
+        if let Some(target_obj) = transformed_state.objects.get_mut(&object_id) {
+            simulate_chosen_split_spell_back_face(target_obj);
+        }
+        if let Ok(prepared) = prepare_spell_cast_for_display(&transformed_state, player, object_id)
+        {
+            record(
+                &mut out,
+                &transformed_state,
+                prepared.casting_variant,
+                prepared.mana_cost,
+            );
+        }
+    }
+
+    // Alternative casting methods & off-hand/permission routes.
+    for candidate in casting_candidates(state, player, object_id) {
+        if matches!(
+            candidate.variant,
+            CastingVariant::Normal | CastingVariant::Fuse | CastingVariant::FaceDown
+        ) {
+            continue;
+        }
+        let Ok(candidate) = prepare_casting_variant(
+            state,
+            player,
+            object_id,
+            candidate.variant,
+            CastingMode::Display,
+            candidate.announcement.as_ref(),
+            candidate.election(),
+        ) else {
+            continue;
+        };
+        let Ok(residual) = casting_costs::alternative_cost_residual(
+            &candidate.transformed_state,
+            player,
+            object_id,
+            candidate.prepared.casting_variant,
+            candidate.prepared.alternative_cost_keyword.as_ref(),
+        ) else {
+            continue;
+        };
+        if residual.is_some_and(|cost| {
+            !cost.is_payable_for_spell(&candidate.transformed_state, player, object_id)
+        }) {
+            continue;
+        }
+        match candidate.prepared.casting_variant {
+            CastingVariant::Escape
+                if !escape_instance_residual_payable(
+                    &candidate.transformed_state,
+                    player,
+                    &candidate.prepared,
+                ) =>
+            {
+                continue;
+            }
+            CastingVariant::Retrace
+                if !casting_costs::can_pay_retrace_additional_cost(
+                    &candidate.transformed_state,
+                    player,
+                    object_id,
+                ) =>
+            {
+                continue;
+            }
+            CastingVariant::JumpStart
+                if !casting_costs::can_pay_jumpstart_additional_cost(
+                    &candidate.transformed_state,
+                    player,
+                    object_id,
+                ) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        if candidate.prepared.casting_variant == CastingVariant::Emerge {
+            let Some(emerge_cost) =
+                effective_emerge_cost(&candidate.transformed_state, player, object_id)
+            else {
+                continue;
+            };
+            let targets = find_eligible_sacrifice_targets(
+                &candidate.transformed_state,
+                player,
+                object_id,
+                None,
+                &emerge_cost.sacrifice_filter,
+            );
+            // CR 702.119a + CR 601.2f: pass each eligible sacrifice's generic
+            // reduction through `apply_cost_modifiers_to_base_with` so increases,
+            // reductions, and minimum-cost floors (e.g. Trinisphere) apply in order.
+            for tid in targets {
+                let Some(sac_obj) = candidate.transformed_state.objects.get(&tid) else {
+                    continue;
+                };
+                let extra = vec![casting_costs::sacrifice_reduction_entry(
+                    sac_obj,
+                    ManaCost::generic(sac_obj.effective_mana_value()),
+                    SpellCostSource::Emerge,
+                )];
+                let ctx = CostFinalizeContext::with_extra(extra);
+                if let Some(priced) = apply_cost_modifiers_to_base_with(
+                    &candidate.transformed_state,
+                    player,
+                    object_id,
+                    emerge_cost.mana_cost.clone(),
+                    Some(CastingVariant::Emerge),
+                    candidate.prepared.casting_permission_index,
+                    &ctx,
+                ) {
+                    record(
+                        &mut out,
+                        &candidate.transformed_state,
+                        CastingVariant::Emerge,
+                        priced,
+                    );
+                }
+            }
+            continue;
+        }
+        record(
+            &mut out,
+            &candidate.transformed_state,
+            candidate.prepared.casting_variant,
+            candidate.prepared.mana_cost,
+        );
+    }
+
+    // CR 118.9: Printed or granted alternative spell costs (Fist of Suns,
+    // Jodah, Rooftop Storm, printed non-keyword alternatives).
+    if object_may_enter_cast_path(obj) {
+        for alt in
+            casting_costs::spell_alternative_costs_matching(state, player, object_id, None, |_| {
+                true
+            })
+        {
+            let (mana_opt, non_mana_opt) = split_alt_cost_components(&alt.cost);
+            if non_mana_opt.is_some_and(|cost| !cost.is_payable_for_spell(state, player, object_id))
+            {
+                continue;
+            }
+            let base_cost = mana_opt.unwrap_or_else(ManaCost::zero);
+            let mana_cost = apply_cost_modifiers_to_base_for_variant(
+                state,
+                player,
+                object_id,
+                base_cost.clone(),
+                Some(CastingVariant::Normal),
+                None,
+            )
+            .unwrap_or(base_cost);
+            push_unique(
+                &mut out,
+                DisplayAlternativeSpellCast {
+                    mana_cost,
+                    instant_speed: !restrictions::spell_confined_to_sorcery_timing(
+                        state, player, object_id,
+                    ) || !restrictions::open_flash_timing_routes(
+                        state,
+                        player,
+                        object_id,
+                        CastingVariant::Normal,
+                    )
+                    .is_empty()
+                        || alt.timing_permission == Some(CastTimingPermission::AsThoughHadFlash),
+                    spend_permission:
+                        super::static_abilities::player_mana_spend_permission_for_spell_object(
+                            state, player, object_id,
+                        ),
+                },
+            );
+        }
+    }
+
+    out
+}
+
 fn prepare_spell_cast(
     state: &GameState,
     player: PlayerId,
