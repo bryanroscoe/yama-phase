@@ -543,8 +543,9 @@ fn alternative_cast_is_covered(
         })
 }
 
-/// True when some nonland card in hand other than `ritual_id` costs at most
-/// `reach` AND can legally be cast in this window.
+/// True when some nonland card in hand (or a card castable through an
+/// alternative method, such as a Morph land) other than `ritual_id` costs at
+/// most `reach` AND can legally be cast in this window.
 ///
 /// CR 304.1 + CR 702.8a: an instant, or a card with flash, is castable whenever
 /// the AI has priority, so it counts unconditionally. CR 307.1: everything else
@@ -588,7 +589,7 @@ fn hand_has_sink(
 
 /// CR 307.1: whether this is a main phase of the AI's own turn — the window in
 /// which sorcery-speed casts and activations are legal.
-fn own_main_phase(ctx: &PolicyContext<'_>) -> bool {
+pub(super) fn own_main_phase(ctx: &PolicyContext<'_>) -> bool {
     turn_decision_maker(ctx.state) == ctx.ai_player
         && matches!(
             ctx.state.phase,
@@ -2079,5 +2080,140 @@ You can spend mana of any type to cast creature spells.";
             let state = scenario.build().state().clone();
             assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
         }
+
+        // 7. Morph land (Zoetic Cavern class, CR 702.37c + CR 708.4): a land in hand
+        //    with Morph is castable face down for {3} during own main phase, not
+        //    at an opponent's end step.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario
+            .add_land_to_hand(P0, "Morphing Cavern")
+            .from_oracle_text("Morph {2}");
+        let mut state = scenario.build().state().clone();
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        opponent_end_step(&mut state);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 8. Command-zone alternative cast + commander tax (CR 903.8): a Morph
+        //    commander in the command zone is castable face down for {3} on its
+        //    first cast, and moves out of reach at {3} + {2} after one prior cast.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.format_config.command_zone = true;
+        let cmd_card_id = CardId(state.next_object_id);
+        let cmd_id = create_object(
+            &mut state,
+            cmd_card_id,
+            P0,
+            "Morph Commander".to_string(),
+            Zone::Command,
+        );
+        let cmd_obj = state.objects.get_mut(&cmd_id).unwrap();
+        cmd_obj.card_types.core_types.push(CoreType::Creature);
+        cmd_obj.base_card_types = cmd_obj.card_types.clone();
+        cmd_obj.mana_cost = cost(4, vec![ManaCostShard::Blue, ManaCostShard::Blue]);
+        cmd_obj.base_mana_cost = cmd_obj.mana_cost.clone();
+        cmd_obj
+            .keywords
+            .push(Keyword::Morph(engine::types::keywords::MorphCost::Mana(
+                cost(0, vec![ManaCostShard::Blue]),
+            )));
+        cmd_obj.base_keywords = cmd_obj.keywords.clone();
+        cmd_obj.is_commander = true;
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_commander");
+        state.commander_cast_count.insert(cmd_id, 1);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 9. Split back face (CR 709.3): front {4}{U}{U} is unreachable, back {1}{B}{B}
+        //    is covered by 1 Swamp + Dark Ritual.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let split_card = scenario
+            .add_spell_to_hand_from_oracle(P0, "Half A", false, "Draw a card.")
+            .with_mana_cost(cost(4, vec![ManaCostShard::Blue, ManaCostShard::Blue]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        let mut split_back = BackFaceData {
+            name: "Half B".to_string(),
+            mana_cost: cost(1, vec![ManaCostShard::Black, ManaCostShard::Black]),
+            layout_kind: Some(LayoutKind::Split),
+            ..BackFaceData::default()
+        };
+        split_back.card_types.core_types.push(CoreType::Sorcery);
+        split_back.abilities.push(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::Draw {
+                count: QuantityExpr::Fixed { value: 1 },
+                target: TargetFilter::Controller,
+            },
+        ));
+        state.objects.get_mut(&split_card).unwrap().back_face = Some(split_back);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 10. Disguise (CR 702.168b): Printlifter Ooze ({1}{G}, Disguise) counts as
+        //     a face-down {3} sink in main phase.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario.add_real_card(P0, "Printlifter Ooze", Zone::Hand, db);
+        let state = scenario.build().state().clone();
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 11. Omen instant back face (CR 720.3a): creature with instant Omen {1}{R}
+        //     counts as a sink at opponent's end step with Pyretic Ritual.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Pyretic Ritual", true, "Add {R}{R}{R}.")
+            .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+            .id();
+        let dragon = scenario
+            .add_creature_to_hand(P0, "Omen Dragon", 5, 5)
+            .with_mana_cost(generic_cost(5))
+            .id();
+        let mut state = scenario.build().state().clone();
+        opponent_end_step(&mut state);
+        let mut omen_back = BackFaceData {
+            name: "Dragon Omen".to_string(),
+            mana_cost: cost(1, vec![ManaCostShard::Red]),
+            layout_kind: Some(LayoutKind::Omen),
+            ..BackFaceData::default()
+        };
+        omen_back.card_types.core_types.push(CoreType::Instant);
+        omen_back.card_types.subtypes.push("Omen".to_string());
+        omen_back.abilities.push(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::DealDamage {
+                amount: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Any,
+                damage_source: None,
+                excess: None,
+            },
+        ));
+        state.objects.get_mut(&dragon).unwrap().back_face = Some(omen_back);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
     }
 }

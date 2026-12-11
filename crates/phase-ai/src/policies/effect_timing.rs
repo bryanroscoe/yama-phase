@@ -1,6 +1,7 @@
 use engine::ai_support::current_target_selection_targets;
 use engine::game::casting::{
-    activation_cost_before_target_selection, display_spell_cost, spell_objects_available_to_cast,
+    activation_cost_before_target_selection, display_alternative_spell_casts, display_spell_cost,
+    spell_objects_available_to_cast,
 };
 use engine::game::combat::has_summoning_sickness;
 use engine::game::combat::{
@@ -22,6 +23,7 @@ use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, StackEntry, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
+use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
@@ -229,17 +231,20 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 ///   opponent's turn or in response, the prohibition stops a real play;
 /// * no affordable follow-up in this window: no other nonland, non-prohibition
 ///   spell in hand, the command zone (`commander_tax`), or another castable
-///   zone (`spell_objects_available_to_cast`) whose effective cost fits within
-///   what `mana_capacity` leaves after `display_spell_cost` and whose timing is
-///   castable now (CR 307.1, CR 304.1, CR 702.8a), and no non-mana activated
-///   ability on the AI's battlefield whose mana cost fits;
+///   zone (`spell_objects_available_to_cast`) — nor any legal alternative
+///   casting method (`display_alternative_spell_casts`, e.g. Morph/Disguise,
+///   Prototype, Evoke, Adventure/Omen, Split/MDFC back face) — whose effective
+///   cost fits within what `mana_capacity` leaves after `display_spell_cost`
+///   and whose timing is castable now (CR 307.1, CR 304.1, CR 702.8a), and no
+///   non-mana activated ability on the AI's battlefield whose mana cost fits;
 /// * no attack in progress (`DeclareAttackers` / `DeclareBlockers`) or still to
 ///   come before combat (with an untapped creature that can attack: CR 302.6);
 /// * no cast payoff on the AI's battlefield.
 ///
-/// Card-local class check first; then reads `mana_capacity` and
-/// `display_spell_cost`, checks hand, command-zone, and castable other-zone
-/// follow-ups, and walks the AI's battlefield once (no target sweep).
+/// Card-local class check first; then reads `mana_capacity`,
+/// `display_spell_cost`, and `display_alternative_spell_casts`, checks hand,
+/// command-zone, and castable other-zone follow-ups, and walks the AI's
+/// battlefield once (no target sweep).
 fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<PolicyVerdict> {
     let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
         return None;
@@ -270,18 +275,31 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
                 || card.card_types.core_types.contains(&CoreType::Instant)
                 || has_flash(card))
     };
+    let alternative_follow_up_fits = |card: &GameObject| {
+        !is_cast_prohibition_only(card)
+            && display_alternative_spell_casts(ctx.state, ctx.ai_player, card.id)
+                .into_iter()
+                .any(|alt| {
+                    // `display_alternative_spell_casts` emits `NoCost` only for
+                    // already-validated zero-mana non-mana alternatives (e.g. pitch Evoke).
+                    (alt.instant_speed || main_phase)
+                        && matches!(alt.mana_cost, ManaCost::Cost { .. } | ManaCost::NoCost)
+                        && alt.mana_cost.mana_value() <= reach
+                })
+    };
     let follow_up_fits = |card: &GameObject, printed_price: u32| {
-        if !follow_up_card(card) {
-            return false;
-        }
-        if printed_price <= reach {
-            return true;
-        }
-        // CR 601.2f: consult the engine's cost-modification authority
-        // (e.g., Goblin Electromancer, Ragemonger, Affinity) when the
-        // printed mana value alone exceeds `reach`.
-        display_spell_cost(ctx.state, ctx.ai_player, card.id)
-            .is_some_and(|effective| effective.mana_value() <= reach)
+        let normal_fits = follow_up_card(card)
+            && if matches!(card.mana_cost, ManaCost::Cost { .. }) && printed_price <= reach {
+                true
+            } else {
+                // CR 601.2f: consult the engine's cost-modification authority
+                // (e.g., Goblin Electromancer, Ragemonger, Affinity) when the
+                // printed mana value alone exceeds `reach` or has no printed cost.
+                display_spell_cost(ctx.state, ctx.ai_player, card.id).is_some_and(|effective| {
+                    matches!(effective, ManaCost::Cost { .. }) && effective.mana_value() <= reach
+                })
+            };
+        normal_fits || alternative_follow_up_fits(card)
     };
     let hand_follow_up = player.hand.iter().any(|&id| {
         id != *object_id
@@ -323,11 +341,15 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
             if matches!(card.zone, Zone::Hand | Zone::Command) {
                 return false;
             }
-            let price = display_spell_cost(ctx.state, ctx.ai_player, id)
-                .as_ref()
-                .unwrap_or(&card.mana_cost)
-                .mana_value();
-            follow_up_card(card) && price <= reach
+            let normal_fits = follow_up_card(card)
+                && display_spell_cost(ctx.state, ctx.ai_player, id)
+                    .as_ref()
+                    .filter(|cost| matches!(cost, ManaCost::Cost { .. }))
+                    .or_else(|| {
+                        matches!(card.mana_cost, ManaCost::Cost { .. }).then_some(&card.mana_cost)
+                    })
+                    .is_some_and(|cost| cost.mana_value() <= reach);
+            normal_fits || alternative_follow_up_fits(card)
         });
     if other_zone_follow_up {
         return neutral("cast_prohibition_follow_up");
@@ -5101,6 +5123,177 @@ mod cast_prohibition_tests {
             "cast_prohibition_empty_turn"
         );
         let (state, silence, _) = tax_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+    }
+
+    /// CR 601.2b + CR 702.37c + CR 708.4 + CR 715.3a + CR 702.74a:
+    /// alternative casting methods (Morph face-down {3}, instant Adventure {1}{R},
+    /// zero-mana pitch Evoke {0} when payable, and Morph land {3}) count as
+    /// affordable Silence follow-ups when legal in the current timing window.
+    #[test]
+    fn cast_prohibition_recognises_alternative_casting_follow_ups() {
+        use engine::game::game_object::BackFaceData;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::ability::{Effect, QuantityExpr, TargetFilter};
+        use engine::types::card::LayoutKind;
+
+        let db = crate::test_support::shared_integration_card_db();
+
+        // 1. Regression board: 4 untapped Plains, empty stack, PostCombatMain,
+        //    Silence + Zombie Cutthroat ({3}{B}{B}, Morph face-down {3}).
+        let cutthroat_board = |plains: usize, with_sphere: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            for _ in 0..plains {
+                scenario.add_basic_land(P0, ManaColor::White);
+            }
+            if with_sphere {
+                scenario.add_artifact_from_oracle(
+                    P1,
+                    "Sphere of Resistance",
+                    "Spells cost {1} more to cast.",
+                );
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario.add_real_card(P0, "Zombie Cutthroat", Zone::Hand, db);
+            (scenario.build().state().clone(), silence)
+        };
+        let (state, silence) = cutthroat_board(4, false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::VeryHard,
+            crate::config::Platform::Wasm,
+        );
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| matches!(
+                    action,
+                    GameAction::CastSpell { object_id, .. } if *object_id == silence
+                ) && score.is_finite()),
+            "Zombie Cutthroat face-down cast keeps Silence in the scored pool"
+        );
+
+        // 2. Negative controls: 3 Plains (reach == 2 < 3), Sphere of Resistance
+        //    (Silence costs {1}{W}, Morph costs {4}), and non-main phase (End step).
+        let (state, silence) = cutthroat_board(3, false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        let (state, silence) = cutthroat_board(4, true);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        let (mut state, silence) = cutthroat_board(4, false);
+        state.phase = Phase::End;
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+
+        // 3. Instant Adventure (CR 715.3a): Stomp {1}{R} is instant-speed on P0's
+        //    own End step, so Silence sees an affordable follow-up.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::End);
+        scenario.add_basic_land(P0, ManaColor::White);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        let giant = scenario
+            .add_creature_to_hand(P0, "Giant Adventurer", 4, 3)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 2,
+            })
+            .id();
+        let mut state = scenario.build().state().clone();
+        let mut back = BackFaceData {
+            name: "Stomp".to_string(),
+            mana_cost: ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 1,
+            },
+            layout_kind: Some(LayoutKind::Adventure),
+            ..BackFaceData::default()
+        };
+        back.card_types.core_types.push(CoreType::Instant);
+        back.card_types.subtypes.push("Adventure".to_string());
+        back.abilities.push(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::DealDamage {
+                amount: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Any,
+                damage_source: None,
+                excess: None,
+            },
+        ));
+        state.objects.get_mut(&giant).unwrap().back_face = Some(back);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+
+        // 4. Pitch Evoke (CR 702.74a): Fury with another red card in hand is
+        //    castable at 0 mana; without a red card, Evoke is unpayable.
+        let fury_board = |with_red_pitch: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario.add_real_card(P0, "Fury", Zone::Hand, db);
+            if with_red_pitch {
+                scenario
+                    .add_creature_to_hand(P0, "Big Red Pitch", 5, 5)
+                    .with_mana_cost(ManaCost::Cost {
+                        shards: vec![ManaCostShard::Red, ManaCostShard::Red],
+                        generic: 4,
+                    });
+            }
+            (scenario.build().state().clone(), silence)
+        };
+        let (state, silence) = fury_board(true);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+        let (state, silence) = fury_board(false);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+
+        // 5. Morph land (CoreType::Land + Keyword::Morph): castable face down
+        //    for {3} during PostCombatMain with 4 Plains.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        for _ in 0..4 {
+            scenario.add_basic_land(P0, ManaColor::White);
+        }
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        scenario
+            .add_land_to_hand(P0, "Morphing Cavern")
+            .from_oracle_text("Morph {2}");
+        let state = scenario.build().state().clone();
         assert_eq!(
             kind(&verdict(&state, silence)),
             "cast_prohibition_follow_up"

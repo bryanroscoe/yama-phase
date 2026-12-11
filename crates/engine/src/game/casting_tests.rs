@@ -64592,4 +64592,136 @@ fn display_alternative_spell_casts_prices_face_down_and_prototype_with_modifiers
     let casts = display_alternative_spell_casts(&state_payable, P0, fury);
     assert_eq!(casts.len(), 1);
     assert_eq!(casts[0].mana_cost, ManaCost::NoCost);
+
+    // 4. Emerge + Trinisphere cost floor (CR 702.119a + CR 601.2f): Elder Deep-Fiend
+    //    ({8}, Emerge {5}{U}{U}) offers no Emerge cast with an empty board, prices
+    //    sacrificing an MV-5 creature at {U}{U}, and applies Trinisphere's {3}
+    //    minimum floor last to yield {1}{U}{U}.
+    let db = crate::test_support::load_fixture();
+    let emerge_board = |with_fodder: bool, with_trinisphere: bool| {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let fiend = scenario.add_real_card(P0, "Elder Deep-Fiend", Zone::Hand, &db);
+        if with_fodder {
+            scenario
+                .add_creature(P0, "MV Five Fodder", 4, 4)
+                .with_mana_cost(ManaCost::generic(5));
+        }
+        if with_trinisphere {
+            scenario.add_real_card(P1, "Trinisphere", Zone::Battlefield, &db);
+        }
+        let runner = scenario.build();
+        (runner.state().clone(), fiend)
+    };
+    let (state_no_fodder, fiend) = emerge_board(false, false);
+    assert!(
+        display_alternative_spell_casts(&state_no_fodder, P0, fiend).is_empty(),
+        "Emerge without an eligible creature offers no cast"
+    );
+    let (state_emerge, fiend) = emerge_board(true, false);
+    let casts = display_alternative_spell_casts(&state_emerge, P0, fiend);
+    assert_eq!(casts.len(), 1);
+    assert_eq!(
+        casts[0].mana_cost,
+        ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue, ManaCostShard::Blue],
+            generic: 0,
+        }
+    );
+    assert!(casts[0].instant_speed);
+    let (state_floor, fiend) = emerge_board(true, true);
+    let casts = display_alternative_spell_casts(&state_floor, P0, fiend);
+    assert_eq!(casts.len(), 1);
+    assert_eq!(
+        casts[0].mana_cost,
+        ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue, ManaCostShard::Blue],
+            generic: 1,
+        },
+        "Trinisphere floor must apply after Emerge reduction"
+    );
+    assert!(casts[0].instant_speed);
+
+    // 5. Disguise (CR 702.168b): Printlifter Ooze offers face-down {3}.
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let ooze = scenario.add_real_card(P0, "Printlifter Ooze", Zone::Hand, &db);
+    let runner = scenario.build();
+    let casts = display_alternative_spell_casts(runner.state(), P0, ooze);
+    assert_eq!(casts.len(), 1);
+    assert_eq!(casts[0].mana_cost, ManaCost::generic(3));
+    assert!(!casts[0].instant_speed);
+
+    // 6. Omen (CR 720.3a) & Split (CR 709.3) alternative faces.
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let omen_creature = scenario
+        .add_creature_to_hand(P0, "Omen Dragon", 5, 5)
+        .with_mana_cost(ManaCost::generic(5))
+        .id();
+    let split_card = scenario
+        .add_spell_to_hand_from_oracle(P0, "Half A", false, "Draw a card.")
+        .with_mana_cost(ManaCost::generic(4))
+        .id();
+    let mut state = scenario.build().state().clone();
+    let mut omen_back = crate::game::game_object::BackFaceData {
+        name: "Dragon Omen".to_string(),
+        mana_cost: ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 1,
+        },
+        layout_kind: Some(crate::types::card::LayoutKind::Omen),
+        ..crate::game::game_object::BackFaceData::default()
+    };
+    omen_back.card_types.core_types.push(CoreType::Instant);
+    omen_back.card_types.subtypes.push("Omen".to_string());
+    omen_back.abilities.push(AbilityDefinition::new(
+        AbilityKind::Spell,
+        Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        },
+    ));
+    state.objects.get_mut(&omen_creature).unwrap().back_face = Some(omen_back);
+
+    let mut split_back = crate::game::game_object::BackFaceData {
+        name: "Half B".to_string(),
+        mana_cost: ManaCost::Cost {
+            shards: vec![ManaCostShard::Black, ManaCostShard::Black],
+            generic: 1,
+        },
+        layout_kind: Some(crate::types::card::LayoutKind::Split),
+        ..crate::game::game_object::BackFaceData::default()
+    };
+    split_back.card_types.core_types.push(CoreType::Sorcery);
+    split_back.abilities.push(AbilityDefinition::new(
+        AbilityKind::Spell,
+        Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        },
+    ));
+    state.objects.get_mut(&split_card).unwrap().back_face = Some(split_back);
+
+    let omen_casts = display_alternative_spell_casts(&state, P0, omen_creature);
+    assert_eq!(omen_casts.len(), 1);
+    assert_eq!(
+        omen_casts[0].mana_cost,
+        ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 1,
+        }
+    );
+    assert!(omen_casts[0].instant_speed);
+
+    let split_casts = display_alternative_spell_casts(&state, P0, split_card);
+    assert_eq!(split_casts.len(), 1);
+    assert_eq!(
+        split_casts[0].mana_cost,
+        ManaCost::Cost {
+            shards: vec![ManaCostShard::Black, ManaCostShard::Black],
+            generic: 1,
+        }
+    );
+    assert!(!split_casts[0].instant_speed);
 }

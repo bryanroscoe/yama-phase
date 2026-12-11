@@ -11,7 +11,7 @@ use engine::game::ability_utils::{
 };
 use engine::game::casting::{
     activated_ability_definitions, activation_source_and_activator_are_structurally_eligible,
-    cast_spell_face_choice_available, effective_spell_cost,
+    cast_spell_face_choice_available, display_spell_cost, effective_spell_cost,
     for_each_structurally_selectable_alternate_spell_payload,
     has_potentially_authorizing_object_cast_permission, spell_cost_is_payable_from_pool,
     spell_has_effective_keywords, spell_objects_available_to_cast,
@@ -41,7 +41,7 @@ use engine::game::triggers::{
 use engine::types::ability::{
     AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
     ContinuousModification, ControllerRef, CostCategory, Effect, ObjectScope, PtValue,
-    ResolvedAbility, TargetFilter, TargetRef, TargetSelectionMode, TriggerConstraint,
+    QuantityExpr, ResolvedAbility, TargetFilter, TargetRef, TargetSelectionMode, TriggerConstraint,
     TriggerDefinition, TriggerDefinitionRef, TriggerLimitSpend, TypeFilter, TypedFilter,
 };
 use engine::types::ability_visit::visit_ability_def;
@@ -2083,41 +2083,70 @@ fn filter_targets_stack_subject(filter: &TargetFilter) -> bool {
     }
 }
 
+fn player_target_filter_eval(
+    state: &GameState,
+    filter: &TargetFilter,
+    trigger_controller: PlayerId,
+    target_player: PlayerId,
+) -> Option<bool> {
+    match filter {
+        TargetFilter::Player | TargetFilter::AllPlayers => Some(true),
+        TargetFilter::Controller => Some(trigger_controller == target_player),
+        TargetFilter::Opponent => Some(engine::game::players::is_opponent(
+            state,
+            trigger_controller,
+            target_player,
+        )),
+        TargetFilter::Typed(typed) => {
+            (typed.type_filters.is_empty() && typed.properties.is_empty()).then(|| {
+                controller_ref_matches_player(
+                    state,
+                    trigger_controller,
+                    target_player,
+                    typed.controller.as_ref(),
+                )
+            })
+        }
+        TargetFilter::And { filters } => {
+            let mut all_known = true;
+            for inner in filters {
+                match player_target_filter_eval(state, inner, trigger_controller, target_player) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => all_known = false,
+                }
+            }
+            all_known.then_some(true)
+        }
+        TargetFilter::Or { filters } => {
+            if filters.is_empty() {
+                return Some(false);
+            }
+            let mut all_known = true;
+            for inner in filters {
+                match player_target_filter_eval(state, inner, trigger_controller, target_player) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => all_known = false,
+                }
+            }
+            all_known.then_some(false)
+        }
+        TargetFilter::Not { filter } => {
+            player_target_filter_eval(state, filter, trigger_controller, target_player)
+                .map(|matched| !matched)
+        }
+        _ => None,
+    }
+}
+
 fn player_target_filter_matches(
     state: &GameState,
     filter: &TargetFilter,
     trigger_controller: PlayerId,
     target_player: PlayerId,
 ) -> bool {
-    match filter {
-        TargetFilter::Player | TargetFilter::AllPlayers => true,
-        TargetFilter::Controller => trigger_controller == target_player,
-        TargetFilter::Opponent => {
-            engine::game::players::is_opponent(state, trigger_controller, target_player)
-        }
-        TargetFilter::Typed(typed) => {
-            typed.type_filters.is_empty()
-                && controller_ref_matches_player(
-                    state,
-                    trigger_controller,
-                    target_player,
-                    typed.controller.as_ref(),
-                )
-        }
-        TargetFilter::And { filters } => filters.iter().all(|inner| {
-            player_target_filter_matches(state, inner, trigger_controller, target_player)
-        }),
-        TargetFilter::Or { filters } => {
-            !filters.is_empty()
-                && filters.iter().any(|inner| {
-                    player_target_filter_matches(state, inner, trigger_controller, target_player)
-                })
-        }
-        TargetFilter::Not { filter } => {
-            !player_target_filter_matches(state, filter, trigger_controller, target_player)
-        }
-        _ => false,
-    }
+    player_target_filter_eval(state, filter, trigger_controller, target_player).unwrap_or(false)
 }
 
 fn becomes_target_subject_matches(
@@ -2354,6 +2383,53 @@ fn target_commits_crime(state: &GameState, ai: PlayerId, target: &TargetRef) -> 
     }
 }
 
+/// Checks whether a root `Effect::PayCost` trigger action (such as Forsaken
+/// Miner's "you may pay {B}") is affordable after spending `source_id`'s cast.
+fn trigger_pay_cost_affordable(
+    state: &GameState,
+    ai: PlayerId,
+    source_id: ObjectId,
+    is_spell: bool,
+    trigger: &TriggerDefinition,
+) -> bool {
+    let Some(exec) = trigger.execute.as_deref() else {
+        return true;
+    };
+    let Effect::PayCost { cost, .. } = &*exec.effect else {
+        return true;
+    };
+    match cost {
+        AbilityCost::Mana { cost: mana_cost } => {
+            let self_cost = if is_spell {
+                display_spell_cost(state, ai, source_id).map_or_else(
+                    || {
+                        state
+                            .objects
+                            .get(&source_id)
+                            .map_or(0, |obj| obj.mana_cost.mana_value())
+                    },
+                    |cost| cost.mana_value(),
+                )
+            } else {
+                0
+            };
+            let remaining = crate::reach::mana_capacity(state, ai).saturating_sub(self_cost);
+            matches!(mana_cost, engine::types::mana::ManaCost::Cost { .. })
+                && mana_cost.mana_value() <= remaining
+        }
+        AbilityCost::PayLife {
+            amount: QuantityExpr::Fixed { value },
+        } => {
+            *value <= 0
+                || state
+                    .players
+                    .get(ai.0 as usize)
+                    .is_some_and(|player| *value < player.life)
+        }
+        _ => true,
+    }
+}
+
 /// CR 601.2c + CR 603.2 + CR 603.3 + CR 700.13: whether targeting `target` with
 /// `source_id` fires an active `BecomesTarget` / `BecomesTargetOnce` or
 /// `CommitCrime` trigger that benefits `ai` regardless of whether the cast's
@@ -2401,6 +2477,7 @@ fn targeting_has_useful_trigger(
                     None | Some(TargetFilter::Controller | TargetFilter::Player)
                 )
                 && trigger_constraint_allows_firing(state, ai, trigger, &active.definition_ref)
+                && trigger_pay_cost_affordable(state, ai, source_id, is_spell, trigger)
         };
     battlefield_active_triggers(state)
         .any(|(watcher, active)| watcher.controller == ai && crime_matches(&active))
@@ -13865,10 +13942,10 @@ mod tests {
             "ordinary non-blue creature does nothing and is pruned when Ghost is legal"
         );
 
-        // 2. Negative controls: punishing/optional-draw opponent triggers (Ashenmoor
-        //    Liege, Shapers' Sanctuary with a non-blue P1 creature so `trigger.optional`
-        //    is exercised, Bonecrusher Giant) and AI's own Skulking Ghost or Lava Runner
-        //    stay rejected.
+        // 2. Negative controls: punishing or opponent draw triggers (Ashenmoor
+        //    Liege, Shapers' Sanctuary, Bonecrusher Giant), optional opponent
+        //    self-sacrifice (`Optional Phantom` exercising `trigger.optional`),
+        //    and AI's own Skulking Ghost or Lava Runner stay rejected.
         for card in ["Ashenmoor Liege", "Shapers' Sanctuary", "Bonecrusher Giant"] {
             let mut p1_creature = ObjectId(0);
             let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
@@ -13886,6 +13963,41 @@ mod tests {
                 "opponent {card} should not justify a futile Pyroblast"
             );
         }
+        let mut opt_id = ObjectId(0);
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            opt_id = scenario
+                .add_creature_from_oracle(
+                    P1,
+                    "Optional Phantom",
+                    2,
+                    2,
+                    "Whenever this creature becomes the target of a spell or ability, you may sacrifice it.",
+                )
+                .id();
+        });
+        assert!(
+            active_trigger_definitions(runner.state(), &runner.state().objects[&opt_id]).any(
+                |active| {
+                    active.definition.mode == TriggerMode::BecomesTarget
+                        && active.definition.optional
+                        && active.definition.execute.as_deref().is_some_and(|exec| {
+                            matches!(
+                                &*exec.effect,
+                                Effect::Sacrifice {
+                                    target: TargetFilter::SelfRef,
+                                    ..
+                                }
+                            )
+                        })
+                }
+            ),
+            "reach guard: Optional Phantom has optional self-sacrifice trigger"
+        );
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "optional opponent self-sacrifice trigger must stay rejected"
+        );
         let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
             scenario.add_real_card(P0, "Skulking Ghost", Zone::Battlefield, db);
         });
@@ -14036,9 +14148,11 @@ mod tests {
 
         // 5b. Graveyard CommitCrime trigger (CR 700.13): Forsaken Miner in P0's
         //     graveyard keeps Pyroblast when an opponent permanent can be
-        //     targeted, and rejects when only P0 permanents exist.
+        //     targeted AND its {B} return cost is affordable after Pyroblast,
+        //     and rejects without {B} or when only P0 permanents exist.
         let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
             scenario.add_real_card(P0, "Forsaken Miner", Zone::Graveyard, db);
+            scenario.add_basic_land(P0, ManaColor::Black);
             let red = scenario.add_creature(P1, "Red Probe", 2, 2);
             red_id = red.id();
         });
@@ -14046,10 +14160,22 @@ mod tests {
         assert_ne!(
             gate_cast(runner.state_mut(), pyroblast),
             GateDecision::Reject,
-            "graveyard Forsaken Miner triggers on targeting opponent permanent"
+            "graveyard Forsaken Miner with {{B}} available triggers on targeting opponent permanent"
         );
         let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
             scenario.add_real_card(P0, "Forsaken Miner", Zone::Graveyard, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "graveyard Forsaken Miner without {{B}} to pay cannot return and stays rejected"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Forsaken Miner", Zone::Graveyard, db);
+            scenario.add_basic_land(P0, ManaColor::Black);
             let own = scenario.add_creature(P0, "Own Probe", 2, 2);
             red_id = own.id();
         });

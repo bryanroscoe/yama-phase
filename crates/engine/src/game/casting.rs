@@ -9415,6 +9415,12 @@ pub fn display_alternative_spell_casts(
         return Vec::new();
     };
     let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<DisplayAlternativeSpellCast>,
+                       entry: DisplayAlternativeSpellCast| {
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    };
     let record = |out: &mut Vec<DisplayAlternativeSpellCast>,
                   transformed_state: &GameState,
                   variant: CastingVariant,
@@ -9434,11 +9440,14 @@ pub fn display_alternative_spell_casts(
                 player,
                 object_id,
             );
-        out.push(DisplayAlternativeSpellCast {
-            mana_cost,
-            instant_speed,
-            spend_permission,
-        });
+        push_unique(
+            out,
+            DisplayAlternativeSpellCast {
+                mana_cost,
+                instant_speed,
+                spend_permission,
+            },
+        );
     };
 
     // CR 702.37b-c + CR 702.168b + CR 708.4: face-down casts (Morph, Megamorph,
@@ -9580,7 +9589,6 @@ pub fn display_alternative_spell_casts(
             }
             _ => {}
         }
-        let mut mana_cost = candidate.prepared.mana_cost;
         if candidate.prepared.casting_variant == CastingVariant::Emerge {
             let Some(emerge_cost) =
                 effective_emerge_cost(&candidate.transformed_state, player, object_id)
@@ -9594,24 +9602,43 @@ pub fn display_alternative_spell_casts(
                 None,
                 &emerge_cost.sacrifice_filter,
             );
-            if targets.is_empty() {
-                continue;
+            // CR 702.119a + CR 601.2f: pass each eligible sacrifice's generic
+            // reduction through `apply_cost_modifiers_to_base_with` so increases,
+            // reductions, and minimum-cost floors (e.g. Trinisphere) apply in order.
+            for tid in targets {
+                let Some(sac_obj) = candidate.transformed_state.objects.get(&tid) else {
+                    continue;
+                };
+                let extra = vec![casting_costs::sacrifice_reduction_entry(
+                    sac_obj,
+                    ManaCost::generic(sac_obj.effective_mana_value()),
+                    SpellCostSource::Emerge,
+                )];
+                let ctx = CostFinalizeContext::with_extra(extra);
+                if let Some(priced) = apply_cost_modifiers_to_base_with(
+                    &candidate.transformed_state,
+                    player,
+                    object_id,
+                    emerge_cost.mana_cost.clone(),
+                    Some(CastingVariant::Emerge),
+                    candidate.prepared.casting_permission_index,
+                    &ctx,
+                ) {
+                    record(
+                        &mut out,
+                        &candidate.transformed_state,
+                        CastingVariant::Emerge,
+                        priced,
+                    );
+                }
             }
-            let max_mv = targets
-                .into_iter()
-                .filter_map(|tid| candidate.transformed_state.objects.get(&tid))
-                .map(super::game_object::GameObject::effective_mana_value)
-                .max()
-                .unwrap_or(0);
-            if let ManaCost::Cost { generic, .. } = &mut mana_cost {
-                *generic = generic.saturating_sub(max_mv);
-            }
+            continue;
         }
         record(
             &mut out,
             &candidate.transformed_state,
             candidate.prepared.casting_variant,
-            mana_cost,
+            candidate.prepared.mana_cost,
         );
     }
 
@@ -9638,23 +9665,26 @@ pub fn display_alternative_spell_casts(
                 None,
             )
             .unwrap_or(base_cost);
-            out.push(DisplayAlternativeSpellCast {
-                mana_cost,
-                instant_speed: !restrictions::spell_confined_to_sorcery_timing(
-                    state, player, object_id,
-                ) || !restrictions::open_flash_timing_routes(
-                    state,
-                    player,
-                    object_id,
-                    CastingVariant::Normal,
-                )
-                .is_empty()
-                    || alt.timing_permission == Some(CastTimingPermission::AsThoughHadFlash),
-                spend_permission:
-                    super::static_abilities::player_mana_spend_permission_for_spell_object(
+            push_unique(
+                &mut out,
+                DisplayAlternativeSpellCast {
+                    mana_cost,
+                    instant_speed: !restrictions::spell_confined_to_sorcery_timing(
                         state, player, object_id,
-                    ),
-            });
+                    ) || !restrictions::open_flash_timing_routes(
+                        state,
+                        player,
+                        object_id,
+                        CastingVariant::Normal,
+                    )
+                    .is_empty()
+                        || alt.timing_permission == Some(CastTimingPermission::AsThoughHadFlash),
+                    spend_permission:
+                        super::static_abilities::player_mana_spend_permission_for_spell_object(
+                            state, player, object_id,
+                        ),
+                },
+            );
         }
     }
 

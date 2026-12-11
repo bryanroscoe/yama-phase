@@ -16,7 +16,6 @@ use engine::game::mana_abilities::{can_activate_mana_ability_now, is_mana_source
 use engine::game::mana_sources::max_mana_yield;
 use engine::game::quantity::resolve_quantity;
 use engine::game::restrictions::{check_activation_restrictions, spell_confined_to_sorcery_timing};
-use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, AdditionalCost,
     ContinuousModification, CostCategory, CostObjectCount, DestinationConstraint, DiscardSelfScope,
@@ -46,7 +45,7 @@ use super::activation::turn_only;
 use super::context::PolicyContext;
 use super::effect_classify::{effect_polarity, EffectPolarity};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
-use super::ritual_sink::activation_mana_value;
+use super::ritual_sink::{activation_mana_value, own_main_phase};
 
 pub struct RecursionAwarenessPolicy;
 
@@ -408,6 +407,8 @@ fn graveyard_enabler_verdict(
             })
             .count() as u32
             + matching_arrivals
+            // Lean optimistic for a veto policy when an arrival draws/mills
+            // unknown library cards that could satisfy a non-universal filter.
             + u32::from(fuel.adds_unknown_cards);
         let arriving_count = fuel.arriving_cards.len() as u32 + fuel.extra_arriving_count;
         let leaving_count = fuel.leaving_graveyard_cards.len() as u32 + fuel.extra_exiled_count;
@@ -3686,6 +3687,7 @@ struct GraveyardFuelSpell<'a> {
     returned_mana: u32,
     life_cost: i32,
     exiles_self_or_leaves: bool,
+    repeatable: bool,
     extra_exiled: u32,
     hand_discard: GraveyardHandDiscard,
 }
@@ -3693,15 +3695,6 @@ struct GraveyardFuelSpell<'a> {
 enum Phase2Fuel<'a> {
     Hand(HandGraveyardRoute),
     Graveyard(GraveyardFuelSpell<'a>),
-}
-
-/// CR 307.1: whether this is a main phase of the AI's own turn.
-fn own_main_phase(ctx: &PolicyContext<'_>) -> bool {
-    turn_decision_maker(ctx.state) == ctx.ai_player
-        && matches!(
-            ctx.state.phase,
-            Phase::PreCombatMain | Phase::PostCombatMain
-        )
 }
 
 fn pure_mana_and_life_cost(cost: &AbilityCost) -> Option<(i32, u32)> {
@@ -3726,10 +3719,6 @@ fn pure_mana_and_life_cost(cost: &AbilityCost) -> Option<(i32, u32)> {
     }
 }
 
-/// Walks `ability`'s unconditional chain in execution order while enforcing
-/// `library_remaining` (CR 121.4 + CR 704.5b: drawing past the bottom of the
-/// library returns `None`). Returns `(cards_added_to_own_graveyard,
-/// extra_hand_cards_discarded, added_unknown_cards_from_library)`.
 #[derive(Default)]
 struct SpellFillAcc {
     drawn_so_far: usize,
@@ -3754,6 +3743,10 @@ impl SpellFillAcc {
     }
 }
 
+/// Walks `ability`'s unconditional chain in execution order while enforcing
+/// `library_remaining` (CR 121.4 + CR 704.5b: drawing past the bottom of the
+/// library returns `None`). Returns `(cards_added_to_own_graveyard,
+/// extra_hand_cards_discarded, added_unknown_cards_from_library)`.
 fn graveyard_spell_fill_count(
     state: &GameState,
     player_id: PlayerId,
@@ -3820,6 +3813,7 @@ fn graveyard_spell_fill_count(
                     rest_destination: None | Some(Zone::Graveyard),
                     rest_remainder,
                     rest_split_top_count: None,
+                    second_keep: None,
                     ..
                 } if filter_reaches_self(player) && rest_remainder.is_route() => {
                     let n = resolve_mana_count(state, count, player_id, card.id) as usize;
@@ -3958,27 +3952,26 @@ fn classify_graveyard_fuel_spell<'a>(
     let is_instant_or_sorcery = card.card_types.core_types.contains(&CoreType::Instant)
         || card.card_types.core_types.contains(&CoreType::Sorcery);
     let self_exiles = spell_exiles_self_on_resolution(card);
-    let (exiles_self_or_leaves, extra_exiled, life_cost, hand_discard) =
+    let (exiles_self_or_leaves, repeatable, extra_exiled, life_cost, hand_discard) =
         if let Some((_, residual)) = effective_escape_data(ctx.state, card.id) {
             let (life, exile) = pure_mana_and_life_cost(&residual)?;
-            (
-                !is_instant_or_sorcery || self_exiles,
-                exile,
-                life,
-                GraveyardHandDiscard::None,
-            )
+            let leaves = !is_instant_or_sorcery || self_exiles;
+            (leaves, !leaves, exile, life, GraveyardHandDiscard::None)
         } else if object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::Retrace) {
             if !is_instant_or_sorcery || self_exiles {
                 return None;
             }
-            (false, 0, 0, GraveyardHandDiscard::Land)
+            (false, true, 0, 0, GraveyardHandDiscard::Land)
         } else if object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::Harmonize) {
-            (true, 0, 0, GraveyardHandDiscard::None)
+            (true, false, 0, 0, GraveyardHandDiscard::None)
         } else if card.discarded_turn == Some(ctx.state.turn_number)
             && effective_mayhem_cost(ctx.state, card.id).is_some()
         {
+            // CR 702.187a-b + CR 400.7: returning from the stack is not being
+            // discarded, so a Mayhem spell is castable at most once per discard.
             (
                 !is_instant_or_sorcery || self_exiles,
+                false,
                 0,
                 0,
                 GraveyardHandDiscard::None,
@@ -3994,7 +3987,7 @@ fn classify_graveyard_fuel_spell<'a>(
                     life
                 }
             };
-            (true, 0, life, GraveyardHandDiscard::None)
+            (true, false, 0, life, GraveyardHandDiscard::None)
         } else if object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::Aftermath)
             || effective_disturb_cost(ctx.state, card.id).is_some()
         {
@@ -4003,12 +3996,12 @@ fn classify_graveyard_fuel_spell<'a>(
             // than `card.abilities`; fail closed rather than reading the front.
             return None;
         } else if object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::JumpStart) {
-            (true, 0, 0, GraveyardHandDiscard::Any)
+            (true, false, 0, 0, GraveyardHandDiscard::Any)
         } else {
             // Standing GraveyardCastPermission / PlayFromExile: assume the cast
             // leaves the graveyard so an exiled spell or battlefield permanent is
             // never over-credited.
-            (true, 0, 0, GraveyardHandDiscard::None)
+            (true, false, 0, 0, GraveyardHandDiscard::None)
         };
 
     let mut library_remaining = ctx
@@ -4040,6 +4033,7 @@ fn classify_graveyard_fuel_spell<'a>(
         returned_mana,
         life_cost,
         exiles_self_or_leaves,
+        repeatable,
         extra_exiled,
         hand_discard,
     })
@@ -4052,102 +4046,114 @@ fn run_graveyard_fuel_spell(
     gy: &GraveyardFuelSpell<'_>,
     sim: &mut FuelSimState,
 ) {
-    if gy.mana_cost > sim.remaining_reach || !life_cost_affordable(gy.life_cost, sim.remaining_life)
-    {
-        return;
-    }
-    if gy.extra_exiled > 0 {
-        let base_gy = ctx
-            .state
-            .players
-            .get(ctx.ai_player.0 as usize)
-            .map_or(0, |p| p.graveyard.len()) as u32;
-        let available_other_gy = base_gy
-            .saturating_add(sim.fuel.arriving_cards.len() as u32)
-            .saturating_add(sim.fuel.extra_arriving_count)
-            .saturating_sub(
-                (sim.fuel.leaving_graveyard_cards.len() as u32)
-                    .saturating_add(sim.fuel.extra_exiled_count)
-                    .saturating_add(1),
-            );
-        if gy.extra_exiled > available_other_gy {
-            return;
+    loop {
+        if gy.mana_cost > sim.remaining_reach
+            || !life_cost_affordable(gy.life_cost, sim.remaining_life)
+        {
+            break;
         }
-    }
-    let unconsumed: Vec<ObjectId> = hand
-        .iter()
-        .copied()
-        .filter(|&id| id != enabler_id && !sim.fuel.consumed_hand_cards.contains(&id))
-        .collect();
-    let cost_discard_id = match gy.hand_discard {
-        GraveyardHandDiscard::None => None,
-        GraveyardHandDiscard::Land => {
-            let Some(land_id) = unconsumed.iter().copied().find(|id| {
-                ctx.state
-                    .objects
-                    .get(id)
-                    .is_some_and(|obj| obj.card_types.core_types.contains(&CoreType::Land))
-            }) else {
-                return;
-            };
-            Some(land_id)
+        if gy.extra_exiled > 0 {
+            let base_gy = ctx
+                .state
+                .players
+                .get(ctx.ai_player.0 as usize)
+                .map_or(0, |p| p.graveyard.len()) as u32;
+            let available_other_gy = base_gy
+                .saturating_add(sim.fuel.arriving_cards.len() as u32)
+                .saturating_add(sim.fuel.extra_arriving_count)
+                .saturating_sub(
+                    (sim.fuel.leaving_graveyard_cards.len() as u32)
+                        .saturating_add(sim.fuel.extra_exiled_count)
+                        .saturating_add(1),
+                );
+            if gy.extra_exiled > available_other_gy {
+                break;
+            }
         }
-        GraveyardHandDiscard::Any => {
-            let Some(&card_id) = unconsumed.first() else {
-                return;
-            };
-            Some(card_id)
+        let unconsumed: Vec<ObjectId> = hand
+            .iter()
+            .copied()
+            .filter(|&id| id != enabler_id && !sim.fuel.consumed_hand_cards.contains(&id))
+            .collect();
+        let cost_discard_id = match gy.hand_discard {
+            GraveyardHandDiscard::None => None,
+            GraveyardHandDiscard::Land => {
+                let Some(land_id) = unconsumed.iter().copied().find(|id| {
+                    ctx.state
+                        .objects
+                        .get(id)
+                        .is_some_and(|obj| obj.card_types.core_types.contains(&CoreType::Land))
+                }) else {
+                    break;
+                };
+                Some(land_id)
+            }
+            GraveyardHandDiscard::Any => {
+                let Some(&card_id) = unconsumed.first() else {
+                    break;
+                };
+                Some(card_id)
+            }
+        };
+        let remaining_spare = unconsumed
+            .len()
+            .saturating_sub(usize::from(cost_discard_id.is_some()));
+        let mut library_remaining = sim.remaining_library;
+        let Some((added_from_effect, hand_used, from_library)) = eval_graveyard_spell_fill(
+            ctx.state,
+            ctx.ai_player,
+            gy.card,
+            &mut library_remaining,
+            remaining_spare,
+        ) else {
+            break;
+        };
+        let discard_bonus = u32::from(cost_discard_id.is_some());
+        let departure = u32::from(gy.exiles_self_or_leaves).saturating_add(gy.extra_exiled);
+        if added_from_effect.saturating_add(discard_bonus) <= departure {
+            break;
         }
-    };
-    let remaining_spare = unconsumed
-        .len()
-        .saturating_sub(usize::from(cost_discard_id.is_some()));
-    let mut library_remaining = sim.remaining_library;
-    let Some((added_from_effect, hand_used, from_library)) = eval_graveyard_spell_fill(
-        ctx.state,
-        ctx.ai_player,
-        gy.card,
-        &mut library_remaining,
-        remaining_spare,
-    ) else {
-        return;
-    };
-    let discard_bonus = u32::from(cost_discard_id.is_some());
-    let departure = u32::from(gy.exiles_self_or_leaves).saturating_add(gy.extra_exiled);
-    if added_from_effect.saturating_add(discard_bonus) <= departure {
-        return;
-    }
 
-    sim.remaining_library = library_remaining;
+        let lib_before = sim.remaining_library;
+        let consumed_before = sim.fuel.consumed_hand_cards.len();
 
-    sim.remaining_reach = sim
-        .remaining_reach
-        .saturating_sub(gy.mana_cost)
-        .saturating_add(gy.returned_mana);
-    sim.remaining_life -= gy.life_cost;
-    if gy.exiles_self_or_leaves {
-        push_unique_id(&mut sim.fuel.leaving_graveyard_cards, gy.card.id);
+        sim.remaining_library = library_remaining;
+        sim.remaining_reach = sim
+            .remaining_reach
+            .saturating_sub(gy.mana_cost)
+            .saturating_add(gy.returned_mana);
+        sim.remaining_life -= gy.life_cost;
+        if gy.exiles_self_or_leaves {
+            push_unique_id(&mut sim.fuel.leaving_graveyard_cards, gy.card.id);
+        }
+        sim.fuel.extra_exiled_count = sim.fuel.extra_exiled_count.saturating_add(gy.extra_exiled);
+        if let Some(discard_id) = cost_discard_id {
+            push_unique_id(&mut sim.fuel.consumed_hand_cards, discard_id);
+            push_unique_id(&mut sim.fuel.arriving_cards, discard_id);
+        }
+        let effect_hand_ids: Vec<ObjectId> = unconsumed
+            .into_iter()
+            .filter(|&id| Some(id) != cost_discard_id)
+            .take(hand_used)
+            .collect();
+        for id in effect_hand_ids {
+            push_unique_id(&mut sim.fuel.consumed_hand_cards, id);
+            push_unique_id(&mut sim.fuel.arriving_cards, id);
+        }
+        let effect_from_library = added_from_effect.saturating_sub(hand_used as u32);
+        sim.fuel.extra_arriving_count = sim
+            .fuel
+            .extra_arriving_count
+            .saturating_add(effect_from_library);
+        sim.fuel.adds_unknown_cards |= from_library;
+
+        if !gy.repeatable
+            || (sim.remaining_library == lib_before
+                && sim.fuel.consumed_hand_cards.len() == consumed_before)
+        {
+            break;
+        }
     }
-    sim.fuel.extra_exiled_count = sim.fuel.extra_exiled_count.saturating_add(gy.extra_exiled);
-    if let Some(discard_id) = cost_discard_id {
-        push_unique_id(&mut sim.fuel.consumed_hand_cards, discard_id);
-        push_unique_id(&mut sim.fuel.arriving_cards, discard_id);
-    }
-    let effect_hand_ids: Vec<ObjectId> = unconsumed
-        .into_iter()
-        .filter(|&id| Some(id) != cost_discard_id)
-        .take(hand_used)
-        .collect();
-    for id in effect_hand_ids {
-        push_unique_id(&mut sim.fuel.consumed_hand_cards, id);
-        push_unique_id(&mut sim.fuel.arriving_cards, id);
-    }
-    let effect_from_library = added_from_effect.saturating_sub(hand_used as u32);
-    sim.fuel.extra_arriving_count = sim
-        .fuel
-        .extra_arriving_count
-        .saturating_add(effect_from_library);
-    sim.fuel.adds_unknown_cards |= from_library;
 }
 
 /// Check if a creature has triggers that fire when it leaves the battlefield
@@ -6497,9 +6503,9 @@ mod tests {
             state.players[0].lands_played_this_turn = 1;
             (state, breach, city)
         };
-        // `activation_cost_before_target_selection` evaluates pre-cast hand size:
-        // at exactly 7 cards in hand it still sees {0} cycling (the stand-down
-        // direction), whereas 6 cards drop below New Perspectives' threshold.
+        // `new_perspectives_board(6)` puts 8 cards in hand pre-cast (7 remain
+        // after casting Breach -> {0} cycling); `new_perspectives_board(4)`
+        // puts 6 in hand pre-cast (5 remain after -> full {2} cycling).
         let (state, breach, city) = new_perspectives_board(6);
         let cycling_idx = activated_ability_definitions(&state, city)
             .into_iter()
@@ -7668,6 +7674,79 @@ mod tests {
         assert_eq!(
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_usable"
+        );
+
+        // 9. Repeatable Retrace (CR 702.81a): 5 untapped Mountains, Underworld
+        //    Breach + two Mountains in hand, and Flame Jab + Lightning Bolt in
+        //    graveyard retraces Flame Jab twice (GY 2 -> 4 > 3), while 1 hand
+        //    land, 3 Mountains, or non-repeatable Mayhem (CR 702.187a-b +
+        //    CR 400.7) stay rejected.
+        let flame_jab_board = |mountains: usize, hand_lands: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let breach = add_breach(&mut scenario, BREACH_ORACLE);
+            for _ in 0..hand_lands {
+                scenario.add_real_card(P0, "Mountain", Zone::Hand, db);
+            }
+            scenario
+                .add_spell_to_graveyard(P0, "Lightning Bolt", true)
+                .with_mana_cost(one_r());
+            scenario.add_real_card(P0, "Flame Jab", Zone::Graveyard, db);
+            let mut state = scenario.build().state().clone();
+            state.lands_played_this_turn = 1;
+            state.players[0].lands_played_this_turn = 1;
+            (state, breach)
+        };
+        let (state, breach) = flame_jab_board(5, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(scored_cast(&state, breach));
+        let (state, breach) = flame_jab_board(5, 1);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, breach) = flame_jab_board(3, 2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..6 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario, BREACH_ORACLE);
+        scenario
+            .add_spell_to_graveyard(P0, "Lightning Bolt", true)
+            .with_mana_cost(one_r());
+        let mayhem_id = scenario
+            .add_spell_to_graveyard(P0, "Mayhem Probe", false)
+            .from_oracle_text("Draw a card, then discard a card.")
+            .with_mana_cost(breach_cost())
+            .id();
+        scenario.with_library_top(P0, &["Lib A", "Lib B", "Lib C", "Lib D"]);
+        let mut state = scenario.build().state().clone();
+        {
+            let obj = state.objects.get_mut(&mayhem_id).unwrap();
+            obj.keywords.push(Keyword::Mayhem(one_r()));
+            obj.base_keywords.push(Keyword::Mayhem(one_r()));
+            obj.discarded_turn = Some(state.turn_number);
+        }
+        assert!(
+            effective_mayhem_cost(&state, mayhem_id).is_some(),
+            "reach guard: Mayhem Probe parsed its Mayhem keyword"
+        );
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable",
+            "Mayhem is one-shot per discard and must not loop in the fuel check"
         );
     }
 }
