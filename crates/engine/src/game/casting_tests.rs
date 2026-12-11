@@ -64451,3 +64451,145 @@ fn delve_fuel_excludes_a_card_held_for_another_cost() {
     assert!(!held.is_delve_selectable(P0, fuel[0]));
     assert!(held.is_delve_selectable(P0, fuel[1]));
 }
+
+/// CR 601.2b + CR 601.2f + CR 702.37c + CR 702.160a + CR 702.74a:
+/// `display_alternative_spell_casts` prices Morph {3} (with cost increases and
+/// face-down reductions like Dream Chisel), Prototype, and filters unpayable
+/// non-mana Evoke costs without requiring mana in the pool.
+#[test]
+fn display_alternative_spell_casts_prices_face_down_and_prototype_with_modifiers() {
+    // 1. Willbender Morph {3}: sorcery-speed, modified by Dream Chisel and Sphere of Resistance.
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let willbender = scenario
+        .add_creature_to_hand_from_oracle(
+            P0,
+            "Willbender",
+            1,
+            2,
+            "Morph {1}{U} (You may cast this card face down as a 2/2 creature for {3}. Turn it face up any time for its morph cost.)\nWhen this creature is turned face up, change the target of target spell or ability with a single target.",
+        )
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 1,
+        })
+        .id();
+    let runner = scenario.build();
+    let casts = display_alternative_spell_casts(runner.state(), P0, willbender);
+    assert_eq!(casts.len(), 1);
+    assert_eq!(casts[0].mana_cost, ManaCost::generic(3));
+    assert!(!casts[0].instant_speed);
+
+    // Dream Chisel reduces face-down creature spells by {1}.
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let willbender = scenario
+        .add_creature_to_hand_from_oracle(
+            P0,
+            "Willbender",
+            1,
+            2,
+            "Morph {1}{U} (You may cast this card face down as a 2/2 creature for {3}. Turn it face up any time for its morph cost.)",
+        )
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 1,
+        })
+        .id();
+    scenario.add_artifact_from_oracle(
+        P0,
+        "Dream Chisel",
+        "Face-down creature spells you cast cost {1} less to cast.",
+    );
+    let runner = scenario.build();
+    let casts = display_alternative_spell_casts(runner.state(), P0, willbender);
+    assert_eq!(casts[0].mana_cost, ManaCost::generic(2));
+
+    // Sphere of Resistance increases face-down spells by {1}.
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let willbender = scenario
+        .add_creature_to_hand_from_oracle(
+            P0,
+            "Willbender",
+            1,
+            2,
+            "Morph {1}{U} (You may cast this card face down as a 2/2 creature for {3}. Turn it face up any time for its morph cost.)",
+        )
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 1,
+        })
+        .id();
+    scenario.add_artifact_from_oracle(P1, "Sphere of Resistance", "Spells cost {1} more to cast.");
+    let runner = scenario.build();
+    let casts = display_alternative_spell_casts(runner.state(), P0, willbender);
+    assert_eq!(casts[0].mana_cost, ManaCost::generic(4));
+
+    // 2. Prototype (Phyrexian Fleshgorger): prices Prototype {1}{B}{B}.
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let fleshgorger = scenario
+        .add_creature_to_hand_from_oracle(
+            P0,
+            "Phyrexian Fleshgorger",
+            7,
+            5,
+            "Prototype {1}{B}{B} — 3/3 (You may cast this spell with different mana cost, color, and size. It keeps its abilities and types.)\nMenace, lifelink",
+        )
+        .with_mana_cost(ManaCost::generic(7))
+        .id();
+    let runner = scenario.build();
+    let casts = display_alternative_spell_casts(runner.state(), P0, fleshgorger);
+    assert_eq!(casts.len(), 1);
+    assert_eq!(
+        casts[0].mana_cost,
+        ManaCost::Cost {
+            shards: vec![ManaCostShard::Black, ManaCostShard::Black],
+            generic: 1,
+        }
+    );
+
+    // 3. Unpayable vs payable non-mana Evoke (Fury).
+    let fury_board = |with_red_card: bool| {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let fury = scenario
+            .add_creature_to_hand_from_oracle(
+                P0,
+                "Fury",
+                3,
+                3,
+                "Double strike\nEvoke—Exile a red card from your hand.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red, ManaCostShard::Red],
+                generic: 3,
+            })
+            .id();
+        if with_red_card {
+            scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Lightning Bolt",
+                    true,
+                    "Lightning Bolt deals 3 damage to any target.",
+                )
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Red],
+                    generic: 0,
+                });
+        }
+        let runner = scenario.build();
+        (runner.state().clone(), fury)
+    };
+    let (state_unpayable, fury) = fury_board(false);
+    assert!(
+        display_alternative_spell_casts(&state_unpayable, P0, fury).is_empty(),
+        "Fury with no other red card in hand cannot pay Evoke"
+    );
+    let (state_payable, fury) = fury_board(true);
+    let casts = display_alternative_spell_casts(&state_payable, P0, fury);
+    assert_eq!(casts.len(), 1);
+    assert_eq!(casts[0].mana_cost, ManaCost::NoCost);
+}

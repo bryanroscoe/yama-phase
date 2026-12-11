@@ -2083,6 +2083,43 @@ fn filter_targets_stack_subject(filter: &TargetFilter) -> bool {
     }
 }
 
+fn player_target_filter_matches(
+    state: &GameState,
+    filter: &TargetFilter,
+    trigger_controller: PlayerId,
+    target_player: PlayerId,
+) -> bool {
+    match filter {
+        TargetFilter::Player | TargetFilter::AllPlayers => true,
+        TargetFilter::Controller => trigger_controller == target_player,
+        TargetFilter::Opponent => {
+            engine::game::players::is_opponent(state, trigger_controller, target_player)
+        }
+        TargetFilter::Typed(typed) => {
+            typed.type_filters.is_empty()
+                && controller_ref_matches_player(
+                    state,
+                    trigger_controller,
+                    target_player,
+                    typed.controller.as_ref(),
+                )
+        }
+        TargetFilter::And { filters } => filters.iter().all(|inner| {
+            player_target_filter_matches(state, inner, trigger_controller, target_player)
+        }),
+        TargetFilter::Or { filters } => {
+            !filters.is_empty()
+                && filters.iter().any(|inner| {
+                    player_target_filter_matches(state, inner, trigger_controller, target_player)
+                })
+        }
+        TargetFilter::Not { filter } => {
+            !player_target_filter_matches(state, filter, trigger_controller, target_player)
+        }
+        _ => false,
+    }
+}
+
 fn becomes_target_subject_matches(
     state: &GameState,
     watcher: &engine::game::game_object::GameObject,
@@ -2112,9 +2149,14 @@ fn becomes_target_subject_matches(
                 *target_id == watcher.id
             }
         }
-        TargetRef::Player(_) => {
-            (trigger.valid_card.is_none() && trigger.valid_target.is_some())
-                || trigger.valid_subject_player.is_some()
+        TargetRef::Player(player_id) => {
+            (trigger.valid_card.is_none()
+                && trigger.valid_target.as_ref().is_some_and(|filter| {
+                    player_target_filter_matches(state, filter, watcher.controller, *player_id)
+                }))
+                || trigger.valid_subject_player.as_ref().is_some_and(|filter| {
+                    player_target_filter_matches(state, filter, watcher.controller, *player_id)
+                })
         }
     }
 }
@@ -2134,6 +2176,25 @@ fn has_battlefield_return_in_chain(ability: &AbilityDefinition) -> bool {
         cursor = node.sub_ability.as_deref();
     }
     false
+}
+
+fn give_control_benefits_ai(
+    state: &GameState,
+    watcher: &engine::game::game_object::GameObject,
+    recipient: &TargetFilter,
+    ai: PlayerId,
+    target: &TargetRef,
+) -> bool {
+    let recipient_is_ai = match recipient {
+        TargetFilter::TriggeringSpellController | TargetFilter::TriggeringPlayer => true,
+        TargetFilter::Controller => watcher.controller == ai,
+        _ => false,
+    };
+    recipient_is_ai
+        && matches!(
+            target,
+            TargetRef::Object(id) if state.objects.get(id).is_some_and(|obj| obj.controller != ai)
+        )
 }
 
 fn becomes_target_trigger_harms_ai(
@@ -2158,12 +2219,34 @@ fn becomes_target_trigger_harms_ai(
                 | TargetFilter::Controller
         )
     };
+    let affects_ai_permanent = |eff_target: &TargetFilter| {
+        affects_self_or_own_target(eff_target)
+            || targets_ai_caster(eff_target)
+            || matches!(
+                eff_target,
+                TargetFilter::Typed(typed)
+                    if matches!(
+                        typed.controller,
+                        None | Some(
+                            ControllerRef::You
+                                | ControllerRef::ParentTargetController
+                                | ControllerRef::EventTargetController
+                        )
+                    )
+            )
+    };
     match &*exec.effect {
         Effect::Counter { .. } => true,
         Effect::DealDamage {
             target: eff_target, ..
         } => targets_ai_caster(eff_target) || affects_self_or_own_target(eff_target),
         Effect::LoseLife { target, .. } => target.as_ref().is_none_or(targets_ai_caster),
+        Effect::Discard {
+            target: eff_target, ..
+        }
+        | Effect::DiscardCard {
+            target: eff_target, ..
+        } => targets_ai_caster(eff_target),
         Effect::Sacrifice {
             target: eff_target, ..
         }
@@ -2175,12 +2258,12 @@ fn becomes_target_trigger_harms_ai(
         }
         | Effect::PhaseOut {
             target: eff_target, ..
-        } => affects_self_or_own_target(eff_target),
+        } => affects_ai_permanent(eff_target),
         Effect::ChangeZone {
             target: eff_target,
             destination: Zone::Exile | Zone::Graveyard | Zone::Hand | Zone::Library,
             ..
-        } => affects_self_or_own_target(eff_target),
+        } => affects_ai_permanent(eff_target),
         _ => false,
     }
 }
@@ -2196,6 +2279,9 @@ fn becomes_target_trigger_benefits_ai(
         return false;
     };
     if watcher.controller == ai {
+        if let Effect::GiveControl { recipient, .. } = &*exec.effect {
+            return give_control_benefits_ai(state, watcher, recipient, ai, target);
+        }
         return !becomes_target_trigger_harms_ai(state, exec, ai, target);
     }
     if trigger.optional || !engine::game::players::is_opponent(state, ai, watcher.controller) {
@@ -2230,10 +2316,9 @@ fn becomes_target_trigger_benefits_ai(
             destination: Zone::Exile | Zone::Graveyard | Zone::Hand | Zone::Library,
             ..
         } => affects_opp_perm(eff_target) && !has_battlefield_return_in_chain(exec),
-        Effect::GiveControl { .. } => matches!(
-            target,
-            TargetRef::Object(id) if state.objects.get(id).is_some_and(|obj| obj.controller != ai)
-        ),
+        Effect::GiveControl { recipient, .. } => {
+            give_control_benefits_ai(state, watcher, recipient, ai, target)
+        }
         Effect::AbandonScheme => true,
         _ => false,
     }
@@ -13781,12 +13866,20 @@ mod tests {
         );
 
         // 2. Negative controls: punishing/optional-draw opponent triggers (Ashenmoor
-        //    Liege, Shapers' Sanctuary, Bonecrusher Giant) and AI's own Skulking
-        //    Ghost stay rejected.
+        //    Liege, Shapers' Sanctuary with a non-blue P1 creature so `trigger.optional`
+        //    is exercised, Bonecrusher Giant) and AI's own Skulking Ghost or Lava Runner
+        //    stay rejected.
         for card in ["Ashenmoor Liege", "Shapers' Sanctuary", "Bonecrusher Giant"] {
+            let mut p1_creature = ObjectId(0);
             let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
                 scenario.add_real_card(P1, card, Zone::Battlefield, db);
+                if card == "Shapers' Sanctuary" {
+                    p1_creature = scenario.add_creature(P1, "Red Probe", 2, 2).id();
+                }
             });
+            if p1_creature != ObjectId(0) {
+                paint(runner.state_mut(), p1_creature, ManaColor::Red);
+            }
             assert_eq!(
                 gate_cast(runner.state_mut(), pyroblast),
                 GateDecision::Reject,
@@ -13801,6 +13894,61 @@ mod tests {
             GateDecision::Reject,
             "AI's own Skulking Ghost should stay rejected"
         );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Lava Runner", Zone::Battlefield, db);
+            scenario.add_basic_land(P0, ManaColor::Red);
+        });
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "AI's own Lava Runner forces AI to sacrifice a land and stays rejected"
+        );
+
+        // 2b. Fractured Loyalty: keeps Pyroblast when enchanting an opponent's
+        //     creature (under either player's control of the Aura), and rejects
+        //     when enchanting the AI's own creature (under either player's control).
+        for (aura_owner, creature_owner, expect_kept) in [
+            (P1, P1, true),
+            (P0, P1, true),
+            (P0, P0, false),
+            (P1, P0, false),
+        ] {
+            let mut loyalty_id = ObjectId(0);
+            let mut host_id = ObjectId(0);
+            let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+                // CR 303.4f: add the host creature first so Fractured Loyalty's
+                // battlefield entry automatically attaches to its sole legal host.
+                host_id = scenario
+                    .add_creature(creature_owner, "Red Probe", 2, 2)
+                    .id();
+                loyalty_id =
+                    scenario.add_real_card(aura_owner, "Fractured Loyalty", Zone::Battlefield, db);
+            });
+            paint(runner.state_mut(), host_id, ManaColor::Red);
+            assert_eq!(
+                runner.state().objects[&loyalty_id].zone,
+                Zone::Battlefield,
+                "reach guard: Fractured Loyalty entered the battlefield"
+            );
+            assert_eq!(
+                runner.state().objects[&loyalty_id].attached_to,
+                Some(engine::game::game_object::AttachTarget::Object(host_id)),
+                "reach guard: Fractured Loyalty is attached to the host creature"
+            );
+            if expect_kept {
+                assert_ne!(
+                    gate_cast(runner.state_mut(), pyroblast),
+                    GateDecision::Reject,
+                    "Fractured Loyalty steals opponent creature ({aura_owner:?}, {creature_owner:?})"
+                );
+            } else {
+                assert_eq!(
+                    gate_cast(runner.state_mut(), pyroblast),
+                    GateDecision::Reject,
+                    "Fractured Loyalty on AI's own creature changes control to nobody new ({aura_owner:?}, {creature_owner:?})"
+                );
+            }
+        }
 
         // 3. Global Horobi watcher: keeps cast against opponent creatures, stays
         //    rejected when AI controls Horobi and no opponent permanent exists.
@@ -13884,6 +14032,32 @@ mod tests {
             gate_cast(runner.state_mut(), pyroblast),
             GateDecision::Reject,
             "targeting own permanent is not a crime"
+        );
+
+        // 5b. Graveyard CommitCrime trigger (CR 700.13): Forsaken Miner in P0's
+        //     graveyard keeps Pyroblast when an opponent permanent can be
+        //     targeted, and rejects when only P0 permanents exist.
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Forsaken Miner", Zone::Graveyard, db);
+            let red = scenario.add_creature(P1, "Red Probe", 2, 2);
+            red_id = red.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_ne!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "graveyard Forsaken Miner triggers on targeting opponent permanent"
+        );
+        let (mut runner, pyroblast) = empty_stack_pyroblast(&mut |scenario| {
+            scenario.add_real_card(P0, "Forsaken Miner", Zone::Graveyard, db);
+            let own = scenario.add_creature(P0, "Own Probe", 2, 2);
+            red_id = own.id();
+        });
+        paint(runner.state_mut(), red_id, ManaColor::Red);
+        assert_eq!(
+            gate_cast(runner.state_mut(), pyroblast),
+            GateDecision::Reject,
+            "graveyard Forsaken Miner does not trigger when targeting own permanent"
         );
     }
 

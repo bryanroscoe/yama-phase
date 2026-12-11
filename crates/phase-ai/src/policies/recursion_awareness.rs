@@ -3,26 +3,32 @@ use std::cmp::Reverse;
 use engine::game::ability_utils::{build_resolved_from_def, build_target_slots};
 use engine::game::casting::{
     activated_ability_definitions, activation_cost_before_target_selection, display_spell_cost,
+    spell_objects_available_to_cast,
 };
 use engine::game::combat::has_summoning_sickness;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
+use engine::game::keywords::{
+    effective_disturb_cost, effective_escape_data, effective_flashback_cost, effective_mayhem_cost,
+    object_has_effective_keyword_kind,
+};
 use engine::game::mana_abilities::{can_activate_mana_ability_now, is_mana_source_ability};
 use engine::game::mana_sources::max_mana_yield;
 use engine::game::quantity::resolve_quantity;
-use engine::game::restrictions::check_activation_restrictions;
+use engine::game::restrictions::{check_activation_restrictions, spell_confined_to_sorcery_timing};
+use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, AdditionalCost,
     ContinuousModification, CostCategory, CostObjectCount, DestinationConstraint, DiscardSelfScope,
-    Duration, Effect, FilterProp, ManaProduction, ObjectScope, OriginConstraint, QuantityExpr,
-    QuantityRef, SacrificeRequirement, StaticDefinition, TargetFilter, TargetRef,
+    Duration, Effect, FilterProp, ManaProduction, ObjectScope, OriginConstraint, PlayerScope,
+    QuantityExpr, QuantityRef, SacrificeRequirement, StaticDefinition, TargetFilter, TargetRef,
     TriggerConstraint, TriggerDefinition, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
-use engine::types::keywords::{EscapeCost, FlashbackCost, Keyword};
+use engine::types::keywords::{EscapeCost, FlashbackCost, Keyword, KeywordKind};
 use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -396,14 +402,18 @@ fn graveyard_enabler_verdict(
         let matching = player
             .graveyard
             .iter()
-            .filter(|&&id| matches_target_filter(ctx.state, id, affected, &filter_context))
+            .filter(|&&id| {
+                !fuel.leaving_graveyard_cards.contains(&id)
+                    && matches_target_filter(ctx.state, id, affected, &filter_context)
+            })
             .count() as u32
-            + matching_arrivals;
-        let arrival_count = fuel.arriving_cards.len() as u32;
+            + matching_arrivals
+            + u32::from(fuel.adds_unknown_cards);
+        let arriving_count = fuel.arriving_cards.len() as u32 + fuel.extra_arriving_count;
+        let leaving_count = fuel.leaving_graveyard_cards.len() as u32 + fuel.extra_exiled_count;
+        let net_graveyard_size = (graveyard_size + arriving_count).saturating_sub(leaving_count);
         match grant {
-            GraveyardAccess::Escape { exile, .. } => {
-                matching >= 1 && graveyard_size + arrival_count > *exile
-            }
+            GraveyardAccess::Escape { exile, .. } => matching >= 1 && net_graveyard_size > *exile,
             GraveyardAccess::Cast { .. } => matching >= 1,
         }
     });
@@ -444,38 +454,47 @@ fn describes_a_card_population(filter: &TargetFilter) -> bool {
     }
 }
 
+fn filter_reaches_self(target: &TargetFilter) -> bool {
+    !matches!(target, TargetFilter::Opponent) && !filter_is_opponent_scoped(Some(target))
+}
+
 /// Walks `ability`'s unconditional chain (`node.condition.is_none()`) to see
 /// whether it puts cards into its controller's own graveyard: returns
-/// `Some(false)` when milling, digging unkept cards into the graveyard, or
-/// drawing before discarding (self-contained fuel), `Some(true)` when a bare
-/// self-discard needs at least one spare card in hand, and `None` otherwise
-/// (CR 701.9a, CR 701.17a, CR 701.20e).
+/// `Some(false)` when milling, surveilling, digging unkept cards into the
+/// graveyard, or drawing before discarding (self-contained fuel), `Some(true)`
+/// when a bare self-discard needs at least one spare card in hand, and `None`
+/// otherwise (CR 701.9a, CR 701.17a, CR 701.20e, CR 701.25a).
 fn unconditional_graveyard_fill_needs_spare_hand(ability: &AbilityDefinition) -> Option<bool> {
-    let reaches_self = |target: &TargetFilter| {
-        !matches!(target, TargetFilter::Opponent) && !filter_is_opponent_scoped(Some(target))
-    };
     let mut seen_draw = false;
     let mut needs_hand = None;
     let mut cursor = Some(ability);
     while let Some(node) = cursor {
         if node.condition.is_none() {
             match &*node.effect {
-                Effect::Draw { target, .. } if reaches_self(target) => {
+                Effect::Draw { target, .. } if filter_reaches_self(target) => {
                     seen_draw = true;
                 }
                 Effect::Mill {
                     destination: Zone::Graveyard,
                     target,
                     ..
-                } if reaches_self(target) => return Some(false),
+                }
+                | Effect::Surveil { target, .. }
+                    if filter_reaches_self(target) =>
+                {
+                    return Some(false)
+                }
                 Effect::Dig {
                     player,
-                    rest_destination: Some(Zone::Graveyard),
+                    rest_destination: None | Some(Zone::Graveyard),
                     rest_remainder,
+                    rest_split_top_count: None,
                     ..
-                } if reaches_self(player) && rest_remainder.is_route() => return Some(false),
+                } if filter_reaches_self(player) && rest_remainder.is_route() => {
+                    return Some(false)
+                }
                 Effect::Discard { target, .. } | Effect::DiscardCard { target, .. }
-                    if reaches_self(target) =>
+                    if filter_reaches_self(target) =>
                 {
                     if seen_draw {
                         return Some(false);
@@ -1178,6 +1197,10 @@ struct GraveyardFuel {
     unbounded: bool,
     arriving_cards: Vec<ObjectId>,
     consumed_hand_cards: Vec<ObjectId>,
+    leaving_graveyard_cards: Vec<ObjectId>,
+    extra_arriving_count: u32,
+    extra_exiled_count: u32,
+    adds_unknown_cards: bool,
 }
 
 /// Upper bound on how many times `ability` can be activated this turn with
@@ -2209,7 +2232,7 @@ struct HandZoneCostAcc {
     exiles_self_from_hand: bool,
 }
 
-fn collect_hand_zone_cost(cost: &AbilityCost, acc: &mut HandZoneCostAcc) -> bool {
+fn collect_hand_zone_cost(cost: &AbilityCost, acc: &mut HandZoneCostAcc, player_life: i32) -> bool {
     match cost {
         AbilityCost::Mana { cost } => {
             let ManaCost::Cost { .. } = cost else {
@@ -2244,17 +2267,19 @@ fn collect_hand_zone_cost(cost: &AbilityCost, acc: &mut HandZoneCostAcc) -> bool
             acc.exiles_self_from_hand = true;
             true
         }
-        AbilityCost::Composite { costs } => {
-            costs.iter().all(|child| collect_hand_zone_cost(child, acc))
-        }
+        AbilityCost::Composite { costs } => costs
+            .iter()
+            .all(|child| collect_hand_zone_cost(child, acc, player_life)),
         AbilityCost::OneOf { costs } => {
             let mut best: Option<HandZoneCostAcc> = None;
             for branch in costs {
                 let mut branch_acc = acc.clone();
-                if !collect_hand_zone_cost(branch, &mut branch_acc) {
+                if !collect_hand_zone_cost(branch, &mut branch_acc, player_life) {
                     continue;
                 }
-                if branch_acc.discards_self && branch_acc.exiles_self_from_hand {
+                if (branch_acc.discards_self && branch_acc.exiles_self_from_hand)
+                    || !life_cost_affordable(branch_acc.life, player_life)
+                {
                     continue;
                 }
                 let take = best.as_ref().is_none_or(|cur| {
@@ -2287,9 +2312,9 @@ struct HandZoneCost {
 /// CR 113.6m + CR 702.29a + CR 601.2f + CR 602.2b: classifies an already-prepared
 /// effective hand-zone activation cost from `activation_cost_before_target_selection`,
 /// accepting only mana, fixed life, self-discard, and self-exile-from-hand costs.
-fn classify_hand_zone_cost(cost: &AbilityCost) -> Option<HandZoneCost> {
+fn classify_hand_zone_cost(cost: &AbilityCost, player_life: i32) -> Option<HandZoneCost> {
     let mut acc = HandZoneCostAcc::default();
-    if !collect_hand_zone_cost(cost, &mut acc) {
+    if !collect_hand_zone_cost(cost, &mut acc, player_life) {
         return None;
     }
     if acc.discards_self && acc.exiles_self_from_hand {
@@ -2360,6 +2385,7 @@ struct FuelSimState {
     fuel: GraveyardFuel,
     remaining_reach: u32,
     remaining_life: i32,
+    remaining_library: usize,
     enabler_deficit: u32,
     land_drop_available: bool,
     consumed_bf_objects: Vec<ObjectId>,
@@ -3021,7 +3047,7 @@ fn graveyard_fuel_in_reach_inner(
             ) else {
                 continue;
             };
-            let Some(hcost) = classify_hand_zone_cost(&effective_cost) else {
+            let Some(hcost) = classify_hand_zone_cost(&effective_cost, player.life) else {
                 continue;
             };
             let returned_mana = ability_mana_yield(ctx.state, ctx.ai_player, card.id, &ability);
@@ -3281,6 +3307,7 @@ fn graveyard_fuel_in_reach_inner(
         fuel,
         remaining_reach: reach,
         remaining_life: player.life,
+        remaining_library: player.library.len(),
         enabler_deficit,
         land_drop_available: player.lands_played_this_turn == 0,
         consumed_bf_objects: Vec::new(),
@@ -3548,39 +3575,76 @@ fn graveyard_fuel_in_reach_inner(
         run_hand_discard_spell(ctx, &player.hand, enabler_id, spell, &mut sim);
     }
 
-    let mut phase2 = nonland_phase2;
-    phase2.extend(land_phase2);
-    phase2.sort_by_key(|opt| {
-        (
+    let spare_cards_available = player
+        .hand
+        .iter()
+        .filter(|&&id| id != enabler_id && !sim.fuel.consumed_hand_cards.contains(&id))
+        .count();
+    let mut phase2_queue: Vec<Phase2Fuel<'_>> = nonland_phase2
+        .into_iter()
+        .chain(land_phase2)
+        .map(Phase2Fuel::Hand)
+        .collect();
+    let mut seen_gy_ids = Vec::new();
+    for id in spell_objects_available_to_cast(ctx.state, ctx.ai_player) {
+        if seen_gy_ids.contains(&id) {
+            continue;
+        }
+        seen_gy_ids.push(id);
+        let Some(gy_spell) =
+            classify_graveyard_fuel_spell(ctx, enabler_id, id, spare_cards_available)
+        else {
+            continue;
+        };
+        phase2_queue.push(Phase2Fuel::Graveyard(gy_spell));
+    }
+    phase2_queue.sort_by_key(|entry| match entry {
+        Phase2Fuel::Hand(opt) => (
             opt.total_mana.saturating_sub(opt.returned_mana),
             opt.life_cost,
             Reverse(opt.returned_mana),
+            0u8,
             opt.is_land_drop,
             opt.card_id,
-        )
+        ),
+        Phase2Fuel::Graveyard(gy) => (
+            gy.mana_cost.saturating_sub(gy.returned_mana),
+            gy.life_cost,
+            Reverse(gy.returned_mana),
+            1u8,
+            false,
+            gy.card.id,
+        ),
     });
-    for opt in phase2 {
-        if opt.is_land_drop && !sim.land_drop_available {
-            continue;
-        }
-        if !sim.fuel.consumed_hand_cards.contains(&opt.card_id)
-            && opt.total_mana <= sim.remaining_reach
-            && life_cost_affordable(opt.life_cost, sim.remaining_life)
-        {
-            sim.remaining_reach = sim
-                .remaining_reach
-                .saturating_sub(opt.total_mana)
-                .saturating_add(opt.returned_mana);
-            sim.remaining_life -= opt.life_cost;
-            if opt.is_land_drop {
-                sim.land_drop_available = false;
+    for entry in phase2_queue {
+        match entry {
+            Phase2Fuel::Hand(opt) => {
+                if opt.is_land_drop && !sim.land_drop_available {
+                    continue;
+                }
+                if !sim.fuel.consumed_hand_cards.contains(&opt.card_id)
+                    && opt.total_mana <= sim.remaining_reach
+                    && life_cost_affordable(opt.life_cost, sim.remaining_life)
+                {
+                    sim.remaining_reach = sim
+                        .remaining_reach
+                        .saturating_sub(opt.total_mana)
+                        .saturating_add(opt.returned_mana);
+                    sim.remaining_life -= opt.life_cost;
+                    if opt.is_land_drop {
+                        sim.land_drop_available = false;
+                    }
+                    sim.fuel.consumed_hand_cards.push(opt.card_id);
+                    if opt.sacrificed_permanent {
+                        push_unique_id(&mut sim.sacrificed_hand_objects, opt.card_id);
+                    }
+                    if opt.enters_graveyard {
+                        push_unique_id(&mut sim.fuel.arriving_cards, opt.card_id);
+                    }
+                }
             }
-            sim.fuel.consumed_hand_cards.push(opt.card_id);
-            if opt.sacrificed_permanent {
-                push_unique_id(&mut sim.sacrificed_hand_objects, opt.card_id);
-            }
-            if opt.enters_graveyard {
-                push_unique_id(&mut sim.fuel.arriving_cards, opt.card_id);
+            Phase2Fuel::Graveyard(gy) => {
+                run_graveyard_fuel_spell(ctx, &player.hand, enabler_id, &gy, &mut sim);
             }
         }
     }
@@ -3607,6 +3671,483 @@ fn graveyard_fuel_in_reach_inner(
         sim.fuel.unbounded = true;
     }
     (sim.fuel, saw_hand_exile_mana)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GraveyardHandDiscard {
+    None,
+    Land,
+    Any,
+}
+
+struct GraveyardFuelSpell<'a> {
+    card: &'a GameObject,
+    mana_cost: u32,
+    returned_mana: u32,
+    life_cost: i32,
+    exiles_self_or_leaves: bool,
+    extra_exiled: u32,
+    hand_discard: GraveyardHandDiscard,
+}
+
+enum Phase2Fuel<'a> {
+    Hand(HandGraveyardRoute),
+    Graveyard(GraveyardFuelSpell<'a>),
+}
+
+/// CR 307.1: whether this is a main phase of the AI's own turn.
+fn own_main_phase(ctx: &PolicyContext<'_>) -> bool {
+    turn_decision_maker(ctx.state) == ctx.ai_player
+        && matches!(
+            ctx.state.phase,
+            Phase::PreCombatMain | Phase::PostCombatMain
+        )
+}
+
+fn pure_mana_and_life_cost(cost: &AbilityCost) -> Option<(i32, u32)> {
+    match cost {
+        AbilityCost::Mana { .. } => Some((0, 0)),
+        AbilityCost::PayLife {
+            amount: QuantityExpr::Fixed { value },
+        } if *value >= 0 => Some((*value, 0)),
+        AbilityCost::Exile {
+            count,
+            zone: Some(Zone::Graveyard),
+            filter: None,
+        } => Some((0, *count)),
+        AbilityCost::Composite { costs } => {
+            costs.iter().try_fold((0i32, 0u32), |(life, exile), child| {
+                let (cl, ce) = pure_mana_and_life_cost(child)?;
+                Some((life.checked_add(cl)?, exile.saturating_add(ce)))
+            })
+        }
+        AbilityCost::OneOf { costs } => costs.iter().filter_map(pure_mana_and_life_cost).min(),
+        _ => None,
+    }
+}
+
+/// Walks `ability`'s unconditional chain in execution order while enforcing
+/// `library_remaining` (CR 121.4 + CR 704.5b: drawing past the bottom of the
+/// library returns `None`). Returns `(cards_added_to_own_graveyard,
+/// extra_hand_cards_discarded, added_unknown_cards_from_library)`.
+#[derive(Default)]
+struct SpellFillAcc {
+    drawn_so_far: usize,
+    spare_remaining: usize,
+    added: u32,
+    hand_used: usize,
+    from_library: bool,
+}
+
+impl SpellFillAcc {
+    fn apply_discard(&mut self, wanted: usize) {
+        let actual = wanted.min(self.drawn_so_far + self.spare_remaining);
+        let from_drawn = actual.min(self.drawn_so_far);
+        self.drawn_so_far -= from_drawn;
+        let from_hand = actual - from_drawn;
+        self.spare_remaining -= from_hand;
+        self.hand_used += from_hand;
+        self.added += actual as u32;
+        if from_drawn > 0 {
+            self.from_library = true;
+        }
+    }
+}
+
+fn graveyard_spell_fill_count(
+    state: &GameState,
+    player_id: PlayerId,
+    card: &GameObject,
+    ability: &AbilityDefinition,
+    library_remaining: &mut usize,
+    spare_hand_cards: usize,
+) -> Option<(u32, usize, bool)> {
+    let mut acc = SpellFillAcc {
+        spare_remaining: spare_hand_cards,
+        ..SpellFillAcc::default()
+    };
+    let mut cursor = Some(ability);
+
+    while let Some(node) = cursor {
+        if node.condition.is_none() {
+            match &*node.effect {
+                Effect::Draw { target, count, .. } if filter_reaches_self(target) => {
+                    let n = resolve_mana_count(state, count, player_id, card.id) as usize;
+                    if n > *library_remaining {
+                        return None;
+                    }
+                    *library_remaining -= n;
+                    acc.drawn_so_far += n;
+                }
+                Effect::Discard { target, count, .. } if filter_reaches_self(target) => {
+                    let wanted = match count {
+                        QuantityExpr::Ref {
+                            qty:
+                                QuantityRef::HandSize {
+                                    player: PlayerScope::Controller,
+                                },
+                        } => acc.drawn_so_far + acc.spare_remaining,
+                        other => resolve_mana_count(state, other, player_id, card.id) as usize,
+                    };
+                    acc.apply_discard(wanted);
+                }
+                Effect::DiscardCard { target, count, .. } if filter_reaches_self(target) => {
+                    acc.apply_discard(*count as usize);
+                }
+                Effect::Mill {
+                    destination: Zone::Graveyard,
+                    target,
+                    count,
+                    ..
+                }
+                | Effect::Surveil { target, count, .. }
+                    if filter_reaches_self(target) =>
+                {
+                    let n = resolve_mana_count(state, count, player_id, card.id) as usize;
+                    let actual = n.min(*library_remaining);
+                    *library_remaining -= actual;
+                    acc.added += actual as u32;
+                    if actual > 0 {
+                        acc.from_library = true;
+                    }
+                }
+                Effect::Dig {
+                    player,
+                    count,
+                    keep_count,
+                    keep_count_expr,
+                    up_to,
+                    rest_destination: None | Some(Zone::Graveyard),
+                    rest_remainder,
+                    rest_split_top_count: None,
+                    ..
+                } if filter_reaches_self(player) && rest_remainder.is_route() => {
+                    let n = resolve_mana_count(state, count, player_id, card.id) as usize;
+                    let looked = n.min(*library_remaining);
+                    *library_remaining -= looked;
+                    let min_kept = if *up_to {
+                        0
+                    } else {
+                        keep_count_expr
+                            .as_ref()
+                            .map(|expr| resolve_mana_count(state, expr, player_id, card.id))
+                            .or(*keep_count)
+                            .unwrap_or(1) as usize
+                    };
+                    let to_gy = looked.saturating_sub(min_kept);
+                    acc.added += to_gy as u32;
+                    if to_gy > 0 {
+                        acc.from_library = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cursor = node.sub_ability.as_deref();
+    }
+    Some((acc.added, acc.hand_used, acc.from_library))
+}
+
+fn eval_graveyard_spell_fill(
+    state: &GameState,
+    player_id: PlayerId,
+    card: &GameObject,
+    library_remaining: &mut usize,
+    spare_hand_cards: usize,
+) -> Option<(u32, usize, bool)> {
+    let mut total_added = 0u32;
+    let mut total_hand_used = 0usize;
+    let mut any_from_library = false;
+
+    let is_instant_or_sorcery = card.card_types.core_types.contains(&CoreType::Instant)
+        || card.card_types.core_types.contains(&CoreType::Sorcery);
+    if is_instant_or_sorcery {
+        for ability in card
+            .abilities
+            .iter()
+            .filter(|ability| ability.kind == AbilityKind::Spell)
+        {
+            let (added, hand_used, from_lib) = graveyard_spell_fill_count(
+                state,
+                player_id,
+                card,
+                ability,
+                library_remaining,
+                spare_hand_cards.saturating_sub(total_hand_used),
+            )?;
+            total_added = total_added.saturating_add(added);
+            total_hand_used += hand_used;
+            any_from_library |= from_lib;
+        }
+    } else {
+        for entry in card.trigger_definitions.iter_unchecked() {
+            let trigger = &entry.definition;
+            if trigger.optional
+                || trigger.condition.is_some()
+                || trigger.constraint.is_some()
+                || trigger.mode != TriggerMode::ChangesZone
+                || trigger.destination != Some(Zone::Battlefield)
+                || !trigger
+                    .valid_card
+                    .as_ref()
+                    .is_none_or(|f| matches!(f, TargetFilter::SelfRef))
+            {
+                continue;
+            }
+            if let Some(execute) = trigger.execute.as_deref() {
+                let (added, hand_used, from_lib) = graveyard_spell_fill_count(
+                    state,
+                    player_id,
+                    card,
+                    execute,
+                    library_remaining,
+                    spare_hand_cards.saturating_sub(total_hand_used),
+                )?;
+                total_added = total_added.saturating_add(added);
+                total_hand_used += hand_used;
+                any_from_library |= from_lib;
+            }
+        }
+    }
+    Some((total_added, total_hand_used, any_from_library))
+}
+
+fn classify_graveyard_fuel_spell<'a>(
+    ctx: &PolicyContext<'a>,
+    enabler_id: ObjectId,
+    object_id: ObjectId,
+    spare_cards_upper_bound: usize,
+) -> Option<GraveyardFuelSpell<'a>> {
+    if object_id == enabler_id {
+        return None;
+    }
+    let card = ctx.state.objects.get(&object_id)?;
+    if card.zone != Zone::Graveyard
+        || card.owner != ctx.ai_player
+        || card.modal.is_some()
+        || card.back_face.as_ref().is_some_and(|back| {
+            matches!(
+                back.layout_kind,
+                Some(
+                    engine::types::card::LayoutKind::Adventure
+                        | engine::types::card::LayoutKind::Omen
+                )
+            )
+        })
+        || matches!(
+            card.additional_cost,
+            Some(AdditionalCost::Required(_) | AdditionalCost::Choice(_))
+        )
+    {
+        return None;
+    }
+    if !(own_main_phase(ctx)
+        || !spell_confined_to_sorcery_timing(ctx.state, ctx.ai_player, card.id))
+    {
+        return None;
+    }
+    if !spell_has_legal_targets(ctx.state, ctx.ai_player, card) {
+        return None;
+    }
+    let display_cost = display_spell_cost(ctx.state, ctx.ai_player, card.id)?;
+    let ManaCost::Cost { .. } = display_cost else {
+        return None;
+    };
+    let mana_cost = display_cost.mana_value();
+
+    let is_instant_or_sorcery = card.card_types.core_types.contains(&CoreType::Instant)
+        || card.card_types.core_types.contains(&CoreType::Sorcery);
+    let self_exiles = spell_exiles_self_on_resolution(card);
+    let (exiles_self_or_leaves, extra_exiled, life_cost, hand_discard) =
+        if let Some((_, residual)) = effective_escape_data(ctx.state, card.id) {
+            let (life, exile) = pure_mana_and_life_cost(&residual)?;
+            (
+                !is_instant_or_sorcery || self_exiles,
+                exile,
+                life,
+                GraveyardHandDiscard::None,
+            )
+        } else if object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::Retrace) {
+            if !is_instant_or_sorcery || self_exiles {
+                return None;
+            }
+            (false, 0, 0, GraveyardHandDiscard::Land)
+        } else if object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::Harmonize) {
+            (true, 0, 0, GraveyardHandDiscard::None)
+        } else if card.discarded_turn == Some(ctx.state.turn_number)
+            && effective_mayhem_cost(ctx.state, card.id).is_some()
+        {
+            (
+                !is_instant_or_sorcery || self_exiles,
+                0,
+                0,
+                GraveyardHandDiscard::None,
+            )
+        } else if let Some(flashback) = effective_flashback_cost(ctx.state, card.id) {
+            let life = match flashback {
+                FlashbackCost::Mana(_) => 0,
+                FlashbackCost::NonMana(ref cost) => {
+                    let (life, exile) = pure_mana_and_life_cost(cost)?;
+                    if exile > 0 {
+                        return None;
+                    }
+                    life
+                }
+            };
+            (true, 0, life, GraveyardHandDiscard::None)
+        } else if object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::Aftermath)
+            || effective_disturb_cost(ctx.state, card.id).is_some()
+        {
+            // CR 702.127a + CR 702.146a: Aftermath and Disturb cast the back
+            // face, whose spell/ETB abilities live on `card.back_face` rather
+            // than `card.abilities`; fail closed rather than reading the front.
+            return None;
+        } else if object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::JumpStart) {
+            (true, 0, 0, GraveyardHandDiscard::Any)
+        } else {
+            // Standing GraveyardCastPermission / PlayFromExile: assume the cast
+            // leaves the graveyard so an exiled spell or battlefield permanent is
+            // never over-credited.
+            (true, 0, 0, GraveyardHandDiscard::None)
+        };
+
+    let mut library_remaining = ctx
+        .state
+        .players
+        .get(ctx.ai_player.0 as usize)
+        .map_or(0, |p| p.library.len());
+    let (added_from_effect, _, _) = eval_graveyard_spell_fill(
+        ctx.state,
+        ctx.ai_player,
+        card,
+        &mut library_remaining,
+        spare_cards_upper_bound,
+    )?;
+    let discard_bonus = u32::from(!matches!(hand_discard, GraveyardHandDiscard::None));
+    let departure = u32::from(exiles_self_or_leaves).saturating_add(extra_exiled);
+    if added_from_effect.saturating_add(discard_bonus) <= departure {
+        return None;
+    }
+
+    let returned_mana = if is_instant_or_sorcery {
+        spell_mana_yield(ctx.state, ctx.ai_player, card)
+    } else {
+        0
+    };
+    Some(GraveyardFuelSpell {
+        card,
+        mana_cost,
+        returned_mana,
+        life_cost,
+        exiles_self_or_leaves,
+        extra_exiled,
+        hand_discard,
+    })
+}
+
+fn run_graveyard_fuel_spell(
+    ctx: &PolicyContext<'_>,
+    hand: &engine::im::Vector<ObjectId>,
+    enabler_id: ObjectId,
+    gy: &GraveyardFuelSpell<'_>,
+    sim: &mut FuelSimState,
+) {
+    if gy.mana_cost > sim.remaining_reach || !life_cost_affordable(gy.life_cost, sim.remaining_life)
+    {
+        return;
+    }
+    if gy.extra_exiled > 0 {
+        let base_gy = ctx
+            .state
+            .players
+            .get(ctx.ai_player.0 as usize)
+            .map_or(0, |p| p.graveyard.len()) as u32;
+        let available_other_gy = base_gy
+            .saturating_add(sim.fuel.arriving_cards.len() as u32)
+            .saturating_add(sim.fuel.extra_arriving_count)
+            .saturating_sub(
+                (sim.fuel.leaving_graveyard_cards.len() as u32)
+                    .saturating_add(sim.fuel.extra_exiled_count)
+                    .saturating_add(1),
+            );
+        if gy.extra_exiled > available_other_gy {
+            return;
+        }
+    }
+    let unconsumed: Vec<ObjectId> = hand
+        .iter()
+        .copied()
+        .filter(|&id| id != enabler_id && !sim.fuel.consumed_hand_cards.contains(&id))
+        .collect();
+    let cost_discard_id = match gy.hand_discard {
+        GraveyardHandDiscard::None => None,
+        GraveyardHandDiscard::Land => {
+            let Some(land_id) = unconsumed.iter().copied().find(|id| {
+                ctx.state
+                    .objects
+                    .get(id)
+                    .is_some_and(|obj| obj.card_types.core_types.contains(&CoreType::Land))
+            }) else {
+                return;
+            };
+            Some(land_id)
+        }
+        GraveyardHandDiscard::Any => {
+            let Some(&card_id) = unconsumed.first() else {
+                return;
+            };
+            Some(card_id)
+        }
+    };
+    let remaining_spare = unconsumed
+        .len()
+        .saturating_sub(usize::from(cost_discard_id.is_some()));
+    let mut library_remaining = sim.remaining_library;
+    let Some((added_from_effect, hand_used, from_library)) = eval_graveyard_spell_fill(
+        ctx.state,
+        ctx.ai_player,
+        gy.card,
+        &mut library_remaining,
+        remaining_spare,
+    ) else {
+        return;
+    };
+    let discard_bonus = u32::from(cost_discard_id.is_some());
+    let departure = u32::from(gy.exiles_self_or_leaves).saturating_add(gy.extra_exiled);
+    if added_from_effect.saturating_add(discard_bonus) <= departure {
+        return;
+    }
+
+    sim.remaining_library = library_remaining;
+
+    sim.remaining_reach = sim
+        .remaining_reach
+        .saturating_sub(gy.mana_cost)
+        .saturating_add(gy.returned_mana);
+    sim.remaining_life -= gy.life_cost;
+    if gy.exiles_self_or_leaves {
+        push_unique_id(&mut sim.fuel.leaving_graveyard_cards, gy.card.id);
+    }
+    sim.fuel.extra_exiled_count = sim.fuel.extra_exiled_count.saturating_add(gy.extra_exiled);
+    if let Some(discard_id) = cost_discard_id {
+        push_unique_id(&mut sim.fuel.consumed_hand_cards, discard_id);
+        push_unique_id(&mut sim.fuel.arriving_cards, discard_id);
+    }
+    let effect_hand_ids: Vec<ObjectId> = unconsumed
+        .into_iter()
+        .filter(|&id| Some(id) != cost_discard_id)
+        .take(hand_used)
+        .collect();
+    for id in effect_hand_ids {
+        push_unique_id(&mut sim.fuel.consumed_hand_cards, id);
+        push_unique_id(&mut sim.fuel.arriving_cards, id);
+    }
+    let effect_from_library = added_from_effect.saturating_sub(hand_used as u32);
+    sim.fuel.extra_arriving_count = sim
+        .fuel
+        .extra_arriving_count
+        .saturating_add(effect_from_library);
+    sim.fuel.adds_unknown_cards |= from_library;
 }
 
 /// Check if a creature has triggers that fire when it leaves the battlefield
@@ -3822,7 +4363,7 @@ mod tests {
     // ---- Same-turn graveyard-casting enablers cast into an unusable graveyard ----
 
     use crate::context::AiContext;
-    use engine::game::scenario::{GameScenario, P0};
+    use engine::game::scenario::{GameScenario, P0, P1};
     use engine::types::game_state::{CastPaymentMode, GameState};
     use engine::types::mana::{ManaColor, ManaCostShard};
 
@@ -5956,6 +6497,9 @@ mod tests {
             state.players[0].lands_played_this_turn = 1;
             (state, breach, city)
         };
+        // `activation_cost_before_target_selection` evaluates pre-cast hand size:
+        // at exactly 7 cards in hand it still sees {0} cycling (the stand-down
+        // direction), whereas 6 cards drop below New Perspectives' threshold.
         let (state, breach, city) = new_perspectives_board(6);
         let cycling_idx = activated_ability_definitions(&state, city)
             .into_iter()
@@ -5974,7 +6518,7 @@ mod tests {
             "reach guard: New Perspectives offers alternative cycling cost"
         );
         assert_eq!(
-            classify_hand_zone_cost(&effective_cycling).map(|c| c.mana),
+            classify_hand_zone_cost(&effective_cycling, state.players[0].life).map(|c| c.mana),
             Some(0),
             "reach guard: New Perspectives reduces Capital City cycling to {{0}}"
         );
@@ -6854,9 +7398,9 @@ mod tests {
             "graveyard_enabler_unusable"
         );
 
-        // 6. CR 202.3b + CR 608.2k: transformed double-faced sacrifice fodder
+        // 6. CR 202.3b + CR 608.2h: transformed double-faced sacrifice fodder
         //    credits and ranks by `effective_mana_value()` (front face MV 2),
-        //    beating a 1-MV creature and unlocking `{2}` Shock to reach 4 cards.
+        //    beating a 1-MV creature and unlocking `{2}` burn to reach 4 cards.
         let dfc_sacrifice_board = |with_dfc: bool| {
             let mut scenario = GameScenario::new();
             scenario.at_phase(Phase::PreCombatMain);
@@ -6877,9 +7421,9 @@ mod tests {
             scenario
                 .add_spell_to_hand_from_oracle(
                     P0,
-                    "Shock",
+                    "Two-Mana Burn",
                     true,
-                    "Shock deals 2 damage to any target.",
+                    "Two-Mana Burn deals 2 damage to any target.",
                 )
                 .with_mana_cost(two_generic());
             scenario.add_real_card(P0, "Sign in Blood", Zone::Graveyard, db);
@@ -6909,6 +7453,221 @@ mod tests {
         assert_eq!(
             kind(&enabler_verdict(&state, breach)),
             "graveyard_enabler_unusable"
+        );
+    }
+
+    /// CR 702.34a + CR 702.81a + CR 121.4 + CR 307.1 + CR 601.2f: castable
+    /// graveyard spells that fill the graveyard net of their own departure
+    /// (Faithless Looting Flashback, Raven's Crime Retrace) feed Underworld
+    /// Breach, while insufficient graveyard/library/mana counts, non-netting
+    /// spells, or wrong timing keep Breach rejected.
+    #[test]
+    fn castable_graveyard_spells_serve_as_prospective_fuel() {
+        let db = crate::test_support::shared_integration_card_db();
+        let one_r = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 0,
+        };
+        let breach_cost = || ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 1,
+        };
+        let add_breach = |scenario: &mut GameScenario, oracle: &str| {
+            scenario
+                .add_enchantment_to_hand_from_oracle(P0, "Underworld Breach", oracle)
+                .with_mana_cost(breach_cost())
+                .id()
+        };
+        let scored_cast = |state: &GameState, spell: ObjectId| {
+            let config = AiConfig::default();
+            crate::search::score_candidates(state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                        && score.is_finite()
+                })
+        };
+
+        let looting_board = |mountains: usize,
+                             with_land_in_gy: bool,
+                             library_size: usize,
+                             with_electromancer: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            if with_electromancer {
+                scenario.add_creature_from_oracle(
+                    P0,
+                    "Goblin Electromancer",
+                    2,
+                    2,
+                    "Instant and sorcery spells you cast cost {1} less to cast.",
+                );
+            }
+            let breach = add_breach(&mut scenario, BREACH_ORACLE);
+            scenario
+                .add_spell_to_graveyard(P0, "Lightning Bolt", true)
+                .with_mana_cost(one_r());
+            scenario.add_real_card(P0, "Faithless Looting", Zone::Graveyard, db);
+            if with_land_in_gy {
+                scenario.add_land_to_graveyard(P0, "Spent Mountain");
+            }
+            for i in 0..library_size {
+                scenario.add_card_to_library_top(P0, &format!("Lib {i}"));
+            }
+            (scenario.build().state().clone(), breach)
+        };
+
+        // 1. Regression board: 6 Mountains, Bolt + Faithless Looting + Mountain
+        //    in graveyard, library >= 2 -> usable and kept in scored pool.
+        let (state, breach) = looting_board(6, true, 2, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        assert!(scored_cast(&state, breach));
+
+        // 2. Negative control: only 2 cards in graveyard (Bolt + Looting) ->
+        //    2 - 1 + 2 = 3 <= 3 (Escape needs 3 other cards).
+        let (state, breach) = looting_board(6, false, 2, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 3. Negative control (CR 121.4 + CR 704.5b): library of 1 or 0 cards
+        //    cannot safely draw two cards for Faithless Looting.
+        for lib in [0, 1] {
+            let (state, breach) = looting_board(6, true, lib, false);
+            assert_eq!(
+                kind(&enabler_verdict(&state, breach)),
+                "graveyard_enabler_unusable"
+            );
+        }
+
+        // 4. Mana reach & cost reduction: 4 Mountains leaves reach 2 < Flashback
+        //    {2}{R}, rejected; Goblin Electromancer lowers {2}{R} to {1}{R}.
+        let (state, breach) = looting_board(4, true, 2, false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, breach) = looting_board(4, true, 2, true);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+
+        // 5. Negative controls (net <= 0): Think Twice (Draw 1, Flashback {2}{U})
+        //    shrinks the graveyard; Draw 2 + Discard 1 nets 0.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..6 {
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario, BREACH_ORACLE);
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        scenario.add_real_card(P0, "Think Twice", Zone::Graveyard, db);
+        scenario.with_library_top(P0, &["Lib A", "Lib B"]);
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..6 {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let breach = add_breach(&mut scenario, BREACH_ORACLE);
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        scenario.add_land_to_graveyard(P0, "Spent Mountain");
+        scenario
+            .add_spell_to_graveyard(P0, "Cantrip Discard", false)
+            .from_oracle_text("Draw two cards, then discard a card.\nFlashback {1}{R}")
+            .with_mana_cost(breach_cost());
+        scenario.with_library_top(P0, &["Lib A", "Lib B"]);
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 6. Negative control (CR 307.1): sorcery Faithless Looting is not
+        //    castable at the opponent's end step.
+        let (mut state, breach) = looting_board(6, true, 2, false);
+        state.active_player = P1;
+        state.priority_player = P0;
+        state.phase = Phase::End;
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 7. Positive control (CR 702.81a Retrace): Raven's Crime ({B}) stays in
+        //    the graveyard and discards a spare Mountain from hand.
+        let retrace_board = |with_hand_land: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            for _ in 0..2 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let breach = add_breach(&mut scenario, BREACH_ORACLE);
+            scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+            scenario.add_land_to_graveyard(P0, "Spent Swamp");
+            scenario.add_real_card(P0, "Raven's Crime", Zone::Graveyard, db);
+            if with_hand_land {
+                scenario.add_real_card(P0, "Mountain", Zone::Hand, db);
+            }
+            let mut state = scenario.build().state().clone();
+            state.lands_played_this_turn = 1;
+            state.players[0].lands_played_this_turn = 1;
+            (state, breach)
+        };
+        let (state, breach) = retrace_board(true);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
+        );
+        let (state, breach) = retrace_board(false);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+
+        // 8. Shared library budget (CR 121.4 + CR 704.5b): two Flashback
+        //    Faithless Lootings share one library; with only 2 cards in library,
+        //    only the first can draw without decking (GY 2 -> 3 <= 3), whereas 4
+        //    cards in library lets both resolve (GY 2 -> 4 > 3).
+        let dual_looting_board = |library_size: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..8 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let breach = add_breach(&mut scenario, BREACH_ORACLE);
+            scenario.add_real_card(P0, "Faithless Looting", Zone::Graveyard, db);
+            scenario.add_real_card(P0, "Faithless Looting", Zone::Graveyard, db);
+            for i in 0..library_size {
+                scenario.add_card_to_library_top(P0, &format!("Lib {i}"));
+            }
+            (scenario.build().state().clone(), breach)
+        };
+        let (state, breach) = dual_looting_board(2);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_unusable"
+        );
+        let (state, breach) = dual_looting_board(4);
+        assert_eq!(
+            kind(&enabler_verdict(&state, breach)),
+            "graveyard_enabler_usable"
         );
     }
 }

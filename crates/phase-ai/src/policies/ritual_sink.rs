@@ -66,6 +66,10 @@
 //!   counter) rather than a card. Mana abilities are never sinks (CR 605.1a:
 //!   they make mana, they do not spend it), and sorcery-speed activations
 //!   count only in our own main phase, mirroring the hand scan.
+//! * An alternative casting method or alternate spell face on a hand or
+//!   command-zone card (Morph/Disguise `{3}`, Prototype, Evoke, Adventure, Split)
+//!   that spends positive mana, fits reach and colours, and is legal in the
+//!   current timing window is a sink too (CR 601.2b, CR 708.4, CR 715.3a).
 //! * Storm/prowess payoffs on our own board (Aetherflux Reservoir, Guttersnipe,
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
 //!   the mana buys. That is the last stand-down.
@@ -76,10 +80,12 @@
 //! `available_mana` (one battlefield count), then a hand scan, then a
 //! command-zone scan (a handful of objects), then — only if all three fail —
 //! one battlefield walk that checks activation sinks and cast payoffs
-//! together. No `find_legal_targets`, no `feasible_mana_capacity`, no state
-//! clone.
+//! together. No `find_legal_targets`, no `feasible_mana_capacity`, no full
+//! state clones on ordinary single-method cards.
 
-use engine::game::casting::{activation_cost_before_target_selection, display_spell_cost};
+use engine::game::casting::{
+    activation_cost_before_target_selection, display_alternative_spell_casts, display_spell_cost,
+};
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
@@ -509,6 +515,34 @@ fn sink_spell_covered(
         && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &obj.mana_cost))
 }
 
+/// CR 601.2b + CR 601.2f + CR 702.37c + CR 702.168b + CR 708.4: whether any
+/// alternative casting method or alternate spell face (Morph/Disguise face-down
+/// `{3}`, Prototype, Evoke, Adventure/Omen, Split/MDFC back face, etc.) spends
+/// positive mana (or `{X}`), fits `reach` and `colors`, and is legal in this
+/// timing window.
+fn alternative_cast_is_covered(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    reach: u32,
+    colors: Option<&ManaSupply>,
+    main_phase: bool,
+) -> bool {
+    display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id)
+        .into_iter()
+        .any(|alt| {
+            (alt.instant_speed || main_phase)
+                && matches!(alt.mana_cost, ManaCost::Cost { .. })
+                && (alt.mana_cost.mana_value() > 0 || alt.mana_cost.has_x())
+                && alt.mana_cost.mana_value() <= reach
+                && colors.is_none_or(|supply| {
+                    supply.covers_pips(&alt.mana_cost, None)
+                        || alt
+                            .spend_permission
+                            .is_some_and(|perm| supply.covers_pips(&alt.mana_cost, Some(perm)))
+                })
+        })
+}
+
 /// True when some nonland card in hand other than `ritual_id` costs at most
 /// `reach` AND can legally be cast in this window.
 ///
@@ -542,14 +576,13 @@ fn hand_has_sink(
         let Some(obj) = ctx.state.objects.get(&oid) else {
             return false;
         };
-        if obj.card_types.core_types.contains(&CoreType::Land) {
-            return false;
-        }
         if is_mana_producer_spell(obj) {
             return false;
         }
-        castable_in_window(obj, main_phase)
-            && sink_spell_covered(ctx, obj, obj.mana_cost.mana_value(), reach, colors)
+        let normal_covered = !obj.card_types.core_types.contains(&CoreType::Land)
+            && castable_in_window(obj, main_phase)
+            && sink_spell_covered(ctx, obj, obj.mana_cost.mana_value(), reach, colors);
+        normal_covered || alternative_cast_is_covered(ctx, obj, reach, colors, main_phase)
     })
 }
 
@@ -587,8 +620,9 @@ fn command_zone_has_sink(ctx: &PolicyContext<'_>, reach: u32, colors: Option<&Ma
         obj.owner == ctx.ai_player
             && obj.is_commander
             && !is_mana_producer_spell(obj)
-            && castable_in_window(obj, main_phase)
-            && sink_spell_covered(ctx, obj, printed_with_tax, reach, colors)
+            && ((castable_in_window(obj, main_phase)
+                && sink_spell_covered(ctx, obj, printed_with_tax, reach, colors))
+                || alternative_cast_is_covered(ctx, obj, reach, colors, main_phase))
     })
 }
 
@@ -1903,5 +1937,147 @@ You can spend mana of any type to cast creature spells.";
 
         let (state, ritual, _) = tax_board(false);
         assert_neutral(verdict_of(&state, ritual), "ritual_sink_activation");
+    }
+
+    /// CR 601.2b + CR 702.37c + CR 708.4 + CR 702.160a + CR 715.3a: alternative
+    /// casting methods (Willbender face-down Morph {3}, Phyrexian Fleshgorger
+    /// Prototype {1}{B}{B}, instant Adventure {1}{R}) count as ritual sinks
+    /// when legal in this timing window and payable, while free pitch Evoke and
+    /// timing/tax-gated alternatives stay rejected.
+    #[test]
+    fn alternative_casting_methods_govern_ritual_sinks() {
+        use engine::game::game_object::BackFaceData;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::card::LayoutKind;
+
+        let db = crate::test_support::shared_integration_card_db();
+
+        // 1. Regression board: 1 Swamp, Dark Ritual, Willbender ({1}{U}, Morph {1}{U})
+        //    in AI's main phase.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario.add_real_card(P0, "Willbender", Zone::Hand, db);
+        let mut state = scenario.build().state().clone();
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let config = AiConfig::default();
+        assert!(
+            crate::search::score_candidates(&state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == ritual)
+                        && score.is_finite()
+                }),
+            "Willbender face-down cast keeps Dark Ritual in the scored pool"
+        );
+
+        // 2. Negative control (timing, CR 307.1 + CR 708.4): at opponent's end
+        //    step, face-down Willbender is sorcery-speed.
+        opponent_end_step(&mut state);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 3. Negative control (cost increase): 2 Swamps + Sphere of Resistance
+        //    raises Dark Ritual to {1}{B} (reach 3) and face-down Willbender to {4}.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        scenario.add_artifact_from_oracle(
+            P1,
+            "Sphere of Resistance",
+            "Spells cost {1} more to cast.",
+        );
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario.add_real_card(P0, "Willbender", Zone::Hand, db);
+        let state = scenario.build().state().clone();
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 4. Positive control (Prototype, CR 702.160a): 1 Swamp, Dark Ritual,
+        //    Phyrexian Fleshgorger ({7}, Prototype {1}{B}{B}) in main phase.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario.add_real_card(P0, "Phyrexian Fleshgorger", Zone::Hand, db);
+        let state = scenario.build().state().clone();
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+
+        // 5. Positive control (instant Adventure, CR 715.3a): 2 Mountains,
+        //    Pyretic Ritual ({1}{R} -> {R}{R}{R}), creature with instant Adventure
+        //    {1}{R} at opponent's end step.
+        let adventure_board = |with_adventure_face: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..2 {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pyretic Ritual", true, "Add {R}{R}{R}.")
+                .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+                .id();
+            let giant = scenario
+                .add_creature_to_hand(P0, "Giant Adventurer", 4, 3)
+                .with_mana_cost(cost(2, vec![ManaCostShard::Red]))
+                .id();
+            let mut state = scenario.build().state().clone();
+            opponent_end_step(&mut state);
+            if with_adventure_face {
+                let mut back = BackFaceData {
+                    name: "Stomp".to_string(),
+                    mana_cost: cost(1, vec![ManaCostShard::Red]),
+                    layout_kind: Some(LayoutKind::Adventure),
+                    ..BackFaceData::default()
+                };
+                back.card_types.core_types.push(CoreType::Instant);
+                back.card_types.subtypes.push("Adventure".to_string());
+                back.abilities.push(AbilityDefinition::new(
+                    AbilityKind::Spell,
+                    Effect::DealDamage {
+                        amount: QuantityExpr::Fixed { value: 2 },
+                        target: TargetFilter::Any,
+                        damage_source: None,
+                        excess: None,
+                    },
+                ));
+                state.objects.get_mut(&giant).unwrap().back_face = Some(back);
+            }
+            (state, ritual)
+        };
+        let (state, ritual) = adventure_board(true);
+        assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+        let (state, ritual) = adventure_board(false);
+        assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+
+        // 6. Negative control (zero-mana pitch Evoke, CR 702.74a): Fury ({3}{R}{R},
+        //    Evoke — Exile a red card from your hand) spends no mana, both
+        //    without and with an unreachable red pitch card in hand.
+        for with_red_pitch in [false, true] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario.add_real_card(P0, "Fury", Zone::Hand, db);
+            if with_red_pitch {
+                scenario
+                    .add_creature_to_hand(P0, "Big Red Pitch", 5, 5)
+                    .with_mana_cost(cost(4, vec![ManaCostShard::Red, ManaCostShard::Red]));
+            }
+            let state = scenario.build().state().clone();
+            assert_rejected(verdict_of(&state, ritual), "ritual_no_sink");
+        }
     }
 }
