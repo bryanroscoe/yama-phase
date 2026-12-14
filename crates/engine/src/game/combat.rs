@@ -8258,7 +8258,79 @@ pub fn declare_blockers_for_player(
     events: &mut Vec<GameEvent>,
 ) -> Result<(), String> {
     validate_blockers_for_player(state, player, assignments)?;
+    commit_block_declaration(state, player, assignments, events)
+}
 
+/// CR 509.1g + CR 400.7: commit a paid blocking-tax declaration from its
+/// `ObjectIncarnationRef` snapshot. Each chosen blocker still controlled by the
+/// defending player becomes a blocking creature. CR 509.1a-c are not re-run:
+/// the declaration was validated before its cost was locked in (CR 509.1d), so
+/// a chosen blocker tapped for mana to pay that cost still blocks.
+///
+/// CR 509.1g + CR 509.3c: a chosen blocker that left the battlefield (CR 400.7),
+/// changed controllers, or stopped being a creature (CR 506.3) while mana was
+/// paid during CR 509.1e never becomes a blocking creature. An attacker left
+/// with no surviving chosen blocker had no creature declared as a blocker for
+/// it, so it becomes unblocked (CR 509.1h) and its "becomes blocked" triggers
+/// do not fire — matching `commit_attack_declaration_from_snapshot`.
+pub(super) fn commit_block_declaration_from_snapshot(
+    state: &mut GameState,
+    player: PlayerId,
+    snapshot: &[(ObjectIncarnationRef, ObjectIncarnationRef)],
+    events: &mut Vec<GameEvent>,
+) -> Result<(), String> {
+    // CR 613.1: mana abilities activated during CR 509.1e can change derived
+    // characteristics (a sacrifice lowering devotion turns a God back into a
+    // noncreature enchantment), so settle layers before reading card types.
+    super::layers::flush_layers(state);
+    let assignments: Vec<(ObjectId, ObjectId)> = block_declaration_from_snapshot(state, snapshot)
+        .into_iter()
+        .filter(|&(blocker_id, attacker_id)| {
+            paid_blocker_still_blocks(state, player, blocker_id)
+                && paid_block_attacker_still_attacking(state, attacker_id)
+        })
+        .collect();
+    commit_block_declaration(state, player, &assignments, events)
+}
+
+/// CR 509.1g + CR 506.3 + CR 702.26b: a chosen blocker becomes a blocking
+/// creature only if it is still a phased-in creature on the battlefield
+/// controlled by the defending player. Tapped is deliberately allowed: CR 509.1a
+/// is not re-checked after payment.
+fn paid_blocker_still_blocks(state: &GameState, defender: PlayerId, blocker_id: ObjectId) -> bool {
+    state.objects.get(&blocker_id).is_some_and(|blocker| {
+        blocker.zone == Zone::Battlefield
+            && !blocker.is_phased_out()
+            && blocker.controller == defender
+            && blocker.card_types.core_types.contains(&CoreType::Creature)
+    })
+}
+
+/// CR 509.1g + CR 506.4: the chosen attacker must still be an attacking
+/// creature; one that left the battlefield or phased out was removed from
+/// combat and can't be blocked.
+fn paid_block_attacker_still_attacking(state: &GameState, attacker_id: ObjectId) -> bool {
+    let on_battlefield = state
+        .objects
+        .get(&attacker_id)
+        .is_some_and(|attacker| attacker.zone == Zone::Battlefield && !attacker.is_phased_out());
+    let attacking = state.combat.as_ref().is_some_and(|combat| {
+        combat
+            .attackers
+            .iter()
+            .any(|info| info.object_id == attacker_id)
+    });
+    on_battlefield && attacking
+}
+
+/// CR 509.1g + CR 509.1h: make already-legal chosen creatures blocking
+/// creatures and their attackers blocked creatures.
+fn commit_block_declaration(
+    state: &mut GameState,
+    player: PlayerId,
+    assignments: &[(ObjectId, ObjectId)],
+    events: &mut Vec<GameEvent>,
+) -> Result<(), String> {
     let combat = state
         .combat
         .as_mut()
@@ -8336,8 +8408,8 @@ pub fn declare_blockers_for_player(
 
     for (blocker_id, attacker_id) in declared_pairs {
         // CR 509.1g + CR 400.7: the blocker is live on the battlefield —
-        // `validate_blockers_for_player` ran at entry — so its exact
-        // incarnation is read from the live object.
+        // validated by the caller or resolved from its exact snapshot — so its
+        // exact incarnation is read from the live object.
         let Some(blocker_ref) = state
             .objects
             .get(&blocker_id)
