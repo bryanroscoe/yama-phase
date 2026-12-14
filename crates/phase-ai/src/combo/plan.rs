@@ -91,16 +91,17 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use engine::ai_support::{practice_position, PracticeSetup};
 use engine::analysis::ability_graph::AxisKey;
+use engine::database::card_db::CardDatabase;
 use engine::game::deck_loading::DeckEntry;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::types::ability::{
     AbilityDefinition, AbilityKind, Effect, LibraryPosition, TargetFilter, ThisWayCause,
 };
-use engine::types::card::CardFace;
+use engine::types::card::{CardFace, LayoutKind, PrintedCardRef};
 use engine::types::card_type::{CardType, CoreType};
 use engine::types::game_state::{GameState, PlayerDeckPool};
-use engine::types::identifiers::ObjectId;
+use engine::types::identifiers::{CardId, ObjectId};
 use engine::types::mana::ManaCost;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
@@ -2241,6 +2242,92 @@ impl<'a> LibraryAccount<'a> {
             }
         }
         DeckStock { cards }
+    }
+
+    /// CR 401.1 + CR 201.2a + CR 709.4a: whether no two cards can share a name
+    /// among `others` and the cards that may be in the library, whichever
+    /// unseen card is which: the library cards the seat sees, and for each one
+    /// it does not see, any card of [`Self::stock`] not placed elsewhere.
+    /// Names are compared as the engine compares them
+    /// ([`engine::game::filter::some_two_share_a_name`]).
+    ///
+    /// Fails closed when the game has no card database to read a card's other
+    /// face from, when a card's other face cannot be told, and when the library
+    /// holds more unseen cards than the deck list leaves for it.
+    pub(crate) fn rules_out_two_of_a_name(
+        &self,
+        state: &GameState,
+        others: &[&GameObject],
+    ) -> bool {
+        let Some(db) = state.card_db.as_ref() else {
+            return false;
+        };
+        let mut stock = self.stock();
+        for object in &self.in_library {
+            stock.remove_printed(object);
+        }
+        let unseen = self.unknown_slots;
+        let candidates: u32 = stock.cards.iter().map(|(_, count)| *count).sum();
+        if usize::try_from(candidates).unwrap_or(usize::MAX) < unseen {
+            return false;
+        }
+        // One stand-in object per name a card may bring to the library: a name
+        // that may be there twice is two stand-ins, so it matches itself.
+        let mut stand_ins: Vec<GameObject> = Vec::new();
+        for (face, count) in &stock.cards {
+            let copies = usize::try_from(*count).unwrap_or(usize::MAX).min(unseen);
+            if copies == 0 {
+                continue;
+            }
+            let Some(names) = card_names(db, face) else {
+                return false;
+            };
+            for name in names {
+                for _ in 0..copies {
+                    stand_ins.push(GameObject::new(
+                        ObjectId(0),
+                        CardId(0),
+                        self.pool.player,
+                        name.clone(),
+                        Zone::Exile,
+                    ));
+                }
+            }
+        }
+        let objects: Vec<&GameObject> = stand_ins
+            .iter()
+            .chain(self.in_library.iter().copied())
+            .chain(others.iter().copied())
+            .collect();
+        !engine::game::filter::some_two_share_a_name(&objects)
+    }
+}
+
+/// CR 201.2a + CR 709.4a: every name the card printed as `face` may have
+/// outside the battlefield and the stack: its own, and its other face's where
+/// it has one. A split card has both halves' names; a double-faced card only
+/// its front face's, so this may name one too many, never one too few. `None`
+/// when the card has another face the database cannot tell apart.
+fn card_names(db: &CardDatabase, face: &CardFace) -> Option<Vec<String>> {
+    let mut names = vec![face.name.clone()];
+    let oracle_id = face.scryfall_oracle_id.clone().or_else(|| {
+        db.get_face_by_name(&face.name)
+            .and_then(|known| known.scryfall_oracle_id.clone())
+    });
+    let Some(oracle_id) = oracle_id else {
+        // A card the database does not know has no other face to read.
+        return Some(names);
+    };
+    match db.get_layout_kind(&oracle_id) {
+        None | Some(LayoutKind::Single) => Some(names),
+        Some(_) => {
+            let other = db.get_other_face_by_printed_ref(&PrintedCardRef {
+                oracle_id,
+                face_name: face.name.clone(),
+            })?;
+            names.push(other.name.clone());
+            Some(names)
+        }
     }
 }
 

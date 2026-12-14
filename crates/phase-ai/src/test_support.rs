@@ -27,11 +27,23 @@ use crate::session::AiSession;
 /// The engine's integration card fixture (real printed cards), loaded once per
 /// test binary for read-only callers.
 pub(crate) fn shared_integration_card_db() -> &'static engine::database::card_db::CardDatabase {
-    static DB: std::sync::OnceLock<engine::database::card_db::CardDatabase> =
+    shared_integration_card_db_arc()
+}
+
+/// The same fixture as the game's card database, as a host attaches it to the
+/// games it builds (`GameState::card_db`).
+pub(crate) fn shared_integration_card_db_handle() -> engine::database::card_db::CardDbHandle {
+    engine::database::card_db::CardDbHandle::new(Arc::clone(shared_integration_card_db_arc()))
+}
+
+fn shared_integration_card_db_arc() -> &'static Arc<engine::database::card_db::CardDatabase> {
+    static DB: std::sync::OnceLock<Arc<engine::database::card_db::CardDatabase>> =
         std::sync::OnceLock::new();
     DB.get_or_init(|| {
-        engine::database::card_db::CardDatabase::from_integration_fixture()
-            .expect("integration fixture should load")
+        Arc::new(
+            engine::database::card_db::CardDatabase::from_integration_fixture()
+                .expect("integration fixture should load"),
+        )
     })
 }
 
