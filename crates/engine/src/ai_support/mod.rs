@@ -143,6 +143,11 @@ pub fn castable_from_its_zone(state: &GameState, object: ObjectId, player: Playe
 /// into a graveyard from anywhere") and no graveyard-bound zone-change
 /// replacement (Progenitus, Blightsteel Colossus). Unrelated abilities (an ETB
 /// trigger, a cast trigger) leave it inert.
+/// CR 113.6b: a static ability that functions from the graveyard (Anger,
+/// Wonder) also makes the departure observable, since the move turns it on.
+/// "Inert" covers the library-departure event itself only: abilities the card
+/// later activates or is cast with from the graveyard or exile (flashback,
+/// escape, unearth, dredge) are outside this question.
 /// CR 712.8a: in a library a double-faced card has only its front face's
 /// characteristics, so only `face` is printed. Other objects' observers in
 /// `state` are not consulted; this answers for the card itself.
@@ -150,7 +155,14 @@ pub fn face_departs_library_inertly(
     state: &GameState,
     face: &crate::types::card::CardFace,
 ) -> bool {
-    let Some(owner) = state.players.first().map(|player| player.id) else {
+    // CR 800.4a: a player who left the game owns no objects, so the scratch
+    // card goes to a living player; with none left there is no library to leave.
+    let Some(owner) = state
+        .players
+        .iter()
+        .map(|player| player.id)
+        .find(|&id| crate::game::players::is_alive(state, id))
+    else {
         return false;
     };
     let mut scratch = state.clone();

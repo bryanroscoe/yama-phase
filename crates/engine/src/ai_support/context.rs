@@ -151,7 +151,10 @@ impl AiDecisionContract {
     ///
     /// `SelectCards` is a selection, not an ordering instruction; the engine
     /// exposes separate actions for ordered choices. Preserve its issued card
-    /// set and exact cardinality while accepting any presentation order.
+    /// set and exact cardinality while accepting any presentation order. The
+    /// exception is a `Sacrifice` or `ExileFromZone` cost payment (outside a
+    /// mana ability): there any distinct subset of the offered choices whose
+    /// size lies within `[min_count, count]` is in the domain, issued or not.
     ///
     /// Combat declaration vectors have a combinatorial legal domain, so their
     /// bounds are checked by the engine's single combat validator rather than

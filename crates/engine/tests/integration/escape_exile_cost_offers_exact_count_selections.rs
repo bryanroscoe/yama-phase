@@ -173,7 +173,7 @@ fn any_number_exile_cost_keeps_zero_to_max_range() {
         scenario.add_creature_to_graveyard(P0, &format!("Fodder {i}"), 1, 1);
     }
     let mut runner = scenario.build();
-    let mut waiting = runner
+    let waiting = runner
         .act(GameAction::ActivateAbility {
             source_id: painbringer,
             ability_index: 0,
@@ -181,14 +181,17 @@ fn any_number_exile_cost_keeps_zero_to_max_range() {
         })
         .expect("Painbringer activates")
         .waiting_for;
-    if matches!(waiting, WaitingFor::TargetSelection { .. }) {
-        waiting = runner
-            .act(GameAction::ChooseTarget {
-                target: Some(engine::types::ability::TargetRef::Object(target)),
-            })
-            .expect("choose target")
-            .waiting_for;
-    }
+    // CR 601.2c + CR 602.2b: the target is chosen before the cost is paid.
+    assert!(
+        matches!(waiting, WaitingFor::TargetSelection { .. }),
+        "expected the target prompt before the exile cost, got {waiting:?}"
+    );
+    let waiting = runner
+        .act(GameAction::ChooseTarget {
+            target: Some(engine::types::ability::TargetRef::Object(target)),
+        })
+        .expect("choose target")
+        .waiting_for;
     let WaitingFor::PayCost {
         kind: PayCostKind::ExileFromZone { .. },
         choices,

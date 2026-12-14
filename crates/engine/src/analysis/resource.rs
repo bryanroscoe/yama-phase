@@ -4902,14 +4902,22 @@ fn replacement_could_divert_library_departure(
 /// observe or divert the move. The proof is the per-card half of
 /// [`certify_instructed_library_departure`]'s veto: each trigger that functions where the card
 /// is before or after the move (CR 113.6b; CR 603.10a gives a library-to-graveyard move no
-/// look-back) must be excluded by `departure_observer_provably_excludes`, and no replacement
-/// functioning from the library may divert the move. A relieved mill observer
+/// look-back) must be excluded by `departure_observer_provably_excludes`, no replacement
+/// functioning from the library may divert the move, and no static ability may function from
+/// the graveyard it lands in (CR 113.6b). A relieved mill observer
 /// (`milled_observer_life_gain`) still counts as observing here: its life gain is a real
 /// effect of the departure. Other objects' observers are the caller's question.
 pub(crate) fn object_departs_library_inertly(state: &GameState, id: ObjectId) -> bool {
     let Some(obj) = state.objects.get(&id) else {
         return false;
     };
+    // CR 113.6b: a static that functions from the graveyard (Anger, Wonder) switches on with the
+    // move. CR 604.3: a characteristic-defining ability functions in every zone whatever it lists,
+    // so it changes nothing by the move and is not counted.
+    let statics_inert = !obj
+        .static_definitions
+        .iter_all()
+        .any(|def| !def.characteristic_defining && def.active_zones.contains(&Zone::Graveyard));
     let destinations = BTreeSet::from([Zone::Graveyard]);
     let class_event_keys = library_departure_event_keys(state, [&id], &destinations);
     let triggers_inert = crate::game::functioning_abilities::active_trigger_definitions(state, obj)
@@ -4937,7 +4945,7 @@ pub(crate) fn object_departs_library_inertly(state: &GameState, id: ObjectId) ->
                 )
         })
         .all(|(_, _, def)| !replacement_could_divert_library_departure(def));
-    triggers_inert && replacements_inert
+    statics_inert && triggers_inert && replacements_inert
 }
 
 /// CR 732.2a fodder-axis cover: does `current` cover `prior` by pure inert, unobserved
