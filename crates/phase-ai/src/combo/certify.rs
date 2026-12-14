@@ -3231,10 +3231,11 @@ mod tests {
 
     /// CR 201.2a + CR 401.2 + CR 608.2c: the Pact's first card shares its name
     /// with a card still in the library, which the deck list allows once more.
-    /// The seat could not see the exiled card where it started, so it is still
-    /// one of the deck list's cards that may be anywhere it could not see.
+    /// The search starts before the cast, so the seat could not see the exiled
+    /// card where it started: it is still one of the deck list's cards that may
+    /// be anywhere it could not see.
     #[test]
-    fn a_name_the_walk_already_exiled_rules_out_an_order_free_answer() {
+    fn a_duplicate_exiled_after_the_root_rules_out_an_order_free_answer() {
         let mut names = distinct_names(12);
         names[9] = names[0].clone();
         let library: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -3249,6 +3250,27 @@ mod tests {
         let root = pact_table(&PACT_AND_ORACLE, &[], &library, &[], true);
         assert_eq!(
             walk_answer(&root, &at_first_walk_prompt(root.clone())),
+            Some(GameAction::DecideOptionalEffect { accept: false })
+        );
+    }
+
+    /// CR 201.2a + CR 401.2 + CR 608.2c: the search starts at the walk's first
+    /// prompt, so the seat saw the card the walk already exiled face up. The
+    /// deck list's second card of its name may still be in the library, and
+    /// the walk would stop on it: no order-free answer. Reach: from the same
+    /// prompt over distinct names, the walk declines.
+    #[test]
+    fn a_name_the_walk_exiled_before_the_root_rules_out_an_order_free_answer() {
+        let mut names = distinct_names(12);
+        names[9] = names[0].clone();
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let root = at_first_walk_prompt(pact_table(&PACT_AND_ORACLE, &[], &library, &[], true));
+        assert_eq!(walk_answer(&root, &root), None);
+        let names = distinct_names(12);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let root = at_first_walk_prompt(pact_table(&PACT_AND_ORACLE, &[], &library, &[], true));
+        assert_eq!(
+            walk_answer(&root, &root),
             Some(GameAction::DecideOptionalEffect { accept: false })
         );
     }
