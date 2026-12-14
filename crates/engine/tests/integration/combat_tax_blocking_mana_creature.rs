@@ -7,14 +7,33 @@ use engine::game::combat::AttackTarget;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::parser::oracle_static::parse_static_line;
 use engine::types::actions::GameAction;
+use engine::types::card_type::CoreType;
 use engine::types::game_state::{CombatTaxContext, WaitingFor};
 use engine::types::identifiers::ObjectId;
-use engine::types::mana::ManaColor;
+use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
 
 const LLANOWAR_ELVES_ORACLE: &str = "{T}: Add {G}.";
 const BLOOD_PET_ORACLE: &str = "Sacrifice this creature: Add {B}.";
+const EREBOS_ORACLE: &str = "Indestructible\nAs long as your devotion to black is less than five, \
+Erebos isn't a creature. (Each {B} in the mana costs of permanents you control counts toward \
+your devotion to black.)\nYour opponents can't gain life.\n{1}{B}, Pay 2 life: Draw a card.";
+const UNDERWORLD_DREAMS_ORACLE: &str =
+    "Whenever an opponent draws a card, this enchantment deals 1 damage to that player.";
+
+fn black_cost(black: usize, generic: u32) -> ManaCost {
+    ManaCost::Cost {
+        shards: vec![ManaCostShard::Black; black],
+        generic,
+    }
+}
+
+fn add_blood_pet(scenario: &mut GameScenario) -> ObjectId {
+    let mut pet = scenario.add_creature_from_oracle(P1, "Blood Pet", 1, 1, BLOOD_PET_ORACLE);
+    pet.with_mana_cost(black_cost(1, 0));
+    pet.id()
+}
 
 /// Archangel of Tithes' block-tax static on a ground creature shell, so a
 /// creature without reach can legally block it. Archangel's own flying is not
@@ -232,4 +251,123 @@ fn tapped_creature_declared_as_blocker_fails_before_the_tax_quote() {
         tapped.state().waiting_for
     );
     assert!(!blocks(&tapped, elves, attacker));
+}
+
+fn is_creature(runner: &GameRunner, object: ObjectId) -> bool {
+    runner.state().objects[&object]
+        .card_types
+        .core_types
+        .contains(&CoreType::Creature)
+}
+
+/// CR 509.1g + CR 506.3: only a creature can block. P1's black devotion is
+/// exactly five — Erebos {3}{B}, Underworld Dreams {B}{B}{B}, Blood Pet {B} —
+/// so Erebos is a creature when it and the Pet are declared against the raider.
+/// Paying the locked-in `{2}` taps the Forest and sacrifices the Pet, dropping
+/// devotion to four: Erebos stops being a creature during CR 509.1e and never
+/// becomes a blocking creature. With no chosen blocker left, the raider is
+/// unblocked (CR 509.1h) and deals its damage to P1.
+#[test]
+fn blocker_that_stops_being_a_creature_while_paying_block_tax_does_not_block() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attacker = add_block_tax_attacker(&mut scenario);
+    let erebos = {
+        let mut card =
+            scenario.add_creature_from_oracle(P1, "Erebos, God of the Dead", 5, 7, EREBOS_ORACLE);
+        card.as_enchantment()
+            .as_creature()
+            .as_legendary()
+            .with_subtypes(vec!["God"])
+            .with_mana_cost(black_cost(1, 3));
+        card.id()
+    };
+    scenario
+        .add_enchantment_from_oracle(P1, "Underworld Dreams", UNDERWORLD_DREAMS_ORACLE)
+        .with_mana_cost(black_cost(3, 0));
+    let pet = add_blood_pet(&mut scenario);
+    let forest = scenario.add_basic_land(P1, ManaColor::Green);
+    let mut runner = scenario.build();
+
+    attack_and_reach_declare_blockers(&mut runner, attacker);
+    assert!(
+        is_creature(&runner, erebos),
+        "five black devotion makes Erebos a creature when declared"
+    );
+    declare_taxed_blocks(&mut runner, vec![(erebos, attacker), (pet, attacker)]);
+
+    runner
+        .act(GameAction::PayCombatTax { accept: true })
+        .expect("paying the block tax commits the surviving declaration");
+
+    assert!(runner.state().objects[&forest].tapped);
+    assert_eq!(
+        runner.state().objects[&pet].zone,
+        Zone::Graveyard,
+        "the Pet was sacrificed for {{B}}"
+    );
+    assert!(
+        !is_creature(&runner, erebos),
+        "four black devotion: Erebos is a noncreature enchantment"
+    );
+    assert_eq!(runner.state().objects[&erebos].zone, Zone::Battlefield);
+    assert!(
+        !blocks(&runner, erebos, attacker),
+        "CR 506.3: the noncreature Erebos does not become a blocking creature"
+    );
+    assert!(!blocks(&runner, pet, attacker));
+    assert!(
+        !attacker_is_blocked(&runner, attacker),
+        "CR 509.1h: no chosen blocker survived, so the raider is unblocked"
+    );
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { player: P0 }
+    ));
+
+    // CR 510.1b: the unblocked raider deals its damage to the defending player.
+    runner.pass_both_players();
+    assert_eq!(runner.life(P1), 17);
+}
+
+/// CR 509.1e-h + CR 509.3c: Blood Pet is the only chosen blocker and P1's only
+/// mana, so paying the locked-in `{1}` sacrifices it. It never becomes a
+/// blocking creature, so no creature was declared as a blocker for the raider:
+/// the raider is unblocked and its damage reaches P1.
+#[test]
+fn sole_blocker_sacrificed_to_pay_its_own_block_tax_leaves_attacker_unblocked() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let attacker = add_block_tax_attacker(&mut scenario);
+    let pet = add_blood_pet(&mut scenario);
+    let mut runner = scenario.build();
+
+    attack_and_reach_declare_blockers(&mut runner, attacker);
+    declare_taxed_blocks(&mut runner, vec![(pet, attacker)]);
+
+    runner
+        .act(GameAction::PayCombatTax { accept: true })
+        .expect("sacrificing the sole blocker for its tax must not error");
+
+    assert_eq!(
+        runner.state().objects[&pet].zone,
+        Zone::Graveyard,
+        "the Pet was sacrificed for {{B}}"
+    );
+    assert!(!blocks(&runner, pet, attacker));
+    assert!(
+        !attacker_is_blocked(&runner, attacker),
+        "CR 509.1h: no creature was declared as a blocker, so the raider is unblocked"
+    );
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { player: P0 }
+    ));
+
+    runner.pass_both_players();
+    assert_eq!(
+        runner.life(P1),
+        17,
+        "CR 510.1b: the unblocked raider deals its 3 damage to P1"
+    );
 }
