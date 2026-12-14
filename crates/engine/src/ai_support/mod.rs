@@ -136,6 +136,28 @@ pub fn castable_from_its_zone(state: &GameState, object: ObjectId, player: Playe
         .is_some_and(|obj| casting::castable_from_current_zone(state, obj, player, None))
 }
 
+/// CR 701.17a + CR 603.2 + CR 614.6: whether a card printed from `face` can be
+/// put into its owner's graveyard from their library (a mill, a self-mill
+/// engine) with none of its own abilities able to observe or divert the move:
+/// no self-mill trigger (Narcomoeba, Gaea's Blessing, the Eldrazi titans' "put
+/// into a graveyard from anywhere") and no graveyard-bound zone-change
+/// replacement (Progenitus, Blightsteel Colossus). Unrelated abilities (an ETB
+/// trigger, a cast trigger) leave it inert.
+/// CR 712.8a: in a library a double-faced card has only its front face's
+/// characteristics, so only `face` is printed. Other objects' observers in
+/// `state` are not consulted; this answers for the card itself.
+pub fn face_departs_library_inertly(
+    state: &GameState,
+    face: &crate::types::card::CardFace,
+) -> bool {
+    let Some(owner) = state.players.first().map(|player| player.id) else {
+        return false;
+    };
+    let mut scratch = state.clone();
+    let id = crate::game::deck_loading::create_object_from_card_face(&mut scratch, face, owner);
+    crate::analysis::resource::object_departs_library_inertly(&scratch, id)
+}
+
 /// CR 400.2 + CR 401.2 + CR 402.3: a fingerprint of what no player may know
 /// ahead in `state`: every library in order, every hand, the cards anyone has
 /// privately looked at or seen revealed (with the knowledge recorded of them),

@@ -1,5 +1,5 @@
 use crate::types::action_rejection::ActionRejection;
-use crate::types::game_state::{ActionResult, GameState, WaitingFor};
+use crate::types::game_state::{ActionResult, CostResume, GameState, PayCostKind, WaitingFor};
 
 use crate::analysis::decision_template::{declaration_conforms, AimContext, IterationCount};
 use crate::game::turn_control;
@@ -170,6 +170,29 @@ impl AiDecisionContract {
             ) if *player == self.semantic_owner => {
                 crate::game::combat::validate_blockers_for_player(state, *player, assignments)
                     .is_ok()
+            }
+            // CR 118.3 + CR 601.2h: a sacrifice or zone-exile cost is paid by any
+            // distinct subset of its eligible objects inside [min_count, count].
+            // The candidate sample enumerates a capped pool, and an escape
+            // graveyard routinely exceeds it, so this arm admits every other
+            // in-bound subset under the bounds the payment handler enforces. A
+            // mana ability's sacrifice keeps to its issued exact-count sample.
+            (
+                WaitingFor::PayCost {
+                    player,
+                    kind: PayCostKind::Sacrifice | PayCostKind::ExileFromZone { .. },
+                    choices,
+                    count,
+                    min_count,
+                    resume,
+                },
+                GameAction::SelectCards { cards },
+            ) if *player == self.semantic_owner
+                && !matches!(resume, CostResume::ManaAbility { .. }) =>
+            {
+                self.issued(action)
+                    || ((*min_count..=*count).contains(&cards.len())
+                        && !super::selection_mismatch(cards, choices, None))
             }
             // CR 605.3a: a player may activate a mana ability whenever they have
             // priority. The candidate sample leaves a permanent's mana abilities out

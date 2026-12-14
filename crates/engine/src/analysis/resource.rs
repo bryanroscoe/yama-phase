@@ -4795,32 +4795,7 @@ pub(crate) fn certify_instructed_library_departure(
         .filter_map(|id| current.objects.get(id).map(|obj| obj.zone))
         .chain(std::iter::once(Zone::Graveyard))
         .collect();
-    // The event side of the delegation arm's intersection: a UNION over the whole certified
-    // set, one event per landing zone, each carrying THAT id and the CURRENT frame's own
-    // `snapshot_for_zone_change` for it.
-    let mut class_event_keys: Vec<crate::types::triggers::TriggerEventKey> = Vec::new();
-    for id in &departed {
-        let Some(obj) = current.objects.get(id) else {
-            continue;
-        };
-        for destination in &destinations {
-            let event = crate::types::events::GameEvent::ZoneChanged {
-                object_id: *id,
-                from: Some(Zone::Library),
-                to: *destination,
-                record: Box::new(obj.snapshot_for_zone_change(
-                    *id,
-                    Some(Zone::Library),
-                    *destination,
-                )),
-            };
-            for key in crate::game::trigger_index::keys_from_event(&event, current) {
-                if !class_event_keys.contains(&key) {
-                    class_event_keys.push(key);
-                }
-            }
-        }
-    }
+    let class_event_keys = library_departure_event_keys(current, &departed, &destinations);
     // The shipped walk, unwidened and unnarrowed. It already applies
     // `trigger_definition_functions_in_zone` (CR 113.6 / CR 113.6b), so C2 inherits a
     // zone-of-FUNCTION gate and ships no residence test of its own. It needs no public-zone
@@ -4863,16 +4838,9 @@ pub(crate) fn certify_instructed_library_departure(
             return None;
         }
     }
-    // CR 614.6: a replacement that could divert the departure into a graveyard, or into an
-    // unpinned destination, observes the very move certified. The `destination_zone`
-    // narrowing keeps ordinary self-entry lands, `(Moved, SelfRef, destination_zone
-    // Battlefield)`, from vetoing every real board.
-    if loop_window_replacement_defs(current).any(|(_source, _idx, def)| {
-        matches!(
-            def.event,
-            ReplacementEvent::ChangeZone | ReplacementEvent::Moved
-        ) && matches!(def.destination_zone, None | Some(Zone::Graveyard))
-    }) {
+    if loop_window_replacement_defs(current)
+        .any(|(_source, _idx, def)| replacement_could_divert_library_departure(def))
+    {
         return None;
     }
 
@@ -4881,6 +4849,95 @@ pub(crate) fn certify_instructed_library_departure(
         per_victim,
         relieved_life,
     })
+}
+
+/// CR 603.2: the event side of `departure_observer_provably_excludes`'s intersection, a UNION
+/// over `departed`, one `ZoneChanged { from: Library }` event per landing zone in
+/// `destinations`, each carrying THAT id and `state`'s own `snapshot_for_zone_change` for it.
+fn library_departure_event_keys<'a>(
+    state: &GameState,
+    departed: impl IntoIterator<Item = &'a ObjectId>,
+    destinations: &BTreeSet<Zone>,
+) -> Vec<crate::types::triggers::TriggerEventKey> {
+    let mut class_event_keys: Vec<crate::types::triggers::TriggerEventKey> = Vec::new();
+    for id in departed {
+        let Some(obj) = state.objects.get(id) else {
+            continue;
+        };
+        for destination in destinations {
+            let event = crate::types::events::GameEvent::ZoneChanged {
+                object_id: *id,
+                from: Some(Zone::Library),
+                to: *destination,
+                record: Box::new(obj.snapshot_for_zone_change(
+                    *id,
+                    Some(Zone::Library),
+                    *destination,
+                )),
+            };
+            for key in crate::game::trigger_index::keys_from_event(&event, state) {
+                if !class_event_keys.contains(&key) {
+                    class_event_keys.push(key);
+                }
+            }
+        }
+    }
+    class_event_keys
+}
+
+/// CR 614.6: a replacement that could divert a library departure into a graveyard, or into an
+/// unpinned destination, observes the very move. The `destination_zone` narrowing keeps
+/// ordinary self-entry lands, `(Moved, SelfRef, destination_zone Battlefield)`, from vetoing.
+fn replacement_could_divert_library_departure(
+    def: &crate::types::ability::ReplacementDefinition,
+) -> bool {
+    matches!(
+        def.event,
+        ReplacementEvent::ChangeZone | ReplacementEvent::Moved
+    ) && matches!(def.destination_zone, None | Some(Zone::Graveyard))
+}
+
+/// CR 701.17a + CR 603.2 + CR 614.6: whether the library card `id` can be put into a graveyard
+/// from its library (a mill or an instructed departure) with none of ITS OWN abilities able to
+/// observe or divert the move. The proof is the per-card half of
+/// [`certify_instructed_library_departure`]'s veto: each trigger that functions where the card
+/// is before or after the move (CR 113.6b; CR 603.10a gives a library-to-graveyard move no
+/// look-back) must be excluded by `departure_observer_provably_excludes`, and no replacement
+/// functioning from the library may divert the move. A relieved mill observer
+/// (`milled_observer_life_gain`) still counts as observing here: its life gain is a real
+/// effect of the departure. Other objects' observers are the caller's question.
+pub(crate) fn object_departs_library_inertly(state: &GameState, id: ObjectId) -> bool {
+    let Some(obj) = state.objects.get(&id) else {
+        return false;
+    };
+    let destinations = BTreeSet::from([Zone::Graveyard]);
+    let class_event_keys = library_departure_event_keys(state, [&id], &destinations);
+    let triggers_inert = crate::game::functioning_abilities::active_trigger_definitions(state, obj)
+        .map(|active| active.definition)
+        .filter(|def| {
+            [Zone::Library, Zone::Graveyard]
+                .into_iter()
+                .any(|zone| crate::game::triggers::trigger_definition_functions_in_zone(def, zone))
+        })
+        .all(|def| {
+            crate::game::triggers::milled_observer_life_gain(def).is_none()
+                && crate::game::triggers::departure_observer_provably_excludes(
+                    def,
+                    &destinations,
+                    &class_event_keys,
+                )
+        });
+    let replacements_inert = crate::game::functioning_abilities::active_replacements(state)
+        .filter(|(_, host, def)| {
+            host.id == id
+                && replacement_def_is_live(def)
+                && crate::game::functioning_abilities::replacement_functions_from_zone(
+                    def,
+                    Zone::Library,
+                )
+        })
+        .all(|(_, _, def)| !replacement_could_divert_library_departure(def));
+    triggers_inert && replacements_inert
 }
 
 /// CR 732.2a fodder-axis cover: does `current` cover `prior` by pure inert, unobserved
