@@ -143,8 +143,14 @@ pub fn castable_from_its_zone(state: &GameState, object: ObjectId, player: Playe
 /// into a graveyard from anywhere") and no graveyard-bound zone-change
 /// replacement (Progenitus, Blightsteel Colossus). Unrelated abilities (an ETB
 /// trigger, a cast trigger) leave it inert.
-/// CR 113.6b: a static ability that functions from the graveyard (Anger,
-/// Wonder) also makes the departure observable, since the move turns it on.
+/// CR 113.6b: a static ability that functions from the graveyard but not from
+/// the library (Anger, Wonder) also makes the departure observable, since the
+/// move turns it on. One that functions in both is unchanged by the move: a
+/// characteristic-defining ability (CR 604.3, Tarmogoyf) or a self cost reducer
+/// that lists the library (Blasphemous Act). CR 113.6f: so is the card's own
+/// permission to be cast from the graveyard (Gravecrawler); a permission that
+/// lets other cards be cast, or any other graveyard static, counts, even a
+/// continuous effect on the card alone (Viral Spawning's flashback).
 /// "Inert" covers the library-departure event itself only: abilities the card
 /// later activates or is cast with from the graveyard or exile (flashback,
 /// escape, unearth, dredge) are outside this question.

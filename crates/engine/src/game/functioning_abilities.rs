@@ -273,23 +273,35 @@ pub fn is_self_referential_prohibition(def: &StaticDefinition) -> bool {
 /// `PreFilteredBaseStatic` path remains the documented exception because its
 /// caller already pre-filtered by zone (see the module doc above).
 pub(crate) fn static_functions_in_zone(obj: &GameObject, def: &StaticDefinition) -> bool {
+    static_functions_from_zone(obj, def, obj.zone)
+}
+
+/// CR 113.6b: would `def` function if `obj` were in `zone`? The zone-parameterized
+/// form of [`static_functions_in_zone`], which asks it about the zone `obj` is in;
+/// the static-side twin of [`replacement_functions_from_zone`]. Lets an analysis ask
+/// whether a move between two zones switches a static on (a library departure).
+pub(crate) fn static_functions_from_zone(
+    obj: &GameObject,
+    def: &StaticDefinition,
+    zone: Zone,
+) -> bool {
     // CR 113.6g: an object's ability that states it can't be countered or copied functions on
     // the stack, in place of the battlefield default below; one that grants that to other
     // objects (Allosaurus Shepherd's "Green spells you control can't be countered") takes the
     // default.
     if def.active_zones.is_empty() && is_self_referential_prohibition(def) {
-        return obj.zone == Zone::Stack;
+        return zone == Zone::Stack;
     }
     // CR 709.5 + CR 709.5c: on the battlefield a locked Room half doesn't
     // have its rules text — a door-stamped static functions only while its
     // half is unlocked (single authority: `room::door_text_functions`).
-    if !crate::game::room::door_text_functions(obj, def.room_door) {
+    if zone == Zone::Battlefield && !crate::game::room::door_text_functions(obj, def.room_door) {
         return false;
     }
     // CR 315.5b: a face-down conspiracy card has no characteristics until it is
     // turned face up, so none of its definitions function — the CR 604.3 "CDA
     // functions in all zones" carve-out below included.
-    if obj.zone == Zone::Command && obj.face_down && crate::game::conspiracy::is_conspiracy(obj) {
+    if zone == Zone::Command && obj.face_down && crate::game::conspiracy::is_conspiracy(obj) {
         return false;
     }
     // CR 604.3: a characteristic-defining ability functions in all zones,
@@ -304,7 +316,7 @@ pub(crate) fn static_functions_in_zone(obj: &GameObject, def: &StaticDefinition)
     if def.characteristic_defining {
         return true;
     }
-    match obj.zone {
+    match zone {
         Zone::Command => obj.is_emblem || non_emblem_command_zone_static_functions(obj, def),
         zone => {
             if def.active_zones.is_empty() {

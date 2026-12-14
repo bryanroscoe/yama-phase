@@ -4897,27 +4897,48 @@ fn replacement_could_divert_library_departure(
     ) && matches!(def.destination_zone, None | Some(Zone::Graveyard))
 }
 
+/// CR 113.6b: whether the card's static `def` starts functioning when the card moves from its
+/// library to a graveyard: it functions from the graveyard but not from the library (Anger,
+/// Wonder). One that functions in both changes nothing by the move: a characteristic-defining
+/// ability (CR 604.3, Tarmogoyf) or a static that lists the library among its zones (a self cost
+/// reducer, Blasphemous Act). CR 113.6f: neither does the card's own permission to be cast from
+/// the graveyard (Gravecrawler): an ability that modifies where that card can be cast from
+/// functions everywhere. A permission that lets other cards be cast is not set aside, and
+/// neither is any other graveyard static, including a continuous effect on the card alone
+/// (Viral Spawning's flashback).
+fn static_switches_on_by_library_departure(
+    obj: &GameObject,
+    def: &crate::types::ability::StaticDefinition,
+) -> bool {
+    use crate::game::functioning_abilities::static_functions_from_zone;
+    use crate::types::ability::TargetFilter;
+    let switches_on = static_functions_from_zone(obj, def, Zone::Graveyard)
+        && !static_functions_from_zone(obj, def, Zone::Library);
+    let own_cast_permission = matches!(
+        def.mode,
+        crate::types::statics::StaticMode::GraveyardCastPermission { .. }
+    ) && matches!(def.affected, Some(TargetFilter::SelfRef));
+    switches_on && !own_cast_permission
+}
+
 /// CR 701.17a + CR 603.2 + CR 614.6: whether the library card `id` can be put into a graveyard
 /// from its library (a mill or an instructed departure) with none of ITS OWN abilities able to
 /// observe or divert the move. The proof is the per-card half of
 /// [`certify_instructed_library_departure`]'s veto: each trigger that functions where the card
 /// is before or after the move (CR 113.6b; CR 603.10a gives a library-to-graveyard move no
 /// look-back) must be excluded by `departure_observer_provably_excludes`, no replacement
-/// functioning from the library may divert the move, and no static ability may function from
-/// the graveyard it lands in (CR 113.6b). A relieved mill observer
+/// functioning from the library may divert the move, and no static ability may be switched on
+/// by it (`static_switches_on_by_library_departure`). A relieved mill observer
 /// (`milled_observer_life_gain`) still counts as observing here: its life gain is a real
 /// effect of the departure. Other objects' observers are the caller's question.
 pub(crate) fn object_departs_library_inertly(state: &GameState, id: ObjectId) -> bool {
     let Some(obj) = state.objects.get(&id) else {
         return false;
     };
-    // CR 113.6b: a static that functions from the graveyard (Anger, Wonder) switches on with the
-    // move. CR 604.3: a characteristic-defining ability functions in every zone whatever it lists,
-    // so it changes nothing by the move and is not counted.
     let statics_inert = !obj
         .static_definitions
         .iter_all()
-        .any(|def| !def.characteristic_defining && def.active_zones.contains(&Zone::Graveyard));
+        .any(|def| static_switches_on_by_library_departure(obj, def));
     let destinations = BTreeSet::from([Zone::Graveyard]);
     let class_event_keys = library_departure_event_keys(state, [&id], &destinations);
     let triggers_inert = crate::game::functioning_abilities::active_trigger_definitions(state, obj)

@@ -1,7 +1,7 @@
 //! CR 701.17a + CR 603.2 + CR 614.6: a card leaves its library for a graveyard
 //! inertly unless one of its own abilities observes the move (a self-mill
-//! trigger or a static that functions from the graveyard) or diverts it (a
-//! graveyard-bound zone-change replacement).
+//! trigger or a static the move switches on) or diverts it (a graveyard-bound
+//! zone-change replacement).
 
 use engine::ai_support::face_departs_library_inertly;
 use engine::types::game_state::GameState;
@@ -22,9 +22,11 @@ fn verdict(name: &str) -> Option<bool> {
 }
 
 /// No self-observing ability: a basic land, an instant, a creature whose only
-/// trigger is an enters trigger, and characteristic-defining abilities, which
+/// trigger is an enters trigger, characteristic-defining abilities, which
 /// function in every zone whether or not they list the graveyard (Tarmogoyf,
-/// Ghostfire).
+/// Ghostfire), a self cost reducer that functions from the library as well as
+/// the graveyard (Blasphemous Act), and the card's own permission to be cast
+/// from the graveyard (Gravecrawler, CR 113.6f).
 #[test]
 fn face_departs_library_inertly_for_ordinary_cards() {
     for name in [
@@ -33,6 +35,8 @@ fn face_departs_library_inertly_for_ordinary_cards() {
         "Thassa's Oracle",
         "Tarmogoyf",
         "Ghostfire",
+        "Blasphemous Act",
+        "Gravecrawler",
     ] {
         let Some(inert) = verdict(name) else { return };
         assert!(inert, "{name} leaves its library inertly");
@@ -42,8 +46,8 @@ fn face_departs_library_inertly_for_ordinary_cards() {
 /// Library-to-graveyard triggers (Gaea's Blessing, Narcomoeba), a "put into a
 /// graveyard from anywhere" trigger beside unrelated cast and attack triggers
 /// (Emrakul), graveyard-bound self-replacements functioning from the library
-/// (Progenitus, Blightsteel Colossus), and a static that functions from the
-/// graveyard (Anger).
+/// (Progenitus, Blightsteel Colossus), and statics that function from the
+/// graveyard but not the library (Anger, and Viral Spawning's flashback grant).
 #[test]
 fn face_departs_library_inertly_refuses_self_observers() {
     for name in [
@@ -53,6 +57,7 @@ fn face_departs_library_inertly_refuses_self_observers() {
         "Progenitus",
         "Blightsteel Colossus",
         "Anger",
+        "Viral Spawning",
     ] {
         let Some(inert) = verdict(name) else { return };
         assert!(!inert, "{name} observes its own library departure");
