@@ -336,6 +336,7 @@ mod combat_damage_suggestion;
 mod combat_history_mass_effects;
 mod combat_hit_bookkeeping_follows_delivery;
 mod combat_target_support;
+mod combat_tax_blocking_mana_creature;
 mod combined_creature_coverage_honesty;
 mod combustible_gearhulk;
 mod combustion_technique_exile_instead;

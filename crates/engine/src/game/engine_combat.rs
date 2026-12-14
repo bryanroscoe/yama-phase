@@ -534,23 +534,6 @@ fn accept_combat_tax(
         per_creature,
         pending: pending.clone(),
     };
-    let accepted_block_assignments = match &pending {
-        CombatTaxPending::Block { assignments } => {
-            let restored = super::combat::block_declaration_from_snapshot(state, assignments);
-            if restored.len() != assignments.len() {
-                return Err(EngineError::InvalidAction(
-                    "Block declaration changed while its tax payment was pending".to_string(),
-                ));
-            }
-            // CR 509.1d: the declaration and its cost were fixed before
-            // the mana-ability/payment window. Do not rescore, revalidate,
-            // or reprice this exact snapshot here; only reject a stale
-            // incarnation atomically before any payment is taken.
-            Some(restored)
-        }
-        CombatTaxPending::Attack { .. } => None,
-    };
-
     // CR 508.1i–j / CR 509.1e–f + CR 605.4a: pay the locked-in total through
     // the effect-time mana authority, naming this declaration as the typed
     // continuation. A pre-spend mana choice suspends before the spend.
@@ -593,10 +576,19 @@ fn accept_combat_tax(
                 events,
             )
         }
-        CombatTaxPending::Block { assignments: _ } => {
-            let assignments = accepted_block_assignments
-                .expect("block tax snapshots are restored and validated before payment");
-            resume_declare_blockers(state, player, &assignments, events)
+        CombatTaxPending::Block { assignments } => {
+            // CR 509.1d + CR 509.1g + CR 400.7: the declaration was validated
+            // before its cost was locked in. Commit the snapshot's surviving
+            // blockers without re-running CR 509.1a-c, so a chosen blocker
+            // tapped or sacrificed for mana during CR 509.1e does not void it.
+            super::combat::commit_block_declaration_from_snapshot(
+                state,
+                player,
+                &assignments,
+                events,
+            )
+            .map_err(EngineError::InvalidAction)?;
+            next_blocker_or_finish_declaration(state, events)
         }
     }
 }
@@ -623,21 +615,6 @@ pub(super) fn resume_combat_tax_payment(
         pending,
         events,
     )
-}
-
-fn resume_declare_blockers(
-    state: &mut GameState,
-    player: PlayerId,
-    assignments: &[(ObjectId, ObjectId)],
-    events: &mut Vec<GameEvent>,
-) -> Result<WaitingFor, EngineError> {
-    if assignments.is_empty() {
-        return handle_empty_blockers(state, player, events);
-    }
-    super::combat::declare_blockers_for_player(state, player, assignments, events)
-        .map_err(EngineError::InvalidAction)?;
-
-    next_blocker_or_finish_declaration(state, events)
 }
 
 #[allow(clippy::too_many_arguments)]

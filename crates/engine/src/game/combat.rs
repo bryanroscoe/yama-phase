@@ -8258,7 +8258,42 @@ pub fn declare_blockers_for_player(
     events: &mut Vec<GameEvent>,
 ) -> Result<(), String> {
     validate_blockers_for_player(state, player, assignments)?;
+    commit_block_declaration(state, player, assignments, events)
+}
 
+/// CR 509.1g + CR 400.7: commit a paid blocking-tax declaration from its
+/// `ObjectIncarnationRef` snapshot. Each chosen blocker still controlled by the
+/// defending player becomes a blocking creature. A blocker that changed zones
+/// (CR 400.7) or controllers while the tax was paid, such as one sacrificed for
+/// mana during CR 509.1e, is dropped. CR 509.1a-c are not re-run: the
+/// declaration was validated before its cost was locked in (CR 509.1d), so a
+/// chosen blocker tapped for mana to pay that cost still blocks.
+pub(super) fn commit_block_declaration_from_snapshot(
+    state: &mut GameState,
+    player: PlayerId,
+    snapshot: &[(ObjectIncarnationRef, ObjectIncarnationRef)],
+    events: &mut Vec<GameEvent>,
+) -> Result<(), String> {
+    let assignments: Vec<(ObjectId, ObjectId)> = block_declaration_from_snapshot(state, snapshot)
+        .into_iter()
+        .filter(|(blocker_id, _)| {
+            state
+                .objects
+                .get(blocker_id)
+                .is_some_and(|blocker| blocker.controller == player)
+        })
+        .collect();
+    commit_block_declaration(state, player, &assignments, events)
+}
+
+/// CR 509.1g + CR 509.1h: make already-legal chosen creatures blocking
+/// creatures and their attackers blocked creatures.
+fn commit_block_declaration(
+    state: &mut GameState,
+    player: PlayerId,
+    assignments: &[(ObjectId, ObjectId)],
+    events: &mut Vec<GameEvent>,
+) -> Result<(), String> {
     let combat = state
         .combat
         .as_mut()
@@ -8336,8 +8371,8 @@ pub fn declare_blockers_for_player(
 
     for (blocker_id, attacker_id) in declared_pairs {
         // CR 509.1g + CR 400.7: the blocker is live on the battlefield —
-        // `validate_blockers_for_player` ran at entry — so its exact
-        // incarnation is read from the live object.
+        // validated by the caller or resolved from its exact snapshot — so its
+        // exact incarnation is read from the live object.
         let Some(blocker_ref) = state
             .objects
             .get(&blocker_id)
