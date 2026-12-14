@@ -102,7 +102,7 @@ The bench again, with each case's cards given to the seat as a catalog entry
 | Mikaeus + Triskelion | 0 of 4 | 0 of 4 | no lethal offer: an engine gap (see "Long laps" below) |
 | Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 4 of 4 (since 2026-12-07; see "Long laps") | 4,361 work in two passes |
 | Thassa's Oracle + Demonic Consultation | 0 of 4 | 4 of 4 (since 2026-12-06; see below) | a few ms |
-| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 4 of 4 (since 2026-12-14; see "Singleton Tainted Pact") | 72 work over 30 cards |
+| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 4 of 4 (since 2026-12-14; see "Singleton Tainted Pact") | 222 work over 30 cards |
 
 Times are one search on an M-series Mac, `tool` profile. A four-player game with Heliod and
 Ballista is also won: the line finishes one opponent and carries on to the next (222 ms).
@@ -673,8 +673,9 @@ is empty, take the last card. Taking it stops the walk with the library empty; d
 would exile an empty library with nothing to stop it, the CR 104.4b draw the engine pins.
 
 - **Played out in `settle`.** The walk's answers are no choice of the search's: one step per
-  card, no depth spent. Over an 85-card library the search plays the walk twice, 170 applies,
-  187 work in all, against `MAX_WORK` 4,000 and `REHEARSAL_WORK` 2,500.
+  card, no depth spent. With the last-card replays below, a search over a 30-card library
+  spends 222 work and one over 85 cards 607, against `MAX_WORK` 4,000 and `REHEARSAL_WORK`
+  2,500.
 - **Order-free steps.** The steps name no library card, and the fingerprint reads counts only,
   so the line is the same steps in any library order and replays through `PlannedLine` and the
   go-off gate (`timing.rs`) like any other.
@@ -686,8 +687,18 @@ would exile an empty library with nothing to stop it, the CR 104.4b draw the eng
 - **The walk's cards stay unknown.** Which cards the walk exiles and which one it puts into
   hand rest on hidden order: in another order any exiled card could have been the last. So no
   later step may name any of them (`Path::hidden`): not cast from hand or exile, activated,
-  targeted, selected (Karn's face-up exile pick), discarded or sacrificed. An effect that
-  reads the whole hand or exile without naming a card would still see them.
+  targeted, selected (Karn's face-up exile pick), discarded or sacrificed.
+- **The win holds for every last card.** An effect that reads the whole hand or exile without
+  naming a card still sees which card is where: Crackling Drake's power counts the instants
+  and sorceries in exile, so over Brainstorm and Grizzly Bears, Fling wins only in the order
+  that exiles Brainstorm. So the walk's end position is kept (`Path::walks`), and at a won game
+  the line's steps after the walk are replayed from it once for each card the walk exiled
+  unseen, that card swapped into hand for the one taken
+  (`Search::verify_walk_last_cards`). The swap trades the two cards' objects and keeps each
+  place's id, zone, timestamp, incarnation and exile marks, then recomputes the layers. Any
+  replay that does not win rejects the line, and the search goes on for another. A line
+  through two walks is rejected, and no attack is tried from an offer taken after a walk. The
+  turn's zone-change history keeps the names the walk itself recorded.
 - **Fails closed** with no deck list, no card database, more unseen library cards than the
   list leaves, a card whose other face the database cannot tell, or a name the library may
   hold twice.

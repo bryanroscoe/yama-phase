@@ -82,9 +82,14 @@
 //!   ([`Search::order_free_walk_answer`]), read as the seat saw the game where
 //!   the search started: a card it could not see there stays unknown wherever
 //!   the line moves it. The cards the walk exiled that were unseen there, and
-//!   the card it puts into hand, are never named by a later step; an effect
-//!   that reads the whole hand or exile without naming a card would still see
-//!   them.
+//!   the card it puts into hand, are never named by a later step. An effect
+//!   that reads the whole hand or exile without naming a card (a power that
+//!   counts the cards in exile) still sees which card is where, so the win is
+//!   replayed with each of those exiled cards in hand in place of the one
+//!   taken ([`Search::verify_walk_last_cards`]), and certified only if it wins
+//!   every time. A line through two walks, or one that would finish in combat
+//!   after a walk, is not certified. The replay swaps the two cards' objects;
+//!   the turn's zone-change history keeps the names the walk itself recorded.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -843,6 +848,42 @@ fn walks_own_library_to_hand(state: &GameState, player: PlayerId, source_id: Obj
     })
 }
 
+/// CR 401.2 + CR 613.1: `state` as a library walk would have left it had the
+/// card at `exiled` been the last in the library and the card at `taken` been
+/// exiled before it. The two printed cards trade places; each place keeps what
+/// belongs to the zone it is in (its id, zone, timestamp, incarnation and
+/// exile marks), so every zone list, exile link and zone-change entry by id
+/// stays as the walk left it. No later step of the line names either id
+/// ([`Path::hidden`]). Characteristics derived by the layers, such as a power
+/// that counts the cards in exile (CR 604.3), are recomputed at once. `false`
+/// when the two are not a card in hand and a card in exile.
+fn swap_walk_taken_with_exiled(state: &mut GameState, taken: ObjectId, exiled: ObjectId) -> bool {
+    let (Some(mut in_hand), Some(mut in_exile)) =
+        (state.objects.remove(&taken), state.objects.remove(&exiled))
+    else {
+        return false;
+    };
+    if in_hand.zone != Zone::Hand || in_exile.zone != Zone::Exile {
+        return false;
+    }
+    std::mem::swap(&mut in_hand.id, &mut in_exile.id);
+    std::mem::swap(&mut in_hand.zone, &mut in_exile.zone);
+    std::mem::swap(&mut in_hand.timestamp, &mut in_exile.timestamp);
+    std::mem::swap(&mut in_hand.incarnation, &mut in_exile.incarnation);
+    std::mem::swap(&mut in_hand.exiled_by, &mut in_exile.exiled_by);
+    std::mem::swap(
+        &mut in_hand.entered_via_ability_source,
+        &mut in_exile.entered_via_ability_source,
+    );
+    std::mem::swap(&mut in_hand.face_down, &mut in_exile.face_down);
+    std::mem::swap(&mut in_hand.face_down_cause, &mut in_exile.face_down_cause);
+    state.objects.insert(taken, in_exile);
+    state.objects.insert(exiled, in_hand);
+    state.layers_dirty.mark_full();
+    engine::game::layers::flush_layers(state);
+    true
+}
+
 /// A shortcut declaration the seat can make at one of its offers.
 struct Declaration {
     action: GameAction,
@@ -884,6 +925,26 @@ struct Path {
     /// where the search started, and the card it put into hand. No later
     /// answer of the line names one. Rewound with the steps.
     hidden: Vec<ObjectId>,
+    /// The order-free library walks the line completed, each with the position
+    /// it left. A win is certified only once it holds whichever card the walk
+    /// had left in hand ([`Search::verify_walk_last_cards`]). Rewound with the
+    /// steps.
+    walks: Vec<WalkOutcome>,
+}
+
+/// CR 401.2: an order-free library walk the line completed. Which of its
+/// cards the walk put into hand rests on hidden order, so the line's win is
+/// replayed with each other card it exiled in that place.
+struct WalkOutcome {
+    /// The position right after the walk put its last card into hand.
+    after: GameState,
+    /// The index of the line's first step after the walk.
+    step_start: usize,
+    /// The card the walk put into hand.
+    taken: ObjectId,
+    /// The cards the walk exiled that the seat could not see where the search
+    /// started: in another library order any of them could have been the last.
+    exiled: Vec<ObjectId>,
 }
 
 /// One answer of an order-free library walk ([`Search::order_free_walk_answer`]).
@@ -901,6 +962,7 @@ struct Mark {
     made: usize,
     answers: usize,
     hidden: usize,
+    walks: usize,
 }
 
 impl Path {
@@ -911,6 +973,7 @@ impl Path {
             made: self.made.len(),
             answers: self.answers.len(),
             hidden: self.hidden.len(),
+            walks: self.walks.len(),
         }
     }
 
@@ -920,6 +983,7 @@ impl Path {
         self.made.truncate(mark.made);
         self.answers.truncate(mark.answers);
         self.hidden.truncate(mark.hidden);
+        self.walks.truncate(mark.walks);
     }
 
     /// The answer the line last gave at a position with this [`lap_key`].
@@ -1455,9 +1519,14 @@ impl Search<'_> {
         let mut held_offer: Option<Box<Declaration>> = None;
         loop {
             // CR 104.2: only a game the seat won certifies a line. Read before the
-            // budget, so the apply that won the game is not thrown away.
+            // budget, so the apply that won the game is not thrown away. A line
+            // through a library walk wins only if it wins with whichever card
+            // the walk left in hand (CR 401.2).
             if let WaitingFor::GameOver { winner } = &state.waiting_for {
-                return if *winner == Some(self.player) && !self.rests_on_chance(&state) {
+                return if *winner == Some(self.player)
+                    && !self.rests_on_chance(&state)
+                    && self.verify_walk_last_cards(path)
+                {
                     Settled::Won
                 } else {
                     Settled::Dead
@@ -1472,25 +1541,50 @@ impl Search<'_> {
             if let Some(step) = self.order_free_walk_answer(&state) {
                 self.record(path, &state, &step.answer);
                 let held_before = self.hand_of(&state);
+                let completes = step.answer == GameAction::DecideOptionalEffect { accept: true };
                 if !self.apply(&mut state, step.answer) {
                     return Settled::Dead;
                 }
                 // CR 401.2: in another library order any card the walk exiled
                 // could have been the one it puts into hand, so neither those
                 // exiled cards nor the one taken may be named.
-                let taken = self
+                let taken: Vec<ObjectId> = self
                     .hand_of(&state)
                     .into_iter()
-                    .filter(|id| !held_before.contains(id));
-                let order_dependent = step
+                    .filter(|id| !held_before.contains(id))
+                    .collect();
+                let unseen_exiled: Vec<ObjectId> = step
                     .exiled
                     .into_iter()
                     .filter(|id| self.unseen_at_root.contains(id))
-                    .chain(taken);
-                for id in order_dependent {
+                    .collect();
+                for &id in unseen_exiled.iter().chain(&taken) {
                     if !path.hidden.contains(&id) {
                         path.hidden.push(id);
                     }
+                }
+                if completes {
+                    // The walk put one card into hand, or the line cannot say
+                    // which card that was.
+                    let &[taken] = taken.as_slice() else {
+                        return Settled::Dead;
+                    };
+                    let exiled = unseen_exiled
+                        .into_iter()
+                        .filter(|&id| {
+                            id != taken
+                                && state
+                                    .objects
+                                    .get(&id)
+                                    .is_some_and(|object| object.zone == Zone::Exile)
+                        })
+                        .collect();
+                    path.walks.push(WalkOutcome {
+                        after: state.clone(),
+                        step_start: path.steps.len(),
+                        taken,
+                        exiled,
+                    });
                 }
                 continue;
             }
@@ -1622,6 +1716,11 @@ impl Search<'_> {
     /// resource. Kept in the seat's precombat main phase of a two-seat game,
     /// once per offer position, up to [`MAX_TRIAL_SITES`]. Keeping one plays
     /// nothing. `axes` names what `kinds` are, for the record of the line.
+    ///
+    /// CR 401.2: never kept after a library walk. An attack's power and
+    /// triggers may rest on which card the walk left in hand, and the combat
+    /// finish does not replay the line with each card that could have been
+    /// the last ([`Self::verify_walk_last_cards`]).
     fn keep_trial_site(
         &mut self,
         state: &GameState,
@@ -1634,6 +1733,7 @@ impl Search<'_> {
             return;
         }
         if kinds.is_empty()
+            || !path.walks.is_empty()
             || self.billing != Billing::Line
             || self.trial_sites.len() >= MAX_TRIAL_SITES
             || state.phase != Phase::PreCombatMain
@@ -1955,7 +2055,9 @@ impl Search<'_> {
     /// unseen one is already counted as one of the library's unknown cards.
     ///
     /// Which cards the walk exiles and which it puts into hand rest on hidden
-    /// order, so `settle` adds them to [`Path::hidden`]. `None` at any other
+    /// order, so `settle` adds them to [`Path::hidden`], and once the walk
+    /// takes its last card, records where it ended ([`Path::walks`]) for the
+    /// win to be replayed with each other card in hand. `None` at any other
     /// prompt, or when the deck list cannot show it.
     fn order_free_walk_answer(&self, state: &GameState) -> Option<WalkStep> {
         let WaitingFor::OptionalEffectChoice {
@@ -2009,6 +2111,69 @@ impl Search<'_> {
             .find(|seat| seat.id == self.player)
             .map(|seat| seat.hand.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// CR 401.2: whether the line in `path` wins with whichever card its library
+    /// walk left in hand. The walk declines every card and takes the last, so
+    /// in another library order any card it exiled that the seat could not see
+    /// at the root would be the one in hand, and the one it took would be in
+    /// exile. Each such order is the walk's end position with those two cards
+    /// swapped, and the line's steps after the walk must win from every one of
+    /// them. A line with no walk holds as found; one with two walks is not
+    /// certified, as the orders of two walks are not checked together.
+    fn verify_walk_last_cards(&mut self, path: &Path) -> bool {
+        let walk = match path.walks.as_slice() {
+            [] => return true,
+            [walk] => walk,
+            _ => return false,
+        };
+        let suffix = &path.steps[walk.step_start..];
+        for &alternative in &walk.exiled {
+            let mut state = walk.after.clone();
+            if !swap_walk_taken_with_exiled(&mut state, walk.taken, alternative)
+                || !self.replay_suffix_to_win(&mut state, suffix)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `steps`, played from `state` with every opponent passing (CR
+    /// 117.3d) and accepting the seat's shortcuts (CR 732.2c), end the game
+    /// with the seat the winner (CR 104.2) and nothing left to chance. Each
+    /// step must meet the position it was found at; the replay fails at any
+    /// other prompt, and once the work or the deadline is spent.
+    fn replay_suffix_to_win(&mut self, state: &mut GameState, steps: &[LineStep]) -> bool {
+        let mut next = steps.iter();
+        loop {
+            if let WaitingFor::GameOver { winner } = &state.waiting_for {
+                return *winner == Some(self.player) && !self.rests_on_chance(state);
+            }
+            if self.spent() {
+                return false;
+            }
+            let action = match &state.waiting_for {
+                WaitingFor::Priority { player } if *player != self.player => {
+                    GameAction::PassPriority
+                }
+                WaitingFor::RespondToShortcut { player, .. } if *player != self.player => {
+                    GameAction::RespondToShortcut {
+                        response: ShortcutResponse::Accept,
+                    }
+                }
+                waiting if waiting.acting_players() == [self.player] => match next.next() {
+                    Some(step) if step.at == Fingerprint::of(state, self.player) => {
+                        step.action.clone()
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            if !self.apply(state, action) {
+                return false;
+            }
+        }
     }
 
     /// The answers the engine issues the seat at `state` whose outcome does not
@@ -3265,6 +3430,13 @@ mod tests {
         names[9] = names[0].clone();
         let library: Vec<&str> = names.iter().map(String::as_str).collect();
         let root = at_first_walk_prompt(pact_table(&PACT_AND_ORACLE, &[], &library, &[], true));
+        let exiled_id = root
+            .objects
+            .values()
+            .find(|object| object.zone == Zone::Exile && object.name == names[0])
+            .map(|object| object.id)
+            .expect("the walk exiled its first card");
+        assert!(!unseen_identities(&root, P0).contains(&exiled_id));
         assert_eq!(walk_answer(&root, &root), None);
         let names = distinct_names(12);
         let library: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -3414,6 +3586,68 @@ mod tests {
         assert_eq!(scourge.zone, Zone::Exile);
         let (outcome, _) = search(&walked, &PIECES);
         assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    const DRAKE_AND_FLING: [&str; 3] = ["Tainted Pact", "Fling", "Crackling Drake"];
+
+    /// Crackling Drake ("power is equal to the total number of instant and
+    /// sorcery cards you own in exile and in your graveyard") in play, Tainted
+    /// Pact and Fling ("sacrifice a creature … deals damage equal to the
+    /// sacrificed creature's power to any target") in hand, over a library of
+    /// the real cards `library` alone (top first), P1 at 2 life.
+    fn drake_table(library: &[&str]) -> GameState {
+        let mut state = pact_table(
+            &["Tainted Pact", "Fling"],
+            &["Crackling Drake", "Mountain"],
+            &[],
+            library,
+            true,
+        );
+        state.players[1].life = 2;
+        state
+    }
+
+    /// CR 401.2 + CR 604.3: which card a walk leaves in hand rests on hidden
+    /// order even when no step names it, and the Drake's power reads it. Over
+    /// Brainstorm then Grizzly Bears the walk exiles Brainstorm and takes the
+    /// Bears: the Pact and Brainstorm make the Drake a 2/x, and Fling for 2 wins
+    /// on the search's copy. Had the Bears been exiled and Brainstorm taken, the
+    /// Drake would be a 1/x and Fling would not win, so no line is certified in
+    /// either order. Reach: searched from where the walk ended, with the
+    /// Brainstorm face up in exile, the line is.
+    #[test]
+    fn a_win_that_rests_on_the_card_a_walk_left_in_hand_is_not_certified() {
+        let mut library = ["Brainstorm", "Grizzly Bears"];
+        for _ in 0..2 {
+            let (outcome, _) = search(&drake_table(&library), &DRAKE_AND_FLING);
+            assert!(!matches!(outcome, SearchOutcome::Found(_)));
+            library.reverse();
+        }
+        let state = drake_table(&["Brainstorm", "Grizzly Bears"]);
+        let walked = after_walk(&state, at_first_walk_prompt(state.clone()));
+        let (outcome, _) = search(&walked, &DRAKE_AND_FLING);
+        assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// CR 401.2 + CR 604.3: over Brainstorm and Opt, both instants, the Drake is
+    /// a 2/x whichever one the walk leaves in hand, so Fling wins in every
+    /// order: the line is certified in library order and reversed, and
+    /// replayed it wins both ways.
+    #[test]
+    fn a_win_that_holds_for_every_card_a_walk_could_leave_in_hand_is_certified() {
+        let mut library = ["Brainstorm", "Opt"];
+        for _ in 0..2 {
+            let state = drake_table(&library);
+            let (outcome, _) = search(&state, &DRAKE_AND_FLING);
+            let SearchOutcome::Found(steps) = outcome else {
+                panic!("no line over {library:?}");
+            };
+            assert!(matches!(
+                replayed(state, &steps),
+                WaitingFor::GameOver { winner: Some(P0) }
+            ));
+            library.reverse();
+        }
     }
 
     /// A two-seat game, P0 in its first main phase: `own` placed for P0 (each
