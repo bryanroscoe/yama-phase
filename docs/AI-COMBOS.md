@@ -698,7 +698,10 @@ would exile an empty library with nothing to stop it, the CR 104.4b draw the eng
   place's id, zone, timestamp, incarnation and exile marks, then recomputes the layers. Any
   replay that does not win rejects the line, and the search goes on for another. A line
   through two walks is rejected, and no attack is tried from an offer taken after a walk. The
-  turn's zone-change history keeps the names the walk itself recorded.
+  swap leaves the turn's zone-change history alone. A `ZoneChangeRecord` records all of each
+  card's characteristics (name, types, power and toughness, colors and the rest), and only the
+  taken card's move from exile to hand varies with library order, so a later count filtered on
+  that move (such as `ZoneChangeCountThisTurn` filtered by type) still reads the walk's order.
 - **Fails closed** with no deck list, no card database, more unseen library cards than the
   list leaves, a card whose other face the database cannot tell, or a name the library may
   hold twice.

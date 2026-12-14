@@ -88,8 +88,12 @@
 //!   replayed with each of those exiled cards in hand in place of the one
 //!   taken ([`Search::verify_walk_last_cards`]), and certified only if it wins
 //!   every time. A line through two walks, or one that would finish in combat
-//!   after a walk, is not certified. The replay swaps the two cards' objects;
-//!   the turn's zone-change history keeps the names the walk itself recorded.
+//!   after a walk, is not certified. The replay swaps the two cards' objects
+//!   but not the turn's zone-change history. A `ZoneChangeRecord` records all
+//!   of each card's characteristics (name, types, power and toughness, colors
+//!   and the rest), and only the taken card's move from exile to hand varies
+//!   with library order, so a later count filtered on that move (such as
+//!   `ZoneChangeCountThisTurn` filtered by type) still reads the walk's order.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -858,14 +862,16 @@ fn walks_own_library_to_hand(state: &GameState, player: PlayerId, source_id: Obj
 /// that counts the cards in exile (CR 604.3), are recomputed at once. `false`
 /// when the two are not a card in hand and a card in exile.
 fn swap_walk_taken_with_exiled(state: &mut GameState, taken: ObjectId, exiled: ObjectId) -> bool {
+    let in_place =
+        |id: ObjectId, zone: Zone| state.objects.get(&id).is_some_and(|o| o.zone == zone);
+    if !in_place(taken, Zone::Hand) || !in_place(exiled, Zone::Exile) {
+        return false;
+    }
     let (Some(mut in_hand), Some(mut in_exile)) =
         (state.objects.remove(&taken), state.objects.remove(&exiled))
     else {
-        return false;
+        unreachable!("both objects were just found in `state`");
     };
-    if in_hand.zone != Zone::Hand || in_exile.zone != Zone::Exile {
-        return false;
-    }
     std::mem::swap(&mut in_hand.id, &mut in_exile.id);
     std::mem::swap(&mut in_hand.zone, &mut in_exile.zone);
     std::mem::swap(&mut in_hand.timestamp, &mut in_exile.timestamp);
@@ -1521,7 +1527,10 @@ impl Search<'_> {
             // CR 104.2: only a game the seat won certifies a line. Read before the
             // budget, so the apply that won the game is not thrown away. A line
             // through a library walk wins only if it wins with whichever card
-            // the walk left in hand (CR 401.2).
+            // the walk left in hand (CR 401.2). That check still runs here, ahead
+            // of the budget: `verify_walk_last_cards` replays the line and checks
+            // the work budget and deadline itself, so it fails closed at the
+            // budget's edge.
             if let WaitingFor::GameOver { winner } = &state.waiting_for {
                 return if *winner == Some(self.player)
                     && !self.rests_on_chance(&state)
