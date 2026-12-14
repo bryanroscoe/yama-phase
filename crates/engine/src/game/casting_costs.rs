@@ -11000,12 +11000,19 @@ fn surface_next_interactive_activation_cost_leg(
                 spell: Box::new(pending.clone()),
             }
         };
+        // CR 601.2h: partial payments are not allowed, so a fixed-count leg
+        // advertises exactly `count`; only the any-number sentinel admits zero.
+        let min_count = if count == EXILE_COST_ANY_NUMBER {
+            0
+        } else {
+            maximum
+        };
         return Ok(Some(WaitingFor::PayCost {
             player,
             kind: PayCostKind::ExileFromZone { zone },
             choices: eligible,
             count: maximum,
-            min_count: 0,
+            min_count,
             resume,
         }));
     }
@@ -16066,12 +16073,20 @@ fn pay_additional_cost_with_source(
                     "Not enough eligible cards in {zone:?} to exile"
                 )));
             }
+            // CR 601.2h + CR 702.138a: partial payments are not allowed, so a
+            // fixed-count leg (escape's "exile N other cards") advertises
+            // exactly `count`; only the any-number sentinel admits zero.
+            let min_count = if count == EXILE_COST_ANY_NUMBER {
+                0
+            } else {
+                maximum
+            };
             return Ok(WaitingFor::PayCost {
                 player,
                 kind: PayCostKind::ExileFromZone { zone: narrow_zone },
                 choices: eligible,
                 count: maximum,
-                min_count: 0,
+                min_count,
                 resume: CostResume::SpellCost {
                     spell: Box::new(pending),
                     cost: Box::new(cost.clone()),

@@ -37508,7 +37508,8 @@ fn activate_with_cost_carrier(
                     kind: PayCostKind::ExileFromZone { zone: narrow_zone },
                     choices: eligible,
                     count: count as usize,
-                    min_count: 0,
+                    // CR 601.2h: partial payments are not allowed.
+                    min_count: count as usize,
                     resume: CostResume::Spell {
                         spell: Box::new(pending_exile),
                     },
