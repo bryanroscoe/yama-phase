@@ -2037,9 +2037,9 @@ impl<'s> Reach<'s> {
         let account = self
             .account
             .get_or_init(|| {
-                let sight = Sight {
-                    blind: self.unseen,
-                    ..Sight::new(self.state, self.player)
+                let sight = match self.unseen {
+                    Some(unseen) => Sight::with_blind(self.state, self.player, unseen),
+                    None => Sight::new(self.state, self.player),
                 };
                 LibraryAccount::new(self.state, self.player, &sight)
             })
@@ -2068,6 +2068,20 @@ impl<'a> Sight<'a> {
             player,
             test: std::cell::OnceCell::new(),
             blind: None,
+        }
+    }
+
+    /// `player` at a position a search reached, blind to `blind`: the cards it
+    /// could not see where it began deciding ([`RootSight`]), however the
+    /// search's copy of the game shows them now.
+    pub(crate) fn with_blind(
+        state: &'a GameState,
+        player: PlayerId,
+        blind: &'a HashSet<ObjectId>,
+    ) -> Self {
+        Self {
+            blind: Some(blind),
+            ..Self::new(state, player)
         }
     }
 
@@ -3640,5 +3654,110 @@ mod tests {
         assert_eq!(max_matching(&[vec![0], vec![0]], 2), 1);
         assert_eq!(max_matching(&[vec![], vec![1]], 2), 1);
         assert_eq!(max_matching(&[], 3), 0);
+    }
+
+    /// Whether P0's account rules out two cards of a name among `others` and
+    /// its library of `library` (real cards, none of which it sees), over its
+    /// registered deck list (CR 401.1), with `db` as the game's card database.
+    fn rules_out_with(
+        library: &[&str],
+        db: engine::database::card_db::CardDbHandle,
+        others: &[&str],
+    ) -> bool {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let fixture = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        for name in library {
+            scenario.add_real_card(P0, name, Zone::Library, fixture);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(fixture));
+        state.card_db = Some(db);
+        let others: Vec<GameObject> = (10_000..)
+            .zip(others)
+            .map(|(id, name)| {
+                GameObject::new(ObjectId(id), CardId(id), P0, name.to_string(), Zone::Exile)
+            })
+            .collect();
+        let others: Vec<&GameObject> = others.iter().collect();
+        let sight = Sight::new(&state, P0);
+        LibraryAccount::new(&state, P0, &sight)
+            .expect("P0 has a deck list")
+            .rules_out_two_of_a_name(&state, &others)
+    }
+
+    fn rules_out(library: &[&str], others: &[&str]) -> bool {
+        rules_out_with(
+            library,
+            crate::test_support::shared_integration_card_db_handle(),
+            others,
+        )
+    }
+
+    /// CR 201.2a + CR 709.4a: a split card has both halves' names, so a Fire //
+    /// Ice that may be in the library shares a name with an Ice, and with
+    /// nothing named otherwise.
+    #[test]
+    fn a_split_card_in_the_library_has_both_halves_names() {
+        assert!(!rules_out(&["Fire", "Peek"], &["Ice"]));
+        assert!(!rules_out(&["Fire", "Peek"], &["Fire"]));
+        assert!(rules_out(&["Fire", "Peek"], &["Lightning Bolt"]));
+    }
+
+    /// CR 712.8a + CR 715.4: outside the battlefield and the stack a modal
+    /// double-faced card (Valakut Awakening // Valakut Stoneforge) and an
+    /// adventurer card (Bonecrusher Giant // Stomp) have only their front
+    /// face's name. The account counts the other face's name too: it may rule
+    /// out one name too many, never one too few.
+    #[test]
+    fn a_card_with_another_face_counts_both_names() {
+        for (front, other) in [
+            ("Valakut Awakening", "Valakut Stoneforge"),
+            ("Bonecrusher Giant", "Stomp"),
+        ] {
+            assert!(!rules_out(&[front, "Peek"], &[front]));
+            assert!(!rules_out(&[front, "Peek"], &[other]));
+            assert!(rules_out(&[front, "Peek"], &["Lightning Bolt"]));
+        }
+    }
+
+    /// Names are compared as the engine compares them
+    /// (`filter::some_two_share_a_name`), whatever their letters' case.
+    #[test]
+    fn names_differing_only_in_case_are_one_name() {
+        assert!(!rules_out(&["Lightning Bolt"], &["LIGHTNING BOLT"]));
+        assert!(!rules_out(&["Lightning Bolt"], &["lightning bolt"]));
+        assert!(rules_out(&["Lightning Bolt"], &["Lightning Helix"]));
+    }
+
+    /// A card database that knows a card has another face but not that face's
+    /// name cannot tell which names the card brings to the library, so the
+    /// account rules out nothing. Reach: with the whole fixture it does.
+    #[test]
+    fn a_missing_other_face_rules_out_nothing() {
+        let fixture = crate::test_support::shared_integration_card_db();
+        let names = ["Valakut Awakening", "Peek", "Lightning Bolt"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let without_back = engine::database::card_db::CardDatabase::from_json_str(
+            &fixture.export_subset_json(&names),
+        )
+        .expect("the subset loads");
+        assert_eq!(
+            without_back
+                .get_face_by_name("Valakut Awakening")
+                .map(|face| &face.name),
+            Some(&"Valakut Awakening".to_string())
+        );
+        assert!(without_back
+            .get_face_by_name("Valakut Stoneforge")
+            .is_none());
+        let library = ["Valakut Awakening", "Peek"];
+        let handle =
+            engine::database::card_db::CardDbHandle::new(std::sync::Arc::new(without_back));
+        assert!(!rules_out_with(&library, handle, &["Lightning Bolt"]));
+        assert!(rules_out(&library, &["Lightning Bolt"]));
     }
 }

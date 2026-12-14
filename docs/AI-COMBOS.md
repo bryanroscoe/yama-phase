@@ -678,10 +678,16 @@ would exile an empty library with nothing to stop it, the CR 104.4b draw the eng
 - **Order-free steps.** The steps name no library card, and the fingerprint reads counts only,
   so the line is the same steps in any library order and replays through `PlannedLine` and the
   go-off gate (`timing.rs`) like any other.
-- **The last card stays unknown.** Which card the walk puts into hand rests on hidden order, so
-  no later step may name it (`Path::hidden`): not cast, activated, targeted, selected,
-  discarded or sacrificed. An effect that reads the whole hand without naming a card would
-  still see it.
+- **Read as the seat saw it at the root.** The account is built with a `Sight` blind to every
+  card the seat could not see where the search started (`Search::unseen_at_root`): a card the
+  line drew or the walk exiled is still an unknown card, so its deck-list entry stays among
+  those that may be in the library. Only the exiled cards the seat did see are compared
+  besides.
+- **The walk's cards stay unknown.** Which cards the walk exiles and which one it puts into
+  hand rest on hidden order: in another order any exiled card could have been the last. So no
+  later step may name any of them (`Path::hidden`): not cast from hand or exile, activated,
+  targeted, selected (Karn's face-up exile pick), discarded or sacrificed. An effect that
+  reads the whole hand or exile without naming a card would still see them.
 - **Fails closed** with no deck list, no card database, more unseen library cards than the
   list leaves, a card whose other face the database cannot tell, or a name the library may
   hold twice.
