@@ -22,9 +22,108 @@ use engine::analysis::ability_graph::{
     ability_nodes, axis_matches, AbilityNode, AbilitySlot, AbilitySource, AxisKey,
     ModelCompleteness,
 };
-use engine::types::ability::AbilityKind;
+use engine::types::ability::{
+    AbilityCondition, AbilityDefinition, AbilityKind, CountScope, Effect, PlayerFilter,
+    QuantityExpr, QuantityRef, TargetFilter, ZoneRef,
+};
 use engine::types::card::CardFace;
 use engine::types::card_type::CoreType;
+
+use crate::ability_chain::{collect_scoped_nodes, AbilityScope};
+use crate::features::lifegain::filter_is_opponent_scoped;
+
+/// The graveyard finishers a mill line looks for in a deck list.
+pub(crate) const MAX_FINISHERS: usize = 3;
+
+/// How a card a mill line casts or activates last turns milled libraries into
+/// a won game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FinishKind {
+    /// CR 104.2b: it wins the game for its controller, gated on how many cards
+    /// are in that player's library (Thassa's Oracle): the seat mills itself.
+    EmptyLibrary,
+    /// CR 121.4 + CR 704.5b: it makes every opponent draw (Faerie Mastermind),
+    /// and a player who draws from an empty library loses: the seat mills them.
+    ForcedDraw,
+}
+
+/// How `face` finishes a mill line, read off its abilities' typed effects
+/// alone: an effect that wins the game under a condition on the number of
+/// cards in its controller's library ([`FinishKind::EmptyLibrary`]), or a
+/// draw every opponent makes ([`FinishKind::ForcedDraw`]). `None` for any
+/// other card. Nothing here says the card wins: only a line the reducer plays
+/// to a won game counts (CR 104.2a).
+pub(crate) fn graveyard_finisher(face: &CardFace) -> Option<FinishKind> {
+    let roots = face.abilities.iter().chain(
+        face.triggers
+            .iter()
+            .filter_map(|trigger| trigger.execute.as_deref()),
+    );
+    roots
+        .flat_map(|root| collect_scoped_nodes(root, AbilityScope::Unconditional))
+        .filter_map(finish_of)
+        .min()
+}
+
+/// The deck-list cards of `faces` that finish a mill line
+/// ([`graveyard_finisher`]), one of each name, at most [`MAX_FINISHERS`], by
+/// name so the answer does not depend on the list's order.
+pub(crate) fn graveyard_finishers<'a>(
+    faces: impl IntoIterator<Item = &'a CardFace>,
+) -> Vec<(&'a CardFace, FinishKind)> {
+    let mut found: Vec<(&CardFace, FinishKind)> = faces
+        .into_iter()
+        .filter_map(|face| graveyard_finisher(face).map(|kind| (face, kind)))
+        .collect();
+    found.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    found.dedup_by(|later, earlier| later.0.name == earlier.0.name);
+    found.truncate(MAX_FINISHERS);
+    found
+}
+
+/// The finish one ability node makes, if any.
+fn finish_of(node: &AbilityDefinition) -> Option<FinishKind> {
+    match &*node.effect {
+        // CR 104.2b: "you win the game", if your library holds few enough cards.
+        Effect::WinTheGame {
+            target: None | Some(TargetFilter::Controller),
+        } if node
+            .condition
+            .as_ref()
+            .is_some_and(counts_controllers_library) =>
+        {
+            Some(FinishKind::EmptyLibrary)
+        }
+        // CR 121.4: each player, each opponent, or a target opponent draws.
+        Effect::Draw { target, .. }
+            if matches!(
+                node.player_scope,
+                Some(PlayerFilter::All | PlayerFilter::Opponent)
+            ) || filter_is_opponent_scoped(Some(target)) =>
+        {
+            Some(FinishKind::ForcedDraw)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `condition` compares a quantity with the number of cards in its
+/// controller's library (CR 401.3: any player may count them).
+fn counts_controllers_library(condition: &AbilityCondition) -> bool {
+    let library = |expr: &QuantityExpr| {
+        matches!(
+            expr,
+            QuantityExpr::Ref {
+                qty: QuantityRef::ZoneCardCount {
+                    zone: ZoneRef::Library,
+                    scope: CountScope::Controller,
+                    ..
+                }
+            }
+        )
+    };
+    matches!(condition, AbilityCondition::QuantityCheck { lhs, rhs, .. } if library(lhs) || library(rhs))
+}
 
 /// How a permanent spends a resource on a win: the order payoffs are tried in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

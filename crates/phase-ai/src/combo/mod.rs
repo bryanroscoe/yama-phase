@@ -13,6 +13,8 @@
 //! - `catalog.rs` — a host-supplied `ComboCatalog` and its join against a deck
 //! - `certify.rs` — the search that finds a winning line for a catalogued combo
 //!   on copies of the game, and the playing-out of a line the engine confirmed
+//! - `drive.rs` — an Escape + Storm engine played forward without branching, as
+//!   one step of a certified line
 //! - `plan.rs` — rehearsing each combo once a game to learn which the seat can
 //!   win with, and the cards it then looks for
 //! - `payoff.rs` — which of a deck's permanents may spend what a combo makes
@@ -25,6 +27,7 @@
 pub mod catalog;
 pub(crate) mod certify;
 pub mod detection;
+pub(crate) mod drive;
 pub mod line;
 pub(crate) mod payoff;
 pub mod plan;

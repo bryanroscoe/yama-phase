@@ -108,11 +108,13 @@ use engine::types::zones::Zone;
 use engine::util::Deadline;
 use serde::{Deserialize, Serialize};
 
+use crate::ability_chain::sacrifices_itself_at_end_step;
 use crate::config::AiConfig;
 use crate::session::AiSession;
 
 use super::catalog::CatalogCombo;
 use super::certify::{self, SearchOutcome};
+use super::drive::FinishRule;
 use super::payoff;
 use super::progress::RootSight;
 
@@ -170,6 +172,14 @@ pub enum Rehearsal {
         /// loop certificates named it (CR 732.2a).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         makes: Vec<AxisKey>,
+        /// The cards outside the combo, cast for no X, that the winning line
+        /// cast after it began to mill (Thassa's Oracle cast from the
+        /// graveyard): its finish. Never looked for, held or scored as
+        /// progress, since the line mills them up; a live search may cast one
+        /// of them once the library it was in is empty
+        /// ([`super::drive::FinishRule::Reserved`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        finish: Vec<String>,
     },
     /// The combo's loop ran and made `makes` without bound, and no payoff the
     /// rehearsal tried turned that into a win.
@@ -392,7 +402,7 @@ impl SetOut<'_> {
             None => return SetOutResult::Nothing,
         };
         if let SearchOutcome::Found(steps) = &first.outcome {
-            return self.won(steps, &first.line_made, None);
+            return self.won(steps, &first, None);
         }
         if first.made.is_empty() {
             return if first.looped {
@@ -412,7 +422,7 @@ impl SetOut<'_> {
             let lands = (lands + X_SPELL_LANDS).min(MAX_LANDS);
             if let Some(search) = self.search(self.battlefield, &hand, lands) {
                 if let SearchOutcome::Found(steps) = &search.outcome {
-                    return self.won(steps, &search.line_made, None);
+                    return self.won(steps, &search, None);
                 }
             }
         }
@@ -472,7 +482,7 @@ impl SetOut<'_> {
             };
             *payoffs_left -= 1;
             if let SearchOutcome::Found(steps) = &search.outcome {
-                return Some(self.won_in(game, steps, &search.line_made, Some(name)));
+                return Some(self.won_in(game, steps, &search, Some(name)));
             }
         }
         None
@@ -518,22 +528,26 @@ impl SetOut<'_> {
             lands,
         };
         let practice = practice_position(game, self.player, &setup)?;
+        // The library cards printed from the deck list are guesses: the line
+        // may mill them, and casts one only once its library is empty.
         Some(certify::search_line(
             &practice,
             self.player,
             &self.combo.cards,
             self.deadline,
             REHEARSAL_WORK,
+            FinishRule::Discover,
+            &self.base.printed,
         ))
     }
 
     fn won(
         &self,
         steps: &[certify::LineStep],
-        line_made: &BTreeSet<AxisKey>,
+        search: &certify::LineSearch,
         setup: Option<String>,
     ) -> SetOutResult {
-        SetOutResult::Won(self.won_in(&self.base.game, steps, line_made, setup))
+        SetOutResult::Won(self.won_in(&self.base.game, steps, search, setup))
     }
 
     /// The win of a line found from `game`, which names what it cast.
@@ -541,15 +555,20 @@ impl SetOut<'_> {
         &self,
         game: &GameState,
         steps: &[certify::LineStep],
-        line_made: &BTreeSet<AxisKey>,
+        search: &certify::LineSearch,
         setup: Option<String>,
     ) -> Rehearsal {
         let (with, cast) = line_cards(game, steps, &self.combo.cards);
+        let finish = search
+            .drive_start
+            .map(|start| finish_cards(game, &steps[start..], &self.combo.cards))
+            .unwrap_or_default();
         Rehearsal::Wins {
             with,
             cast,
             setup: setup.into_iter().collect(),
-            makes: line_made.iter().copied().collect(),
+            makes: search.line_made.iter().copied().collect(),
+            finish,
         }
     }
 }
@@ -595,7 +614,13 @@ fn battlefield_payoffs(
         if !unnamed(&face.name) || faces.iter().any(|(seen, _)| seen.name == face.name) {
             continue;
         }
-        let ahead = |face: &CardFace| set_out_ahead(&face.card_type, &face.mana_cost);
+        let ahead = |face: &CardFace| {
+            set_out_ahead(
+                &face.card_type,
+                &face.mana_cost,
+                sacrifices_itself_at_end_step(&face.triggers),
+            )
+        };
         if let Some(rank) = payoff::battlefield_payoff(face, &axes, ahead) {
             faces.push((face, rank));
         }
@@ -682,6 +707,24 @@ fn line_cards(
     (with, cast)
 }
 
+/// The cards outside the combo, cast for no X, that `steps` (the part of a
+/// winning line from where it began to mill) cast: the line's finish.
+fn finish_cards(game: &GameState, steps: &[certify::LineStep], named: &[String]) -> Vec<String> {
+    let mut finish: Vec<String> = Vec::new();
+    for id in steps.iter().filter_map(certify::LineStep::cast) {
+        let Some(object) = game.objects.get(&id) else {
+            continue;
+        };
+        let piece = named
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&object.name));
+        if !piece && !object.mana_cost.has_x() && !finish.contains(&object.name) {
+            finish.push(object.name.clone());
+        }
+    }
+    finish
+}
+
 /// The position a rehearsal sets a combo out from: the game as `player` knows
 /// it, its library filled from its deck list.
 ///
@@ -766,6 +809,22 @@ impl PracticeBase {
             }
         }
         let payoffs = payoffs(&mut library, &mut stock, &combo.cards);
+        // Then the cards that may finish a mill line from the graveyard
+        // ([`payoff::graveyard_finishers`]), so a line that mills its own
+        // library can be rehearsed to its win.
+        let finishers: Vec<String> = payoff::graveyard_finishers(stock.faces())
+            .into_iter()
+            .map(|(face, _)| face.name.clone())
+            .collect();
+        for name in finishers {
+            let Some(face) = stock.take(|face| face.name == name) else {
+                continue;
+            };
+            if library.print(&face).is_none() {
+                stock.put_back(&face);
+                break;
+            }
+        }
         // The lands a practice may put onto the battlefield beside them, then
         // the rest of what may be in the library.
         let is_land = |face: &CardFace| face.card_type.core_types.contains(&CoreType::Land);
@@ -934,15 +993,27 @@ fn payoffs(library: &mut LibrarySlots, stock: &mut DeckStock, named: &[String]) 
 /// in hand. A card that is cast for X has to be cast; an Aura has to be cast at
 /// something; an instant or sorcery is only ever cast.
 fn enters_ahead(object: &GameObject) -> bool {
-    set_out_ahead(&object.card_types, &object.mana_cost)
+    set_out_ahead(
+        &object.card_types,
+        &object.mana_cost,
+        sacrifices_itself_at_end_step(
+            object
+                .trigger_definitions
+                .iter_unchecked()
+                .map(|entry| &entry.definition),
+        ),
+    )
 }
 
-/// [`enters_ahead`] for a card of these types and this mana cost.
-fn set_out_ahead(types: &CardType, cost: &ManaCost) -> bool {
+/// [`enters_ahead`] for a card of these types and this mana cost. A permanent
+/// that sacrifices itself at the beginning of the end step (CR 513.1: Underworld
+/// Breach) cannot have stayed from an earlier turn, so it is cast in the line.
+fn set_out_ahead(types: &CardType, cost: &ManaCost, gone_at_end_step: bool) -> bool {
     !types.core_types.contains(&CoreType::Instant)
         && !types.core_types.contains(&CoreType::Sorcery)
         && !types.subtypes.iter().any(|subtype| subtype == "Aura")
         && !cost.has_x()
+        && !gone_at_end_step
 }
 
 /// The combo this seat would rehearse now, if one is due: none this turn yet,
@@ -1971,6 +2042,15 @@ impl DeckProbe {
 }
 
 /// The entries of `pool`'s deck list: its main deck and its commander.
+/// The cards of `player`'s registered deck list, one per entry.
+pub(super) fn deck_faces(state: &GameState, player: PlayerId) -> impl Iterator<Item = &CardFace> {
+    state
+        .deck_pool_of(player)
+        .into_iter()
+        .flat_map(deck_entries)
+        .map(|entry| &entry.card)
+}
+
 fn deck_entries(pool: &PlayerDeckPool) -> impl Iterator<Item = &DeckEntry> {
     pool.current_main
         .iter()
@@ -2147,7 +2227,16 @@ pub(crate) struct LibraryAccount<'a> {
     in_library: Vec<&'a GameObject>,
     /// How many library cards it does not see.
     unknown_slots: usize,
+    /// How many cards of the pool outside the library it does not see (in a
+    /// hidden zone, face down, or moved there unseen by a line): any of them
+    /// may be any card the library could hold.
+    unseen_elsewhere: usize,
 }
+
+/// CR 701.17a + CR 603.2 + CR 614.6: proof that no card that may be in the
+/// seat's library notices being milled ([`LibraryAccount::mill_proof`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MillProof(());
 
 impl<'a> LibraryAccount<'a> {
     /// `None` when `player` has no registered deck list.
@@ -2166,6 +2255,18 @@ impl<'a> LibraryAccount<'a> {
             })
             .filter(|object| sight.sees(object))
             .collect();
+        let unseen_elsewhere = state
+            .objects
+            .values()
+            .filter(|object| {
+                object.zone != Zone::Library
+                    && object.is_represented_by_a_card()
+                    && state
+                        .deck_pool_of(object.owner)
+                        .is_some_and(|owners| owners.player == pool.player)
+                    && !sight.sees(object)
+            })
+            .count();
         let (in_library, unknown): (Vec<&GameObject>, Vec<&GameObject>) = state
             .library_of(player)
             .iter()
@@ -2192,7 +2293,39 @@ impl<'a> LibraryAccount<'a> {
             seen,
             in_library,
             unknown_slots: unknown.len() + moved_unseen,
+            unseen_elsewhere,
         })
+    }
+
+    /// How many cards named `name` are surely in the library, whichever unseen
+    /// card is which: the deck list's copies the seat does not see outside it,
+    /// less one for each card outside it the seat does not see, which may be
+    /// one of them (a card exiled face down counts as unknown).
+    pub(crate) fn certain_in_library(&self, name: &str) -> u32 {
+        self.remaining_named(name)
+            .saturating_sub(u32::try_from(self.unseen_elsewhere).unwrap_or(u32::MAX))
+    }
+
+    /// CR 701.17a + CR 603.2 + CR 614.6: whether milling the library is
+    /// unobserved by the cards milled, whichever card is where: every card
+    /// the deck list may still hold in a library card the seat does not see,
+    /// and every library card it does see, leaves the library inertly
+    /// ([`engine::ai_support::face_departs_library_inertly`]: no self-mill
+    /// trigger like Gaea's Blessing's, no graveyard replacement). Where the
+    /// seat sees every library card, only those are read. `None` when any
+    /// card fails, or a library card it sees is no card of the deck list.
+    pub(crate) fn mill_proof(&self, state: &GameState) -> Option<MillProof> {
+        let inert = |face: &CardFace| engine::ai_support::face_departs_library_inertly(state, face);
+        if self.unknown_slots > 0 && !self.stock().faces().all(inert) {
+            return None;
+        }
+        for object in &self.in_library {
+            let entry = deck_entries(self.pool).find(|entry| is_printed(object, &entry.card))?;
+            if !inert(&entry.card) {
+                return None;
+            }
+        }
+        Some(MillProof(()))
     }
 
     /// Whether every card of `names` (distinct cards the seat is missing) may
@@ -2481,6 +2614,7 @@ mod tests {
             cast: cast.iter().map(|card| card.to_string()).collect(),
             setup: Vec::new(),
             makes: Vec::new(),
+            finish: Vec::new(),
         }
     }
 
@@ -2498,6 +2632,7 @@ mod tests {
                     engine::analysis::ObjectClass::Creature,
                 ),
             ],
+            finish: Vec::new(),
         }
     }
 
@@ -2575,6 +2710,7 @@ mod tests {
             cast: vec!["Spark".to_string()],
             setup: vec!["Drain".to_string()],
             makes: Vec::new(),
+            finish: Vec::new(),
         };
         let (state, _) = at(Zone::Library);
         let session = AiSession::from_game(&state)
@@ -3759,5 +3895,94 @@ mod tests {
             engine::database::card_db::CardDbHandle::new(std::sync::Arc::new(without_back));
         assert!(!rules_out_with(&library, handle, &["Lightning Bolt"]));
         assert!(rules_out(&library, &["Lightning Bolt"]));
+    }
+
+    /// P0's game with the Breach combo still in its library beside Thassa's
+    /// Oracle, lands and Wastes, its deck list registered in `order`.
+    fn breach_rehearsal_game(
+        order: impl Fn(&mut Vec<engine::game::deck_loading::DeckEntry>),
+    ) -> GameState {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{LoopDetectionMode, WaitingFor};
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        let mut library = vec![
+            "Underworld Breach",
+            "Lion's Eye Diamond",
+            "Brain Freeze",
+            "Thassa's Oracle",
+            "Island",
+            "Island",
+            "Island",
+            "Mountain",
+            "Mountain",
+        ];
+        library.extend(["Wastes"; 30]);
+        for name in library {
+            scenario.add_real_card(P0, name, Zone::Library, db);
+        }
+        for _ in 0..30 {
+            scenario.add_real_card(P1, "Island", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        for pool in &mut state.deck_pools {
+            let mut main = pool.current_main.as_ref().clone();
+            order(&mut main);
+            pool.current_main = std::sync::Arc::new(main);
+        }
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        state
+    }
+
+    /// CR 513.1 + CR 702.138a + CR 104.2b: the rehearsal of Underworld Breach,
+    /// Lion's Eye Diamond and Brain Freeze casts the Breach in its line (it
+    /// sacrifices itself at the beginning of the end step, so it never stays
+    /// from an earlier turn), mills the seat's own library and wins with
+    /// Thassa's Oracle cast from the graveyard: its finish. It rehearses alike
+    /// whichever order the deck list holds its cards in.
+    #[test]
+    fn the_breach_rehearsal_casts_the_breach_and_finishes_with_the_oracle() {
+        let combo = combo(
+            "breach",
+            &["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"],
+        );
+        let listed = rehearse(&breach_rehearsal_game(|_| {}), P0, &combo);
+        let reversed = rehearse(&breach_rehearsal_game(|main| main.reverse()), P0, &combo);
+        let Some(Rehearsal::Wins { cast, finish, .. }) = &listed else {
+            panic!("no win: {listed:?}");
+        };
+        assert!(
+            cast.iter().any(|card| card == "Underworld Breach"),
+            "the Breach is cast in the line: {cast:?}"
+        );
+        assert_eq!(finish, &vec!["Thassa's Oracle".to_string()]);
+        assert_eq!(listed, reversed, "the deck list's order changes nothing");
+    }
+
+    /// CR 406.3: a copy of a card the deck list holds is surely in the
+    /// library only while no card outside it is unseen: a card exiled face
+    /// down may be that copy.
+    #[test]
+    fn a_card_exiled_face_down_leaves_no_copy_certain_in_the_library() {
+        let mut state = GameState::new_two_player(42);
+        card(&mut state, 1, P0, "Spark", Zone::Library);
+        card(&mut state, 2, P0, "Island", Zone::Library);
+        let exiled = card(&mut state, 3, P0, "Island", Zone::Exile);
+        crate::test_support::register_deck_lists(&mut state, None);
+        let certain = |state: &GameState| {
+            let sight = Sight::new(state, P0);
+            LibraryAccount::new(state, P0, &sight)
+                .expect("a deck list")
+                .certain_in_library("Spark")
+        };
+        assert_eq!(certain(&state), 1, "control: the exiled Island is seen");
+        state.objects.get_mut(&exiled).unwrap().face_down = true;
+        assert_eq!(certain(&state), 0);
     }
 }

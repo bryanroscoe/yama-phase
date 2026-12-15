@@ -103,6 +103,7 @@ The bench again, with each case's cards given to the seat as a catalog entry
 | Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 4 of 4 (since 2026-12-07; see "Long laps") | 4,361 work in two passes |
 | Thassa's Oracle + Demonic Consultation | 0 of 4 | 4 of 4 (since 2026-12-06; see below) | a few ms |
 | Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 4 of 4 (since 2026-12-14; see "Singleton Tainted Pact") | 222 work over 30 cards |
+| Underworld Breach + Lion's Eye Diamond or Lotus Petal + Brain Freeze, Thassa's Oracle in the library (added 2026-12-14) | 0 of 4 | 4 of 4 with the rehearsal kept (see "Escape + Storm") | 121 and 145 work |
 
 Times are one search on an M-series Mac, `tool` profile. A four-player game with Heliod and
 Ballista is also won: the line finishes one opponent and carries on to the next (222 ms).
@@ -711,6 +712,61 @@ last card taken, then the Oracle on an empty library); uncatalogued it stays 0 o
 board now registers its deck list and attaches the card database, as a host does, and has a
 third Island: the search does not tap lands for mana before it holds a resource, and the Pact's
 automatic payment may spend an Island on its generic mana.
+
+### Escape + Storm (2026-12-14)
+
+Underworld Breach with Lion's Eye Diamond or Lotus Petal and Brain Freeze is certified. Each
+lap exiles other graveyard cards (CR 702.138a) and each Brain Freeze is copied once more than
+the last (CR 702.40a), so no two laps leave the same board and the engine has no loop to
+shortcut. A search that branched at each of the line's hundreds of prompts would not finish.
+
+- **The drive** (`combo/drive.rs`) plays the engine forward without branching, on a copy, through
+  the reducer, as one step of the search: deploy the pieces in hand, cast the storm spell (from
+  hand first, else by escape), recast by escape each piece that makes more mana than its escape
+  costs (a converter, measured on a copy, never named), activate the converters (CR 605.3a).
+  Every apply is billed to the search (`MAX_DRIVE_WORK` 2,000) and passes its firewall. Once
+  the aim is met it casts no more storm spells but keeps charging mana with the converters,
+  always leaving `FINISH_FODDER` (6) graveyard cards for the finisher's own escape. The
+  search then descends from the drive's end with one stage fewer, and a finisher cast there
+  leads.
+- **Two aims.** `Own` mills the seat's library for a finisher that wins with an empty library
+  (CR 104.2b): every copy keeps the seat as its target (one `CopyRetarget` prompt per copy, so
+  `KeepAllCopyTargets` is answered per copy). It is tried only when no card the seat's deck may
+  hold notices being milled (`LibraryAccount::mill_proof`: Gaea's Blessing, Kozilek, Ulamog's
+  shuffle) and the finisher is surely in the library or already seen. `Opponents { keep: 1 }`
+  sends just enough copies at the seat to refuel the graveyard and the rest at the largest
+  opponent library, then a forced draw (Faerie Mastermind) finishes them (CR 121.4,
+  CR 704.5b). It is tried only with such a finisher seen outside the library. Milling the
+  opponents out alone is never a win: they lose only at their next draw (CR 504.1).
+- **Finishers** are read from the deck list (`payoff::graveyard_finishers`, at most three):
+  a card castable from the graveyard that wins with an empty library or makes opponents draw.
+  The rehearsal records which one won (`Rehearsal::Wins.finish`), and live play may cast only
+  those.
+- **The firewall.** A card the seat could not see in its library is fodder only. It may be cast,
+  activated or targeted once the library is empty, and only if it is a finisher the rehearsal
+  named (live play) or any finisher (the rehearsal itself). Once a line drove, no library may
+  grow, and nothing may rest on chance. The rehearsal's blind set is the printed set-out cards
+  still in the library: the ones it put on the battlefield or in hand are known.
+- **Fodder** excludes pieces and finishers and prefers cards that cannot be cast from the
+  graveyard, then unseen cards, then seen ones, oldest first. The worst-case count assumes
+  the unseen cards include every finisher copy the library may still hold.
+- **Live play.** An AI pass over a stack is a verified pass, which lets the engine pass for the
+  seat at later windows while the stack resolves. So `PlannedLine` skips a recorded seat pass
+  over a deeper stack in the same step once the game is past it.
+
+Bench (`breach_lines_played_by_the_ai`, `tool` profile on an x86-64 Linux machine, rehearsal
+kept by the host): 16 of 16 won, both boards at 2 and 4 players and every difficulty. Without
+the rehearsal the seat finds no line (the Oracle is milled unseen). Each search finds its line
+on its first pass, at depth 8:
+
+| Board | Rehearsal | Live search | Turn |
+|---|---|---|---|
+| Lion's Eye Diamond, 2p | 188 work, 219 ms | 121 work | 97 actions, 0.68 to 0.69 s |
+| Lion's Eye Diamond, 4p | 288 work, 240 ms | 181 work | 135 actions, 0.94 to 1.12 s |
+| Lotus Petal, 2p | 194 work, 227 ms | 145 work | 102 actions, 0.75 to 0.86 s |
+| Lotus Petal, 4p | 294 work, 254 ms | 215 work | 140 actions, 0.94 to 1.01 s |
+
+phase-ai ships no catalog: the two entries live in the bench and tests.
 
 ## Design
 

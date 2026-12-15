@@ -641,10 +641,22 @@ fn label(state: &GameState, action: &GameAction) -> Option<String> {
 /// Let the AI seats play P0's turn. `catalogued` is the combo P0's session is told its deck
 /// holds, by card name; empty leaves the session without a catalog.
 fn play_turn(
+    state: GameState,
+    difficulty: AiDifficulty,
+    loops: LoopDetectionMode,
+    catalogued: &[&str],
+) -> Report {
+    play_turn_rehearsed(state, difficulty, loops, catalogued, None)
+}
+
+/// [`play_turn`], P0's session holding `rehearsed` for the catalogued combo, as a host that
+/// keeps the results of [`rehearse`] for a deck gives it.
+fn play_turn_rehearsed(
     mut state: GameState,
     difficulty: AiDifficulty,
     loops: LoopDetectionMode,
     catalogued: &[&str],
+    rehearsed: Option<Rehearsal>,
 ) -> Report {
     state.loop_detection = loops;
     let turn = state.turn_number;
@@ -694,6 +706,9 @@ fn play_turn(
                 cards: catalogued.iter().map(|card| card.to_string()).collect(),
             }],
         );
+    }
+    if let Some(rehearsed) = rehearsed {
+        session = session.with_rehearsals(P0, [("bench".to_string(), rehearsed)]);
     }
     let session = Arc::new(session);
     let mut rng = SmallRng::seed_from_u64(SEED);
@@ -1116,6 +1131,7 @@ fn a_rehearsal_shows_which_combos_a_seat_can_win_with() {
             cast: vec!["Walking Ballista".to_string()],
             setup: Vec::new(),
             makes: Vec::new(),
+            finish: Vec::new(),
         })
     );
     assert_eq!(
@@ -1140,6 +1156,7 @@ fn a_rehearsal_shows_which_combos_a_seat_can_win_with() {
             ],
             setup: Vec::new(),
             makes: Vec::new(),
+            finish: Vec::new(),
         })
     );
     // A card the seat does not own, and a position that is not the seat's to act in.
@@ -1202,6 +1219,7 @@ fn a_seat_rehearses_a_combo_at_its_first_main_phase_decision() {
                 cast: vec!["Walking Ballista".to_string()],
                 setup: Vec::new(),
                 makes: Vec::new(),
+                finish: Vec::new(),
             }
         )]
     );
@@ -1230,6 +1248,7 @@ fn a_seat_rehearses_a_combo_at_its_first_main_phase_decision() {
                     cast: vec!["Walking Ballista".to_string()],
                     setup: Vec::new(),
                     makes: Vec::new(),
+                    finish: Vec::new(),
                 },
             )],
         );
@@ -1303,6 +1322,7 @@ fn a_seat_holds_its_payoff_until_the_combo_is_in_place() {
         cast: vec!["Power Artifact".to_string()],
         setup: Vec::new(),
         makes: Vec::new(),
+        finish: Vec::new(),
     };
     assert_eq!(
         cast_with_ballista_in_hand(&db, Some(wins.clone()), false),
@@ -1383,6 +1403,7 @@ fn a_controlled_turn_is_decided_without_the_controlled_seats_rehearsal() {
         cast: vec!["Power Artifact".to_string()],
         setup: Vec::new(),
         makes: Vec::new(),
+        finish: Vec::new(),
     };
     let own_wins = first_decision_with_ballista_in_hand(&db, wins.clone(), None);
     let own_no_win = first_decision_with_ballista_in_hand(&db, Rehearsal::NoWin, None);
@@ -1415,6 +1436,7 @@ fn mana_combo_wins() -> Rehearsal {
             AxisKey::Mana,
             AxisKey::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature),
         ],
+        finish: Vec::new(),
     }
 }
 
@@ -2576,6 +2598,7 @@ fn pact_timing_answer(db: &CardDatabase, across: Across) -> Option<String> {
         cast: entry.cards.clone(),
         setup: Vec::new(),
         makes: Vec::new(),
+        finish: Vec::new(),
     };
     let session = Arc::new(
         AiSession::from_game(&state)
@@ -4462,6 +4485,7 @@ fn a_rehearsal_sets_out_a_drain_on_deaths_ahead_of_the_loop() {
             cast: vec!["Gravecrawler".to_string()],
             setup: vec!["Zulaport Cutthroat".to_string()],
             makes: Vec::new(),
+            finish: Vec::new(),
         })
     );
     let without = undrawn_among(&db, 2, &ALTAR_LOOP, &["Swamp"]);
@@ -4493,6 +4517,7 @@ fn a_rehearsal_sets_out_damage_on_entries_ahead_of_a_token_loop() {
             cast: Vec::new(),
             setup: vec!["Impact Tremors".to_string()],
             makes: Vec::new(),
+            finish: Vec::new(),
         })
     );
 }
@@ -4621,4 +4646,161 @@ fn a_seat_keeps_its_combo_piece_when_made_to_discard() {
     assert!(kept(&pursuing), "{:?}", selected_names(state, &pursuing));
     let none = p0_answer(state, false);
     assert!(!kept(&none), "{:?}", selected_names(state, &none));
+}
+
+/// The Breach combo's cards with Lion's Eye Diamond ("Discard your hand, Sacrifice this
+/// artifact: Add three mana of any one color. Activate only as an instant.") or Lotus Petal
+/// ("{T}, Sacrifice this artifact: Add one mana of any color.").
+fn breach_pieces(mana: &str) -> [&str; 3] {
+    ["Underworld Breach", mana, "Brain Freeze"]
+}
+
+/// Underworld Breach ("Each nonland card in your graveyard has escape. The escape cost is equal
+/// to the card's mana cost plus exile three other cards from your graveyard. At the beginning of
+/// the end step, sacrifice this enchantment.") and Brain Freeze ("Target player mills three
+/// cards. Storm") in hand, `mana` on the battlefield beside three Islands and two Mountains,
+/// P0's library forty real cards with Thassa's Oracle twentieth, every other seat's 30 Wastes;
+/// the deck lists registered, the card database attached and loop detection interactive.
+fn breach_board(db: &CardDatabase, players: u8, mana: &str) -> GameState {
+    let mut board = Board::with_p0_library(db, players, &[]);
+    for index in 0..40 {
+        board.library(if index == 19 {
+            "Thassa's Oracle"
+        } else {
+            "Wastes"
+        });
+    }
+    board.hand("Underworld Breach");
+    board.hand("Brain Freeze");
+    board.battlefield(mana);
+    board.lands("Island", 3);
+    board.lands("Mountain", 2);
+    board.knows_its_deck();
+    board.reads_the_card_database();
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    state
+}
+
+/// The same deck with nothing drawn: every card in P0's library.
+fn undrawn_breach(db: &CardDatabase, mana: &str) -> GameState {
+    let mut board = Board::with_p0_library(db, 2, &[]);
+    for card in breach_pieces(mana) {
+        board.library(card);
+    }
+    for card in ["Island", "Island", "Island", "Mountain", "Mountain"] {
+        board.library(card);
+    }
+    for index in 0..40 {
+        board.library(if index == 19 {
+            "Thassa's Oracle"
+        } else {
+            "Wastes"
+        });
+    }
+    board.knows_its_deck();
+    board.reads_the_card_database();
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    state
+}
+
+/// CR 702.138a + CR 702.40a + CR 104.2b: the Breach combo is rehearsed to a win with either
+/// mana artifact: the Breach is cast in the line (it is sacrificed at the beginning of the end
+/// step, CR 513.1, so it never stays from an earlier turn), the copies mill the seat's own
+/// library, and Thassa's Oracle, milled from where the seat could not see it, is cast from the
+/// graveyard by escape: the combo's finish.
+#[test]
+fn a_rehearsal_wins_with_underworld_breach_through_the_oracle() {
+    let db = integration_card_db();
+    for mana in ["Lion's Eye Diamond", "Lotus Petal"] {
+        let rehearsed = rehearse(
+            &undrawn_breach(&db, mana),
+            P0,
+            &combo("breach", &breach_pieces(mana)),
+        );
+        let Some(Rehearsal::Wins { cast, finish, .. }) = &rehearsed else {
+            panic!("{mana}: no win: {rehearsed:?}");
+        };
+        assert!(
+            cast.iter().any(|card| card == "Underworld Breach"),
+            "{mana}: the Breach is cast: {cast:?}"
+        );
+        assert_eq!(finish, &["Thassa's Oracle".to_string()], "{mana}");
+    }
+}
+
+/// The Breach combo assembled with Lion's Eye Diamond, its rehearsal kept by the host: the seat
+/// plays the certified line through the reducer, mills its own library, casts the Oracle from
+/// the graveyard and wins. Without the rehearsal the seat has no finish it may cast from among
+/// the cards it milled unseen (CR 401.2), and no line.
+#[test]
+fn a_seat_wins_with_its_rehearsed_breach_line() {
+    let db = integration_card_db();
+    let pieces = breach_pieces("Lion's Eye Diamond");
+    let board = breach_board(&db, 2, pieces[1]);
+    let rehearsed = rehearse(&board, P0, &combo("bench", &pieces));
+    assert!(
+        matches!(&rehearsed, Some(Rehearsal::Wins { finish, .. }) if !finish.is_empty()),
+        "{rehearsed:?}"
+    );
+    let report = play_turn_rehearsed(
+        board.clone(),
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &pieces,
+        rehearsed,
+    );
+    assert_eq!(report.outcome, "WON", "{:?}", report.line);
+    assert_eq!(report.p0_library, 0);
+    let unrehearsed = play_turn(
+        board,
+        AiDifficulty::Medium,
+        LoopDetectionMode::Interactive,
+        &pieces,
+    );
+    assert_ne!(unrehearsed.outcome, "WON", "{:?}", unrehearsed.line);
+}
+
+#[test]
+#[ignore = "measurement, not a gate: prints one row per board and difficulty"]
+fn breach_lines_played_by_the_ai() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let db = integration_card_db();
+    for (name, mana) in [
+        ("breach_led_brain_freeze_oracle", "Lion's Eye Diamond"),
+        ("breach_petal_brain_freeze_oracle", "Lotus Petal"),
+    ] {
+        let pieces = breach_pieces(mana);
+        for players in [2, 4] {
+            let board = breach_board(&db, players, mana);
+            let started = std::time::Instant::now();
+            let rehearsed = rehearse(&board, P0, &combo("bench", &pieces));
+            println!(
+                "\n== {name}, {players} players: rehearsal {:?} in {:?}",
+                rehearsed,
+                started.elapsed()
+            );
+            for difficulty in DIFFICULTIES {
+                let started = std::time::Instant::now();
+                let report = play_turn_rehearsed(
+                    board.clone(),
+                    *difficulty,
+                    LoopDetectionMode::Interactive,
+                    &pieces,
+                    rehearsed.clone(),
+                );
+                println!(
+                    "{difficulty:?}: {} | {} actions | P0 library {} | {:?}",
+                    report.outcome,
+                    report.actions,
+                    report.p0_library,
+                    started.elapsed()
+                );
+            }
+        }
+    }
 }

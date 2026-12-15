@@ -38,11 +38,34 @@
 //! Keep this module small — it is a single building block shared across
 //! `features/*` and `policies/*`.
 
-use engine::types::ability::{AbilityDefinition, Effect, TargetFilter};
+use engine::types::ability::{AbilityDefinition, Effect, TargetFilter, TriggerDefinition};
+use engine::types::phase::Phase;
+use engine::types::triggers::TriggerMode;
 
 pub(crate) use engine::analysis::deck_signals::ability_chain::{
     collect_chain_effects, collect_scoped_effects, collect_scoped_nodes, AbilityScope,
 };
+
+/// CR 513.1 + CR 603.2: whether a permanent with these triggered abilities
+/// sacrifices itself at the beginning of the end step (Underworld Breach), so
+/// what it grants is gone by the next turn.
+pub(crate) fn sacrifices_itself_at_end_step<'a>(
+    triggers: impl IntoIterator<Item = &'a TriggerDefinition>,
+) -> bool {
+    triggers.into_iter().any(|trigger| {
+        trigger.mode == TriggerMode::Phase
+            && trigger.phase == Some(Phase::End)
+            && trigger.execute.as_deref().is_some_and(|execute| {
+                matches!(
+                    &*execute.effect,
+                    Effect::Sacrifice {
+                        target: TargetFilter::SelfRef,
+                        ..
+                    }
+                )
+            })
+    })
+}
 
 /// CR 608.2c + CR 111.1: an ability's instructions resolve in order, and each
 /// publisher of the created referent assigns it, so a

@@ -572,8 +572,13 @@ mod tests {
     fn a_passed_deadline_plays_the_line() {
         let (state, _) = table(&[ANSWERS]);
         let pieces = ["Basalt Monolith".to_string(), "Power Artifact".to_string()];
-        let SearchOutcome::Found(steps) = find_winning_line(&state, P0, &pieces, Deadline::none())
-        else {
+        let SearchOutcome::Found(steps) = find_winning_line(
+            &state,
+            P0,
+            &pieces,
+            Deadline::none(),
+            crate::combo::drive::FinishRule::Reserved(&[]),
+        ) else {
             panic!("fixture premise: the line is found");
         };
         let decide = |deadline| go_off(&state, P0, &steps, &AiSession::from_game(&state), deadline);

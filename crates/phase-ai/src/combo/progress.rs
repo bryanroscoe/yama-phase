@@ -419,6 +419,7 @@ mod tests {
             cast: Vec::new(),
             setup: Vec::new(),
             makes: Vec::new(),
+            finish: Vec::new(),
         }
     }
 
