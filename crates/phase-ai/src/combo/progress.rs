@@ -128,6 +128,18 @@ pub(crate) struct RootSight {
     moves: usize,
 }
 
+/// CR 400.2 + CR 401.2: the cards whose identity `player` cannot see at
+/// `state`, by [`engine::ai_support::visible_identity_test`].
+pub(super) fn unseen_identities(state: &GameState, player: PlayerId) -> HashSet<ObjectId> {
+    let visible = engine::ai_support::visible_identity_test(state, player);
+    state
+        .objects
+        .keys()
+        .copied()
+        .filter(|id| !visible(*id))
+        .collect()
+}
+
 /// A tutor the seat held where it began deciding.
 #[derive(Debug, Clone)]
 struct RootTutor {
@@ -162,16 +174,8 @@ enum TutorAt {
 impl RootSight {
     /// What `view`'s seat sees at `state`, the position it decides from.
     pub(super) fn of(view: &PursuitView, state: &GameState) -> Self {
-        let player = view.player;
-        let visible = engine::ai_support::visible_identity_test(state, player);
-        let unseen = state
-            .objects
-            .keys()
-            .copied()
-            .filter(|id| !visible(*id))
-            .collect();
         Self {
-            unseen,
+            unseen: unseen_identities(state, view.player),
             tutors: root_tutors(view, state),
             turn: state.turn_number,
             moves: state.zone_changes_this_turn.len(),

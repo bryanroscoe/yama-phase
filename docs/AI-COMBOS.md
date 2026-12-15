@@ -102,7 +102,7 @@ The bench again, with each case's cards given to the seat as a catalog entry
 | Mikaeus + Triskelion | 0 of 4 | 0 of 4 | no lethal offer: an engine gap (see "Long laps" below) |
 | Phyrexian Altar + Gravecrawler + Blood Artist | 0 of 4 | 4 of 4 (since 2026-12-07; see "Long laps") | 4,361 work in two passes |
 | Thassa's Oracle + Demonic Consultation | 0 of 4 | 4 of 4 (since 2026-12-06; see below) | a few ms |
-| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 0 of 4 | no line by rule: a Pact line rests on hidden library order (see "Long laps") |
+| Thassa's Oracle + Tainted Pact (added 2026-12-06) | 0 of 4 | 4 of 4 (since 2026-12-14; see "Singleton Tainted Pact") | 222 work over 30 cards |
 
 Times are one search on an M-series Mac, `tool` profile. A four-player game with Heliod and
 Ballista is also won: the line finishes one opponent and carries on to the next (222 ms).
@@ -279,7 +279,8 @@ the reducer and the engine's loop detector.
   (`ai_support::repeat_walks_own_library`), which card each repetition shows and how many it
   exiles before it stops rest on the library's hidden order (CR 401.2), and a card taken there
   can count toward a win without being named or moved (a hand-size count). No line through one
-  is certified. Certifying them waits for a knowledge-projected library.
+  is certified, except over a deck list that rules out a duplicate name (see "Singleton
+  Tainted Pact").
 - **One reading of a card's names.** `filter::object_names` gives the names an object has where
   it is: a split card outside the stack has both halves' names (CR 709.4a), a Room on the
   battlefield its unlocked doors' names (the Room authority, CR 709.5c), a double-faced card only
@@ -299,7 +300,8 @@ Still missing:
   (CR 122.6 + CR 614.1c + CR 702.93a), but laps that end where they began are never offered as
   a loop: over eight laps the engine offers only to shoot the opponent once more (the ignored
   test records it). The corpus keeps the row `Deferred(ObjectReentry)`.
-- **Tainted Pact** waits for a knowledge-projected library (see above).
+- **Tainted Pact** over a library that may hold two cards of a name (see "Singleton Tainted
+  Pact").
 
 ### Token loops that win by attacking (2026-12-08)
 
@@ -659,6 +661,56 @@ re-verified on every PR commit by the `AI gate/Paired-seed AI gate` and
 Still missing: the plan's mana-progression read of a hand (whether its lands and rocks cast
 the combo on curve), a protection count for the combo turn, and hands that need a second
 land drawn by turn two.
+
+### Singleton Tainted Pact (2026-12-14)
+
+A Tainted Pact walk is certified when the seat's registered deck list (CR 401.1) shows that no
+two cards can share a name among those the walk already exiled and those that may still be in
+the library (`LibraryAccount::rules_out_two_of_a_name`, names compared by the engine's
+`filter::some_two_share_a_name`, a card's other face counted too). Then every repetition offers
+the card, and the answers no longer rest on hidden order (CR 401.2): decline until the library
+is empty, take the last card. Taking it stops the walk with the library empty; declining it
+would exile an empty library with nothing to stop it, the CR 104.4b draw the engine pins.
+
+- **Played out in `settle`.** The walk's answers are no choice of the search's: one step per
+  card, no depth spent. With the last-card replays below, a search over a 30-card library
+  spends 222 work and one over 85 cards 607, against `MAX_WORK` 4,000 and `REHEARSAL_WORK`
+  2,500.
+- **Order-free steps.** The steps name no library card, and the fingerprint reads counts only,
+  so the line is the same steps in any library order and replays through `PlannedLine` and the
+  go-off gate (`timing.rs`) like any other.
+- **Read as the seat saw it at the root.** The account is built with a `Sight` blind to every
+  card the seat could not see where the search started (`Search::unseen_at_root`): a card the
+  line drew or the walk exiled is still an unknown card, so its deck-list entry stays among
+  those that may be in the library. Only the exiled cards the seat did see are compared
+  besides.
+- **The walk's cards stay unknown.** Which cards the walk exiles and which one it puts into
+  hand rest on hidden order: in another order any exiled card could have been the last. So no
+  later step may name any of them (`Path::hidden`): not cast from hand or exile, activated,
+  targeted, selected (Karn's face-up exile pick), discarded or sacrificed.
+- **The win holds for every last card.** An effect that reads the whole hand or exile without
+  naming a card still sees which card is where: Crackling Drake's power counts the instants
+  and sorceries in exile, so over Brainstorm and Grizzly Bears, Fling wins only in the order
+  that exiles Brainstorm. So the walk's end position is kept (`Path::walks`), and at a won game
+  the line's steps after the walk are replayed from it once for each card the walk exiled
+  unseen, that card swapped into hand for the one taken
+  (`Search::verify_walk_last_cards`). The swap trades the two cards' objects and keeps each
+  place's id, zone, timestamp, incarnation and exile marks, then recomputes the layers. Any
+  replay that does not win rejects the line, and the search goes on for another. A line
+  through two walks is rejected, and no attack is tried from an offer taken after a walk. The
+  swap leaves the turn's zone-change history alone. A `ZoneChangeRecord` records all of each
+  card's characteristics (name, types, power and toughness, colors and the rest), and only the
+  taken card's move from exile to hand varies with library order, so a later count filtered on
+  that move (such as `ZoneChangeCountThisTurn` filtered by type) still reads the walk's order.
+- **Fails closed** with no deck list, no card database, more unseen library cards than the
+  list leaves, a card whose other face the database cannot tell, or a name the library may
+  hold twice.
+
+Bench, catalogued: Thassa's Oracle + Tainted Pact 0 of 4 before, 4 of 4 after (29 declines, the
+last card taken, then the Oracle on an empty library); uncatalogued it stays 0 of 4. The row's
+board now registers its deck list and attaches the card database, as a host does, and has a
+third Island: the search does not tap lands for mana before it holds a resource, and the Pact's
+automatic payment may spend an Island on its generic mana.
 
 ## Design
 

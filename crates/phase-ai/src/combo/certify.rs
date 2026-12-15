@@ -77,6 +77,23 @@
 //!   searches, and neither does a seat whose turn another player controls.
 //! - The loop guards in `search` (activations and casts per turn) do not apply
 //!   to a line: the reducer has already played it to the end.
+//! - A walk through the seat's own library (Tainted Pact) is certified only
+//!   when the deck list shows no two of its cards can share a name
+//!   ([`Search::order_free_walk_answer`]), read as the seat saw the game where
+//!   the search started: a card it could not see there stays unknown wherever
+//!   the line moves it. The cards the walk exiled that were unseen there, and
+//!   the card it puts into hand, are never named by a later step. An effect
+//!   that reads the whole hand or exile without naming a card (a power that
+//!   counts the cards in exile) still sees which card is where, so the win is
+//!   replayed with each of those exiled cards in hand in place of the one
+//!   taken ([`Search::verify_walk_last_cards`]), and certified only if it wins
+//!   every time. A line through two walks, or one that would finish in combat
+//!   after a walk, is not certified. The replay swaps the two cards' objects
+//!   but not the turn's zone-change history. A `ZoneChangeRecord` records all
+//!   of each card's characteristics (name, types, power and toughness, colors
+//!   and the rest), and only the taken card's move from exile to hand varies
+//!   with library order, so a later count filtered on that move (such as
+//!   `ZoneChangeCountThisTurn` filtered by type) still reads the walk's order.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -95,7 +112,9 @@ use engine::game::combat::AttackTarget;
 use engine::game::engine::apply_as_current_for_simulation;
 use engine::game::game_object::GameObject;
 use engine::game::mana_sources::activatable_mana_actions_for_player;
-use engine::types::ability::{AbilityCost, TargetRef};
+use engine::types::ability::{
+    AbilityCost, Effect, QuantityExpr, RepeatContinuation, TargetFilter, TargetRef,
+};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, LoopDetectionMode, ManaChoice, WaitingFor};
@@ -103,6 +122,7 @@ use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaType};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::resolution::ResolutionFrame;
 use engine::types::zones::Zone;
 use engine::util::Deadline;
 
@@ -112,6 +132,7 @@ use crate::session::AiSession;
 
 use super::catalog::CatalogCombo;
 use super::plan::Sight;
+use super::progress::unseen_identities;
 
 /// The work one search may spend across every depth it tries: one unit for each
 /// reducer apply, and more for a shortcut, which the engine plays out cycle by
@@ -651,6 +672,7 @@ impl<'a> Search<'a> {
             made: BTreeSet::new(),
             line_made: Vec::new(),
             outcomes_at_root: 0,
+            unseen_at_root: HashSet::new(),
             probe_takes: HashMap::new(),
             stage_baseline: None,
             ledger: Ledger::default(),
@@ -684,6 +706,7 @@ impl<'a> Search<'a> {
     /// ([`Self::attack_trials_after`]).
     fn run(&mut self, state: &GameState) -> SearchOutcome {
         self.outcomes_at_root = state.rng.uncertain_outcome_draws();
+        self.unseen_at_root = unseen_identities(state, self.player);
         match self.passes(state) {
             SearchOutcome::Found(steps) => SearchOutcome::Found(steps),
             outcome => {
@@ -788,6 +811,85 @@ fn own_offer(state: &GameState, player: PlayerId) -> Option<Offer<'_>> {
     }
 }
 
+/// CR 608.2c: whether `player` is resolving, for `source_id`, an exile of the
+/// top card of its own library that may put that card into its hand, repeated
+/// until a card is put into hand or two cards exiled this way share a name
+/// (Tainted Pact).
+fn walks_own_library_to_hand(state: &GameState, player: PlayerId, source_id: ObjectId) -> bool {
+    state.resolution_stack.iter().any(|frame| {
+        let ResolutionFrame::RepeatUntil(repeat) = frame else {
+            return false;
+        };
+        let ability = &repeat.ability;
+        ability.controller == player
+            && ability.source_id == source_id
+            && matches!(
+                ability.repeat_until,
+                Some(RepeatContinuation::UntilStopConditions {
+                    stop_on_put_to_hand: true,
+                    stop_on_duplicate_exiled_names: true,
+                })
+            )
+            && matches!(
+                &ability.effect,
+                Effect::ExileTop {
+                    player: TargetFilter::Controller,
+                    count: QuantityExpr::Fixed { value: 1 },
+                    ..
+                }
+            )
+            && ability.sub_ability.as_deref().is_some_and(|put| {
+                put.optional
+                    && matches!(
+                        &put.effect,
+                        Effect::ChangeZone {
+                            destination: Zone::Hand,
+                            target: TargetFilter::ParentTarget,
+                            ..
+                        }
+                    )
+            })
+    })
+}
+
+/// CR 401.2 + CR 613.1: `state` as a library walk would have left it had the
+/// card at `exiled` been the last in the library and the card at `taken` been
+/// exiled before it. The two printed cards trade places; each place keeps what
+/// belongs to the zone it is in (its id, zone, timestamp, incarnation and
+/// exile marks), so every zone list, exile link and zone-change entry by id
+/// stays as the walk left it. No later step of the line names either id
+/// ([`Path::hidden`]). Characteristics derived by the layers, such as a power
+/// that counts the cards in exile (CR 604.3), are recomputed at once. `false`
+/// when the two are not a card in hand and a card in exile.
+fn swap_walk_taken_with_exiled(state: &mut GameState, taken: ObjectId, exiled: ObjectId) -> bool {
+    let in_place =
+        |id: ObjectId, zone: Zone| state.objects.get(&id).is_some_and(|o| o.zone == zone);
+    if !in_place(taken, Zone::Hand) || !in_place(exiled, Zone::Exile) {
+        return false;
+    }
+    let (Some(mut in_hand), Some(mut in_exile)) =
+        (state.objects.remove(&taken), state.objects.remove(&exiled))
+    else {
+        unreachable!("both objects were just found in `state`");
+    };
+    std::mem::swap(&mut in_hand.id, &mut in_exile.id);
+    std::mem::swap(&mut in_hand.zone, &mut in_exile.zone);
+    std::mem::swap(&mut in_hand.timestamp, &mut in_exile.timestamp);
+    std::mem::swap(&mut in_hand.incarnation, &mut in_exile.incarnation);
+    std::mem::swap(&mut in_hand.exiled_by, &mut in_exile.exiled_by);
+    std::mem::swap(
+        &mut in_hand.entered_via_ability_source,
+        &mut in_exile.entered_via_ability_source,
+    );
+    std::mem::swap(&mut in_hand.face_down, &mut in_exile.face_down);
+    std::mem::swap(&mut in_hand.face_down_cause, &mut in_exile.face_down_cause);
+    state.objects.insert(taken, in_exile);
+    state.objects.insert(exiled, in_hand);
+    state.layers_dirty.mark_full();
+    engine::game::layers::flush_layers(state);
+    true
+}
+
 /// A shortcut declaration the seat can make at one of its offers.
 struct Declaration {
     action: GameAction,
@@ -823,6 +925,39 @@ struct Path {
     /// meets the same positions, and the answers that closed the last lap come
     /// first within their rank ([`AnswerRank`]). Rewound with the steps.
     answers: Vec<(u64, GameAction)>,
+    /// CR 401.2: the cards the line moved whose identity rests on hidden
+    /// library order: every card an order-free library walk
+    /// ([`Search::order_free_walk_answer`]) exiled that the seat could not see
+    /// where the search started, and the card it put into hand. No later
+    /// answer of the line names one. Rewound with the steps.
+    hidden: Vec<ObjectId>,
+    /// The order-free library walks the line completed, each with the position
+    /// it left. A win is certified only once it holds whichever card the walk
+    /// had left in hand ([`Search::verify_walk_last_cards`]). Rewound with the
+    /// steps.
+    walks: Vec<WalkOutcome>,
+}
+
+/// CR 401.2: an order-free library walk the line completed. Which of its
+/// cards the walk put into hand rests on hidden order, so the line's win is
+/// replayed with each other card it exiled in that place.
+struct WalkOutcome {
+    /// The position right after the walk put its last card into hand.
+    after: GameState,
+    /// The index of the line's first step after the walk.
+    step_start: usize,
+    /// The card the walk put into hand.
+    taken: ObjectId,
+    /// The cards the walk exiled that the seat could not see where the search
+    /// started: in another library order any of them could have been the last.
+    exiled: Vec<ObjectId>,
+}
+
+/// One answer of an order-free library walk ([`Search::order_free_walk_answer`]).
+struct WalkStep {
+    answer: GameAction,
+    /// The cards the walk had exiled when it asked.
+    exiled: Vec<ObjectId>,
 }
 
 /// How far a [`Path`] reached, to rewind it to.
@@ -832,6 +967,8 @@ struct Mark {
     taken: usize,
     made: usize,
     answers: usize,
+    hidden: usize,
+    walks: usize,
 }
 
 impl Path {
@@ -841,6 +978,8 @@ impl Path {
             taken: self.taken.len(),
             made: self.made.len(),
             answers: self.answers.len(),
+            hidden: self.hidden.len(),
+            walks: self.walks.len(),
         }
     }
 
@@ -849,6 +988,8 @@ impl Path {
         self.taken.truncate(mark.taken);
         self.made.truncate(mark.made);
         self.answers.truncate(mark.answers);
+        self.hidden.truncate(mark.hidden);
+        self.walks.truncate(mark.walks);
     }
 
     /// The answer the line last gave at a position with this [`lap_key`].
@@ -985,6 +1126,10 @@ struct Search<'a> {
     /// The uncertain random outcomes the game had drawn where the search
     /// started ([`engine::types::game_state::GameRng::uncertain_outcome_draws`]).
     outcomes_at_root: u64,
+    /// CR 401.2: the cards whose identity the seat could not see where the
+    /// search started. Wherever a line moves one, the seat still does not know
+    /// which card it is, though the search's copy of the game shows it.
+    unseen_at_root: HashSet<ObjectId>,
     /// The takes the probe running now played to the table's acceptance, by
     /// count.
     probe_takes: HashMap<u32, Box<GameState>>,
@@ -1380,9 +1525,17 @@ impl Search<'_> {
         let mut held_offer: Option<Box<Declaration>> = None;
         loop {
             // CR 104.2: only a game the seat won certifies a line. Read before the
-            // budget, so the apply that won the game is not thrown away.
+            // budget, so the apply that won the game is not thrown away. A line
+            // through a library walk wins only if it wins with whichever card
+            // the walk left in hand (CR 401.2). That check still runs here, ahead
+            // of the budget: `verify_walk_last_cards` replays the line and checks
+            // the work budget and deadline itself, so it fails closed at the
+            // budget's edge.
             if let WaitingFor::GameOver { winner } = &state.waiting_for {
-                return if *winner == Some(self.player) && !self.rests_on_chance(&state) {
+                return if *winner == Some(self.player)
+                    && !self.rests_on_chance(&state)
+                    && self.verify_walk_last_cards(path)
+                {
                     Settled::Won
                 } else {
                     Settled::Dead
@@ -1390,6 +1543,59 @@ impl Search<'_> {
             }
             if self.spent() {
                 return Settled::Dead;
+            }
+            // CR 401.2 + CR 608.2c: an own-library walk whose answers no
+            // library order changes is played out here, one answer per
+            // repetition, and takes none of the search's depth.
+            if let Some(step) = self.order_free_walk_answer(&state) {
+                self.record(path, &state, &step.answer);
+                let held_before = self.hand_of(&state);
+                let completes = step.answer == GameAction::DecideOptionalEffect { accept: true };
+                if !self.apply(&mut state, step.answer) {
+                    return Settled::Dead;
+                }
+                // CR 401.2: in another library order any card the walk exiled
+                // could have been the one it puts into hand, so neither those
+                // exiled cards nor the one taken may be named.
+                let taken: Vec<ObjectId> = self
+                    .hand_of(&state)
+                    .into_iter()
+                    .filter(|id| !held_before.contains(id))
+                    .collect();
+                let unseen_exiled: Vec<ObjectId> = step
+                    .exiled
+                    .into_iter()
+                    .filter(|id| self.unseen_at_root.contains(id))
+                    .collect();
+                for &id in unseen_exiled.iter().chain(&taken) {
+                    if !path.hidden.contains(&id) {
+                        path.hidden.push(id);
+                    }
+                }
+                if completes {
+                    // The walk put one card into hand, or the line cannot say
+                    // which card that was.
+                    let &[taken] = taken.as_slice() else {
+                        return Settled::Dead;
+                    };
+                    let exiled = unseen_exiled
+                        .into_iter()
+                        .filter(|&id| {
+                            id != taken
+                                && state
+                                    .objects
+                                    .get(&id)
+                                    .is_some_and(|object| object.zone == Zone::Exile)
+                        })
+                        .collect();
+                    path.walks.push(WalkOutcome {
+                        after: state.clone(),
+                        step_start: path.steps.len(),
+                        taken,
+                        exiled,
+                    });
+                }
+                continue;
             }
             let action = match &state.waiting_for {
                 _ if own_offer(&state, self.player).is_some() => {
@@ -1519,6 +1725,11 @@ impl Search<'_> {
     /// resource. Kept in the seat's precombat main phase of a two-seat game,
     /// once per offer position, up to [`MAX_TRIAL_SITES`]. Keeping one plays
     /// nothing. `axes` names what `kinds` are, for the record of the line.
+    ///
+    /// CR 401.2: never kept after a library walk. An attack's power and
+    /// triggers may rest on which card the walk left in hand, and the combat
+    /// finish does not replay the line with each card that could have been
+    /// the last ([`Self::verify_walk_last_cards`]).
     fn keep_trial_site(
         &mut self,
         state: &GameState,
@@ -1531,6 +1742,7 @@ impl Search<'_> {
             return;
         }
         if kinds.is_empty()
+            || !path.walks.is_empty()
             || self.billing != Billing::Line
             || self.trial_sites.len() >= MAX_TRIAL_SITES
             || state.phase != Phase::PreCombatMain
@@ -1833,6 +2045,146 @@ impl Search<'_> {
         }
     }
 
+    /// CR 401.1 + CR 401.2 + CR 608.2c: the one answer at a "you may put that
+    /// card into your hand" prompt of an own-library walk that stops once a
+    /// card is put into hand or two exiled cards share a name (Tainted Pact),
+    /// when no library order can change it. That holds when the seat can show
+    /// from its deck list ([`super::plan::LibraryAccount`]) that no two cards
+    /// can share a name among those the walk already exiled and those that may
+    /// still be in the library. Every repetition then offers the choice, and
+    /// declining until the library is empty and taking the last card exiles
+    /// the whole library and stops the walk with it empty: an exile of an
+    /// empty library would repeat with nothing to stop it (CR 104.4b).
+    ///
+    /// The account sees the position as the seat saw it where the search
+    /// started ([`Search::unseen_at_root`]): a card it could not see there is
+    /// an unknown card wherever the line has moved it (drawn, or exiled by this
+    /// walk), so its deck-list entry stays among the cards that may be in the
+    /// library. Only the exiled cards it did see are compared besides; an
+    /// unseen one is already counted as one of the library's unknown cards.
+    ///
+    /// Which cards the walk exiles and which it puts into hand rest on hidden
+    /// order, so `settle` adds them to [`Path::hidden`], and once the walk
+    /// takes its last card, records where it ended ([`Path::walks`]) for the
+    /// win to be replayed with each other card in hand. `None` at any other
+    /// prompt, or when the deck list cannot show it.
+    fn order_free_walk_answer(&self, state: &GameState) -> Option<WalkStep> {
+        let WaitingFor::OptionalEffectChoice {
+            player, source_id, ..
+        } = &state.waiting_for
+        else {
+            return None;
+        };
+        if *player != self.player || !walks_own_library_to_hand(state, *player, *source_id) {
+            return None;
+        }
+        let sight = Sight::with_blind(state, self.player, &self.unseen_at_root);
+        let account = super::plan::LibraryAccount::new(state, self.player, &sight)?;
+        let mut exiled: Vec<ObjectId> = state
+            .exile_links
+            .iter()
+            .filter(|link| link.source_id == *source_id)
+            .map(|link| link.exiled_id)
+            .chain(
+                state
+                    .cards_exiled_with_source_this_turn
+                    .get(source_id)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
+            .collect();
+        exiled.sort_unstable();
+        exiled.dedup();
+        let seen_exiled: Vec<&GameObject> = exiled
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|object| sight.sees(object))
+            .collect();
+        if !account.rules_out_two_of_a_name(state, &seen_exiled) {
+            return None;
+        }
+        Some(WalkStep {
+            answer: GameAction::DecideOptionalEffect {
+                accept: state.library_of(self.player).is_empty(),
+            },
+            exiled,
+        })
+    }
+
+    /// The cards in the seat's hand.
+    fn hand_of(&self, state: &GameState) -> Vec<ObjectId> {
+        state
+            .players
+            .iter()
+            .find(|seat| seat.id == self.player)
+            .map(|seat| seat.hand.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// CR 401.2: whether the line in `path` wins with whichever card its library
+    /// walk left in hand. The walk declines every card and takes the last, so
+    /// in another library order any card it exiled that the seat could not see
+    /// at the root would be the one in hand, and the one it took would be in
+    /// exile. Each such order is the walk's end position with those two cards
+    /// swapped, and the line's steps after the walk must win from every one of
+    /// them. A line with no walk holds as found; one with two walks is not
+    /// certified, as the orders of two walks are not checked together.
+    fn verify_walk_last_cards(&mut self, path: &Path) -> bool {
+        let walk = match path.walks.as_slice() {
+            [] => return true,
+            [walk] => walk,
+            _ => return false,
+        };
+        let suffix = &path.steps[walk.step_start..];
+        for &alternative in &walk.exiled {
+            let mut state = walk.after.clone();
+            if !swap_walk_taken_with_exiled(&mut state, walk.taken, alternative)
+                || !self.replay_suffix_to_win(&mut state, suffix)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `steps`, played from `state` with every opponent passing (CR
+    /// 117.3d) and accepting the seat's shortcuts (CR 732.2c), end the game
+    /// with the seat the winner (CR 104.2) and nothing left to chance. Each
+    /// step must meet the position it was found at; the replay fails at any
+    /// other prompt, and once the work or the deadline is spent.
+    fn replay_suffix_to_win(&mut self, state: &mut GameState, steps: &[LineStep]) -> bool {
+        let mut next = steps.iter();
+        loop {
+            if let WaitingFor::GameOver { winner } = &state.waiting_for {
+                return *winner == Some(self.player) && !self.rests_on_chance(state);
+            }
+            if self.spent() {
+                return false;
+            }
+            let action = match &state.waiting_for {
+                WaitingFor::Priority { player } if *player != self.player => {
+                    GameAction::PassPriority
+                }
+                WaitingFor::RespondToShortcut { player, .. } if *player != self.player => {
+                    GameAction::RespondToShortcut {
+                        response: ShortcutResponse::Accept,
+                    }
+                }
+                waiting if waiting.acting_players() == [self.player] => match next.next() {
+                    Some(step) if step.at == Fingerprint::of(state, self.player) => {
+                        step.action.clone()
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            if !self.apply(state, action) {
+                return false;
+            }
+        }
+    }
+
     /// The answers the engine issues the seat at `state` whose outcome does not
     /// rest on its library's hidden order. `None` where no answer does.
     ///
@@ -1840,9 +2192,10 @@ impl Search<'_> {
     /// seat's own library (Tainted Pact) which card each repetition shows, and
     /// how many it exiles before it stops, rest on the library's hidden order.
     /// A line through one is no certified line, whatever it answers: no answer
-    /// is generated there at all. CR 401.2: at a reveal of the seat's library
-    /// until a name, the names with a copy in that library rest on hidden
-    /// order too.
+    /// is generated there at all. The one exception is a walk `settle` plays
+    /// out itself ([`Self::order_free_walk_answer`]), which never reaches here.
+    /// CR 401.2: at a reveal of the seat's library until a name, the names
+    /// with a copy in that library rest on hidden order too.
     fn knowable_answers(&self, state: &GameState) -> Option<Vec<GameAction>> {
         if engine::ai_support::repeat_walks_own_library(state, self.player) {
             return None;
@@ -1920,6 +2273,16 @@ impl Search<'_> {
                     actions.push(action);
                 }
             }
+        }
+        // CR 401.2: a card whose identity rests on hidden library order is no
+        // card the line may name.
+        if !path.hidden.is_empty() {
+            actions.retain(|action| {
+                !action
+                    .related_object_ids()
+                    .iter()
+                    .any(|id| path.hidden.contains(id))
+            });
         }
         let me = self.player;
         let opponent = |player: &PlayerId| {
@@ -2865,10 +3228,11 @@ mod tests {
         runner.state().clone()
     }
 
-    /// CR 401.2 + CR 608.2c: no line through Tainted Pact is certified. Which
-    /// card each repetition shows, and how many cards it exiles before it stops,
-    /// rest on the library's hidden order. Thassa's Oracle with the Pact over
-    /// twelve distinct names, in that order and reversed: no line either way.
+    /// CR 401.2 + CR 608.2c: with no deck list registered, no line through
+    /// Tainted Pact is certified. Which card each repetition shows, and how
+    /// many cards it exiles before it stops, rest on the library's hidden
+    /// order. Thassa's Oracle with the Pact over twelve distinct names, in that
+    /// order and reversed: no line either way.
     /// Reach: the same board with Demonic Consultation, whose miss empties the
     /// library in any order, is certified.
     #[test]
@@ -2892,6 +3256,405 @@ mod tests {
                 !matches!(pact, SearchOutcome::Found(_)),
                 "a line through Tainted Pact was certified"
             );
+            library.reverse();
+        }
+    }
+
+    /// P0 in its first main phase with `hand`, three Islands, two Swamps and
+    /// `board` on the battlefield, over `library` (top first) and then
+    /// `bottom`, real cards under it; the game's card database attached, and,
+    /// when `deck_list`, every seat's deck list registered (CR 401.1).
+    fn pact_table(
+        hand: &[&str],
+        board: &[&str],
+        library: &[&str],
+        bottom: &[&str],
+        deck_list: bool,
+    ) -> GameState {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_library_top(P0, library);
+        scenario.with_library_top(engine::game::scenario::P1, &["Wastes"; 30]);
+        for name in hand {
+            scenario.add_real_card(P0, name, Zone::Hand, db);
+        }
+        for name in ["Island", "Island", "Island", "Swamp", "Swamp"]
+            .iter()
+            .chain(board)
+        {
+            scenario.add_real_card(P0, name, Zone::Battlefield, db);
+        }
+        for name in bottom {
+            scenario.add_real_card(P0, name, Zone::Library, db);
+        }
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.all_card_names = db.card_names();
+        state.card_db = Some(crate::test_support::shared_integration_card_db_handle());
+        if deck_list {
+            crate::test_support::register_deck_lists(state, Some(db));
+        }
+        runner.state().clone()
+    }
+
+    const PACT_AND_ORACLE: [&str; 2] = ["Thassa's Oracle", "Tainted Pact"];
+
+    fn distinct_names(count: usize) -> Vec<String> {
+        (1..=count)
+            .map(|n| format!("Library Card {n:02}"))
+            .collect()
+    }
+
+    /// `state` played on to the first "you may put that card into your hand"
+    /// prompt of P0's Tainted Pact: the Pact cast, every player passing.
+    fn at_first_walk_prompt(mut state: GameState) -> GameState {
+        let cast = AiDecisionContract::issue(&state, P0)
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.action)
+            .find(|action| {
+                matches!(action, GameAction::CastSpell { object_id, .. }
+                    if state.objects[object_id].name == "Tainted Pact")
+            })
+            .expect("Tainted Pact is castable");
+        act(&mut state, cast);
+        for _ in 0..16 {
+            match &state.waiting_for {
+                WaitingFor::OptionalEffectChoice { .. } => return state,
+                WaitingFor::Priority { .. } => act(&mut state, GameAction::PassPriority),
+                other => panic!("unexpected prompt {}", other.variant_name()),
+            }
+        }
+        panic!("Tainted Pact offered no card");
+    }
+
+    /// The answer a search started at `root` gives at the walk prompt of
+    /// `state` by itself, without a choice of its own.
+    fn walk_answer(root: &GameState, state: &GameState) -> Option<GameAction> {
+        let pieces: Vec<String> = PACT_AND_ORACLE.iter().map(|p| p.to_string()).collect();
+        let mut search = Search::new(P0, &pieces, Deadline::none(), MAX_WORK);
+        search.unseen_at_root = unseen_identities(root, P0);
+        search.order_free_walk_answer(state).map(|step| step.answer)
+    }
+
+    /// `steps` replayed from `state`, every other player passing and accepting
+    /// as the line assumes (CR 117.3d, CR 732.2c): the game they end.
+    fn replayed(mut state: GameState, steps: &[LineStep]) -> WaitingFor {
+        let others_answer = |state: &mut GameState| loop {
+            let answer = match &state.waiting_for {
+                WaitingFor::Priority { player } if *player != P0 => GameAction::PassPriority,
+                WaitingFor::RespondToShortcut { player, .. } if *player != P0 => {
+                    GameAction::RespondToShortcut {
+                        response: ShortcutResponse::Accept,
+                    }
+                }
+                _ => break,
+            };
+            act(state, answer);
+        };
+        for step in steps {
+            others_answer(&mut state);
+            assert_eq!(
+                step.at,
+                Fingerprint::of(&state, P0),
+                "the line left the game"
+            );
+            act(&mut state, step.action.clone());
+        }
+        others_answer(&mut state);
+        state.waiting_for
+    }
+
+    /// CR 401.1 + CR 401.2: without a registered deck list the seat cannot
+    /// show that no two cards of its library share a name, so no line through
+    /// Tainted Pact is certified, though the game has its card database. The
+    /// walk's prompt gets no answer of its own.
+    #[test]
+    fn a_tainted_pact_line_without_a_deck_list_is_not_certified() {
+        let names = distinct_names(12);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let state = pact_table(&PACT_AND_ORACLE, &[], &library, &[], false);
+        assert_eq!(
+            walk_answer(&state, &at_first_walk_prompt(state.clone())),
+            None
+        );
+        let (pact, _) = search(&state, &PACT_AND_ORACLE);
+        assert!(!matches!(pact, SearchOutcome::Found(_)));
+    }
+
+    /// CR 401.2 + CR 201.2a: a deck list with two cards of one name, both of
+    /// which may still be in the library: whether the walk exiles both before
+    /// it reaches the bottom rests on hidden order. No answer, no line.
+    #[test]
+    fn a_tainted_pact_line_over_a_possible_duplicate_is_not_certified() {
+        let mut names = distinct_names(12);
+        names[7] = names[3].clone();
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let state = pact_table(&PACT_AND_ORACLE, &[], &library, &[], true);
+        assert_eq!(
+            walk_answer(&state, &at_first_walk_prompt(state.clone())),
+            None
+        );
+        let (pact, _) = search(&state, &PACT_AND_ORACLE);
+        assert!(!matches!(pact, SearchOutcome::Found(_)));
+    }
+
+    /// CR 201.2a + CR 401.2 + CR 608.2c: the Pact's first card shares its name
+    /// with a card still in the library, which the deck list allows once more.
+    /// The search starts before the cast, so the seat could not see the exiled
+    /// card where it started: it is still one of the deck list's cards that may
+    /// be anywhere it could not see.
+    #[test]
+    fn a_duplicate_exiled_after_the_root_rules_out_an_order_free_answer() {
+        let mut names = distinct_names(12);
+        names[9] = names[0].clone();
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let root = pact_table(&PACT_AND_ORACLE, &[], &library, &[], true);
+        assert_eq!(
+            walk_answer(&root, &at_first_walk_prompt(root.clone())),
+            None
+        );
+        // Reach: the same walk over distinct names has its answer.
+        let names = distinct_names(12);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let root = pact_table(&PACT_AND_ORACLE, &[], &library, &[], true);
+        assert_eq!(
+            walk_answer(&root, &at_first_walk_prompt(root.clone())),
+            Some(GameAction::DecideOptionalEffect { accept: false })
+        );
+    }
+
+    /// CR 201.2a + CR 401.2 + CR 608.2c: the search starts at the walk's first
+    /// prompt, so the seat saw the card the walk already exiled face up. The
+    /// deck list's second card of its name may still be in the library, and
+    /// the walk would stop on it: no order-free answer. Reach: from the same
+    /// prompt over distinct names, the walk declines.
+    #[test]
+    fn a_name_the_walk_exiled_before_the_root_rules_out_an_order_free_answer() {
+        let mut names = distinct_names(12);
+        names[9] = names[0].clone();
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let root = at_first_walk_prompt(pact_table(&PACT_AND_ORACLE, &[], &library, &[], true));
+        let exiled_id = root
+            .objects
+            .values()
+            .find(|object| object.zone == Zone::Exile && object.name == names[0])
+            .map(|object| object.id)
+            .expect("the walk exiled its first card");
+        assert!(!unseen_identities(&root, P0).contains(&exiled_id));
+        assert_eq!(walk_answer(&root, &root), None);
+        let names = distinct_names(12);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let root = at_first_walk_prompt(pact_table(&PACT_AND_ORACLE, &[], &library, &[], true));
+        assert_eq!(
+            walk_answer(&root, &root),
+            Some(GameAction::DecideOptionalEffect { accept: false })
+        );
+    }
+
+    /// CR 401.1 + CR 608.2c: Thassa's Oracle with Tainted Pact over a library
+    /// the deck list shows holds no two cards of a name, of twelve cards and of
+    /// a Commander deck's eighty-five: the walk declines every card but the
+    /// last and takes that one, leaving the library empty for the Oracle. The
+    /// line is certified in library order and reversed, the same steps both
+    /// ways, and replayed it wins both ways.
+    #[test]
+    fn a_tainted_pact_line_over_a_singleton_library_is_certified_in_any_order() {
+        for size in [12, 85] {
+            let names = distinct_names(size);
+            let mut library: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut lines: Vec<Vec<LineStep>> = Vec::new();
+            for _ in 0..2 {
+                let state = pact_table(&PACT_AND_ORACLE, &[], &library, &[], true);
+                let (outcome, _) = search(&state, &PACT_AND_ORACLE);
+                let SearchOutcome::Found(steps) = outcome else {
+                    panic!("no line over {size} cards");
+                };
+                let declines = steps
+                    .iter()
+                    .filter(|step| {
+                        step.action == GameAction::DecideOptionalEffect { accept: false }
+                    })
+                    .count();
+                assert_eq!(declines, size - 1);
+                assert!(matches!(
+                    replayed(state, &steps),
+                    WaitingFor::GameOver { winner: Some(P0) }
+                ));
+                lines.push(steps);
+                library.reverse();
+            }
+            let recorded = |steps: &[LineStep]| format!("{steps:?}");
+            assert_eq!(recorded(&lines[0]), recorded(&lines[1]));
+        }
+    }
+
+    /// CR 401.2: the card the walk puts into hand is whichever card was at the
+    /// bottom, so no certified line may use it. Thassa's Oracle at the bottom
+    /// of a singleton library, Tainted Pact in hand: the walk puts the Oracle
+    /// into hand, castable, and still no line is certified.
+    #[test]
+    fn the_card_a_walk_puts_into_hand_is_never_used() {
+        let names = distinct_names(12);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let state = pact_table(&["Tainted Pact"], &[], &library, &["Thassa's Oracle"], true);
+        // Reach: the walk's answers put the Oracle into hand, and it can be cast.
+        let walked = after_walk(&state, at_first_walk_prompt(state.clone()));
+        let oracle = walked.players[0]
+            .hand
+            .iter()
+            .copied()
+            .find(|id| walked.objects[id].name == "Thassa's Oracle")
+            .expect("the walk put the Oracle into hand");
+        assert!(AiDecisionContract::issue(&walked, P0)
+            .candidates
+            .iter()
+            .any(|candidate| matches!(candidate.action,
+                GameAction::CastSpell { object_id, .. } if object_id == oracle)));
+        let (outcome, _) = search(&state, &PACT_AND_ORACLE);
+        assert!(!matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// `state` once P0's Tainted Pact walk is over: every walk prompt answered
+    /// as a search started at `root` answers it, every other player passing.
+    fn after_walk(root: &GameState, mut state: GameState) -> GameState {
+        while let Some(answer) = walk_answer(root, &state) {
+            act(&mut state, answer);
+            while matches!(state.waiting_for, WaitingFor::Priority { player } if player != P0) {
+                act(&mut state, GameAction::PassPriority);
+            }
+        }
+        state
+    }
+
+    /// CR 401.2: a card the seat could not see where it started stays unknown
+    /// when the line draws it. Two Islands in the library, one on top; Peek
+    /// ("Look at target player's hand. Draw a card.") draws it, and the
+    /// search's copy of the game shows one Island left. In another order Peek
+    /// draws another card and the Pact may exile both Islands, so no line is
+    /// certified. Reach: over a singleton library the same hand has a line.
+    #[test]
+    fn a_card_drawn_before_the_walk_stays_unknown() {
+        let hand = ["Thassa's Oracle", "Tainted Pact", "Peek"];
+        let lands = ["Island", "Swamp"];
+        let mut names = distinct_names(12);
+        names[0] = "Island".to_string();
+        names[11] = "Island".to_string();
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let state = pact_table(&hand, &lands, &library, &[], true);
+        let (outcome, _) = search(&state, &hand);
+        assert!(!matches!(outcome, SearchOutcome::Found(_)));
+        let names = distinct_names(12);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let state = pact_table(&hand, &lands, &library, &[], true);
+        let (outcome, _) = search(&state, &hand);
+        let SearchOutcome::Found(steps) = outcome else {
+            panic!("no line over a singleton library");
+        };
+        assert!(matches!(
+            replayed(state, &steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
+    }
+
+    /// CR 401.2: which cards the walk exiles rests on hidden order as much as
+    /// which one it puts into hand: in another order any card it exiled could
+    /// have been the last. Eternal Scourge ("You may cast this card from
+    /// exile.") second from the bottom of a singleton library, Impact Tremors
+    /// ("Whenever a creature you control enters, this enchantment deals 1
+    /// damage to each opponent.") in play, P1 at 1 life: the walk exiles the
+    /// Scourge, which can then be cast from exile for the win, and still no
+    /// line is certified. Reach: searched from where the walk ended, with the
+    /// Scourge face up in exile, the line is.
+    #[test]
+    fn a_card_the_walk_exiled_is_never_used() {
+        const PIECES: [&str; 3] = ["Tainted Pact", "Eternal Scourge", "Impact Tremors"];
+        let names = distinct_names(12);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        let bottom = ["Eternal Scourge", "Peek"];
+        let mut state = pact_table(
+            &["Tainted Pact"],
+            &["Impact Tremors"],
+            &library,
+            &bottom,
+            true,
+        );
+        state.players[1].life = 1;
+        let (outcome, _) = search(&state, &PIECES);
+        assert!(!matches!(outcome, SearchOutcome::Found(_)));
+        let walked = after_walk(&state, at_first_walk_prompt(state.clone()));
+        let scourge = walked
+            .objects
+            .values()
+            .find(|object| object.name == "Eternal Scourge")
+            .expect("the Scourge");
+        assert_eq!(scourge.zone, Zone::Exile);
+        let (outcome, _) = search(&walked, &PIECES);
+        assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    const DRAKE_AND_FLING: [&str; 3] = ["Tainted Pact", "Fling", "Crackling Drake"];
+
+    /// Crackling Drake ("power is equal to the total number of instant and
+    /// sorcery cards you own in exile and in your graveyard") in play, Tainted
+    /// Pact and Fling ("sacrifice a creature … deals damage equal to the
+    /// sacrificed creature's power to any target") in hand, over a library of
+    /// the real cards `library` alone (top first), P1 at 2 life.
+    fn drake_table(library: &[&str]) -> GameState {
+        let mut state = pact_table(
+            &["Tainted Pact", "Fling"],
+            &["Crackling Drake", "Mountain"],
+            &[],
+            library,
+            true,
+        );
+        state.players[1].life = 2;
+        state
+    }
+
+    /// CR 401.2 + CR 604.3: which card a walk leaves in hand rests on hidden
+    /// order even when no step names it, and the Drake's power reads it. Over
+    /// Brainstorm then Grizzly Bears the walk exiles Brainstorm and takes the
+    /// Bears: the Pact and Brainstorm make the Drake a 2/x, and Fling for 2 wins
+    /// on the search's copy. Had the Bears been exiled and Brainstorm taken, the
+    /// Drake would be a 1/x and Fling would not win, so no line is certified in
+    /// either order. Reach: searched from where the walk ended, with the
+    /// Brainstorm face up in exile, the line is.
+    #[test]
+    fn a_win_that_rests_on_the_card_a_walk_left_in_hand_is_not_certified() {
+        let mut library = ["Brainstorm", "Grizzly Bears"];
+        for _ in 0..2 {
+            let (outcome, _) = search(&drake_table(&library), &DRAKE_AND_FLING);
+            assert!(!matches!(outcome, SearchOutcome::Found(_)));
+            library.reverse();
+        }
+        let state = drake_table(&["Brainstorm", "Grizzly Bears"]);
+        let walked = after_walk(&state, at_first_walk_prompt(state.clone()));
+        let (outcome, _) = search(&walked, &DRAKE_AND_FLING);
+        assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// CR 401.2 + CR 604.3: over Brainstorm and Opt, both instants, the Drake is
+    /// a 2/x whichever one the walk leaves in hand, so Fling wins in every
+    /// order: the line is certified in library order and reversed, and
+    /// replayed it wins both ways.
+    #[test]
+    fn a_win_that_holds_for_every_card_a_walk_could_leave_in_hand_is_certified() {
+        let mut library = ["Brainstorm", "Opt"];
+        for _ in 0..2 {
+            let state = drake_table(&library);
+            let (outcome, _) = search(&state, &DRAKE_AND_FLING);
+            let SearchOutcome::Found(steps) = outcome else {
+                panic!("no line over {library:?}");
+            };
+            assert!(matches!(
+                replayed(state, &steps),
+                WaitingFor::GameOver { winner: Some(P0) }
+            ));
             library.reverse();
         }
     }

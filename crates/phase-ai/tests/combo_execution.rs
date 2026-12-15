@@ -24,13 +24,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use engine::ai_support::AiDecisionContract;
 use engine::analysis::ability_graph::AxisKey;
 use engine::analysis::loop_check::ShortcutResponse;
 use engine::analysis::{CounterClass, ObjectClass};
 use engine::analysis::{IterationCount, WinKind};
+use engine::database::card_db::CardDbHandle;
 use engine::database::CardDatabase;
 use engine::game::bracket_estimate::{effective_tier, CommanderBracketTier};
 use engine::game::deck_loading::DeckEntry;
@@ -73,6 +74,15 @@ fn integration_card_db() -> CardDatabase {
     CardDatabase::from_integration_fixture_cached().expect("integration fixture should load")
 }
 
+/// The integration fixture as a game's card database, as a host attaches it to the games it
+/// builds (`GameState::card_db`).
+fn card_db_handle() -> CardDbHandle {
+    static DB: OnceLock<Arc<CardDatabase>> = OnceLock::new();
+    CardDbHandle::new(Arc::clone(
+        DB.get_or_init(|| Arc::new(integration_card_db())),
+    ))
+}
+
 /// A board under construction: P0 to act in the first main phase, both libraries stocked.
 struct Board<'a> {
     scenario: GameScenario,
@@ -80,6 +90,8 @@ struct Board<'a> {
     attachments: Vec<(ObjectId, ObjectId)>,
     /// Register each seat's deck list as a deck-loading host does ([`register_deck_lists`]).
     deck_lists: bool,
+    /// Attach the card database, as a host does ([`card_db_handle`]).
+    card_database: bool,
 }
 
 impl<'a> Board<'a> {
@@ -114,6 +126,7 @@ impl<'a> Board<'a> {
             db,
             attachments: Vec::new(),
             deck_lists: false,
+            card_database: false,
         }
     }
 
@@ -164,11 +177,20 @@ impl<'a> Board<'a> {
         self.deck_lists = true;
     }
 
+    /// The built game has the card database attached, so the seat can read every face of a
+    /// card on its deck list.
+    fn reads_the_card_database(&mut self) {
+        self.card_database = true;
+    }
+
     fn runner(self) -> GameRunner {
         let mut runner = self.scenario.build();
         let state = runner.state_mut();
         if self.deck_lists {
             register_deck_lists(state, self.db);
+        }
+        if self.card_database {
+            state.card_db = Some(card_db_handle());
         }
         state.active_player = P0;
         state.priority_player = P0;
@@ -437,15 +459,18 @@ const DISTINCT_LIBRARY: [&str; 30] = [
 /// Thassa's Oracle with Tainted Pact ("Exile the top card of your library. You may put that
 /// card into your hand unless it has the same name as another card exiled this way. Repeat this
 /// process until you put a card into your hand or you exile two cards with the same name,
-/// whichever comes first."), over a library of distinct names. No certified line passes through
-/// the Pact: which card each repetition shows, and how many it exiles, rest on hidden library
-/// order (CR 401.2), so the row measures ordinary play only.
+/// whichever comes first."), over a library of distinct names, the seat's deck list registered
+/// (CR 401.1). The list shows no two cards of the library share a name, so the walk's answers
+/// rest on no hidden order (CR 401.2): decline each card but the last, take that one. A third
+/// Island leaves the Oracle its {U}{U} whichever land pays the Pact's generic mana.
 fn oracle_tainted_pact(db: &CardDatabase) -> GameState {
     let mut board = Board::with_p0_library(db, 2, &DISTINCT_LIBRARY);
     board.hand("Thassa's Oracle");
     board.hand("Tainted Pact");
-    board.lands("Island", 2);
+    board.lands("Island", 3);
     board.lands("Swamp", 2);
+    board.knows_its_deck();
+    board.reads_the_card_database();
     board.build()
 }
 
@@ -640,17 +665,24 @@ fn play_turn(
             card: CardFace::default(),
             count: 1,
         };
-        state.deck_pools.clear();
+        // A deck list the board registered is kept; only its bracket is declared.
         for (player, bracket_tier) in [
             (P0, CommanderBracketTier::Cedh),
             (P1, CommanderBracketTier::Core),
         ] {
-            state.deck_pools.push(PlayerDeckPool {
-                player,
-                current_main: Arc::new(vec![entry.clone()]),
-                bracket_tier: Some(bracket_tier),
-                ..PlayerDeckPool::default()
-            });
+            match state
+                .deck_pools
+                .iter_mut()
+                .find(|pool| pool.player == player)
+            {
+                Some(pool) => pool.bracket_tier = Some(bracket_tier),
+                None => state.deck_pools.push(PlayerDeckPool {
+                    player,
+                    current_main: Arc::new(vec![entry.clone()]),
+                    bracket_tier: Some(bracket_tier),
+                    ..PlayerDeckPool::default()
+                }),
+            }
         }
     }
     let mut session = AiSession::from_game(&state);
@@ -2443,6 +2475,126 @@ fn whether_a_seat_holds_its_line_does_not_depend_on_hidden_cards() {
         ..unshown
     };
     assert_eq!(answer(in_library).as_deref(), GOES_OFF);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tainted Pact over a singleton library: a walk whose answers no hidden order changes.
+// ---------------------------------------------------------------------------------------------
+
+/// The catalog entry of the Tainted Pact tests.
+fn pact_combo() -> CatalogCombo {
+    combo("pact", &["Thassa's Oracle", "Tainted Pact"])
+}
+
+/// A game with nothing drawn yet: Thassa's Oracle, Tainted Pact and one each of five lands in
+/// P0's library over thirty distinct names, and `extra` cards with them, the deck list
+/// registered and the card database attached. P0 to act in its first main phase.
+fn undrawn_pact(db: &CardDatabase, extra: &[&str]) -> GameState {
+    let mut board = Board::with_p0_library(db, 2, &DISTINCT_LIBRARY);
+    for card in [
+        "Thassa's Oracle",
+        "Tainted Pact",
+        "Island",
+        "Snow-Covered Island",
+        "Swamp",
+        "Snow-Covered Swamp",
+        "Sunken Hollow",
+    ]
+    .iter()
+    .chain(extra)
+    {
+        board.library(card);
+    }
+    board.knows_its_deck();
+    board.reads_the_card_database();
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    state
+}
+
+/// CR 401.1 + CR 608.2c: a rehearsal of Thassa's Oracle with Tainted Pact over a deck list with
+/// no two cards of a name wins: the Pact exiles the library, keeps its last card, and the Oracle
+/// sees an empty library. A second Brainstorm on the list may be exiled twice, so the walk's end
+/// rests on hidden order (CR 401.2), and the same rehearsal finds no win.
+#[test]
+fn a_rehearsal_wins_with_tainted_pact_over_a_singleton_deck() {
+    let db = integration_card_db();
+    let Some(Rehearsal::Wins { with, cast, .. }) =
+        rehearse(&undrawn_pact(&db, &["Brainstorm"]), P0, &pact_combo())
+    else {
+        panic!("the singleton rehearsal wins");
+    };
+    assert!(with.is_empty());
+    let mut cast = cast;
+    cast.sort();
+    assert_eq!(cast, ["Tainted Pact", "Thassa's Oracle"]);
+    assert_eq!(
+        rehearse(
+            &undrawn_pact(&db, &["Brainstorm", "Brainstorm"]),
+            P0,
+            &pact_combo()
+        ),
+        Some(Rehearsal::NoWin)
+    );
+}
+
+/// P0's first main-phase decision with Thassa's Oracle and Tainted Pact in hand, three Islands
+/// and two Swamps, over thirty distinct names with its deck list registered, across from
+/// `across`; the session holds the rehearsed combo. Returns the answer, labelled ([`label`]).
+fn pact_timing_answer(db: &CardDatabase, across: Across) -> Option<String> {
+    let mut board = Board::with_p0_library(db, 2, &DISTINCT_LIBRARY);
+    board.hand("Thassa's Oracle");
+    board.hand("Tainted Pact");
+    board.lands("Island", 3);
+    board.lands("Swamp", 2);
+    for card in across.hand {
+        board.scenario.add_real_card(P1, card, Zone::Hand, db);
+    }
+    for card in across.graveyard {
+        board.scenario.add_real_card(P1, card, Zone::Graveyard, db);
+    }
+    let mut tapped = Vec::new();
+    for index in 0..across.open + across.tapped {
+        let island = board
+            .scenario
+            .add_real_card(P1, "Island", Zone::Battlefield, db);
+        if index >= across.open {
+            tapped.push(island);
+        }
+    }
+    board.knows_its_deck();
+    board.reads_the_card_database();
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    state.turn_number = 5;
+    for island in tapped {
+        state.objects.get_mut(&island).expect("P1's Island").tapped = true;
+    }
+    let entry = pact_combo();
+    let rehearsed = Rehearsal::Wins {
+        with: Vec::new(),
+        cast: entry.cards.clone(),
+        setup: Vec::new(),
+        makes: Vec::new(),
+    };
+    let session = Arc::new(
+        AiSession::from_game(&state)
+            .with_combos(P0, vec![entry.clone()])
+            .with_rehearsals(P0, [(entry.id.clone(), rehearsed)]),
+    );
+    label(&state, &p0_answer_with(&state, &session))
+}
+
+/// The certified Tainted Pact line goes through the go-off gate like any other: across from an
+/// opponent with two Islands open who has shown three Counterspells, both of the line's spells
+/// can be countered (CR 701.6a) and the seat holds it back; across from the same opponent
+/// tapped out, it goes off.
+#[test]
+fn a_seat_holds_or_plays_its_tainted_pact_line_by_the_answers_it_can_see() {
+    let db = integration_card_db();
+    assert_eq!(pact_timing_answer(&db, LIKELY_ANSWER), None);
+    let goes_off = pact_timing_answer(&db, TAPPED_OUT).expect("the seat plays its line");
+    assert!(goes_off.starts_with("cast "), "{goes_off}");
 }
 
 // ---------------------------------------------------------------------------------------------
