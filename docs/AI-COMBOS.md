@@ -733,23 +733,37 @@ shortcut. A search that branched at each of the line's hundreds of prompts would
   (CR 104.2b): every copy keeps the seat as its target (one `CopyRetarget` prompt per copy, so
   `KeepAllCopyTargets` is answered per copy). It is tried only when no card the seat's deck may
   hold notices being milled (`LibraryAccount::mill_proof`: Gaea's Blessing, Kozilek, Ulamog's
-  shuffle) and the finisher is surely in the library or already seen. `Opponents { keep: 1 }`
+  shuffle) and the finisher is already seen, or surely in the library and one the line may cast
+  once milled unseen (any in a rehearsal, a reserved one in a game). `Opponents { keep }`
   sends just enough copies at the seat to refuel the graveyard and the rest at the largest
   opponent library, then a forced draw (Faerie Mastermind) finishes them (CR 121.4,
-  CR 704.5b). It is tried only with such a finisher seen outside the library. Milling the
-  opponents out alone is never a win: they lose only at their next draw (CR 504.1).
-- **Finishers** are read from the deck list (`payoff::graveyard_finishers`, at most three):
-  a card castable from the graveyard that wins with an empty library or makes opponents draw.
-  The rehearsal records which one won (`Rehearsal::Wins.finish`), and live play may cast only
-  those.
-- **The firewall.** A card the seat could not see in its library is fodder only. It may be cast,
-  activated or targeted once the library is empty, and only if it is a finisher the rehearsal
-  named (live play) or any finisher (the rehearsal itself). Once a line drove, no library may
-  grow, and nothing may rest on chance. The rehearsal's blind set is the printed set-out cards
-  still in the library: the ones it put on the battlefield or in hand are known.
+  CR 704.5b). It is tried only with such a finisher seen outside the library, and `keep` is
+  the fewest cards a seen one makes the seat draw (`payoff::forced_draw_keep`: the fixed count
+  when each player draws, one for a count the game decides, none when only opponents draw).
+  Milling the opponents out alone is never a win: they lose only at their next draw
+  (CR 504.1).
+- **Finishers** are read from the deck list (`payoff::graveyard_finishers`, at most three of
+  each kind, by name, so forced-draw cards never crowd out an empty-library one): a card
+  whose typed abilities win under a count of its controller's library or make players draw.
+  Nothing there says it wins; only the reducer's line does. The rehearsal records which one
+  won (`Rehearsal::Wins.finish`), and live play may cast only those.
+- **The firewall.** A card the seat could not see in its library is no card the line names,
+  with two exceptions. It may be exiled to a cost that takes any other graveyard card alike
+  (Breach's escape leg, no filter); a filtered cost or a hand cost rests on what the card is.
+  And a search of the seat's own library may choose it once each name chosen is certain in the
+  library (`LibraryAccount::certain_in_library`, CR 701.23a); the line then knows it
+  (`Path::found`) until a later search shuffles it back. It may be cast, activated or targeted
+  once the library is empty, and only if it is a finisher the rehearsal named (live play) or
+  any finisher (the rehearsal itself). Once a line drove, no library may grow, and nothing may
+  rest on chance. The rehearsal's blind set is the printed set-out cards still in the library:
+  the ones it put on the battlefield or in hand are known. Drives are cached by position, aim,
+  and the line's hidden and found cards.
 - **Fodder** excludes pieces and finishers and prefers cards that cannot be cast from the
-  graveyard, then unseen cards, then seen ones, oldest first. The worst-case count assumes
-  the unseen cards include every finisher copy the library may still hold.
+  graveyard, then unseen cards, then seen ones, oldest first. The count the drive relies on
+  (`drive::worst_case_fodder`) is the same in every library order: the seen graveyard cards
+  that are no piece or finisher, plus the unseen graveyard cards less every copy of a piece or
+  finisher the seat sees nowhere (`LibraryAccount::unseen_named`), whether that copy is still
+  in the library or already milled.
 - **Live play.** An AI pass over a stack is a verified pass, which lets the engine pass for the
   seat at later windows while the stack resolves. So `PlannedLine` skips a recorded seat pass
   over a deeper stack in the same step once the game is past it.

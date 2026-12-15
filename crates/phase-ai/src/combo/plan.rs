@@ -2041,7 +2041,6 @@ impl DeckProbe {
     }
 }
 
-/// The entries of `pool`'s deck list: its main deck and its commander.
 /// The cards of `player`'s registered deck list, one per entry.
 pub(super) fn deck_faces(state: &GameState, player: PlayerId) -> impl Iterator<Item = &CardFace> {
     state
@@ -2051,6 +2050,7 @@ pub(super) fn deck_faces(state: &GameState, player: PlayerId) -> impl Iterator<I
         .map(|entry| &entry.card)
 }
 
+/// The entries of `pool`'s deck list: its main deck and its commander.
 fn deck_entries(pool: &PlayerDeckPool) -> impl Iterator<Item = &DeckEntry> {
     pool.current_main
         .iter()
@@ -2304,6 +2304,15 @@ impl<'a> LibraryAccount<'a> {
     pub(crate) fn certain_in_library(&self, name: &str) -> u32 {
         self.remaining_named(name)
             .saturating_sub(u32::try_from(self.unseen_elsewhere).unwrap_or(u32::MAX))
+    }
+
+    /// How many cards named `name` the seat sees nowhere: neither outside the
+    /// library nor in it. Each is an unseen library card or an unseen card
+    /// elsewhere (one milled unseen, one exiled face down), whichever order
+    /// the library was in.
+    pub(crate) fn unseen_named(&self, name: &str) -> u32 {
+        self.remaining_named(name)
+            .saturating_sub(u32::try_from(self.known_in_library(name)).unwrap_or(u32::MAX))
     }
 
     /// CR 701.17a + CR 603.2 + CR 614.6: whether milling the library is

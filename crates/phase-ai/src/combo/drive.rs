@@ -47,13 +47,19 @@ use engine::types::keywords::Keyword;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 
-use super::certify::{choice_demand, library_sizes, own_offer, LineStep, Path, Search};
+use super::certify::{
+    choice_demand, is_unfiltered_graveyard_fodder_prompt, library_sizes, own_offer, LineStep, Path,
+    Search,
+};
+use super::plan::{LibraryAccount, Sight};
 
 /// The work one drive may bill.
 pub(super) const MAX_DRIVE_WORK: usize = 2000;
 
 /// The graveyard cards the drive leaves for the finisher's own escape once the
-/// seat's library can no longer refill the graveyard.
+/// seat's library can no longer refill the graveyard: three for an escape
+/// cost like Underworld Breach's ("exile three other cards"), and three more
+/// as margin for a second escape the finish may need.
 pub(super) const FINISH_FODDER: usize = 6;
 
 /// Whose library the storm copies mill.
@@ -127,7 +133,7 @@ pub(super) fn run(
         search,
         aim,
         work_limit,
-        hidden: &path.hidden,
+        path,
         self_mill,
         converters: HashMap::new(),
         per_copy: None,
@@ -138,7 +144,7 @@ pub(super) fn run(
     };
     let mut state = root.clone();
     let mut steps: Vec<LineStep> = Vec::new();
-    // CR 117.3b: the seat's priority with the stack empty, where the drive may
+    // CR 117.4: the seat's priority with the stack empty, where the drive may
     // stop: passing there would end the step and empty the mana pool (CR 500.5).
     let mut checkpoint = (root.clone(), 0);
     loop {
@@ -174,42 +180,97 @@ pub(super) fn run(
 
 /// The seat's graveyard cards it may exile to an escape cost (CR 702.138a),
 /// among `choices` when given: no piece of the combo, no finisher, nothing the
-/// line may not name (`hidden`). Cards it could not cast from there come
-/// first, then cards it could not see where the search began, then the oldest.
+/// line may not name ([`Path::hidden`]). Cards it could not cast from there
+/// come first, then cards it could not see where the search began, then the
+/// oldest.
 pub(super) fn fodder(
     search: &Search<'_>,
     state: &GameState,
     choices: Option<&[ObjectId]>,
-    hidden: &[ObjectId],
+    path: &Path,
 ) -> Vec<ObjectId> {
     let seat = search.player;
-    let graveyard: Vec<ObjectId> = state
-        .players
+    let mut fodder: Vec<(bool, bool, usize, ObjectId)> =
+        eligible_graveyard(state, seat, choices, path)
+            .filter(|(_, id)| {
+                state.objects.get(id).is_some_and(|object| {
+                    !search.is_piece(state, *id) && !search.is_finisher(&object.name)
+                })
+            })
+            .map(|(age, id)| {
+                (
+                    castable_from_its_zone(state, id, seat),
+                    !search.is_blind_on(path, id),
+                    age,
+                    id,
+                )
+            })
+            .collect();
+    fodder.sort_unstable();
+    fodder.into_iter().map(|(.., id)| id).collect()
+}
+
+/// The seat's graveyard cards, with their age, among `choices` when given,
+/// that the line may name ([`Path::hidden`]).
+fn eligible_graveyard<'s>(
+    state: &'s GameState,
+    seat: PlayerId,
+    choices: Option<&'s [ObjectId]>,
+    path: &'s Path,
+) -> impl Iterator<Item = (usize, ObjectId)> + 's {
+    state
+        .graveyard_of(seat)
         .iter()
-        .find(|player| player.id == seat)
-        .map(|player| player.graveyard.iter().copied().collect())
-        .unwrap_or_default();
-    let mut fodder: Vec<(bool, bool, usize, ObjectId)> = graveyard
-        .iter()
+        .copied()
         .enumerate()
-        .filter(|(_, id)| choices.is_none_or(|choices| choices.contains(id)))
-        .filter(|(_, id)| !hidden.contains(id))
-        .filter(|(_, id)| {
+        .filter(move |(_, id)| choices.is_none_or(|choices| choices.contains(id)))
+        .filter(|(_, id)| !path.hidden.contains(id))
+}
+
+/// CR 401.2 + CR 702.138a: how many of [`fodder`]'s cards there are in every
+/// order the seat's library could have been in. The seat knows which of its
+/// graveyard cards it saw; one it could not see may be any card it does not
+/// see anywhere, so as many of those as there are unseen copies of the
+/// combo's pieces and finishers ([`LibraryAccount::unseen_named`]) may be
+/// pieces or finishers, which are never fodder. Those unseen copies count
+/// alike whether the library still holds them or the drive milled them, so
+/// the count is the same for every order. Without a deck list no card the
+/// seat could not see counts.
+pub(super) fn worst_case_fodder(
+    search: &Search<'_>,
+    state: &GameState,
+    choices: Option<&[ObjectId]>,
+    path: &Path,
+) -> usize {
+    let seat = search.player;
+    let unseen = search.unseen_on(state, path);
+    let (blind, known): (Vec<ObjectId>, Vec<ObjectId>) =
+        eligible_graveyard(state, seat, choices, path)
+            .map(|(_, id)| id)
+            .partition(|id| unseen.contains(id));
+    let known_fodder = known
+        .iter()
+        .filter(|id| {
             state.objects.get(id).is_some_and(|object| {
                 !search.is_piece(state, **id) && !search.is_finisher(&object.name)
             })
         })
-        .map(|(age, id)| {
-            (
-                castable_from_its_zone(state, *id, seat),
-                !search.is_blind(*id),
-                age,
-                *id,
-            )
-        })
-        .collect();
-    fodder.sort_unstable();
-    fodder.into_iter().map(|(.., id)| id).collect()
+        .count();
+    let sight = Sight::with_blind(state, seat, &unseen);
+    let blind_fodder = LibraryAccount::new(state, seat, &sight).map_or(0, |account| {
+        let mut names: Vec<&str> = Vec::new();
+        for name in search.reserved_names() {
+            if !names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+                names.push(name);
+            }
+        }
+        let reserved: usize = names
+            .iter()
+            .map(|name| usize::try_from(account.unseen_named(name)).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add);
+        blind.len().saturating_sub(reserved)
+    });
+    (known_fodder + blind_fodder).min(fodder(search, state, choices, path).len())
 }
 
 fn named(pieces: &[String], name: &str) -> bool {
@@ -221,8 +282,9 @@ struct Driver<'d, 'a> {
     aim: Aim,
     /// The search's work at which the drive stops.
     work_limit: usize,
-    /// CR 401.2: the cards the line may not name ([`Path::hidden`]).
-    hidden: &'d [ObjectId],
+    /// The line the drive plays on: the cards it may not name
+    /// ([`Path::hidden`]) and the ones a search found ([`Path::found`]).
+    path: &'d Path,
     /// Whether milling the seat's own library is proven inert
     /// ([`super::plan::LibraryAccount::mill_proof`]).
     self_mill: bool,
@@ -284,7 +346,10 @@ impl Driver<'_, '_> {
             return false;
         }
         let before = library_sizes(state);
-        self.search.apply(state, action) && !self.search.breaches_firewall(state, Some(&before))
+        self.search.apply(state, action)
+            && !self
+                .search
+                .breaches_firewall(state, self.path, Some(&before))
     }
 
     /// `action` at the seat's priority on a copy of `state`, every prompt it
@@ -345,12 +410,11 @@ impl Driver<'_, '_> {
                 can_keep_rest,
                 ..
             } => self.copy_answer(*copy_id, target_slots.get(*current_slot)?, *can_keep_rest),
-            WaitingFor::PayCost {
-                kind: PayCostKind::ExileFromZone { .. },
-                choices,
-                count,
-                ..
-            } => self.fodder_answer(state, choices, *count),
+            WaitingFor::PayCost { choices, count, .. }
+                if is_unfiltered_graveyard_fodder_prompt(state, self.seat()) =>
+            {
+                self.fodder_answer(state, choices, *count)
+            }
             // Lion's Eye Diamond: "Discard your hand" is the whole hand.
             WaitingFor::PayCost {
                 kind: PayCostKind::Discard,
@@ -470,7 +534,7 @@ impl Driver<'_, '_> {
             let converters = self.converters.values().filter(|is| **is).count();
             let fuel = self.per_escape * (1 + converters) + FINISH_FODDER;
             let wanted = fuel
-                .saturating_sub(self.fodder(state, None).len())
+                .saturating_sub(worst_case_fodder(self.search, state, None, self.path))
                 .div_ceil(per_copy);
             let room = self.library(state, seat).saturating_sub(keep) / per_copy;
             to_seat = wanted.min(room).min(copies);
@@ -532,13 +596,8 @@ impl Driver<'_, '_> {
         None
     }
 
-    fn fodder(&self, state: &GameState, choices: Option<&[ObjectId]>) -> Vec<ObjectId> {
-        fodder(self.search, state, choices, self.hidden)
-    }
-
-    /// CR 702.138a: the cards an escape cost exiles, if enough stay for every
-    /// order of the cards the seat could not see: one of those may be a
-    /// finisher still in the library, which is never fodder. Once the seat can
+    /// CR 702.138a: the cards an escape cost exiles, if enough stay in every
+    /// order of the seat's library ([`worst_case_fodder`]). Once the seat can
     /// no longer refill its graveyard, [`FINISH_FODDER`] cards stay for the
     /// finisher.
     fn fodder_answer(
@@ -548,18 +607,8 @@ impl Driver<'_, '_> {
         count: usize,
     ) -> Option<GameAction> {
         self.per_escape = count;
-        let fodder = self.fodder(state, Some(choices));
-        let blind = fodder
-            .iter()
-            .filter(|id| self.search.is_blind(**id))
-            .count();
-        let finishers_left = state
-            .library_of(self.seat())
-            .iter()
-            .filter_map(|id| state.objects.get(id))
-            .filter(|object| self.search.is_finisher(&object.name))
-            .count();
-        let worst = fodder.len() - finishers_left.min(blind);
+        let fodder = fodder(self.search, state, Some(choices), self.path);
+        let worst = worst_case_fodder(self.search, state, Some(choices), self.path);
         let reserve = if self.can_refuel(state) && !self.aim_met(state) {
             0
         } else {
@@ -600,8 +649,8 @@ impl Driver<'_, '_> {
             .filter_map(|action| match &action {
                 GameAction::CastSpell { object_id, .. }
                     if self.search.is_piece(state, *object_id)
-                        && !self.search.is_blind(*object_id)
-                        && !self.hidden.contains(object_id) =>
+                        && !self.search.is_blind_on(self.path, *object_id)
+                        && !self.path.hidden.contains(object_id) =>
                 {
                     Some((*object_id, action))
                 }

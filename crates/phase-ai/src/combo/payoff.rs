@@ -32,7 +32,8 @@ use engine::types::card_type::CoreType;
 use crate::ability_chain::{collect_scoped_nodes, AbilityScope};
 use crate::features::lifegain::filter_is_opponent_scoped;
 
-/// The graveyard finishers a mill line looks for in a deck list.
+/// The graveyard finishers of each [`FinishKind`] a mill line looks for in a
+/// deck list.
 pub(crate) const MAX_FINISHERS: usize = 3;
 
 /// How a card a mill line casts or activates last turns milled libraries into
@@ -52,22 +53,26 @@ pub(crate) enum FinishKind {
 /// cards in its controller's library ([`FinishKind::EmptyLibrary`]), or a
 /// draw every opponent makes ([`FinishKind::ForcedDraw`]). `None` for any
 /// other card. Nothing here says the card wins: only a line the reducer plays
-/// to a won game counts (CR 104.2a).
+/// to a won game counts (CR 104.2).
 pub(crate) fn graveyard_finisher(face: &CardFace) -> Option<FinishKind> {
-    let roots = face.abilities.iter().chain(
-        face.triggers
-            .iter()
-            .filter_map(|trigger| trigger.execute.as_deref()),
-    );
-    roots
+    ability_roots(face)
         .flat_map(|root| collect_scoped_nodes(root, AbilityScope::Unconditional))
         .filter_map(finish_of)
         .min()
 }
 
+fn ability_roots(face: &CardFace) -> impl Iterator<Item = &AbilityDefinition> {
+    face.abilities.iter().chain(
+        face.triggers
+            .iter()
+            .filter_map(|trigger| trigger.execute.as_deref()),
+    )
+}
+
 /// The deck-list cards of `faces` that finish a mill line
-/// ([`graveyard_finisher`]), one of each name, at most [`MAX_FINISHERS`], by
-/// name so the answer does not depend on the list's order.
+/// ([`graveyard_finisher`]), one of each name, at most [`MAX_FINISHERS`] of
+/// each [`FinishKind`], by name so the answer does not depend on the list's
+/// order, and so the cards of one kind never crowd out the other's.
 pub(crate) fn graveyard_finishers<'a>(
     faces: impl IntoIterator<Item = &'a CardFace>,
 ) -> Vec<(&'a CardFace, FinishKind)> {
@@ -77,8 +82,37 @@ pub(crate) fn graveyard_finishers<'a>(
         .collect();
     found.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     found.dedup_by(|later, earlier| later.0.name == earlier.0.name);
-    found.truncate(MAX_FINISHERS);
-    found
+    found.sort_by(|a, b| (a.1, &a.0.name).cmp(&(b.1, &b.0.name)));
+    let mut kept: Vec<(&CardFace, FinishKind)> = Vec::new();
+    for (face, kind) in found {
+        if kept.iter().filter(|(_, of)| *of == kind).count() < MAX_FINISHERS {
+            kept.push((face, kind));
+        }
+    }
+    kept
+}
+
+/// CR 121.1 + CR 121.4: how many cards the seat must keep in its library to
+/// survive its own draw when `face`, a [`FinishKind::ForcedDraw`] finisher,
+/// makes its players draw: the fixed count each player draws, one for a count
+/// the game decides (Windfall), and none when only opponents draw. The most
+/// any of its forced draws asks. `None` for a card that is no such finisher.
+pub(crate) fn forced_draw_keep(face: &CardFace) -> Option<usize> {
+    ability_roots(face)
+        .flat_map(|root| collect_scoped_nodes(root, AbilityScope::Unconditional))
+        .filter(|node| finish_of(node) == Some(FinishKind::ForcedDraw))
+        .map(|node| match (&*node.effect, node.player_scope.as_ref()) {
+            (
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value },
+                    ..
+                },
+                Some(PlayerFilter::All),
+            ) => usize::try_from(*value).unwrap_or(0),
+            (Effect::Draw { .. }, Some(PlayerFilter::All)) => 1,
+            _ => 0,
+        })
+        .max()
 }
 
 /// The finish one ability node makes, if any.
@@ -456,5 +490,42 @@ mod tests {
         let events = events_of([face("Phyrexian Altar")]);
         assert!(events.contains(&AxisKey::Death), "{events:?}");
         assert!(events_of([face("Grizzly Bears")]).is_empty());
+    }
+
+    /// CR 104.2b + CR 121.4: three forced-draw finishers that sort ahead of
+    /// Thassa's Oracle by name never crowd it out: each kind keeps its own
+    /// [`MAX_FINISHERS`].
+    #[test]
+    fn each_kind_of_finisher_keeps_its_own_cap() {
+        let names = [
+            "Day's Undoing",
+            "Echo of Eons",
+            "Faerie Mastermind",
+            "Thassa's Oracle",
+        ];
+        let finishers = graveyard_finishers(names.iter().map(|name| face(name)));
+        let kinds: Vec<(&str, FinishKind)> = finishers
+            .iter()
+            .map(|(face, kind)| (face.name.as_str(), *kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("Thassa's Oracle", FinishKind::EmptyLibrary),
+                ("Day's Undoing", FinishKind::ForcedDraw),
+                ("Echo of Eons", FinishKind::ForcedDraw),
+                ("Faerie Mastermind", FinishKind::ForcedDraw),
+            ]
+        );
+    }
+
+    /// CR 121.1 + CR 121.4: the seat keeps as many cards as a forced draw makes
+    /// it draw: one for Faerie Mastermind's "Each player draws a card.", seven
+    /// for Wheel of Fortune's. A card that is no forced-draw finisher has none.
+    #[test]
+    fn a_forced_draw_keeps_the_cards_the_seat_draws() {
+        assert_eq!(forced_draw_keep(face("Faerie Mastermind")), Some(1));
+        assert_eq!(forced_draw_keep(face("Wheel of Fortune")), Some(7));
+        assert_eq!(forced_draw_keep(face("Thassa's Oracle")), None);
     }
 }

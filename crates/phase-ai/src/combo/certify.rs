@@ -113,19 +113,20 @@ use engine::game::engine::apply_as_current_for_simulation;
 use engine::game::game_object::GameObject;
 use engine::game::mana_sources::activatable_mana_actions_for_player;
 use engine::types::ability::{
-    AbilityCost, Effect, QuantityExpr, RepeatContinuation, TargetFilter, TargetRef,
+    AbilityCost, ControllerRef, Effect, FilterProp, QuantityExpr, RepeatContinuation, TargetFilter,
+    TargetRef, TypeFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{
-    GameState, LoopDetectionMode, ManaChoice, PayCostKind, WaitingFor,
+    CostResume, GameState, LoopDetectionMode, ManaChoice, PayCostKind, WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaType};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::resolution::ResolutionFrame;
-use engine::types::zones::Zone;
+use engine::types::zones::{ExileCostSourceZone, Zone};
 use engine::util::Deadline;
 
 use crate::combat_ai;
@@ -135,7 +136,7 @@ use crate::session::AiSession;
 use super::catalog::CatalogCombo;
 use super::drive::{self, Aim, Drive, FinishRule};
 use super::payoff::{self, FinishKind};
-use super::plan::Sight;
+use super::plan::{LibraryAccount, Sight};
 use super::progress::unseen_identities;
 
 /// The work one search may spend across every depth it tries: one unit for each
@@ -1052,6 +1053,12 @@ pub(super) struct Path {
     /// The index of the first step a drive played ([`super::drive`]), once
     /// the line drove: a line drives once. Rewound with the steps.
     drive_start: Option<usize>,
+    /// CR 701.23a: the library cards the seat could not see where the search
+    /// started that a search of its own library put where the line knows
+    /// them, from `found_from` on ([`Self::found`]); earlier entries are ones
+    /// a later search dropped. Rewound with the steps.
+    found: Vec<ObjectId>,
+    found_from: usize,
 }
 
 /// CR 401.2: an order-free library walk the line completed. Which of its
@@ -1086,6 +1093,8 @@ struct Mark {
     hidden: usize,
     walks: usize,
     drive_start: Option<usize>,
+    found: usize,
+    found_from: usize,
 }
 
 impl Path {
@@ -1098,6 +1107,8 @@ impl Path {
             hidden: self.hidden.len(),
             walks: self.walks.len(),
             drive_start: self.drive_start,
+            found: self.found.len(),
+            found_from: self.found_from,
         }
     }
 
@@ -1109,11 +1120,43 @@ impl Path {
         self.hidden.truncate(mark.hidden);
         self.walks.truncate(mark.walks);
         self.drive_start = mark.drive_start;
+        self.found.truncate(mark.found);
+        self.found_from = mark.found_from;
     }
 
     /// Whether the line played a drive.
     fn drove(&self) -> bool {
         self.drive_start.is_some()
+    }
+
+    /// CR 701.23a: the cards a search of the seat's own library found
+    /// ([`Self::found`]): known wherever they go, though the seat could not
+    /// see them where the search started.
+    pub(super) fn found(&self) -> &[ObjectId] {
+        &self.found[self.found_from..]
+    }
+
+    /// CR 701.23a + CR 701.24a: a search of the seat's own library at `state`
+    /// found `cards`. The library is shuffled after it, so a card found
+    /// earlier that is still in the library is unknown again.
+    fn search_found(&mut self, state: &GameState, cards: &[ObjectId]) {
+        let kept: Vec<ObjectId> = self
+            .found()
+            .iter()
+            .copied()
+            .filter(|id| {
+                state
+                    .objects
+                    .get(id)
+                    .is_some_and(|object| object.zone != Zone::Library)
+            })
+            .collect();
+        self.found_from = self.found.len();
+        for id in kept.into_iter().chain(cards.iter().copied()) {
+            if !self.found().contains(&id) {
+                self.found.push(id);
+            }
+        }
     }
 
     /// The answer the line last gave at a position with this [`lap_key`].
@@ -1237,11 +1280,13 @@ pub(super) struct Search<'a> {
     finishers: Vec<(String, Option<FinishKind>)>,
     /// CR 401.2: the library cards the seat could not see where the search
     /// started. Wherever a line moves one, it may only be exiled as fodder
-    /// until its owner's library is empty ([`Self::may_use_blind`]).
+    /// ([`is_unfiltered_graveyard_fodder_prompt`]) or found by a search of
+    /// the seat's own library ([`Path::found`]) until its owner's library is
+    /// empty ([`Self::may_use_blind`]).
     library_blind: HashSet<ObjectId>,
-    /// The drives already played from a priority position, by its
-    /// [`position_key`] and aim: each deepening pass meets them again.
-    drives: HashMap<(u64, Aim), Option<Drive>>,
+    /// The drives already played from a priority position, by [`DriveKey`]:
+    /// each deepening pass meets them again.
+    drives: HashMap<DriveKey, Option<Drive>>,
     /// Where the drive of the found line began ([`LineSearch::drive_start`]).
     drive_start: Option<usize>,
     pub(super) work: usize,
@@ -1439,10 +1484,75 @@ impl Search<'_> {
             .any(|(finisher, _)| finisher.eq_ignore_ascii_case(name))
     }
 
+    /// The names no escape cost may exile: the combo's pieces and the line's
+    /// finishers ([`Self::finishers`]).
+    pub(super) fn reserved_names(&self) -> impl Iterator<Item = &str> {
+        self.pieces
+            .iter()
+            .map(String::as_str)
+            .chain(self.finishers.iter().map(|(name, _)| name.as_str()))
+    }
+
     /// Whether `id` was a library card the seat could not see where the
     /// search started ([`Self::library_blind`]).
     pub(super) fn is_blind(&self, id: ObjectId) -> bool {
         self.library_blind.contains(&id)
+    }
+
+    /// [`Self::is_blind`] on `path`: a card a search of the seat's own
+    /// library found ([`Path::found`]) is no longer blind (CR 701.23a).
+    pub(super) fn is_blind_on(&self, path: &Path, id: ObjectId) -> bool {
+        self.is_blind(id) && !path.found().contains(&id)
+    }
+
+    /// CR 401.2: the cards the seat cannot see at `state` on `path`, for a
+    /// [`Sight::with_blind`]: those it could not see where the search started
+    /// ([`Self::unseen_at_root`]), but for the cards a search of its own
+    /// library found and the blind cards [`Self::may_use_blind`] allows.
+    pub(super) fn unseen_on(&self, state: &GameState, path: &Path) -> HashSet<ObjectId> {
+        self.unseen_at_root
+            .iter()
+            .copied()
+            .filter(|id| {
+                !path.found().contains(id)
+                    && !(self.is_blind(*id) && self.may_use_blind(state, *id))
+            })
+            .collect()
+    }
+
+    /// CR 701.23a: whether a search of the seat's own library may choose
+    /// `cards`, which may be cards it could not see where the search started.
+    /// Searching looks at every card of the library, so the line finds them
+    /// whatever its order, as long as each is surely there: each one the
+    /// seat's library, none a card the line may not name ([`Path::hidden`]),
+    /// and for each name at least as many copies certain in the library
+    /// ([`LibraryAccount::certain_in_library`]) as are chosen.
+    fn finds_in_own_library(&self, state: &GameState, path: &Path, cards: &[ObjectId]) -> bool {
+        let mut names: Vec<&str> = Vec::new();
+        for id in cards {
+            let Some(object) = state.objects.get(id) else {
+                return false;
+            };
+            if object.owner != self.player
+                || object.zone != Zone::Library
+                || path.hidden.contains(id)
+            {
+                return false;
+            }
+            names.push(&object.name);
+        }
+        let unseen = self.unseen_on(state, path);
+        let sight = Sight::with_blind(state, self.player, &unseen);
+        let Some(account) = LibraryAccount::new(state, self.player, &sight) else {
+            return false;
+        };
+        names.iter().all(|name| {
+            let chosen = names
+                .iter()
+                .filter(|other| other.eq_ignore_ascii_case(name))
+                .count();
+            account.certain_in_library(name) >= u32::try_from(chosen).unwrap_or(u32::MAX)
+        })
     }
 
     /// CR 401.2: whether a line may cast, activate or target `id`, a card the
@@ -1471,12 +1581,14 @@ impl Search<'_> {
     pub(super) fn breaches_firewall(
         &self,
         state: &GameState,
+        path: &Path,
         libraries_before: Option<&[usize]>,
     ) -> bool {
         self.rests_on_chance(state)
             || libraries_before.is_some_and(|before| library_grew(before, state))
             || state.stack.iter().any(|entry| {
-                self.is_blind(entry.source_id) && !self.may_use_blind(state, entry.source_id)
+                self.is_blind_on(path, entry.source_id)
+                    && !self.may_use_blind(state, entry.source_id)
             })
     }
 
@@ -1517,16 +1629,20 @@ impl Search<'_> {
         finishers
     }
 
-    /// The aims a drive from `state` is tried with, most promising first.
-    /// CR 104.2b: the seat mills itself only for a finisher that wins with an
-    /// empty library, which surely reaches its graveyard or hand (a copy the
-    /// deck list shows must be in the library, or one it sees), and only when
-    /// no card of its library notices being milled. CR 121.4 + CR 704.5b: it
-    /// mills its opponents only beside a finisher it sees outside its library
-    /// that makes each of them draw.
-    fn drive_aims(&self, state: &GameState) -> Vec<Aim> {
-        let sight = Sight::with_blind(state, self.player, &self.unseen_at_root);
-        let account = super::plan::LibraryAccount::new(state, self.player, &sight);
+    /// The aims a drive from `state` on `path` is tried with, most promising
+    /// first. CR 104.2b: the seat mills itself only for a finisher that wins
+    /// with an empty library, which surely reaches its graveyard or hand (one
+    /// it sees outside its library, or a copy the deck list shows must be in
+    /// the library that the finish rule lets the line cast once milled
+    /// unseen), and only when no card of its library notices being milled.
+    /// CR 121.4 + CR 704.5b: it mills its opponents only beside a finisher it
+    /// sees outside its library that makes each of them draw, keeping in its
+    /// own library the fewest cards such a finisher makes it draw
+    /// ([`payoff::forced_draw_keep`]).
+    fn drive_aims(&self, state: &GameState, path: &Path) -> Vec<Aim> {
+        let unseen = self.unseen_on(state, path);
+        let sight = Sight::with_blind(state, self.player, &unseen);
+        let account = LibraryAccount::new(state, self.player, &sight);
         let seen_outside_library = |name: &str| {
             state.objects.values().any(|object| {
                 object.owner == self.player
@@ -1538,29 +1654,44 @@ impl Search<'_> {
                     && sight.sees(object)
             })
         };
-        let finisher = |kind: FinishKind, reachable: &dyn Fn(&str) -> bool| {
+        let finishers = |kind: FinishKind| {
             self.finishers
                 .iter()
-                .any(|(name, of)| *of == Some(kind) && reachable(name))
+                .filter(move |(_, of)| *of == Some(kind))
+                .map(|(name, _)| name.as_str())
         };
         let mut aims = Vec::new();
         let mill_proof = account
             .as_ref()
             .is_some_and(|account| account.mill_proof(state).is_some());
+        let castable_once_milled = |name: &str| match self.finish {
+            FinishRule::Discover => true,
+            FinishRule::Reserved(names) => names
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(name)),
+        };
         let in_library = |name: &str| {
-            account
-                .as_ref()
-                .is_some_and(|account| account.certain_in_library(name) >= 1)
+            castable_once_milled(name)
+                && account
+                    .as_ref()
+                    .is_some_and(|account| account.certain_in_library(name) >= 1)
         };
         if mill_proof
-            && finisher(FinishKind::EmptyLibrary, &|name| {
-                in_library(name) || seen_outside_library(name)
-            })
+            && finishers(FinishKind::EmptyLibrary)
+                .any(|name| in_library(name) || seen_outside_library(name))
         {
             aims.push(Aim::Own);
         }
-        if finisher(FinishKind::ForcedDraw, &seen_outside_library) {
-            aims.push(Aim::Opponents { keep: 1 });
+        let keep = finishers(FinishKind::ForcedDraw)
+            .filter(|name| seen_outside_library(name))
+            .filter_map(|name| {
+                super::plan::deck_faces(state, self.player)
+                    .find(|face| face.name.eq_ignore_ascii_case(name))
+                    .and_then(payoff::forced_draw_keep)
+            })
+            .min();
+        if let Some(keep) = keep {
+            aims.push(Aim::Opponents { keep });
         }
         aims
     }
@@ -1577,13 +1708,13 @@ impl Search<'_> {
         if open || self.spent() || !drive::eligible(state, self.player, self.pieces) {
             return false;
         }
-        let key = position_key(state);
-        for aim in self.drive_aims(state) {
-            let drive = match self.drives.get(&(key, aim)) {
+        for aim in self.drive_aims(state, path) {
+            let key = DriveKey::of(state, aim, path);
+            let drive = match self.drives.get(&key) {
                 Some(drive) => drive.clone(),
                 None => {
                     let drive = drive::run(self, state, path, aim);
-                    self.drives.insert((key, aim), drive.clone());
+                    self.drives.insert(key, drive.clone());
                     drive
                 }
             };
@@ -1846,7 +1977,7 @@ impl Search<'_> {
         loop {
             // CR 401.2: what a line may not rest on, read after every apply.
             // A library growing matters only once the line has milled.
-            if self.breaches_firewall(&state, path.drove().then_some(libraries.as_slice())) {
+            if self.breaches_firewall(&state, path, path.drove().then_some(libraries.as_slice())) {
                 return Settled::Dead;
             }
             libraries = library_sizes(&state);
@@ -2613,35 +2744,43 @@ impl Search<'_> {
             });
         }
         // CR 401.2: a card the seat could not see in a library where the
-        // search started is no card the line may name, but as fodder for a
-        // cost that exiles cards from a zone (any of them pays it alike),
-        // until [`Self::may_use_blind`] allows it.
-        let fodder_prompt = matches!(
-            state.waiting_for,
-            WaitingFor::PayCost {
-                kind: PayCostKind::ExileFromZone { .. },
+        // search started is no card the line may name, until
+        // [`Self::may_use_blind`] allows it, but as fodder for a cost that
+        // exiles any other cards from the seat's graveyard (any of them pays
+        // it alike), and as a card a search of the seat's own library finds
+        // (CR 701.23a: it looks at every card there, whatever the order).
+        let fodder_prompt = is_unfiltered_graveyard_fodder_prompt(state, self.player);
+        let own_search = matches!(
+            &state.waiting_for,
+            WaitingFor::SearchChoice {
+                player,
+                library_owner: Some(owner),
                 ..
-            }
+            } if *player == self.player && *owner == self.player
         );
-        actions.retain(|action| {
-            (fodder_prompt && matches!(action, GameAction::SelectCards { .. }))
-                || action
-                    .related_object_ids()
-                    .iter()
-                    .all(|id| !self.is_blind(*id) || self.may_use_blind(state, *id))
+        actions.retain(|action| match action {
+            GameAction::SelectCards { .. } if fodder_prompt => true,
+            GameAction::SelectCards { cards }
+                if own_search && self.finds_in_own_library(state, path, cards) =>
+            {
+                true
+            }
+            _ => action
+                .related_object_ids()
+                .iter()
+                .all(|id| !self.is_blind_on(path, *id) || self.may_use_blind(state, *id)),
         });
         // Once the line drove, an escape cost is paid as the drive pays one
-        // ([`drive::fodder`]): never with the finisher.
+        // ([`drive::fodder`]): never with the finisher, and only while enough
+        // fodder stays whatever order the seat's library was in
+        // ([`drive::worst_case_fodder`]).
         let drive_fodder = match &state.waiting_for {
-            WaitingFor::PayCost {
-                kind: PayCostKind::ExileFromZone { .. },
-                choices,
-                count,
-                ..
-            } if path.drove() => {
-                let fodder = drive::fodder(self, state, Some(choices), &path.hidden);
-                (fodder.len() >= *count).then(|| GameAction::SelectCards {
-                    cards: fodder[..*count].to_vec(),
+            WaitingFor::PayCost { choices, count, .. } if path.drove() && fodder_prompt => {
+                let fodder = drive::fodder(self, state, Some(choices), path);
+                (drive::worst_case_fodder(self, state, Some(choices), path) >= *count).then(|| {
+                    GameAction::SelectCards {
+                        cards: fodder[..*count].to_vec(),
+                    }
                 })
             }
             _ => None,
@@ -3009,6 +3148,11 @@ impl Search<'_> {
                 position_key(&state).hash(&mut hasher);
                 reach.stages_left.hash(&mut hasher);
                 path.taken.len().hash(&mut hasher);
+                // What the line may name there: a drive played, cards hidden
+                // or found make another position of the search.
+                path.drove().hash(&mut hasher);
+                sorted(&path.hidden).hash(&mut hasher);
+                sorted(path.found()).hash(&mut hasher);
                 hasher.finish()
             };
             if self
@@ -3047,6 +3191,19 @@ impl Search<'_> {
             }
             let step = path.mark();
             self.record(path, &state, &action);
+            if let (
+                WaitingFor::SearchChoice {
+                    player,
+                    library_owner: Some(owner),
+                    ..
+                },
+                GameAction::SelectCards { cards },
+            ) = (&state.waiting_for, &action)
+            {
+                if *player == self.player && *owner == self.player {
+                    path.search_found(&state, cards);
+                }
+            }
             let mut next = state.clone();
             let declaration = at_offer && matches!(action, GameAction::DeclareShortcut { .. });
             let (below, declarations) = if declaration {
@@ -3111,6 +3268,126 @@ fn apply_cost(state: &GameState, action: &GameAction) -> usize {
         _ => 0,
     };
     1 + state.battlefield.len() / PERMANENTS_PER_WORK + repetitions
+}
+
+/// A drive's key in [`Search::drives`]: the priority position, the aim, and
+/// what the line may name there. The same position reached with other cards
+/// hidden ([`Path::hidden`]) or found ([`Path::found`]) is another drive.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DriveKey {
+    position: u64,
+    aim: Aim,
+    hidden: Vec<ObjectId>,
+    found: Vec<ObjectId>,
+}
+
+impl DriveKey {
+    fn of(state: &GameState, aim: Aim, path: &Path) -> Self {
+        DriveKey {
+            position: position_key(state),
+            aim,
+            hidden: sorted(&path.hidden),
+            found: sorted(path.found()),
+        }
+    }
+}
+
+fn sorted(ids: &[ObjectId]) -> Vec<ObjectId> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+/// CR 702.138a + CR 401.2: whether `state` asks `seat` to exile other cards
+/// from its graveyard to a cost any of them pays alike: a non-self graveyard
+/// exile leg with no filter beyond "another card in your graveyard"
+/// (Underworld Breach's escape: "exile three other cards from your
+/// graveyard"), offered every graveyard card but the one cast. Only there is
+/// a card the seat could not see where the search started no card the line
+/// names: which cards a filtered cost or a hand cost may take rests on what
+/// they are. Fails closed on any cost it cannot read.
+pub(super) fn is_unfiltered_graveyard_fodder_prompt(state: &GameState, seat: PlayerId) -> bool {
+    let WaitingFor::PayCost {
+        player,
+        kind:
+            PayCostKind::ExileFromZone {
+                zone: ExileCostSourceZone::Graveyard,
+            },
+        choices,
+        resume,
+        ..
+    } = &state.waiting_for
+    else {
+        return false;
+    };
+    let (cost, source) = match resume {
+        CostResume::SpellCost { spell, cost, .. } => (Some(cost.as_ref()), spell.object_id),
+        CostResume::Spell { spell } => (spell.activation_cost.as_ref(), spell.object_id),
+        _ => return false,
+    };
+    let unfiltered = cost
+        .and_then(graveyard_exile_leg)
+        .is_some_and(|filter| filter.is_none_or(is_any_other_graveyard_card));
+    *player == seat
+        && unfiltered
+        && state
+            .graveyard_of(seat)
+            .iter()
+            .all(|id| *id == source || choices.contains(id))
+}
+
+/// The filter of the first non-self exile leg of `cost` that takes cards from
+/// a hand or graveyard, the leg an exile prompt pays, when it is a graveyard
+/// one. `None` when that leg is a hand one or there is none.
+fn graveyard_exile_leg(cost: &AbilityCost) -> Option<Option<&TargetFilter>> {
+    fn first_leg(cost: &AbilityCost) -> Option<(Zone, Option<&TargetFilter>)> {
+        match cost {
+            AbilityCost::Exile {
+                filter: Some(TargetFilter::SelfRef),
+                ..
+            } => None,
+            AbilityCost::Exile {
+                zone: Some(zone @ (Zone::Hand | Zone::Graveyard)),
+                filter,
+                ..
+            } => Some((*zone, filter.as_ref())),
+            AbilityCost::Composite { costs } => costs.iter().find_map(first_leg),
+            _ => None,
+        }
+    }
+    match first_leg(cost)? {
+        (Zone::Graveyard, filter) => Some(filter),
+        _ => None,
+    }
+}
+
+/// Whether `filter` takes any other card of the seat's graveyard: no type,
+/// colour, mana value, keyword or other property beyond "another" and "in
+/// your graveyard".
+fn is_any_other_graveyard_card(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Any => true,
+        TargetFilter::Typed(typed) => {
+            typed
+                .type_filters
+                .iter()
+                .all(|type_filter| matches!(type_filter, TypeFilter::Card | TypeFilter::Any))
+                && typed
+                    .controller
+                    .as_ref()
+                    .is_none_or(|controller| *controller == ControllerRef::You)
+                && typed.properties.iter().all(|property| {
+                    matches!(
+                        property,
+                        FilterProp::Another
+                            | FilterProp::InZone {
+                                zone: Zone::Graveyard
+                            }
+                    )
+                })
+        }
+        _ => false,
+    }
 }
 
 /// The number of cards in each seat's library, in seat order.
@@ -3327,13 +3604,46 @@ mod tests {
             step_over(&state, 1, GameAction::PassPriority),
             step_over(&state, 0, next.clone()),
         ]);
-        assert_eq!(line.step_for(&state, P0), Some(next));
+        assert_eq!(line.step_for(&state, P0), Some(next.clone()));
 
         // A pass from another turn is a game that left the line.
         let mut stale = PlannedLine::new(vec![step_over(&state, 1, GameAction::PassPriority)]);
         let mut later = state.clone();
         later.turn_number += 1;
         assert_eq!(stale.step_for(&later, P0), None);
+
+        let pass = || GameAction::PassPriority;
+        // A pass at the stack the game stands at is the step itself; at
+        // another prompt it is a game that left the line.
+        let mut here = PlannedLine::new(vec![step_over(&state, 0, pass())]);
+        assert_eq!(here.step_for(&state, P0), Some(pass()));
+        let mut elsewhere = step_over(&state, 0, pass());
+        elsewhere.at.prompt = "TargetSelection";
+        let mut elsewhere = PlannedLine::new(vec![elsewhere, step_over(&state, 0, next.clone())]);
+        assert_eq!(elsewhere.step_for(&state, P0), None);
+
+        // A pass over a shallower stack than the game's is no pass the engine
+        // made for the seat.
+        let deeper = crate::test_support::with_landfall_triggers(&state, P0);
+        assert_eq!(deeper.stack.len(), 1, "reach: a stack");
+        let mut shallower = PlannedLine::new(vec![
+            step_over(&deeper, 0, pass()),
+            step_over(&deeper, 1, next.clone()),
+        ]);
+        assert_eq!(shallower.step_for(&deeper, P0), None);
+
+        // Nor is one in another phase of the same turn.
+        let mut in_combat = step_over(&state, 2, pass());
+        in_combat.at.phase = Phase::BeginCombat;
+        let mut in_combat = PlannedLine::new(vec![in_combat, step_over(&state, 0, next.clone())]);
+        assert_eq!(in_combat.step_for(&state, P0), None);
+
+        // And only a pass is skipped.
+        let mut acted = PlannedLine::new(vec![
+            step_over(&state, 2, next.clone()),
+            step_over(&state, 0, next),
+        ]);
+        assert_eq!(acted.step_for(&state, P0), None);
     }
 
     fn search(state: &GameState, pieces: &[&str]) -> (SearchOutcome, TakeStats) {
@@ -5384,22 +5694,28 @@ mod tests {
     /// being milled (Gaea's Blessing shuffles the graveyard into the library;
     /// Kozilek, Butcher of Truth and Ulamog, the Infinite Gyre shuffle it in
     /// too) rules out a drive that mills the seat's own library. Reach: a
-    /// library of Wastes alone allows it.
+    /// library of Wastes alone allows it, for a finisher the line may cast
+    /// once milled unseen: a reserved one, or any in a rehearsal. A game that
+    /// reserved no finisher never mills itself for one it could not cast.
     #[test]
     fn a_card_that_notices_a_mill_rules_out_milling_the_seat() {
-        let aims = |card: &'static str| {
+        let reserved = [ORACLE.to_string()];
+        let aims = |card: &'static str, finish: FinishRule<'_>| {
             let state = led_table(&library_with(card, 5, 10));
-            let mut search = Search::new(
-                P0,
-                &[],
-                Deadline::none(),
-                MAX_WORK,
-                FinishRule::Reserved(&[]),
-            );
+            let mut search = Search::new(P0, &[], Deadline::none(), MAX_WORK, finish);
             search.begin(&state, &HashSet::new());
-            search.drive_aims(&state)
+            search.drive_aims(&state, &Path::default())
         };
-        assert_eq!(aims(ORACLE), vec![Aim::Own], "reach: an inert library");
+        assert_eq!(
+            aims(ORACLE, FinishRule::Reserved(&reserved)),
+            vec![Aim::Own],
+            "reach: an inert library"
+        );
+        assert_eq!(aims(ORACLE, FinishRule::Discover), vec![Aim::Own]);
+        assert!(
+            !aims(ORACLE, FinishRule::Reserved(&[])).contains(&Aim::Own),
+            "an Oracle the game may not cast once milled"
+        );
         for card in [
             "Gaea's Blessing",
             "Kozilek, Butcher of Truth",
@@ -5413,11 +5729,13 @@ mod tests {
                 &[],
                 Deadline::none(),
                 MAX_WORK,
-                FinishRule::Reserved(&[]),
+                FinishRule::Reserved(&reserved),
             );
             search.begin(&state, &HashSet::new());
             assert!(
-                !search.drive_aims(&state).contains(&Aim::Own),
+                !search
+                    .drive_aims(&state, &Path::default())
+                    .contains(&Aim::Own),
                 "{card} in the deck list"
             );
         }
@@ -5441,7 +5759,7 @@ mod tests {
         let mut search = Search::new(P0, &pieces, Deadline::none(), 600, FinishRule::Discover);
         search.begin(&state, &HashSet::new());
         assert!(
-            search.drive_aims(&state).is_empty(),
+            search.drive_aims(&state, &Path::default()).is_empty(),
             "no finisher to drive for"
         );
         let drive = drive::run(
@@ -5523,5 +5841,493 @@ mod tests {
             assert_eq!(drive.state.library_of(PlayerId(opponent)).len(), 0);
         }
         assert!(!drive.state.library_of(P0).is_empty());
+    }
+
+    /// CR 121.4 + CR 704.5b: two players, Faerie Mastermind ("{3}{U}: Each
+    /// player draws a card.") out beside the Diamond, so the drive mills the
+    /// opponent out, keeping one card for the seat's own draw. Under Cursed
+    /// Totem ("Activated abilities of creatures can't be activated.") the
+    /// Mastermind cannot make the opponent draw: the drive still empties the
+    /// opponent's library, and the game goes on, so no line is certified.
+    /// Reach: without the Totem the line wins.
+    #[test]
+    fn milling_the_opponents_out_with_a_forced_draw_that_cannot_happen_is_no_win() {
+        let pieces: Vec<String> = BREACH_LED.iter().map(|piece| piece.to_string()).collect();
+        let table = |board: &[&str]| {
+            breach_table(
+                2,
+                &["Underworld Breach", "Brain Freeze"],
+                board,
+                &["Wastes"; 30],
+                9,
+            )
+        };
+        let open = table(&["Lion's Eye Diamond", "Faerie Mastermind"]);
+        let mut search = Search::new(
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&[]),
+        );
+        assert!(
+            matches!(search.run(&open, &HashSet::new()), SearchOutcome::Found(_)),
+            "reach: the Mastermind finishes"
+        );
+        let locked = table(&["Lion's Eye Diamond", "Faerie Mastermind", "Cursed Totem"]);
+        let mut search = Search::new(
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&[]),
+        );
+        search.begin(&locked, &HashSet::new());
+        assert_eq!(
+            search.drive_aims(&locked, &Path::default()),
+            vec![Aim::Opponents { keep: 1 }]
+        );
+        let mut search = Search::new(
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&[]),
+        );
+        let outcome = search.run(&locked, &HashSet::new());
+        assert!(
+            search
+                .drives
+                .values()
+                .flatten()
+                .any(|drive| drive.state.library_of(P1).is_empty()),
+            "a drive milled P1 out"
+        );
+        assert!(!matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// A drive is kept by what the line may name where it starts: the same
+    /// position reached with a card hidden ([`Path::hidden`]) is another
+    /// drive, never the one played without it.
+    #[test]
+    fn a_drive_is_kept_apart_for_each_set_of_cards_the_line_may_name() {
+        let finish = [ORACLE.to_string()];
+        let state = led_table(&library_with(ORACLE, 10, 20));
+        let pieces: Vec<String> = BREACH_LED.iter().map(|piece| piece.to_string()).collect();
+        let mut search = Search::new(
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&finish),
+        );
+        search.begin(&state, &HashSet::new());
+        let reach = Reach {
+            depth: DEPTHS[0],
+            stages_left: STAGES,
+            free_declarations: 0,
+            stage_board: search.stage_board(&state),
+        };
+        let walked = state.library_of(P0)[0];
+        let hidden = Path {
+            hidden: vec![walked],
+            ..Path::default()
+        };
+        assert_ne!(
+            DriveKey::of(&state, Aim::Own, &Path::default()),
+            DriveKey::of(&state, Aim::Own, &hidden)
+        );
+        for (drives, hidden) in [(1, Vec::new()), (2, vec![walked])] {
+            let mut path = Path {
+                hidden,
+                ..Path::default()
+            };
+            search.try_drives(&state, &reach, &mut path);
+            assert_eq!(search.drives.len(), drives);
+        }
+    }
+
+    /// `count` cards from the top of P0's library moved to its graveyard.
+    fn mill_top(state: &mut GameState, count: usize) {
+        let top: Vec<ObjectId> = state.library_of(P0).iter().copied().take(count).collect();
+        for id in top {
+            engine::game::zones::move_to_zone(state, id, Zone::Graveyard, &mut Vec::new());
+        }
+    }
+
+    /// P0 in its first main phase with `hand`, `graveyard` and `board` beside
+    /// three Islands, two Mountains and a Swamp, its library the real cards
+    /// `library` (top first), P1 thirty Wastes, each deck list registered.
+    fn exile_table(
+        hand: &[&str],
+        graveyard: &[&str],
+        board: &[&str],
+        library: &[&str],
+    ) -> GameState {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for name in library {
+            scenario.add_real_card(P0, name, Zone::Library, db);
+        }
+        scenario.with_library_top(P1, &["Wastes"; 30]);
+        for name in hand {
+            scenario.add_real_card(P0, name, Zone::Hand, db);
+        }
+        for name in graveyard {
+            scenario.add_real_card(P0, name, Zone::Graveyard, db);
+        }
+        for name in [
+            "Island", "Island", "Island", "Mountain", "Mountain", "Swamp",
+        ]
+        .iter()
+        .chain(board)
+        {
+            scenario.add_real_card(P0, name, Zone::Battlefield, db);
+        }
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.all_card_names = db.card_names();
+        state.card_db = Some(crate::test_support::shared_integration_card_db_handle());
+        crate::test_support::register_deck_lists(state, Some(db));
+        runner.state().clone()
+    }
+
+    /// `state` played on from casting `card` to its first exile cost prompt.
+    fn at_exile_prompt(state: &GameState, card: ObjectId) -> GameState {
+        fn answered(state: &GameState, depth: usize) -> Option<GameState> {
+            if matches!(
+                state.waiting_for,
+                WaitingFor::PayCost {
+                    kind: PayCostKind::ExileFromZone { .. },
+                    ..
+                }
+            ) {
+                return Some(state.clone());
+            }
+            if depth == 0 || matches!(state.waiting_for, WaitingFor::Priority { .. }) {
+                return None;
+            }
+            AiDecisionContract::issue(state, P0)
+                .candidates
+                .into_iter()
+                .filter(|candidate| !matches!(candidate.action, GameAction::CancelCast))
+                .find_map(|candidate| {
+                    let mut next = state.clone();
+                    apply_as_current_for_simulation(&mut next, candidate.action).ok()?;
+                    answered(&next, depth - 1)
+                })
+        }
+        AiDecisionContract::issue(state, P0)
+            .candidates
+            .into_iter()
+            .filter(|candidate| {
+                matches!(&candidate.action, GameAction::CastSpell { object_id, .. } if *object_id == card)
+            })
+            .find_map(|candidate| {
+                let mut next = state.clone();
+                apply_as_current_for_simulation(&mut next, candidate.action).ok()?;
+                answered(&next, 6)
+            })
+            .expect("reach: an exile cost prompt")
+    }
+
+    /// The answers the search keeps at `prompt` for a search from `root`.
+    fn kept_answers(root: &GameState, prompt: &GameState) -> Vec<GameAction> {
+        let mut search = Search::new(
+            P0,
+            &[],
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&[]),
+        );
+        search.begin(root, &HashSet::new());
+        let reach = Reach {
+            depth: DEPTHS[0],
+            stages_left: STAGES,
+            free_declarations: 0,
+            stage_board: search.stage_board(prompt),
+        };
+        search
+            .options(prompt, &Path::default(), &reach, None)
+            .actions
+    }
+
+    fn selects(actions: &[GameAction], card: ObjectId) -> bool {
+        actions.iter().any(
+            |action| matches!(action, GameAction::SelectCards { cards } if cards.contains(&card)),
+        )
+    }
+
+    fn offered(state: &GameState) -> Vec<GameAction> {
+        AiDecisionContract::issue(state, P0)
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.action)
+            .collect()
+    }
+
+    /// CR 401.2 + CR 601.2h: Stitched Drake ("As an additional cost to cast
+    /// this spell, exile a creature card from your graveyard.") with Grizzly
+    /// Bears milled unseen, the one card in the graveyard. Whether the Bears
+    /// can pay rests on what the card is, so the line never exiles it, though
+    /// the engine offers it and it is every card the cost may take.
+    #[test]
+    fn a_filtered_graveyard_exile_cost_never_takes_a_card_milled_unseen() {
+        let root = exile_table(&["Stitched Drake"], &[], &[], &["Grizzly Bears", "Wastes"]);
+        let bears = object_named(&root, "Grizzly Bears");
+        let drake = object_named(&root, "Stitched Drake");
+        let mut milled = root.clone();
+        mill_top(&mut milled, 1);
+        let prompt = at_exile_prompt(&milled, drake);
+        let WaitingFor::PayCost { choices, .. } = &prompt.waiting_for else {
+            unreachable!();
+        };
+        assert_eq!(
+            choices.as_slice(),
+            &[bears],
+            "reach: the Bears are the graveyard"
+        );
+        assert!(
+            selects(&offered(&prompt), bears),
+            "reach: the engine offers it"
+        );
+        assert!(!is_unfiltered_graveyard_fodder_prompt(&prompt, P0));
+        assert!(!selects(&kept_answers(&root, &prompt), bears));
+    }
+
+    /// CR 401.2 + CR 702.74a: Fury's evoke cost ("Exile a red card from your
+    /// hand.") with Lightning Bolt drawn unseen: which cards pay it rests on
+    /// what they are, so the line never exiles the Bolt.
+    #[test]
+    fn a_hand_exile_cost_never_takes_a_card_drawn_unseen() {
+        let root = exile_table(&["Fury"], &[], &[], &["Lightning Bolt", "Wastes"]);
+        let bolt = object_named(&root, "Lightning Bolt");
+        let fury = object_named(&root, "Fury");
+        let mut drawn = root.clone();
+        engine::game::zones::move_to_zone(&mut drawn, bolt, Zone::Hand, &mut Vec::new());
+        let prompt = at_exile_prompt(&drawn, fury);
+        assert!(matches!(
+            prompt.waiting_for,
+            WaitingFor::PayCost {
+                kind: PayCostKind::ExileFromZone {
+                    zone: ExileCostSourceZone::Hand
+                },
+                ..
+            }
+        ));
+        assert!(
+            selects(&offered(&prompt), bolt),
+            "reach: the engine offers it"
+        );
+        assert!(!is_unfiltered_graveyard_fodder_prompt(&prompt, P0));
+        assert!(!selects(&kept_answers(&root, &prompt), bolt));
+    }
+
+    /// CR 702.138a: Underworld Breach's escape ("exile three other cards from
+    /// your graveyard") takes any other graveyard card alike, so three cards
+    /// milled unseen pay it for Dark Ritual cast from the graveyard.
+    #[test]
+    fn an_unfiltered_escape_cost_takes_cards_milled_unseen() {
+        let root = exile_table(
+            &[],
+            &["Dark Ritual"],
+            &["Underworld Breach"],
+            &["Wastes", "Wastes", "Wastes", "Wastes"],
+        );
+        let ritual = object_named(&root, "Dark Ritual");
+        let mut milled = root.clone();
+        mill_top(&mut milled, 3);
+        let wastes = milled.graveyard_of(P0)[1];
+        let prompt = at_exile_prompt(&milled, ritual);
+        assert!(is_unfiltered_graveyard_fodder_prompt(&prompt, P0));
+        assert!(selects(&kept_answers(&root, &prompt), wastes));
+    }
+
+    /// The Lion's Eye Diamond table over `library`, with `copies` (an extra
+    /// Brain Freeze and an extra Thassa's Oracle) on top or at the bottom of
+    /// twenty Wastes.
+    fn spare_copies_table(on_top: bool) -> GameState {
+        let copies = ["Brain Freeze", ORACLE, ORACLE];
+        let mut library = vec!["Wastes"; 20];
+        if on_top {
+            library.splice(0..0, copies);
+        } else {
+            library.extend(copies);
+        }
+        led_table(&library)
+    }
+
+    /// CR 401.2 + CR 702.138a: an extra Brain Freeze and an extra Oracle,
+    /// milled first or still at the bottom of the library: the escape fodder
+    /// the seat can count on is the same, since a card it could not see may be
+    /// either in any order. So are the drive's copy plan and the line found.
+    #[test]
+    fn the_fodder_the_seat_counts_on_does_not_rest_on_its_library_order() {
+        let finish = [ORACLE.to_string()];
+        let pieces: Vec<String> = BREACH_LED.iter().map(|piece| piece.to_string()).collect();
+        let worst = |on_top: bool| {
+            let root = spare_copies_table(on_top);
+            let mut milled = root.clone();
+            mill_top(&mut milled, 4);
+            let mut search = Search::new(
+                P0,
+                &pieces,
+                Deadline::none(),
+                MAX_WORK,
+                FinishRule::Reserved(&finish),
+            );
+            search.begin(&root, &HashSet::new());
+            let path = Path::default();
+            (
+                drive::worst_case_fodder(&search, &milled, None, &path),
+                drive::fodder(&search, &milled, None, &path).len(),
+            )
+        };
+        let (top, top_fodder) = worst(true);
+        let (bottom, bottom_fodder) = worst(false);
+        assert_eq!(
+            (top_fodder, bottom_fodder),
+            (1, 4),
+            "reach: the orders differ"
+        );
+        // Four cards milled unseen, three unseen copies reserved.
+        assert_eq!((top, bottom), (1, 1));
+
+        let drove = |on_top: bool| {
+            let state = spare_copies_table(on_top);
+            let mut search = Search::new(
+                P0,
+                &pieces,
+                Deadline::none(),
+                MAX_WORK,
+                FinishRule::Reserved(&finish),
+            );
+            search.begin(&state, &HashSet::new());
+            let drive = drive::run(&mut search, &state, &Path::default(), Aim::Own)
+                .expect("reach: the drive mills");
+            (drive.steps.len(), drive.state.library_of(P0).len())
+        };
+        assert_eq!(drove(true), drove(false));
+
+        let found = |on_top: bool| {
+            let search = drive_search(
+                &spare_copies_table(on_top),
+                &BREACH_LED,
+                FinishRule::Reserved(&finish),
+            );
+            match search.outcome {
+                SearchOutcome::Found(steps) => Some((steps.len(), search.drive_start)),
+                _ => None,
+            }
+        };
+        let top = found(true);
+        assert!(top.is_some(), "reach: the line wins");
+        assert_eq!(top, found(false));
+    }
+
+    /// CR 701.23a + CR 104.2b: Demonic Tutor finds Thassa's Oracle wherever
+    /// it is in the library (searching looks at every card), Demonic
+    /// Consultation then exiles the library, and the Oracle wins. The line is
+    /// the same with the Oracle on top and at the bottom.
+    #[test]
+    fn a_tutored_card_is_found_in_any_library_order() {
+        let pieces = [ORACLE, "Demonic Consultation", "Demonic Tutor"];
+        let line = |at: usize| {
+            let state = tutor_table(at, false);
+            let oracle = object_named(&state, ORACLE);
+            let (outcome, _) = search(&state, &pieces);
+            let SearchOutcome::Found(steps) = outcome else {
+                panic!("Oracle at {at}: no line");
+            };
+            assert!(
+                steps.iter().any(|step| matches!(
+                    step.action(),
+                    GameAction::SelectCards { cards } if cards == &vec![oracle]
+                )),
+                "the Tutor found the Oracle"
+            );
+            assert!(matches!(
+                replayed(state, &steps),
+                WaitingFor::GameOver { winner: Some(P0) }
+            ));
+            steps
+                .iter()
+                .map(|step| std::mem::discriminant(step.action()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(line(0), line(10));
+    }
+
+    /// CR 701.23a + CR 406.3: a card of the seat's exiled face down may be
+    /// the one Thassa's Oracle the deck list holds, so the Oracle is no card
+    /// surely in the library, and Demonic Tutor never picks it.
+    #[test]
+    fn a_search_never_picks_a_card_not_surely_in_the_library() {
+        let state = tutor_table(5, true);
+        let (outcome, _) = search(&state, &[ORACLE, "Demonic Consultation", "Demonic Tutor"]);
+        assert!(!matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// Demonic Tutor and Demonic Consultation in hand beside three Islands and
+    /// three Swamps, Thassa's Oracle at `at` among ten Wastes in the library,
+    /// and, when `face_down`, one more Wastes exiled face down.
+    fn tutor_table(at: usize, face_down: bool) -> GameState {
+        let mut library = library_with(ORACLE, at, 10);
+        if face_down {
+            library.push("Wastes");
+        }
+        let mut state = pact_table(
+            &["Demonic Tutor", "Demonic Consultation"],
+            &["Swamp"],
+            &[],
+            &library,
+            true,
+        );
+        if face_down {
+            let last = *state.library_of(P0).last().expect("a library");
+            engine::game::zones::move_to_zone(&mut state, last, Zone::Exile, &mut Vec::new());
+            state
+                .objects
+                .get_mut(&last)
+                .expect("the exiled card")
+                .face_down = true;
+        }
+        state
+    }
+
+    /// CR 104.2b + CR 121.4: three forced-draw finishers that sort ahead of
+    /// Thassa's Oracle in the deck list, unseen in the library beside it,
+    /// leave the Oracle a finisher, and the line that mills the seat's own
+    /// library into it is still found. Each of the four may be among the
+    /// first cards milled, so none of those counts as escape fodder for sure
+    /// ([`drive::worst_case_fodder`]): three cards already in the graveyard
+    /// pay the first escape.
+    #[test]
+    fn forced_draw_finishers_never_crowd_out_the_oracle() {
+        let finish = [ORACLE.to_string()];
+        let mut library = vec!["Day's Undoing", "Echo of Eons", "Faerie Mastermind"];
+        library.extend(library_with(ORACLE, 10, 20));
+        let state = exile_table(
+            &["Underworld Breach", "Brain Freeze"],
+            &["Wastes"; 3],
+            &["Lion's Eye Diamond"],
+            &library,
+        );
+        let mut search = Search::new(
+            P0,
+            &[],
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&finish),
+        );
+        search.begin(&state, &HashSet::new());
+        assert!(search.is_finisher(ORACLE));
+        assert_eq!(search.drive_aims(&state, &Path::default()), vec![Aim::Own]);
+        let line = drive_search(&state, &BREACH_LED, FinishRule::Reserved(&finish));
+        assert!(matches!(line.outcome, SearchOutcome::Found(_)));
     }
 }
