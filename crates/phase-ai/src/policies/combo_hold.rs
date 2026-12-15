@@ -152,6 +152,7 @@ mod tests {
             cast: vec!["Payoff".to_string()],
             setup: Vec::new(),
             makes: Vec::new(),
+            finish: Vec::new(),
         });
         // P1's reply as `decider`'s search scores it.
         let score = |decider: PlayerId, session: Arc<AiSession>| {

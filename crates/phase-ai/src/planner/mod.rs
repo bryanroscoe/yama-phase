@@ -8027,6 +8027,7 @@ mod combo_progress_tests {
             cast: vec!["Power Artifact".to_string()],
             setup: Vec::new(),
             makes: Vec::new(),
+            finish: Vec::new(),
         }
     }
 

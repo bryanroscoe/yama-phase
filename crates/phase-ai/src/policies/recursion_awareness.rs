@@ -29,13 +29,12 @@ use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{EscapeCost, FlashbackCost, Keyword, KeywordKind};
 use engine::types::mana::ManaCost;
-use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::statics::StaticMode;
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
-use crate::ability_chain::collect_chain_effects;
+use crate::ability_chain::{collect_chain_effects, sacrifices_itself_at_end_step};
 use crate::cast_facts::cast_facts_for_object;
 use crate::features::lifegain::filter_is_opponent_scoped;
 use crate::features::DeckFeatures;
@@ -228,28 +227,6 @@ fn escape_exile_count(cost: &EscapeCost) -> u32 {
     exile
 }
 
-/// Whether a permanent sacrifices itself at the beginning of the end step
-/// (Underworld Breach), so what it grants is gone by the next turn.
-fn sacrifices_itself_at_end_step(object: &GameObject) -> bool {
-    object
-        .trigger_definitions
-        .iter_unchecked()
-        .map(|entry| &entry.definition)
-        .any(|trigger| {
-            trigger.mode == TriggerMode::Phase
-                && trigger.phase == Some(Phase::End)
-                && trigger.execute.as_deref().is_some_and(|execute| {
-                    matches!(
-                        &*execute.effect,
-                        Effect::Sacrifice {
-                            target: TargetFilter::SelfRef,
-                            ..
-                        }
-                    )
-                })
-        })
-}
-
 /// Card-local class check for a same-turn graveyard-casting enabler, or
 /// `None`:
 ///
@@ -317,7 +294,14 @@ pub(super) fn same_turn_graveyard_enabler(
             counts_later_arrivals,
         });
     }
-    if core.contains(&CoreType::Land) || !sacrifices_itself_at_end_step(object) {
+    if core.contains(&CoreType::Land)
+        || !sacrifices_itself_at_end_step(
+            object
+                .trigger_definitions
+                .iter_unchecked()
+                .map(|entry| &entry.definition),
+        )
+    {
         return None;
     }
     let mut grants = Vec::new();
@@ -4183,6 +4167,7 @@ mod tests {
     };
     use engine::types::identifiers::{CardId, ObjectId};
     use engine::types::keywords::Keyword;
+    use engine::types::phase::Phase;
     use engine::types::player::PlayerId;
 
     #[test]
