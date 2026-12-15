@@ -2770,10 +2770,10 @@ impl Search<'_> {
                 .iter()
                 .all(|id| !self.is_blind_on(path, *id) || self.may_use_blind(state, *id)),
         });
-        // Once the line drove, an escape cost is paid as the drive pays one
-        // ([`drive::fodder`]): never with the finisher, and only while enough
-        // fodder stays whatever order the seat's library was in
-        // ([`drive::worst_case_fodder`]).
+        // Once the line drove, the drive's own answer to an escape cost
+        // ([`drive::fodder`]: no piece, no finisher) joins the engine's and
+        // leads them, when enough fodder stays whatever order the seat's
+        // library was in ([`drive::worst_case_fodder`]).
         let drive_fodder = match &state.waiting_for {
             WaitingFor::PayCost { choices, count, .. } if path.drove() && fodder_prompt => {
                 let fodder = drive::fodder(self, state, Some(choices), path);
@@ -3617,7 +3617,7 @@ mod tests {
         // another prompt it is a game that left the line.
         let mut here = PlannedLine::new(vec![step_over(&state, 0, pass())]);
         assert_eq!(here.step_for(&state, P0), Some(pass()));
-        let mut elsewhere = step_over(&state, 0, pass());
+        let mut elsewhere = step_over(&state, 2, pass());
         elsewhere.at.prompt = "TargetSelection";
         let mut elsewhere = PlannedLine::new(vec![elsewhere, step_over(&state, 0, next.clone())]);
         assert_eq!(elsewhere.step_for(&state, P0), None);
@@ -5807,6 +5807,77 @@ mod tests {
             WaitingFor::GameOver { winner: Some(P0) }
         ));
         assert!(!game.library_of(P0).is_empty(), "the seat kept a card");
+    }
+
+    /// Two players, the Diamond cast from hand beside Breach so the first
+    /// Brain Freeze ("Target player mills three cards.") makes two copies,
+    /// Faerie Mastermind out, P1 with one card in library and P0 with
+    /// `seat_library`. The drive under the aim that keeps one card for P0's
+    /// own draw, and the search's line.
+    fn nearly_empty_opponent(seat_library: usize) -> (GameState, Option<Drive>, LineSearch) {
+        let state = breach_table(
+            2,
+            &["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"],
+            &["Faerie Mastermind"],
+            &vec!["Wastes"; seat_library],
+            1,
+        );
+        let pieces: Vec<String> = BREACH_LED.iter().map(|piece| piece.to_string()).collect();
+        let mut search = Search::new(
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&[]),
+        );
+        search.begin(&state, &HashSet::new());
+        let drive = drive::run(
+            &mut search,
+            &state,
+            &Path::default(),
+            Aim::Opponents { keep: 1 },
+        );
+        let line = drive_search(&state, &BREACH_LED, FinishRule::Reserved(&[]));
+        (state, drive, line)
+    }
+
+    /// CR 702.40a + CR 121.4 + CR 704.5b: a copy aimed at P1's one card mills
+    /// one, not three, so the drive measures a copy on the largest library it
+    /// may mill (P0's four): one copy to P0 leaves it the card it keeps, the
+    /// other goes to P1, and the Mastermind's draw wins.
+    #[test]
+    fn a_nearly_empty_opponent_never_undercounts_what_a_copy_mills() {
+        let (state, drive, line) = nearly_empty_opponent(4);
+        let drive = drive.expect("the drive mills");
+        assert_eq!(drive.state.library_of(P1).len(), 0, "P1 milled out");
+        assert_eq!(drive.state.library_of(P0).len(), 1, "P0 kept its card");
+        let SearchOutcome::Found(steps) = &line.outcome else {
+            panic!("no line");
+        };
+        assert!(line.drive_start.is_some(), "the line drove");
+        assert!(matches!(
+            replayed(state, steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
+    }
+
+    /// CR 702.40a + CR 121.4 + CR 704.5b: P0 holds three cards, so even the
+    /// measuring copy on its library empties it. A copy to P0 would leave it
+    /// nothing to draw: every copy goes to P1, P0's library stays whole, and
+    /// the Mastermind's draw wins.
+    #[test]
+    fn a_copy_that_empties_every_library_it_may_mill_never_mills_the_seat() {
+        let (state, drive, line) = nearly_empty_opponent(3);
+        let drive = drive.expect("the drive mills");
+        assert_eq!(drive.state.library_of(P1).len(), 0, "P1 milled out");
+        assert_eq!(drive.state.library_of(P0).len(), 3, "P0 milled nothing");
+        let SearchOutcome::Found(steps) = &line.outcome else {
+            panic!("no line");
+        };
+        assert!(matches!(
+            replayed(state, steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
     }
 
     /// Four players with a hundred cards each: the drive empties the three

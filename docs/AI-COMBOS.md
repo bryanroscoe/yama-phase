@@ -737,7 +737,9 @@ shortcut. A search that branched at each of the line's hundreds of prompts would
   once milled unseen (any in a rehearsal, a reserved one in a game). `Opponents { keep }`
   sends just enough copies at the seat to refuel the graveyard and the rest at the largest
   opponent library, then a forced draw (Faerie Mastermind) finishes them (CR 121.4,
-  CR 704.5b). It is tried only with such a finisher seen outside the library, and `keep` is
+  CR 704.5b). What a copy mills is measured on a trial copy aimed at the largest library it
+  may mill (the seat's only when self-mill is proven inert). A count that emptied that library
+  is only a floor, so it is not kept, and no copy goes to the seat. It is tried only with such a finisher seen outside the library, and `keep` is
   the fewest cards a seen one makes the seat draw (`payoff::forced_draw_keep`: the fixed count
   when each player draws, one for a count the game decides, none when only opponents draw).
   Milling the opponents out alone is never a win: they lose only at their next draw
@@ -754,7 +756,7 @@ shortcut. A search that branched at each of the line's hundreds of prompts would
   library (`LibraryAccount::certain_in_library`, CR 701.23a); the line then knows it
   (`Path::found`) until a later search shuffles it back. It may be cast, activated or targeted
   once the library is empty, and only if it is a finisher the rehearsal named (live play) or
-  any finisher (the rehearsal itself). Once a line drove, no library may grow, and nothing may
+  any card (the rehearsal itself). Once a line drove, no library may grow, and nothing may
   rest on chance. The rehearsal's blind set is the printed set-out cards still in the library:
   the ones it put on the battlefield or in hand are known. Drives are cached by position, aim,
   and the line's hidden and found cards.

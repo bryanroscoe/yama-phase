@@ -30,6 +30,7 @@
 //! whose library the copies mill: the seat's own for a finisher that wins with
 //! an empty library, or the opponents' for one that makes each player draw.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 
 use engine::ai_support::{castable_from_its_zone, AiDecisionContract};
@@ -273,6 +274,33 @@ pub(super) fn worst_case_fodder(
     (known_fodder + blind_fodder).min(fodder(search, state, choices, path).len())
 }
 
+/// What the first copy of the storm spell to resolve milled (CR 702.40a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MillMeasure {
+    /// Every card a copy mills: the library it milled kept some.
+    Exact(usize),
+    /// The cards of the library it emptied: a copy mills at least this many.
+    Emptied(usize),
+}
+
+/// CR 707.10c: the answer that aims a copy's target slot at `target`: keep
+/// it when it is already there, or choose it when that is legal.
+fn aim_copy(slot: &CopyTargetSlot, can_keep_rest: bool, target: TargetRef) -> Option<GameAction> {
+    if slot.current.as_ref() == Some(&target) {
+        if can_keep_rest {
+            return Some(GameAction::KeepAllCopyTargets);
+        }
+        return slot
+            .can_keep
+            .then_some(GameAction::ChooseTarget { target: None });
+    }
+    slot.legal_alternatives
+        .contains(&target)
+        .then_some(GameAction::ChooseTarget {
+            target: Some(target),
+        })
+}
+
 fn named(pieces: &[String], name: &str) -> bool {
     pieces.iter().any(|piece| piece.eq_ignore_ascii_case(name))
 }
@@ -454,13 +482,10 @@ impl Driver<'_, '_> {
     fn spell_target(&self, state: &GameState) -> Option<PlayerId> {
         match self.aim {
             Aim::Own => Some(self.seat()),
-            Aim::Opponents { .. } => {
-                self.living_opponents(state)
-                    .into_iter()
-                    .max_by_key(|opponent| {
-                        (self.library(state, *opponent), std::cmp::Reverse(*opponent))
-                    })
-            }
+            Aim::Opponents { .. } => self
+                .living_opponents(state)
+                .into_iter()
+                .max_by_key(|opponent| (self.library(state, *opponent), Reverse(*opponent))),
         }
     }
 
@@ -486,27 +511,15 @@ impl Driver<'_, '_> {
                 }
             }
         };
-        let target = TargetRef::Player(want);
-        if slot.current.as_ref() == Some(&target) {
-            if can_keep_rest {
-                return Some(GameAction::KeepAllCopyTargets);
-            }
-            return slot
-                .can_keep
-                .then_some(GameAction::ChooseTarget { target: None });
-        }
-        slot.legal_alternatives
-            .contains(&target)
-            .then_some(GameAction::ChooseTarget {
-                target: Some(target),
-            })
+        aim_copy(slot, can_keep_rest, TargetRef::Player(want))
     }
 
     /// CR 702.40a: once the storm trigger is the next to resolve, the players
     /// its copies are aimed at. Each copy goes to the seat while the
     /// graveyard needs fuel, keeping the aim's cards in the seat's library,
     /// then to the opponent with the most cards left after the copies already
-    /// aimed.
+    /// aimed. None goes to the seat when one copy empties the largest library
+    /// it may mill: the seat's holds no more.
     fn plan_copies(&mut self, state: &GameState) {
         let Aim::Opponents { keep } = self.aim else {
             return;
@@ -521,16 +534,28 @@ impl Driver<'_, '_> {
         let copies = usize::try_from(*copy_count).unwrap_or(usize::MAX);
         self.copy_plan.clear();
         self.answered_copy = None;
-        let Some(per_copy) = self
+        if copies == 0 {
+            return;
+        }
+        let Some(measure) = self
             .per_copy
+            .map(MillMeasure::Exact)
             .or_else(|| self.measure_per_copy(state, copies))
         else {
             return;
         };
-        self.per_copy = Some(per_copy);
+        let (per_copy, may_mill_seat) = match measure {
+            MillMeasure::Exact(per_copy) => {
+                self.per_copy = Some(per_copy);
+                (per_copy, true)
+            }
+            // Every library a copy may mill holds no more than it mills, so
+            // one copy empties each opponent's, and would empty the seat's.
+            MillMeasure::Emptied(at_least) => (at_least, false),
+        };
         let seat = self.seat();
         let mut to_seat = 0;
-        if self.self_mill && per_copy > 0 {
+        if may_mill_seat && self.self_mill && per_copy > 0 {
             let converters = self.converters.values().filter(|is| **is).count();
             let fuel = self.per_escape * (1 + converters) + FINISH_FODDER;
             let wanted = fuel
@@ -554,7 +579,7 @@ impl Driver<'_, '_> {
         for _ in to_seat..copies {
             let Some((opponent, cards)) = left
                 .iter_mut()
-                .max_by_key(|(opponent, cards)| (*cards, std::cmp::Reverse(*opponent)))
+                .max_by_key(|(opponent, cards)| (*cards, Reverse(*opponent)))
             else {
                 break;
             };
@@ -563,10 +588,10 @@ impl Driver<'_, '_> {
         }
     }
 
-    /// How many cards one copy of the storm spell mills: the storm trigger
-    /// resolved on a copy of `state`, its copies kept on their target, until
-    /// the first copy resolves.
-    fn measure_per_copy(&mut self, state: &GameState, copies: usize) -> Option<usize> {
+    /// CR 702.40a: how many cards one copy of the storm spell mills: the
+    /// storm trigger resolved on a copy of `state`, each copy aimed at the
+    /// largest library it may mill, until the first copy resolves.
+    fn measure_per_copy(&mut self, state: &GameState, copies: usize) -> Option<MillMeasure> {
         let seat = self.seat();
         let mut trial = state.clone();
         for _ in 0..(copies + 4) * state.players.len().max(1) {
@@ -575,25 +600,55 @@ impl Driver<'_, '_> {
                 WaitingFor::Priority { .. } => GameAction::PassPriority,
                 WaitingFor::CopyRetarget {
                     player,
-                    can_keep_rest: true,
+                    target_slots,
+                    current_slot,
+                    can_keep_rest,
                     ..
-                } if *player == seat => GameAction::KeepAllCopyTargets,
+                } if *player == seat => {
+                    self.measuring_answer(&trial, target_slots.get(*current_slot)?, *can_keep_rest)?
+                }
                 _ => return None,
             };
             if !self.apply(&mut trial, action) {
                 return None;
             }
-            let milled = library_sizes(&trial)
+            let largest_mill = library_sizes(&trial)
                 .iter()
                 .zip(&before)
-                .map(|(after, before)| before.saturating_sub(*after))
-                .max()
-                .unwrap_or(0);
-            if milled > 0 {
-                return Some(milled);
+                .map(|(after, before)| (before.saturating_sub(*after), *after))
+                .filter(|(milled, _)| *milled > 0)
+                .max_by_key(|(milled, _)| *milled);
+            if let Some((milled, left)) = largest_mill {
+                return Some(if left == 0 {
+                    MillMeasure::Emptied(milled)
+                } else {
+                    MillMeasure::Exact(milled)
+                });
             }
         }
         None
+    }
+
+    /// CR 707.10c: a measuring copy is aimed at the player with the most cards
+    /// in library it may mill: the seat only when milling it is inert.
+    fn measuring_answer(
+        &self,
+        state: &GameState,
+        slot: &CopyTargetSlot,
+        can_keep_rest: bool,
+    ) -> Option<GameAction> {
+        let seat = self.seat();
+        let largest = slot
+            .current
+            .iter()
+            .chain(&slot.legal_alternatives)
+            .filter_map(|target| match target {
+                TargetRef::Player(player) => Some(*player),
+                TargetRef::Object(_) => None,
+            })
+            .filter(|player| self.self_mill || *player != seat)
+            .max_by_key(|player| (self.library(state, *player), Reverse(*player)))?;
+        aim_copy(slot, can_keep_rest, TargetRef::Player(largest))
     }
 
     /// CR 702.138a: the cards an escape cost exiles, if enough stay in every

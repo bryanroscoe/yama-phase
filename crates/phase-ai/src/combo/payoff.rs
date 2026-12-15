@@ -492,9 +492,9 @@ mod tests {
         assert!(events_of([face("Grizzly Bears")]).is_empty());
     }
 
-    /// CR 104.2b + CR 121.4: three forced-draw finishers that sort ahead of
+    /// CR 104.2b + CR 121.4: forced-draw finishers that sort ahead of
     /// Thassa's Oracle by name never crowd it out: each kind keeps its own
-    /// [`MAX_FINISHERS`].
+    /// [`MAX_FINISHERS`], so the fourth forced draw, Windfall, is dropped.
     #[test]
     fn each_kind_of_finisher_keeps_its_own_cap() {
         let names = [
@@ -502,6 +502,7 @@ mod tests {
             "Echo of Eons",
             "Faerie Mastermind",
             "Thassa's Oracle",
+            "Windfall",
         ];
         let finishers = graveyard_finishers(names.iter().map(|name| face(name)));
         let kinds: Vec<(&str, FinishKind)> = finishers
