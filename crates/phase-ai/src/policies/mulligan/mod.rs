@@ -61,7 +61,9 @@ pub use spellslinger_keepables::SpellslingerKeepablesMulligan;
 pub use tokens_wide_keepables::TokensWideKeepablesMulligan;
 pub use tribal_density::TribalDensityMulligan;
 
-pub(crate) use fast_mana::{is_cheap_mana_source, one_land_fast_mana_rocks};
+pub(crate) use fast_mana::{
+    cheap_mana_sources, has_payable_cost, is_permanent_card, one_land_fast_mana_rocks,
+};
 
 /// Free reveals one seat takes before the AI declines further ones.
 pub(crate) const FREE_REVEAL_BOUND: u8 = 5;
@@ -87,7 +89,7 @@ pub(super) fn modal_back_face(
 /// Whether this hand card can be played as a land. MDFCs are one card, so an
 /// alternative land face contributes one land source even while its spell face
 /// remains available to the rest of mulligan evaluation (CR 712.12).
-pub(super) fn is_land_source(object: &engine::game::game_object::GameObject) -> bool {
+pub(crate) fn is_land_source(object: &engine::game::game_object::GameObject) -> bool {
     object.card_types.core_types.contains(&CoreType::Land)
         || modal_back_face(object)
             .is_some_and(|face| face.card_types.core_types.contains(&CoreType::Land))
@@ -103,7 +105,7 @@ pub(super) fn has_spell_face(object: &engine::game::game_object::GameObject) -> 
 /// Whether this hand card is a land without a spell face. Upper-bound land
 /// heuristics use this rather than [`is_land_source`] so a flexible MDFC is not
 /// treated as flood merely because it can also be played as a land.
-pub(super) fn is_land_only_source(object: &engine::game::game_object::GameObject) -> bool {
+pub(crate) fn is_land_only_source(object: &engine::game::game_object::GameObject) -> bool {
     is_land_source(object) && !has_spell_face(object)
 }
 

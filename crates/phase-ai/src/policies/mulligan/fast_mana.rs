@@ -62,8 +62,8 @@ use engine::game::quantity::resolve_quantity;
 use engine::game::replacement::{find_applicable_replacements, replacement_registry};
 use engine::game::restrictions::check_activation_restrictions;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, Effect, ManaProduction, QuantityExpr,
-    ReplacementMode, SacrificeSelection, TapStateChange, TargetFilter,
+    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, Effect, ManaProduction,
+    QuantityExpr, ReplacementMode, SacrificeSelection, TapStateChange, TargetFilter,
 };
 use engine::types::card_type::{CoreType, Supertype};
 use engine::types::game_state::{GameState, WaitingFor};
@@ -217,26 +217,117 @@ pub(crate) fn one_land_fast_mana_rocks(hand: &[ObjectId], state: &GameState) -> 
         .unwrap_or_default()
 }
 
-/// Whether `card` is a nonland card cast for a fixed cost (CR 118.6 +
-/// CR 202.1b, no {X}: CR 107.3) of at most two mana (CR 202.3) that has a mana
-/// ability (CR 605.1a) whose cost spends nothing but the card itself: a Mox, a
-/// Signet, a mana creature. A mana creature counts though it cannot tap the
-/// turn it enters (CR 302.6): it makes mana from the next. A mana ability that
-/// also discards the hand or spends anything else does not count, nor does a
-/// restriction on when it may be activated (CR 602.1b) rule a card out: an
-/// opening hand plays over several turns.
-pub(crate) fn is_cheap_mana_source(card: &GameObject) -> bool {
-    !is_land_source(card)
-        && has_payable_cost(card)
-        && card.mana_cost.mana_value() <= 2
-        && card.abilities.iter().any(|ability| {
-            ability.kind == AbilityKind::Activated
-                && is_mana_ability(ability)
-                && ability
-                    .cost
-                    .as_ref()
-                    .is_some_and(|cost| costs_only_itself(cost, false))
+/// The fast mana of `player`'s opening `hand`, for the cards it puts on the
+/// bottom (CR 103.5): each nonland card cast for a fixed cost (CR 118.6 +
+/// CR 202.1b, no {X}: CR 107.3) of at most two mana (CR 202.3) with a mana
+/// ability (CR 605.1a) whose cost spends nothing but the card itself: a Mox,
+/// Sol Ring, Arcane Signet, a Talisman, a mana creature. A mana creature
+/// counts though it cannot tap the turn it enters (CR 302.6): it makes mana
+/// from the next. A mana ability that also discards the hand or spends
+/// anything else does not count, nor does a restriction on when it may be
+/// activated (CR 602.1b) rule a card out: an opening hand plays over several
+/// turns. What the card needs from the rest of the hand, the hand must hold:
+///
+/// - a condition on activating the ability (CR 602.1b: Mox Opal's metalcraft)
+///   holds with every permanent card of the hand and of the player's command
+///   zone on the battlefield ([`opening_hand_board`]);
+/// - mana of a color among permanents (CR 106.1: Mox Amber) needs a colored
+///   permanent of the filter on that battlefield;
+/// - mana of the colors of a card exiled from the hand as the card enters
+///   (Chrome Mox) needs a colored card the exile can take, and a card that
+///   enters only by discarding one (CR 614.1a: Mox Diamond) one to discard.
+pub(crate) fn cheap_mana_sources(
+    hand: &[ObjectId],
+    state: &GameState,
+    player: PlayerId,
+) -> Vec<ObjectId> {
+    let cards: Vec<&GameObject> = hand.iter().filter_map(|id| state.objects.get(id)).collect();
+    let built = std::cell::OnceCell::new();
+    let board = || built.get_or_init(|| opening_hand_board(state, player, &cards));
+    cards
+        .iter()
+        .filter(|card| {
+            !is_land_source(card)
+                && has_payable_cost(card)
+                && card.mana_cost.mana_value() <= 2
+                && entry_fodder(card, &cards, &[], state).is_some()
+                && card.abilities.iter().enumerate().any(|(index, ability)| {
+                    ability.kind == AbilityKind::Activated
+                        && is_mana_ability(ability)
+                        && ability
+                            .cost
+                            .as_ref()
+                            .is_some_and(|cost| costs_only_itself(cost, false))
+                        && activation_conditions_hold(card, index, ability, player, board)
+                        && hand_supplies_its_colors(card, ability, &cards, state, player, board)
+                })
         })
+        .map(|card| card.id)
+        .collect()
+}
+
+/// CR 602.1b: whether the conditions on activating `card`'s ability at `index`
+/// hold on the `board` its opening hand builds. Restrictions on when it may be
+/// activated are not asked.
+fn activation_conditions_hold<'a>(
+    card: &GameObject,
+    index: usize,
+    ability: &AbilityDefinition,
+    player: PlayerId,
+    board: impl Fn() -> &'a GameState,
+) -> bool {
+    let conditions: Vec<ActivationRestriction> = ability
+        .activation_restrictions
+        .iter()
+        .filter(|restriction| {
+            matches!(restriction, ActivationRestriction::RequiresCondition { .. })
+        })
+        .cloned()
+        .collect();
+    conditions.is_empty()
+        || check_activation_restrictions(board(), player, card.id, index, &conditions).is_ok()
+}
+
+/// Whether the opening hand (`cards`) supplies the colors `card`'s mana
+/// `ability` reads from other cards: a colored permanent of the filter on the
+/// `board` the hand builds (CR 106.1), or a colored card of the hand the card
+/// exiles as it enters ([`exiles_from_hand_on_entry`]). An ability that reads
+/// no other card needs nothing.
+fn hand_supplies_its_colors<'a>(
+    card: &GameObject,
+    ability: &AbilityDefinition,
+    cards: &[&GameObject],
+    state: &GameState,
+    player: PlayerId,
+    board: impl Fn() -> &'a GameState,
+) -> bool {
+    let Effect::Mana { produced, .. } = &*ability.effect else {
+        return true;
+    };
+    match produced {
+        ManaProduction::AnyOneColorAmongPermanents { filter, .. }
+        | ManaProduction::DistinctColorsAmongPermanents { filter } => {
+            let board = board();
+            let context = FilterContext::from_source(board, card.id);
+            board.battlefield.iter().any(|id| {
+                board.objects.get(id).is_some_and(|object| {
+                    object.controller == player
+                        && !object.color.is_empty()
+                        && matches_target_filter(board, *id, filter, &context)
+                })
+            })
+        }
+        ManaProduction::ChoiceAmongExiledColors { .. } => exiles_from_hand_on_entry(card)
+            .is_some_and(|filter| {
+                let context = FilterContext::from_source(state, card.id);
+                cards.iter().any(|other| {
+                    other.id != card.id
+                        && !other.color.is_empty()
+                        && matches_target_filter(state, other.id, &filter, &context)
+                })
+            }),
+        _ => true,
+    }
 }
 
 /// The sources counted so far while [`one_land_fast_mana`] tries which card
@@ -420,7 +511,7 @@ fn entry_fodder(
 /// Whether `card` is cast from the hand for a fixed mana cost: it has one
 /// (CR 118.6 + CR 202.1b: no mana cost is an unpayable one) and it holds no
 /// {X} (CR 107.3; in the hand X is 0, CR 202.3e).
-fn has_payable_cost(card: &GameObject) -> bool {
+pub(crate) fn has_payable_cost(card: &GameObject) -> bool {
     match &card.mana_cost {
         ManaCost::Cost { shards, .. } => !shards.contains(&ManaCostShard::X),
         _ => false,
@@ -1037,16 +1128,58 @@ fn turn_one_board(
     land: ObjectId,
     artifacts: &[&GameObject],
 ) -> GameState {
+    let mut board = board_with(
+        state,
+        player,
+        std::iter::once(land).chain(artifacts.iter().map(|card| card.id)),
+    );
+    if let Some(object) = board.objects.get_mut(&land) {
+        prepare_land_face(object);
+    }
+    board
+}
+
+/// `player`'s main phase with every permanent card of its opening hand
+/// (`cards`) and of its command zone on the battlefield: what the hand can
+/// build over its first turns, where [`cheap_mana_sources`] asks what a card
+/// needs from the rest of the hand.
+fn opening_hand_board(state: &GameState, player: PlayerId, cards: &[&GameObject]) -> GameState {
+    let command_zone = state.command_zone.iter().filter_map(|id| {
+        state
+            .objects
+            .get(id)
+            .filter(|object| object.owner == player)
+    });
+    let permanents = cards
+        .iter()
+        .copied()
+        .chain(command_zone)
+        .filter(|card| is_permanent_card(card))
+        .map(|card| card.id);
+    board_with(state, player, permanents)
+}
+
+/// CR 110.4a: whether `card` is a permanent card.
+pub(crate) fn is_permanent_card(card: &GameObject) -> bool {
+    !card.card_types.core_types.contains(&CoreType::Instant)
+        && !card.card_types.core_types.contains(&CoreType::Sorcery)
+}
+
+/// `player`'s first main phase with the cards `ids` moved from its hand or
+/// its command zone onto the battlefield, untapped, under its control.
+fn board_with(
+    state: &GameState,
+    player: PlayerId,
+    ids: impl IntoIterator<Item = ObjectId>,
+) -> GameState {
     let mut board = state.clone();
-    for id in std::iter::once(land).chain(artifacts.iter().map(|card| card.id)) {
+    for id in ids {
         board.players[player.0 as usize]
             .hand
             .retain(|card| *card != id);
+        board.command_zone.retain(|card| *card != id);
         board.battlefield.push_back(id);
         if let Some(object) = board.objects.get_mut(&id) {
-            if id == land {
-                prepare_land_face(object);
-            }
             object.zone = Zone::Battlefield;
             object.controller = player;
             object.tapped = false;
@@ -1675,5 +1808,65 @@ mod tests {
                 "{castable}"
             );
         }
+    }
+
+    /// The cards of P0's opening hand `names`, with `commander` in its command
+    /// zone, that are fast mana to the hand ([`cheap_mana_sources`]).
+    fn fast_mana(names: &[&str], commander: Option<&str>) -> Vec<String> {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        let hand: Vec<ObjectId> = names
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Hand, db))
+            .collect();
+        if let Some(commander) = commander {
+            scenario.add_real_card(P0, commander, Zone::Command, db);
+        }
+        let state = scenario.build().state().clone();
+        cheap_mana_sources(&hand, &state, P0)
+            .into_iter()
+            .map(|id| name_of(&state, id).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn fast_mana_needs_what_its_mana_ability_reads_from_the_rest_of_the_hand() {
+        // Needs nothing else: tapping itself, or a mana creature from its second turn.
+        assert_eq!(
+            fast_mana(&["Island", "Sol Ring", "Llanowar Elves"], None),
+            ["Sol Ring", "Llanowar Elves"]
+        );
+        // CR 602.1b: metalcraft holds with three artifacts, the Mox among them.
+        assert!(fast_mana(&["Island", "Mox Opal", "Ornithopter"], None).is_empty());
+        assert_eq!(
+            fast_mana(&["Island", "Mox Opal", "Ornithopter", "Memnite"], None),
+            ["Mox Opal"]
+        );
+        // CR 106.1: a color among legendary creatures and planeswalkers, from the
+        // hand or the command zone.
+        assert!(fast_mana(&["Island", "Mox Amber", "Grizzly Bears"], None).is_empty());
+        assert_eq!(
+            fast_mana(&["Island", "Mox Amber", "Isamaru, Hound of Konda"], None),
+            ["Mox Amber"]
+        );
+        assert_eq!(
+            fast_mana(
+                &["Island", "Mox Amber", "Grizzly Bears"],
+                Some("Isamaru, Hound of Konda")
+            ),
+            ["Mox Amber"]
+        );
+        // The colors of a colored card exiled from the hand as it enters.
+        assert!(fast_mana(&["Island", "Chrome Mox", "Ornithopter"], None).is_empty());
+        assert_eq!(
+            fast_mana(&["Island", "Chrome Mox", "Counterspell"], None),
+            ["Chrome Mox"]
+        );
+        // CR 614.1a: it enters only by discarding a land card.
+        assert!(fast_mana(&["Mox Diamond", "Counterspell"], None).is_empty());
+        assert_eq!(
+            fast_mana(&["Island", "Mox Diamond", "Counterspell"], None),
+            ["Mox Diamond"]
+        );
     }
 }
