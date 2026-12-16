@@ -21103,8 +21103,9 @@ fn collect_sorted_auto_tap_source_options(
         let is_land = obj.is_some_and(|o| o.card_types.core_types.contains(&CoreType::Land));
         let is_creature =
             obj.is_some_and(|o| o.card_types.core_types.contains(&CoreType::Creature));
-        let row_is_free_colorless =
-            option.atomic_combination.is_none() && option.mana_type == ManaType::Colorless;
+        let row_is_free_colorless = option.atomic_combination.is_none()
+            && option.mana_type == ManaType::Colorless
+            && option.penalty == mana_sources::ManaSourcePenalty::None;
         let card_tier: u32 = if deprioritize_source == Some(option.object_id) {
             5
         } else if is_land && is_creature {
@@ -22156,6 +22157,16 @@ enum AutoTapFunding {
     IndependentSubCosts,
 }
 
+/// Where Phase 2 ranks a color-locked generic source whose activation harms
+/// its controller (Ancient Tomb's `{C}{C}`, Hall of the Bandit Lord's `{C}`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PenalizedColorLockedRank {
+    /// Among flexible single-mana sources, in source order.
+    InSourceOrder,
+    /// With the free color-locked sources, spent first.
+    First,
+}
+
 /// Source ordering is a pure planning choice, not a persisted payment policy.
 #[derive(Clone, Copy)]
 enum AutoTapSourceOrder {
@@ -22476,7 +22487,9 @@ fn plan_auto_tap_rows_in_order(
     //             Stone) fills generic before a colored land is tapped. A
     //             colorless row of a multicolor nonbasic land is excluded: it
     //             stays flexible at the object level and must not leapfrog a
-    //             basic land.
+    //             basic land. A penalized color-locked row (Ancient Tomb, Hall
+    //             of the Bandit Lord) joins class 0 only when its penalty is
+    //             unavoidable; see `PenalizedColorLockedRank`.
     //   class 1 — basic lands.
     //   class 2 — other flexible single-mana sources, including colorless rows
     //             of multicolor nonbasic lands.
@@ -22490,11 +22503,14 @@ fn plan_auto_tap_rows_in_order(
     // were skipped here, which stranded Sol Ring (a combo with no non-combo
     // sibling ability) and made spells payable only by colorless rocks read as
     // uncastable in the shared affordability preview.
-    let generic_priority = |option: &ManaSourceOption| -> u8 {
-        let color_locked = match &option.atomic_combination {
-            Some(combo) => combo.iter().all(|m| *m == ManaType::Colorless),
-            None => option.mana_type == ManaType::Colorless,
-        };
+    let color_locked = |option: &ManaSourceOption| match &option.atomic_combination {
+        Some(combo) => combo.iter().all(|m| *m == ManaType::Colorless),
+        None => option.mana_type == ManaType::Colorless,
+    };
+    let penalized_color_locked = |option: &ManaSourceOption| {
+        option.penalty != mana_sources::ManaSourcePenalty::None && color_locked(option)
+    };
+    let generic_priority = |option: &ManaSourceOption, rank: PenalizedColorLockedRank| -> u8 {
         let object = state.objects.get(&option.object_id);
         let is_basic_land = object.is_some_and(|obj| {
             obj.card_types
@@ -22515,8 +22531,12 @@ fn plan_auto_tap_rows_in_order(
                     .contains(&crate::types::card_type::Supertype::Basic)
                 && option.source_could_produce_two_or_more_colors
         });
-        if color_locked && !is_multicolor_nonbasic_land {
-            0
+        if color_locked(option) && !is_multicolor_nonbasic_land {
+            if penalized_color_locked(option) && rank == PenalizedColorLockedRank::InSourceOrder {
+                2
+            } else {
+                0
+            }
         } else if is_basic_land {
             1
         } else if option.atomic_combination.is_none() {
@@ -22525,54 +22545,95 @@ fn plan_auto_tap_rows_in_order(
             3
         }
     };
-    for class in 0u8..=3 {
-        if remaining_generic == 0 {
-            break;
-        }
-        for option in available {
-            if remaining_generic == 0 {
+    let fill_generic = |rank: PenalizedColorLockedRank,
+                        to_tap: &mut Vec<ManaSourceOption>,
+                        used_sources: &mut HashSet<ObjectId>,
+                        remaining_generic: &mut usize,
+                        credited_surplus: &mut usize| {
+        for class in 0u8..=3 {
+            if *remaining_generic == 0 {
                 break;
             }
-            if generic_priority(option) != class {
-                continue;
-            }
-            // CR 107.4b + CR 106.6: one eligible scalar is width one. Only
-            // projected/atomic output needs a materialized per-producer view.
-            let scalar = option.atomic_combination.is_none()
-                && projected_mana_output(option, output_projection).is_none();
-            let eligible_width = if scalar {
-                usize::from(option_satisfies(
-                    option,
-                    &[],
-                    false,
-                    None,
-                    output_projection,
-                    payment_context,
-                ))
-            } else {
-                option_units_for_context(option, payment_context, output_projection).len()
-            };
-            if eligible_width == 0 {
-                continue;
-            }
-            if used_sources.insert(option.object_id) {
-                #[cfg(test)]
-                if scalar {
-                    record_auto_tap_row_work(option, output_projection, "generic width");
+            for option in available {
+                if *remaining_generic == 0 {
+                    break;
                 }
-                // CR 118.10: a costed source selected for generic demand can
-                // also consume earlier surplus. Revoke that credit before
-                // continuing the same ordered scan for the missing funding.
-                if funding == AutoTapFunding::Conservative
-                    && mana_source_has_mana_sub_cost(state, option)
-                {
-                    remaining_generic += credited_surplus;
-                    credited_surplus = 0;
+                if generic_priority(option, rank) != class {
+                    continue;
                 }
-                to_tap.push(option.clone());
-                remaining_generic = remaining_generic.saturating_sub(eligible_width);
+                // CR 107.4b + CR 106.6: one eligible scalar is width one. Only
+                // projected/atomic output needs a materialized per-producer view.
+                let scalar = option.atomic_combination.is_none()
+                    && projected_mana_output(option, output_projection).is_none();
+                let eligible_width = if scalar {
+                    usize::from(option_satisfies(
+                        option,
+                        &[],
+                        false,
+                        None,
+                        output_projection,
+                        payment_context,
+                    ))
+                } else {
+                    option_units_for_context(option, payment_context, output_projection).len()
+                };
+                if eligible_width == 0 {
+                    continue;
+                }
+                if used_sources.insert(option.object_id) {
+                    #[cfg(test)]
+                    if scalar {
+                        record_auto_tap_row_work(option, output_projection, "generic width");
+                    }
+                    // CR 118.10: a costed source selected for generic demand can
+                    // also consume earlier surplus. Revoke that credit before
+                    // continuing the same ordered scan for the missing funding.
+                    if funding == AutoTapFunding::Conservative
+                        && mana_source_has_mana_sub_cost(state, option)
+                    {
+                        *remaining_generic += *credited_surplus;
+                        *credited_surplus = 0;
+                    }
+                    to_tap.push(option.clone());
+                    *remaining_generic = remaining_generic.saturating_sub(eligible_width);
+                }
             }
         }
+    };
+    // Plan with each penalized color-locked row ranked in source order, where
+    // a painless land sorts ahead of it. Keep that plan only if it avoids every
+    // such row: once the penalty is unavoidable, spending the row first (as a
+    // free one would be) pays the most generic with the fewest sources.
+    let penalty_avoiding_plan = available
+        .iter()
+        .any(penalized_color_locked)
+        .then(|| {
+            let mut plan = (
+                to_tap.clone(),
+                used_sources.clone(),
+                remaining_generic,
+                credited_surplus,
+            );
+            fill_generic(
+                PenalizedColorLockedRank::InSourceOrder,
+                &mut plan.0,
+                &mut plan.1,
+                &mut plan.2,
+                &mut plan.3,
+            );
+            plan
+        })
+        .filter(|plan| !plan.0[to_tap.len()..].iter().any(penalized_color_locked));
+    if let Some(plan) = penalty_avoiding_plan {
+        (to_tap, used_sources, remaining_generic, _) = plan;
+    } else {
+        fill_generic(
+            PenalizedColorLockedRank::First,
+            &mut to_tap,
+            &mut used_sources,
+            &mut remaining_generic,
+            &mut credited_surplus,
+        );
     }
 
     AutoTapPlan {
