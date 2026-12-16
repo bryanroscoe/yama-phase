@@ -4804,3 +4804,273 @@ fn breach_lines_played_by_the_ai() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Before the first turn: the seat rehearses its combos at its first keep decision.
+// ---------------------------------------------------------------------------------------------
+
+/// The four combos of the pregame deck: Thassa's Oracle with Demonic Consultation and with
+/// Tainted Pact, and Underworld Breach with Brain Freeze and either Lotus Petal or Lion's Eye
+/// Diamond, finished by the Oracle cast from the graveyard.
+fn pregame_combos() -> Vec<CatalogCombo> {
+    vec![
+        combo("consultation", &["Thassa's Oracle", "Demonic Consultation"]),
+        pact_combo(),
+        combo("breach-petal", &breach_pieces("Lotus Petal")),
+        combo("breach-led", &breach_pieces("Lion's Eye Diamond")),
+    ]
+}
+
+/// A singleton deck holding the four [`pregame_combos`], P0 to decide whether it keeps the
+/// opening `hand` (CR 103.5): the rest of the deck in its library over thirty distinct names,
+/// nothing on any battlefield, the deck list registered and the card database attached.
+fn pregame_deck(db: &CardDatabase, hand: &[&str], waiting_for: WaitingFor) -> GameState {
+    let deck = [
+        "Thassa's Oracle",
+        "Demonic Consultation",
+        "Tainted Pact",
+        "Underworld Breach",
+        "Brain Freeze",
+        "Lotus Petal",
+        "Lion's Eye Diamond",
+        "Island",
+        "Snow-Covered Island",
+        "Spirebluff Canal",
+        "Swamp",
+        "Snow-Covered Swamp",
+        "Sunken Hollow",
+        "Mountain",
+        "Snow-Covered Mountain",
+    ];
+    let mut board = Board::with_p0_library(db, 2, &DISTINCT_LIBRARY);
+    for card in hand {
+        board.hand(card);
+    }
+    for card in deck.iter().filter(|card| !hand.contains(card)) {
+        board.library(card);
+    }
+    board.knows_its_deck();
+    board.reads_the_card_database();
+    let mut state = board.build();
+    state.turn_number = 0;
+    state.waiting_for = waiting_for;
+    state
+}
+
+fn p0_declares() -> WaitingFor {
+    WaitingFor::MulliganDecision {
+        pending: vec![MulliganDecisionEntry {
+            free_reveals_taken: 0,
+            player: P0,
+            mulligan_count: 0,
+            phase: MulliganDecisionPhase::Declare,
+        }],
+        free_first_mulligan: false,
+        declared: Vec::new(),
+    }
+}
+
+fn p0_bottoms(count: u8) -> WaitingFor {
+    WaitingFor::OpeningHandBottomCards {
+        pending: vec![MulliganBottomEntry { player: P0, count }],
+        reason: OpeningHandBottomReason::TinyLeadersMultiCommander,
+    }
+}
+
+/// P0's session for the pregame tests: `combos` in its catalog, none rehearsed.
+fn unrehearsed_session(state: &GameState, combos: Vec<CatalogCombo>) -> Arc<AiSession> {
+    let mut session = AiSession::from_game(state);
+    if !combos.is_empty() {
+        session = session.with_combos(P0, combos);
+    }
+    Arc::new(session)
+}
+
+/// CR 103.5: at its first keep decision, with nothing on any battlefield, the seat rehearses
+/// all four of its combos (Thassa's Oracle with Demonic Consultation and with Tainted Pact,
+/// Underworld Breach with Brain Freeze and Lotus Petal or Lion's Eye Diamond) and wins with
+/// each, before the first turn. The keep decision reads them at once: a hand that holds the
+/// Oracle and the Consultation, in a deck whose other plans mark a hand without their cards
+/// down, is kept; without the catalog it is mulliganed.
+#[test]
+fn a_seat_rehearses_its_combos_at_its_first_keep_decision() {
+    let db = integration_card_db();
+    let hand = [
+        "Thassa's Oracle",
+        "Demonic Consultation",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Grizzly Bears",
+        "Shivan Dragon",
+    ];
+    let state = pregame_deck(&db, &hand, p0_declares());
+    assert!(
+        state.battlefield.is_empty(),
+        "fixture premise: no permanent"
+    );
+    let mut features = features_at(CommanderBracketTier::Core);
+    features.landfall.commitment = 0.9;
+    features.aristocrats.commitment = 0.9;
+    features.tokens_wide.commitment = 0.9;
+    let with_features = |combos: Vec<CatalogCombo>| {
+        let mut session = AiSession::from_game(&state);
+        if !combos.is_empty() {
+            session = session.with_combos(P0, combos);
+        }
+        session.features.insert(P0, features.clone());
+        Arc::new(session)
+    };
+
+    let session = with_features(pregame_combos());
+    assert!(p0_keeps(&state, &session, 2));
+    let rehearsed: HashMap<String, Rehearsal> = session.rehearsals(P0).into_iter().collect();
+    assert_eq!(rehearsed.len(), 4, "{rehearsed:?}");
+    for combo in pregame_combos() {
+        assert!(
+            matches!(rehearsed.get(&combo.id), Some(Rehearsal::Wins { .. })),
+            "{}: {:?}",
+            combo.id,
+            rehearsed.get(&combo.id)
+        );
+    }
+    assert!(!p0_keeps(&state, &with_features(Vec::new()), 2));
+}
+
+/// CR 103.5 + TL:R 906.6: the seat's first decision is the cards it bottoms from its opening
+/// hand. It rehearses its combos there too, and keeps the Oracle and the Consultation, bottoming
+/// Grizzly Bears and Shivan Dragon; without the catalog it bottoms the Oracle with the Dragon.
+#[test]
+fn a_seat_rehearses_its_combos_before_it_bottoms_its_opening_hand() {
+    let db = integration_card_db();
+    let hand = [
+        "Thassa's Oracle",
+        "Demonic Consultation",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Grizzly Bears",
+        "Shivan Dragon",
+    ];
+    let state = pregame_deck(&db, &hand, p0_bottoms(2));
+    let session = unrehearsed_session(&state, pregame_combos());
+    let mut pursuing = selected_names(&state, &p0_answer_with(&state, &session));
+    pursuing.sort();
+    assert_eq!(pursuing, ["Grizzly Bears", "Shivan Dragon"]);
+    assert_eq!(session.rehearsals(P0).len(), 4);
+    let mut plain = selected_names(
+        &state,
+        &p0_answer_with(&state, &unrehearsed_session(&state, Vec::new())),
+    );
+    plain.sort();
+    assert_eq!(plain, ["Shivan Dragon", "Thassa's Oracle"]);
+}
+
+/// P0's answer to bottoming `count` cards of the opening `hand` (CR 103.5), with no catalog,
+/// by card name.
+fn bottomed_without_a_catalog(db: &CardDatabase, hand: &[&str], count: u8) -> Vec<String> {
+    let mut board = Board::with_p0_library(db, 2, &["Wastes"; 30]);
+    for card in hand {
+        board.hand(card);
+    }
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.waiting_for = p0_bottoms(count);
+    let mut names = selected_names(
+        &state,
+        &p0_answer_with(&state, &unrehearsed_session(&state, Vec::new())),
+    );
+    names.sort();
+    names
+}
+
+/// CR 103.5: an opening hand keeps its fast mana and its cheap tutors over the spells that cost
+/// more: Mox Opal, Chrome Mox, Mox Amber and Sol Ring each make mana for a card or two, Vampiric
+/// Tutor and Demonic Consultation find a card, and the four bottomed are the hand's four- to
+/// six-mana spells.
+#[test]
+fn an_opening_hand_keeps_its_fast_mana_and_cheap_tutors() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Mox Opal",
+            "Chrome Mox",
+            "Mox Amber",
+            "Sol Ring",
+            "Vampiric Tutor",
+            "Demonic Consultation",
+            "Island",
+            "Swamp",
+            "Wrath of God",
+            "Time Warp",
+            "Exsanguinate",
+            "Shivan Dragon",
+        ],
+        4,
+    );
+    assert_eq!(
+        bottomed,
+        ["Exsanguinate", "Shivan Dragon", "Time Warp", "Wrath of God"]
+    );
+}
+
+/// CR 103.5: a one-land hand kept for its artifact mana keeps that mana: Sol Ring, which the
+/// Island casts on the first turn, stays with the Island, and the hand bottoms its most
+/// expensive spells.
+#[test]
+fn a_one_land_hand_keeps_the_rock_that_makes_its_mana() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Island",
+            "Sol Ring",
+            "Brainstorm",
+            "Counterspell",
+            "Wrath of God",
+            "Time Warp",
+            "Shivan Dragon",
+        ],
+        2,
+    );
+    assert!(
+        !bottomed
+            .iter()
+            .any(|card| card == "Sol Ring" || card == "Island"),
+        "{bottomed:?}"
+    );
+}
+
+/// Lion's Eye Diamond's mana ability discards the hand, so it is no fast mana to an opening hand:
+/// without a catalog it is the card bottomed, where Lotus Petal is kept. With Underworld Breach,
+/// Brain Freeze and the Diamond rehearsed to a win before the first turn, the Diamond is a card
+/// of the combo and is kept, and Shivan Dragon goes instead.
+#[test]
+fn lions_eye_diamond_is_kept_only_for_its_combo() {
+    let db = integration_card_db();
+    let hand = [
+        "Lion's Eye Diamond",
+        "Lotus Petal",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Grizzly Bears",
+        "Shivan Dragon",
+    ];
+    let state = pregame_deck(&db, &hand, p0_bottoms(1));
+    let plain = p0_answer_with(&state, &unrehearsed_session(&state, Vec::new()));
+    assert_eq!(selected_names(&state, &plain), ["Lion's Eye Diamond"]);
+    let breach = combo("breach-led", &breach_pieces("Lion's Eye Diamond"));
+    let session = unrehearsed_session(&state, vec![breach]);
+    let pursuing = p0_answer_with(&state, &session);
+    assert!(
+        matches!(
+            session.rehearsals(P0).as_slice(),
+            [(_, Rehearsal::Wins { .. })]
+        ),
+        "{:?}",
+        session.rehearsals(P0)
+    );
+    assert_eq!(selected_names(&state, &pursuing), ["Shivan Dragon"]);
+}

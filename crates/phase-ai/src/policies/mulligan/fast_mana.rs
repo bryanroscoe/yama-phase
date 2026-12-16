@@ -208,6 +208,37 @@ pub(super) fn one_land_fast_mana(hand: &[ObjectId], state: &GameState) -> Option
     hand.with_exiles(&exiling, tally)
 }
 
+/// The artifact mana a one-land opening `hand` casts and taps on its first
+/// turn ([`one_land_fast_mana`]): the mana that makes the hand function, for
+/// the cards it puts on the bottom (CR 103.5). Empty for any other hand.
+pub(crate) fn one_land_fast_mana_rocks(hand: &[ObjectId], state: &GameState) -> Vec<ObjectId> {
+    one_land_fast_mana(hand, state)
+        .map(|mana| mana.rocks)
+        .unwrap_or_default()
+}
+
+/// Whether `card` is a nonland card cast for a fixed cost (CR 118.6 +
+/// CR 202.1b, no {X}: CR 107.3) of at most two mana (CR 202.3) that has a mana
+/// ability (CR 605.1a) whose cost spends nothing but the card itself: a Mox, a
+/// Signet, a mana creature. A mana creature counts though it cannot tap the
+/// turn it enters (CR 302.6): it makes mana from the next. A mana ability that
+/// also discards the hand or spends anything else does not count, nor does a
+/// restriction on when it may be activated (CR 602.1b) rule a card out: an
+/// opening hand plays over several turns.
+pub(crate) fn is_cheap_mana_source(card: &GameObject) -> bool {
+    !is_land_source(card)
+        && has_payable_cost(card)
+        && card.mana_cost.mana_value() <= 2
+        && card.abilities.iter().any(|ability| {
+            ability.kind == AbilityKind::Activated
+                && is_mana_ability(ability)
+                && ability
+                    .cost
+                    .as_ref()
+                    .is_some_and(|cost| costs_only_itself(cost, false))
+        })
+}
+
 /// The sources counted so far while [`one_land_fast_mana`] tries which card
 /// each exiling rock takes.
 #[derive(Clone)]

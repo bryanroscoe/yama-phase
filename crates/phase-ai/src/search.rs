@@ -14,7 +14,7 @@ use engine::ai_support::{
 };
 use engine::game::game_object::ObjectIncarnationRefExt;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, Effect, ResolvedAbility, TargetFilter, TargetRef,
+    AbilityCost, AbilityDefinition, AbilityKind, Effect, ResolvedAbility, TargetFilter, TargetRef,
 };
 use engine::types::actions::{AlternativeCastDecision, GameAction, MulliganChoice};
 use engine::types::card_type::CoreType;
@@ -529,6 +529,9 @@ fn choose_action_with_session_inner(
         state.waiting_for,
         WaitingFor::MulliganDecision { .. } | WaitingFor::OpeningHandBottomCards { .. }
     ) {
+        // Before the first turn the seat learns which of its combos it can win
+        // with, so the keep decision and the cards it bottoms read them.
+        crate::combo::plan::rehearse_pregame(state, ai_player, config, session);
         let context = build_ai_context_with_session(state, ai_player, config, Arc::clone(session));
         if let Some(action) =
             deterministic_choice(state, ai_player, config, &issued_domain(), Some(&context))
@@ -5891,18 +5894,22 @@ fn prefer_land_drop(
 }
 
 /// Give-up order for the cards a player bottoms after a mulligan (CR 103.5),
-/// lowest first. Without a live combo every card is `Ranked` and the existing
-/// score alone decides.
+/// lowest first. Without a live combo or fast mana every card is `Ranked` and
+/// the plan-aware score alone decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum BottomTier {
     /// Ordered by the plan-aware score.
     Ranked,
+    /// A cheap mana source ([`crate::policies::mulligan::is_cheap_mana_source`]):
+    /// kept over every ordinary spell, since it casts them sooner.
+    FastMana,
     /// A card of a combo the player is putting together, its payoff, or a
     /// tutor that can find a missing card: kept over every other spell.
     Combo(PieceRole),
-    /// A land the plan's land target still needs: kept over everything, since
-    /// a hand that cannot cast its combo does not win with it.
-    NeededLand,
+    /// A land the plan's land target still needs, or a rock that makes a
+    /// one-land hand's mana on its first turn: kept over everything, since a
+    /// hand that cannot cast its spells does not win with them.
+    NeededMana,
 }
 
 /// CR 103.5: the `count` cards of `player`'s hand to put on the bottom of the
@@ -5910,7 +5917,10 @@ enum BottomTier {
 /// the cards in its own hand, and whether a missing card can still be found
 /// by name from its own deck, never a card of the library itself. With them a
 /// card of a live combo, its payoff or a tutor that can find a missing card is
-/// kept over every card but a land the plan still needs.
+/// kept over every card but the mana the hand needs. A cheap mana source is
+/// kept over every ordinary card, and the rocks a one-land hand taps on its
+/// first turn are kept with the lands it needs. Every other nonland card is
+/// ranked by [`opening_hand_keep_value`].
 fn plan_aware_bottom_cards(
     state: &GameState,
     player: PlayerId,
@@ -5930,15 +5940,30 @@ fn plan_aware_bottom_cards(
         .collect();
     let final_hand_size = hand.len().saturating_sub(count);
     let land_target = plan_bottoming_land_target(plan, final_hand_size);
+    let is_land = |obj: &engine::game::game_object::GameObject| {
+        obj.card_types.core_types.contains(&CoreType::Land)
+    };
     let land_count = hand
         .iter()
-        .filter(|id| {
-            state
-                .objects
-                .get(id)
-                .is_some_and(|obj| obj.card_types.core_types.contains(&CoreType::Land))
-        })
+        .filter(|id| state.objects.get(id).is_some_and(is_land))
         .count();
+    let one_land_rocks = crate::policies::mulligan::one_land_fast_mana_rocks(&hand, state);
+    let fast_mana: Vec<ObjectId> = hand
+        .iter()
+        .copied()
+        .filter(|id| {
+            one_land_rocks.contains(id)
+                || state
+                    .objects
+                    .get(id)
+                    .is_some_and(crate::policies::mulligan::is_cheap_mana_source)
+        })
+        .collect();
+    // What the hand can cast early with: its lands and its fast mana.
+    let mana = u32::try_from(land_count + fast_mana.len()).unwrap_or(u32::MAX);
+    // A needed land is tiered as soon as anything else is, so it stays above
+    // every card that is.
+    let tiered_lands = roles.is_some() || !fast_mana.is_empty();
     let mut surplus_lands = land_count.saturating_sub(land_target);
     let mut scored = Vec::with_capacity(hand.len());
 
@@ -5948,34 +5973,146 @@ fn plan_aware_bottom_cards(
             scored.push((id, (BottomTier::Combo(role), intrinsic_value(state, id))));
             continue;
         }
+        if one_land_rocks.contains(&id) {
+            scored.push((id, (BottomTier::NeededMana, 0.0)));
+            continue;
+        }
+        if fast_mana.contains(&id) {
+            scored.push((id, (BottomTier::FastMana, intrinsic_value(state, id))));
+            continue;
+        }
         let key = state
             .objects
             .get(&id)
             .map_or((BottomTier::Ranked, 0.0), |obj| {
                 if is_plan_payoff_name(features, &obj.name) {
                     (BottomTier::Ranked, 25.0 + intrinsic_value(state, id))
-                } else if obj.card_types.core_types.contains(&CoreType::Land) {
+                } else if is_land(obj) {
                     if surplus_lands > 0 {
                         surplus_lands -= 1;
                         (BottomTier::Ranked, -5.0)
-                    } else if roles.is_some() {
-                        (BottomTier::NeededLand, 30.0)
+                    } else if tiered_lands {
+                        (BottomTier::NeededMana, 30.0)
                     } else {
                         (BottomTier::Ranked, 30.0)
                     }
                 } else {
-                    (BottomTier::Ranked, intrinsic_value(state, id))
+                    (BottomTier::Ranked, opening_hand_keep_value(obj, mana))
                 }
             });
         scored.push((id, key));
     }
 
-    scored.sort_by(|(_, (a_tier, a_score)), (_, (b_tier, b_score))| {
+    // Cards the keep value cannot tell apart go in `intrinsic_value`'s order.
+    let tie_break = |a: &ObjectId, b: &ObjectId| {
+        intrinsic_value(state, *a)
+            .partial_cmp(&intrinsic_value(state, *b))
+            .unwrap_or(Ordering::Equal)
+    };
+    scored.sort_by(|(a_id, (a_tier, a_score)), (b_id, (b_tier, b_score))| {
         a_tier
             .cmp(b_tier)
             .then_with(|| a_score.partial_cmp(b_score).unwrap_or(Ordering::Equal))
+            .then_with(|| tie_break(a_id, b_id))
     });
     scored.into_iter().take(count).map(|(id, _)| id).collect()
+}
+
+/// Added to the keep value of a tutor cast for at most two mana
+/// ([`fetches_a_chosen_card`]): it finds the card the hand lacks.
+const CHEAP_TUTOR_KEEP_BONUS: f64 = 10.0;
+
+/// Added to the keep value of a permanent cast for at most three mana that
+/// draws cards from a triggered ability ([`draws_from_a_trigger`]).
+const DRAW_ENGINE_KEEP_BONUS: f64 = 6.0;
+
+/// CR 103.5: what keeping the nonland card `obj` is worth to an opening hand
+/// whose lands and fast mana make `mana` mana, for the cards it bottoms. An
+/// opening hand wants what it can cast in its first turns, so a card cast for
+/// a fixed cost is priced by how soon it can be cast (CR 202.3: by its mana
+/// value, cheaper worth more), where [`intrinsic_value`] prices a spell up by
+/// its cost. A creature adds its body, halved for each mana its cost is
+/// beyond what the hand makes on its second turn. A cheap tutor and a cheap
+/// repeatable source of cards add their bonuses.
+fn opening_hand_keep_value(obj: &engine::game::game_object::GameObject, mana: u32) -> f64 {
+    // CR 118.6 + CR 202.1b: a card with no mana cost is not cast from the hand
+    // for one.
+    let mana_value =
+        matches!(obj.mana_cost, ManaCost::Cost { .. }).then(|| obj.mana_cost.mana_value());
+    let mut value = 0.0;
+    if obj.card_types.core_types.contains(&CoreType::Creature) {
+        let body = f64::from(obj.power.unwrap_or(0)) * 1.5 + f64::from(obj.toughness.unwrap_or(0));
+        let turns_late = mana_value.map_or(0, |cost| cost.saturating_sub(mana.saturating_add(1)));
+        value += body * 0.5f64.powi(i32::try_from(turns_late).unwrap_or(i32::MAX));
+    }
+    let Some(cost) = mana_value else {
+        return value;
+    };
+    value += match cost {
+        0..=2 => 5.0,
+        3 => 4.0,
+        4 => 3.0,
+        5 => 2.0,
+        _ => 1.0,
+    };
+    if cost <= 2 && fetches_a_chosen_card(obj) {
+        value += CHEAP_TUTOR_KEEP_BONUS;
+    }
+    if cost <= 3 && is_permanent_card(obj) && draws_from_a_trigger(obj) {
+        value += DRAW_ENGINE_KEEP_BONUS;
+    }
+    value
+}
+
+/// Whether `card`, cast, puts a card its caster chooses from its own library
+/// where it can use it: a library search that delivers the card it found
+/// (CR 701.23a, [`crate::combo::plan::library_search_filters`]), or a reveal
+/// of its library until a card of a name it chose (CR 701.20a), kept in hand
+/// or on the battlefield.
+fn fetches_a_chosen_card(card: &engine::game::game_object::GameObject) -> bool {
+    !crate::combo::plan::library_search_filters(card).is_empty()
+        || card
+            .abilities
+            .iter()
+            .filter(|ability| ability.kind == AbilityKind::Spell)
+            .flat_map(crate::ability_chain::collect_chain_effects)
+            .any(|effect| {
+                matches!(
+                    effect,
+                    Effect::RevealUntil {
+                        player: TargetFilter::Controller,
+                        filter: TargetFilter::HasChosenName,
+                        kept_destination: Zone::Hand | Zone::Battlefield,
+                        ..
+                    }
+                )
+            })
+}
+
+/// CR 110.4a: whether `card` is a permanent card.
+fn is_permanent_card(card: &engine::game::game_object::GameObject) -> bool {
+    !card.card_types.core_types.contains(&CoreType::Instant)
+        && !card.card_types.core_types.contains(&CoreType::Sorcery)
+}
+
+/// CR 603.1: whether `card` has a triggered ability that draws its
+/// controller a card (CR 121.1).
+fn draws_from_a_trigger(card: &engine::game::game_object::GameObject) -> bool {
+    card.trigger_definitions.iter_unchecked().any(|entry| {
+        entry.definition.execute.as_deref().is_some_and(|ability| {
+            crate::ability_chain::collect_chain_effects(ability)
+                .into_iter()
+                .any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Draw {
+                            target: TargetFilter::Controller,
+                            ..
+                        }
+                    )
+                })
+        })
+    })
 }
 
 fn plan_bottoming_land_target(plan: &PlanSnapshot, final_hand_size: usize) -> usize {

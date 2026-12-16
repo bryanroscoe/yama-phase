@@ -29,10 +29,16 @@
 //! What the loop made is kept either way, as the engine's loop certificates
 //! named it ([`Rehearsal`]).
 //!
-//! One combo is rehearsed a turn, at the seat's first decision in its own main
-//! phase, up to [`MAX_REHEARSALS`] a game. A host that has rehearsed a deck
-//! before can hand the results in ([`crate::session::AiSession::with_rehearsals`])
-//! and none are run.
+//! Before the first turn, at the seat's first keep decision or opening-hand
+//! bottoming (CR 103.5), every combo not yet rehearsed is rehearsed on a copy
+//! of the game set to the seat's own main phase ([`rehearse_pregame`]), so the
+//! keep decision and the cards it bottoms read what the seat can win with.
+//! The battlefield is empty then, so each search is as cheap as it will ever
+//! be. A combo the clock cut short there is rehearsed in the game instead:
+//! one a turn, at the seat's first decision in its own main phase. Either way
+//! a seat rehearses at most [`MAX_REHEARSALS`] a game. A host that has
+//! rehearsed a deck before can hand the results in
+//! ([`crate::session::AiSession::with_rehearsals`]) and none are run.
 //!
 //! ## Playing (every decision)
 //!
@@ -100,9 +106,10 @@ use engine::types::ability::{
 };
 use engine::types::card::{CardFace, LayoutKind, PrintedCardRef};
 use engine::types::card_type::{CardType, CoreType};
-use engine::types::game_state::{GameState, PlayerDeckPool};
+use engine::types::game_state::{GameState, LoopDetectionMode, PlayerDeckPool, WaitingFor};
 use engine::types::identifiers::{CardId, ObjectId};
 use engine::types::mana::ManaCost;
+use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 use engine::util::Deadline;
@@ -124,10 +131,15 @@ const MAX_REHEARSALS: usize = 4;
 /// The work one rehearsal search may spend. A line the live search can find is
 /// found well inside this; a combo that needs more is one the seat could not
 /// play in a real game either.
-const REHEARSAL_WORK: usize = 2500;
+const REHEARSAL_WORK: usize = 3500;
 
 /// Wall-clock budget of one rehearsal outside measurement mode.
 const REHEARSAL_BUDGET_MS: u32 = 1500;
+
+/// Wall-clock budget, outside measurement mode, shared by every rehearsal one
+/// decision before the first turn runs ([`rehearse_pregame`]): it bounds how
+/// long a keep decision waits on them.
+const PREGAME_BUDGET_MS: u32 = 3000;
 
 /// Lands a practice position has beyond the mana value of the cards it puts in
 /// hand: enough for an activation or two.
@@ -1054,16 +1066,127 @@ pub(crate) fn rehearse_due(
     let Some(combo) = next_to_rehearse(state, player, session, combos) else {
         return;
     };
-    let deadline = if config.execution_mode.is_measurement() {
-        Deadline::none()
-    } else {
-        match config.search.time_budget_ms {
-            Some(0) => return,
-            Some(budget) => Deadline::after(budget.min(REHEARSAL_BUDGET_MS)),
-            None => Deadline::after(REHEARSAL_BUDGET_MS),
-        }
+    let Some(budget) = rehearsal_budget(config) else {
+        return;
+    };
+    let deadline = match budget {
+        RehearsalBudget::Unbounded => Deadline::none(),
+        RehearsalBudget::Ms(ms) => Deadline::after(ms),
     };
     keep_rehearsal(state, player, session, combo, RehearsalClock::of(deadline));
+}
+
+/// The wall-clock budget of one rehearsal.
+#[derive(Debug, Clone, Copy)]
+enum RehearsalBudget {
+    /// Measurement mode: bounded by work alone, so a run is reproducible.
+    Unbounded,
+    /// At most this many milliseconds.
+    Ms(u32),
+}
+
+/// The budget of one rehearsal `config` allows; `None` for a decision given no
+/// time to search.
+fn rehearsal_budget(config: &AiConfig) -> Option<RehearsalBudget> {
+    if config.execution_mode.is_measurement() {
+        return Some(RehearsalBudget::Unbounded);
+    }
+    match config.search.time_budget_ms {
+        Some(0) => None,
+        Some(budget) => Some(RehearsalBudget::Ms(budget.min(REHEARSAL_BUDGET_MS))),
+        None => Some(RehearsalBudget::Ms(REHEARSAL_BUDGET_MS)),
+    }
+}
+
+/// Rehearse, before the first turn (CR 103.5: while players decide whether to
+/// keep their opening hands, and put cards on the bottom), each of `player`'s
+/// combos not yet rehearsed, up to [`MAX_REHEARSALS`] a game, and keep what
+/// each showed, so the keep decision and the cards bottomed read the seat's
+/// wins. A combo whose cards are all in the opening hand is rehearsed too:
+/// there is no live search before the first turn to answer for it.
+///
+/// Each runs on [`pregame_practice_root`], where the battlefield is empty.
+/// Outside measurement mode they share one clock ([`PREGAME_BUDGET_MS`]), and
+/// a combo the clock cut short is left for a rehearsal in the game. Nothing
+/// is run for a configuration that never searches for a combo line
+/// ([`combo_work_due`]).
+pub(crate) fn rehearse_pregame(
+    state: &GameState,
+    player: PlayerId,
+    config: &AiConfig,
+    session: &AiSession,
+) {
+    if !matches!(
+        state.waiting_for,
+        WaitingFor::MulliganDecision { .. } | WaitingFor::OpeningHandBottomCards { .. }
+    ) || !config.play_lookahead
+        || config.search.determinization_samples != 0
+    {
+        return;
+    }
+    let Some(combos) = session.combos.get(&player) else {
+        return;
+    };
+    let Some(budget) = rehearsal_budget(config) else {
+        return;
+    };
+    let due = unrehearsed(player, session, combos);
+    if due.is_empty() {
+        return;
+    }
+    let root = pregame_practice_root(state, player);
+    let shared = Deadline::after(PREGAME_BUDGET_MS);
+    for combo in due {
+        let deadline = match budget {
+            RehearsalBudget::Unbounded => Deadline::none(),
+            RehearsalBudget::Ms(each) => {
+                let Some(left) = shared.remaining().filter(|left| !left.is_zero()) else {
+                    break;
+                };
+                let left = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+                Deadline::after(each.min(left))
+            }
+        };
+        let clock = RehearsalClock::of(deadline);
+        let rehearsed = rehearse_on(&root, player, combo, clock);
+        record_rehearsal(session, player, combo, rehearsed, None);
+    }
+}
+
+/// `player`'s combos it has not rehearsed, at most as many as it may still run
+/// this game ([`MAX_REHEARSALS`]), in catalog order.
+fn unrehearsed<'a>(
+    player: PlayerId,
+    session: &AiSession,
+    combos: &'a [CatalogCombo],
+) -> Vec<&'a CatalogCombo> {
+    let Ok(plans) = session.combo_plans.read() else {
+        return Vec::new();
+    };
+    let plan = plans.get(&player);
+    let left = MAX_REHEARSALS.saturating_sub(plan.map_or(0, |plan| plan.run));
+    combos
+        .iter()
+        .filter(|combo| !plan.is_some_and(|plan| plan.known.contains_key(&combo.id)))
+        .take(left)
+        .collect()
+}
+
+/// The position a rehearsal before the first turn starts from: `state` with
+/// `player` active and to act in its precombat main phase on the first turn,
+/// the stack empty and loop detection interactive (CR 117.1a, CR 732.2a), so a
+/// rehearsal may start there ([`certify::search_may_start`]). Every card stays
+/// where it is: the opening hand in hand, the rest in the library.
+fn pregame_practice_root(state: &GameState, player: PlayerId) -> GameState {
+    let mut root = state.clone();
+    root.active_player = player;
+    root.priority_player = player;
+    root.phase = Phase::PreCombatMain;
+    root.turn_number = state.turn_number.max(1);
+    root.waiting_for = WaitingFor::Priority { player };
+    root.loop_detection = LoopDetectionMode::Interactive;
+    root.stack.clear();
+    root
 }
 
 /// Rehearse `combo` for `player` on `clock` and keep what it showed, a game's
@@ -1075,26 +1198,53 @@ fn keep_rehearsal(
     combo: &CatalogCombo,
     clock: RehearsalClock,
 ) {
-    let Rehearsed { outcome, cut_short } =
-        rehearse_within(state, player, combo, clock, GAME_SET_OUT_PAYOFFS).unwrap_or_else(|| {
-            Rehearsed {
-                outcome: Rehearsal::NoWin,
-                cut_short: clock.searches.expired(),
-            }
-        });
+    let rehearsed = rehearse_on(state, player, combo, clock);
+    record_rehearsal(session, player, combo, rehearsed, Some(state.turn_number));
+}
+
+/// Rehearse `combo` for `player` from `state` on `clock`, a game's rehearsal
+/// ([`GAME_SET_OUT_PAYOFFS`]). A position no rehearsal can start from shows no
+/// win.
+fn rehearse_on(
+    state: &GameState,
+    player: PlayerId,
+    combo: &CatalogCombo,
+    clock: RehearsalClock,
+) -> Rehearsed {
+    rehearse_within(state, player, combo, clock, GAME_SET_OUT_PAYOFFS).unwrap_or_else(|| {
+        Rehearsed {
+            outcome: Rehearsal::NoWin,
+            cut_short: clock.searches.expired(),
+        }
+    })
+}
+
+/// Keep what rehearsing `combo` showed in `player`'s plan, counting the
+/// rehearsal against [`MAX_REHEARSALS`]. A rehearsal in the game names its
+/// `turn`, so the seat runs no other that turn; one before the first turn names
+/// none.
+fn record_rehearsal(
+    session: &AiSession,
+    player: PlayerId,
+    combo: &CatalogCombo,
+    Rehearsed { outcome, cut_short }: Rehearsed,
+    turn: Option<u32>,
+) {
     // A rehearsal the clock cut short before main's own searches were done
     // showed nothing either way ([`Rehearsed::cut_short`]). It is not kept as an
     // answer, so a later turn may try the combo again. A payoff pass the clock
     // cuts off still keeps main's answer (`Makes` / `NoWin`), so a later combo is
     // not starved of rehearsals; a faster machine might have found the payoff's
     // `Wins`, so that answer can depend on this machine's speed.
-    tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, "combo rehearsed");
+    tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, ?turn, "combo rehearsed");
     if let Ok(mut plans) = session.combo_plans.write() {
         let plan = plans.entry(player).or_default();
         if !cut_short {
             plan.known.insert(combo.id.clone(), outcome);
         }
-        plan.last_turn = Some(state.turn_number);
+        if turn.is_some() {
+            plan.last_turn = turn;
+        }
         plan.run += 1;
     }
 }

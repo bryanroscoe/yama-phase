@@ -61,6 +61,8 @@ pub use spellslinger_keepables::SpellslingerKeepablesMulligan;
 pub use tokens_wide_keepables::TokensWideKeepablesMulligan;
 pub use tribal_density::TribalDensityMulligan;
 
+pub(crate) use fast_mana::{is_cheap_mana_source, one_land_fast_mana_rocks};
+
 /// Free reveals one seat takes before the AI declines further ones.
 pub(crate) const FREE_REVEAL_BOUND: u8 = 5;
 
