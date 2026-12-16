@@ -1475,6 +1475,17 @@ impl<'a> CardBuilder<'a> {
         self
     }
 
+    /// Add the Basic supertype (CR 205.4c: any land with the supertype "basic"
+    /// is a basic land), for a basic land without a basic land type (Wastes).
+    pub fn as_basic(&mut self) -> &mut Self {
+        let obj = self.obj();
+        if !obj.card_types.supertypes.contains(&Supertype::Basic) {
+            obj.card_types.supertypes.push(Supertype::Basic);
+        }
+        self.sync_base_card_types();
+        self
+    }
+
     /// Add the Snow supertype (CR 205.4a: supertypes are printed before card types;
     /// CR 205.4g: any permanent with the supertype "snow" is a snow permanent).
     pub fn as_snow(&mut self) -> &mut Self {
