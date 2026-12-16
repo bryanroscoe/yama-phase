@@ -1,4 +1,4 @@
-use engine::game::scenario::{GameRunner, GameScenario, P0};
+use engine::game::scenario::{GameScenario, P0};
 use engine::types::events::GameEvent;
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType};
@@ -145,7 +145,8 @@ fn add_ancient_tomb(scenario: &mut GameScenario) -> ObjectId {
         .id()
 }
 
-/// Hall of the Bandit Lord enters tapped; callers untap it in an untap step.
+/// `add_land` seeds Hall of the Bandit Lord directly onto the battlefield
+/// untapped, without running its enters-tapped replacement.
 fn add_hall_of_the_bandit_lord(scenario: &mut GameScenario) -> ObjectId {
     scenario
         .add_land_from_oracle(
@@ -186,22 +187,6 @@ fn worn_powerstone_in_hand(scenario: &mut GameScenario) -> ObjectId {
         .add_artifact_to_hand_from_oracle(P0, "Worn Powerstone", WORN_POWERSTONE_ORACLE)
         .with_mana_cost(ManaCost::generic(3))
         .id()
-}
-
-/// Start in P0's untap step so lands that entered tapped untap through the
-/// turn structure before main-phase priority.
-fn scenario_at_untap_step() -> GameScenario {
-    let mut scenario = GameScenario::new();
-    scenario.at_phase(Phase::Untap);
-    scenario.add_card_to_library_top(P0, "Plains");
-    scenario
-}
-
-fn advance_to_main_phase(scenario: GameScenario) -> GameRunner {
-    let mut runner = scenario.build();
-    runner.advance_to_phase(Phase::PreCombatMain);
-    assert_eq!(runner.state().phase, Phase::PreCombatMain);
-    runner
 }
 
 /// Ancient Tomb's `{C}{C}` costs 2 life. A painless dual covers `{1}` on its
@@ -266,15 +251,14 @@ fn autotap_spends_ancient_tomb_alone_when_painless_lands_cannot_cover_the_cost()
 /// stays untapped.
 #[test]
 fn autotap_pairs_ancient_tomb_with_a_painless_dual_before_a_pay_life_land() {
-    let mut scenario = scenario_at_untap_step();
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
     let tundra = add_tundra(&mut scenario);
     let tomb = add_ancient_tomb(&mut scenario);
     let hall = add_hall_of_the_bandit_lord(&mut scenario);
     let worn_powerstone = worn_powerstone_in_hand(&mut scenario);
-    let mut runner = advance_to_main_phase(scenario);
-    assert!(!runner.state().objects[&hall].tapped);
 
-    let outcome = runner.cast(worn_powerstone).resolve();
+    let outcome = scenario.build().cast(worn_powerstone).resolve();
 
     outcome.assert_zone(&[worn_powerstone], Zone::Battlefield);
     outcome.assert_life_delta(P0, -2);
@@ -313,14 +297,13 @@ fn autotap_spends_one_ancient_tomb_and_a_forest_for_three_generic() {
 /// painless dual pays `{1}` instead.
 #[test]
 fn autotap_prefers_painless_dual_to_a_pay_life_colorless_land() {
-    let mut scenario = scenario_at_untap_step();
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
     let hall = add_hall_of_the_bandit_lord(&mut scenario);
     let tundra = add_tundra(&mut scenario);
     let sol_ring = sol_ring_in_hand(&mut scenario);
-    let mut runner = advance_to_main_phase(scenario);
-    assert!(!runner.state().objects[&hall].tapped);
 
-    let outcome = runner.cast(sol_ring).resolve();
+    let outcome = scenario.build().cast(sol_ring).resolve();
 
     outcome.assert_zone(&[sol_ring], Zone::Battlefield);
     outcome.assert_life_delta(P0, 0);
