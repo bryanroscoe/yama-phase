@@ -122,10 +122,12 @@ play at all.
   a seat rehearses every combo it has not tried (see "Rehearsing before the first turn"
   below). A combo the clock cut short there is rehearsed in the game: once a turn, at its
   first decision in its own main phase, the seat rehearses one combo it has not tried. On a
-  copy of the game it puts the combo's cards out as though earlier turns had played them, with up to fourteen of its own lands, and runs the same
-  search it runs in a real game. Permanents go onto the battlefield; instants, sorceries,
-  Auras and anything cast for X go into hand. If that makes nothing, the combo is tried
-  once more with every card in hand, for a combo that wins as a card is cast or enters. The copy is built by a new engine function,
+  copy of the game it puts the combo's cards out as though earlier turns had played them,
+  with up to fourteen of its own lands, and runs the same search it runs in a real game.
+  Permanents go onto the battlefield; instants, sorceries, Auras and anything cast for X go
+  into hand. If that makes nothing, the combo is tried once more with every card in hand,
+  for a combo that wins as a card is cast or enters. The copy is built by a new engine
+  function,
   `ai_support::practice_position`, through the zone-change pipeline. Up to four combos a
   game are rehearsed, in the order the host listed them.
 - **Payoffs.** A combo that makes an unbounded resource and wins nothing is rehearsed once
@@ -813,10 +815,13 @@ as `NoWin` for the rest of the game.
   `PREGAME_BUDGET_MS` (3 s), each also held to `REHEARSAL_BUDGET_MS`; measurement mode runs
   on work alone. No rehearsal starts with less than `MIN_PREGAME_SLICE_MS` (10 ms) of the
   shared clock left, and the decision stops rehearsing once one is cut short with the shared
-  clock spent. A rehearsal the clock cut short is not kept and does not count against
-  `MAX_REHEARSALS`, so a later keep decision, or the seat's first main phases, try that combo
-  again however many mulligans or however short a `time_budget_ms` came first. A rehearsal
-  before the first turn names no turn, so the first turn may still rehearse.
+  clock spent. Each combo is tried before the first turn once a game (`DeckPlan::
+  pregame_tried`), so a slow machine does not spend the clock on the same searches again at
+  each keep decision after a mulligan. A rehearsal the clock cut short is not kept and does
+  not count against `MAX_REHEARSALS`, so the seat's first main phases still try that combo
+  (`next_to_rehearse` reads only what is kept and counted), however many mulligans or however
+  short a `time_budget_ms` came first. A rehearsal before the first turn names no turn, so
+  the first turn may still rehearse.
 - **More work.** `REHEARSAL_WORK` is 3,500 (was 2,500), still under `MAX_WORK` 4,000, so a
   rehearsal the game itself runs on a crowded board has room for a Tainted Pact walk.
 
@@ -834,12 +839,20 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
   Signet, Talismans, mana creatures. A `{1}, {T}` guild Signet spends mana to tap, so it is
   not fast mana; nor is Lion's Eye Diamond, whose ability discards the hand: it is kept only
   as a card of a live combo. What the card's mana reads from the rest of the hand, the hand
-  must hold, read on a board with every permanent card of the hand and of the command zone in
-  play: a condition on activating it holds there (CR 602.1b: Mox Opal's metalcraft needs
-  three artifacts, the Mox among them); a color among permanents comes from a colored
-  permanent of its filter there (CR 106.1: Mox Amber needs a legendary creature or
-  planeswalker, in hand or the commander); Chrome Mox needs a colored card to exile and Mox
-  Diamond a land card to discard (CR 614.1a).
+  must hold, read on a board with every permanent card of the hand and the player's
+  commanders in play, one of each legendary name (CR 704.5j): a condition on activating it
+  holds there (CR 602.1b: Mox Opal's metalcraft needs three artifacts, the Mox among them,
+  and a second Mox Opal is not one); a color among permanents comes from a colored
+  (CR 105.2) permanent of its filter there (Mox Amber needs a legendary creature or
+  planeswalker, in hand or the commander); Chrome Mox needs a colored card to exile; Mox
+  Diamond needs a land card to discard besides one land the hand keeps to play (CR 614.1a:
+  beside the hand's only land it nets no mana); Arcane Signet needs a commander with a color
+  (CR 903.4f). Of two legendary cards of one name only the first is fast mana (CR 704.5j).
+- **Judged by the hand kept.** Once the cards to bottom are chosen, the fast mana kept is read
+  again against the cards kept. One that no longer makes mana there (bottoming Ornithopter
+  leaves Mox Opal two artifacts; bottoming the only colored card leaves Chrome Mox nothing
+  to exile) is ranked as surplus mana and the bottoming is chosen again, until every card
+  kept as fast mana still is. Each pass rules out at least one more card, so it ends.
 - **Only the fast mana the hand needs.** With `kept = min(lands, land target) + one-land
   rocks`, at most `min(land target + 2 − kept, final hand size − kept − 1)` cards of fast mana
   are promoted, the cheapest first (ties to the higher `intrinsic_value`). The rest is surplus
@@ -848,8 +861,8 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
 - **Payoffs** of the deck's plan (`BottomTier::Payoff`, was ranked at +25) are kept over its
   fast mana.
 - **A one-land hand's rocks** (`mulligan::one_land_fast_mana_rocks`, the rocks
-  `one_land_fast_mana` counts) are kept with the lands the hand needs (`BottomTier::NeededMana`,
-  formerly `NeededLand`), even when the rock is a combo card (Lotus Petal with Underworld
+  `one_land_fast_mana` counts) are kept with the lands the hand needs
+  (`BottomTier::NeededMana`, formerly `NeededLand`), even when the rock is a combo card (Lotus Petal with Underworld
   Breach). A needed land is tiered whenever a combo role, a plan payoff, promoted fast mana or
   such a rock is, so it stays above them. A modal DFC with a land back face counts toward the
   land target (CR 712.12); surplus lands are cut from land-only cards first, and a modal DFC
@@ -858,28 +871,28 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
   scry, dig and discard read, is unchanged): five points for a card of fixed mana value 0 to
   2, falling by one a mana to one at six and up, and one for a card whose cost holds {X}
   (CR 107.3 + CR 202.3e: X is 0 in the hand, so its mana value says nothing of when it is
-  cast); a creature adds its body, halved for each mana its fixed cost exceeds the hand's
-  kept mana plus one more land drop; a library search of mana value 2 or less (a search that
+  cast). A creature adds its body, halved for each mana its fixed cost exceeds the hand's
+  kept mana plus one more land drop. A library search of mana value 2 or less (a search that
   delivers its card, cheap land-search ramp included, or a reveal until a named card) adds
-  10; a permanent of mana value 3 or less that draws from a triggered ability that can fire
-  again and again adds 6 (Rhystic Study, Mystic Remora, Esper Sentinel; not a trigger on the
-  card's own zone change, such as Wall of Omens entering). Cards it cannot tell apart go in
-  `intrinsic_value`'s order. Surplus lands (−5) and the combo tiers are as they were.
+  10; an {X} search is read at X 0 (Green Sun's Zenith, Finale of Devastation: cast that
+  cheaply, it still finds a card), while an {X} spell that finds nothing (Exsanguinate) is
+  left at 1. A permanent of fixed mana value 3 or less that draws from a triggered ability
+  that can fire again and again adds 6 (Rhystic Study, Mystic Remora, Esper Sentinel; not a
+  trigger on the card's own zone change, such as Wall of Omens entering). Cards it cannot
+  tell apart go in `intrinsic_value`'s order. Surplus lands (−5) and the combo tiers are as
+  they were.
 
 Measured on an x86-64 Linux machine. The keep-decision gate, which rehearses all four combos
 and makes a second keep decision without them, takes 0.65 s in the `tool` profile. The Breach
 bench (`breach_lines_played_by_the_ai`, `tool`) is still 16 of 16 won. `cargo ai-gate --games 10
 --seed 10573729 --difficulty medium`: 0 FAIL, 1 WARN (affinity-mirror, as on `main` with the
-same card data), no baseline refreshed. `cargo ai-perf-gate` fails three trajectory counters
-(`crew_eligibility_scans`, `mana_display_swept_objects`, `raw_validation_state_clones`) that
-pass on `main` with the same card data: none of its decks has a catalog, and two of its three
-games now bottom different cards. The affinity seat keeps both Mox Opals and Shadowspear and
-bottoms Krang, Master Mind (eight mana in a two-land hand); before, it bottomed a Mox Opal. The
-enchantress seat keeps Setessan Champion over Eidolon of Blossoms. Those games run longer; the
-red mirror's is unchanged. The review fixes (the `Payoff` tier, the fast-mana budget and its
-gating, the pregame clock) leave all three counters at the same values (7,054, 3,802 and
-922). The baseline was recorded against other card data (hash `bbb7a5bf`, this card data
-`977bd245`), so the perf baseline is not refreshed here.
+same card data), no baseline refreshed. Against the old perf baseline, recorded on other card
+data (hash `bbb7a5bf`), `cargo ai-perf-gate` failed three whole-game counters
+(`crew_eligibility_scans`, `mana_display_swept_objects`, `raw_validation_state_clones`) while
+every per-decision counter passed; none of its decks has a catalog. The baseline is refreshed
+on this card data (hash `977bd245`, the card data CI builds) with
+`scripts/validate-ai-perf-reproducibility.sh`: 25 median-of-five runs, 0 of 45 counters over
+margin, the slowest run 90 s and the cold build 322 s, well inside the 25-minute CI budget.
 
 Gates: `a_seat_rehearses_its_combos_at_its_first_keep_decision` (a singleton deck with
 Thassa's Oracle + Demonic Consultation, Thassa's Oracle + Tainted Pact, and Underworld Breach
@@ -887,14 +900,20 @@ Thassa's Oracle + Demonic Consultation, Thassa's Oracle + Tainted Pact, and Unde
 first keep decision with nothing in play, and the hand is kept on combo access),
 `a_seat_rehearses_its_combos_before_it_bottoms_its_opening_hand`,
 `pregame_rehearsals_the_clock_cuts_short_leave_the_game_its_rehearsals` (a millisecond a
-search at three keep decisions keeps nothing and spends none of the game's rehearsals; the
+search at the first keep decision keeps nothing and spends none of the game's rehearsals,
+and the two keep decisions after it try none of them again; the
 first main phase still rehearses Thassa's Oracle + Demonic Consultation to `Wins`),
 `an_opening_hand_keeps_its_fast_mana_and_cheap_tutors`,
 `an_opening_hand_bottoms_the_fast_mana_it_does_not_need`,
+`a_plan_payoff_is_kept_over_the_fast_mana_the_hand_needs`,
 `fast_mana_that_needs_the_rest_of_the_hand_is_kept_only_with_it`,
+`fast_mana_the_bottoming_would_disable_is_not_kept`,
 `a_one_land_hand_keeps_the_rock_that_makes_its_mana`,
-`lions_eye_diamond_is_kept_only_for_its_combo`, and the unit test
-`fast_mana_needs_what_its_mana_ability_reads_from_the_rest_of_the_hand`.
+`lions_eye_diamond_is_kept_only_for_its_combo`, and the unit tests
+`fast_mana_needs_what_its_mana_ability_reads_from_the_rest_of_the_hand`,
+`no_pregame_rehearsal_starts_on_less_than_the_least_slice`,
+`a_pregame_rehearsal_cut_short_on_the_shared_clock_ends_the_decisions_rehearsals` and
+`a_cut_short_pregame_combo_waits_for_the_game_and_is_rehearsed_there`.
 
 ## Design
 

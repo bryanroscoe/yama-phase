@@ -5065,10 +5065,35 @@ fn an_opening_hand_bottoms_the_fast_mana_it_does_not_need() {
     }
 }
 
+/// CR 103.5: two payoffs of the deck's plan (Tireless Tracker and Lotus Cobra, landfall
+/// payoffs) are kept over fast mana the hand needs: with two Forests, two one-mana mana creatures
+/// are within what a five-card hand spends, and still one of them is bottomed, not a payoff.
+#[test]
+fn a_plan_payoff_is_kept_over_the_fast_mana_the_hand_needs() {
+    let db = integration_card_db();
+    let dorks = ["Llanowar Elves", "Elvish Mystic"];
+    let landfall = DeckFeatures {
+        landfall: phase_ai::features::LandfallFeature {
+            payoff_names: vec!["Tireless Tracker".to_string(), "Lotus Cobra".to_string()],
+            commitment: 1.0,
+            ..Default::default()
+        },
+        ..DeckFeatures::default()
+    };
+    let mut hand = vec!["Forest", "Forest", "Tireless Tracker", "Lotus Cobra"];
+    hand.extend(dorks);
+    let bottomed = bottomed_with_features(&db, &hand, 1, landfall);
+    assert!(
+        matches!(bottomed.as_slice(), [card] if dorks.contains(&card.as_str())),
+        "{bottomed:?}"
+    );
+}
+
 /// CR 103.5: fast mana whose mana ability reads the rest of the hand is kept only when the hand
-/// supplies it. Mox Opal needs three artifacts for metalcraft (CR 602.1b), Mox Amber a colored
-/// legendary creature or planeswalker (CR 106.1). Without them each is an ordinary zero-cost
-/// card, bottomed before Ornithopter; with them each is kept, and Ornithopter goes.
+/// it keeps supplies it. Mox Opal needs three artifacts for metalcraft (CR 602.1b), Mox Amber a
+/// colored (CR 105.2) legendary creature or planeswalker. Without them each is an ordinary
+/// zero-cost card, bottomed before Ornithopter. With them each is kept: Mox Opal with
+/// Ornithopter and Memnite, Time Warp bottomed; Mox Amber with Isamaru, Ornithopter bottomed.
 #[test]
 fn fast_mana_that_needs_the_rest_of_the_hand_is_kept_only_with_it() {
     let db = integration_card_db();
@@ -5081,12 +5106,48 @@ fn fast_mana_that_needs_the_rest_of_the_hand_is_kept_only_with_it() {
         bottomed_without_a_catalog(&db, &hand, 1)
     };
     assert_eq!(with(&["Mox Opal"]), ["Mox Opal"]);
-    assert_eq!(with(&["Mox Opal", "Memnite"]), ["Ornithopter"]);
+    assert_eq!(with(&["Mox Opal", "Memnite", "Time Warp"]), ["Time Warp"]);
     assert_eq!(with(&["Mox Amber"]), ["Mox Amber"]);
     assert_eq!(
         with(&["Mox Amber", "Isamaru, Hound of Konda"]),
         ["Ornithopter"]
     );
+}
+
+/// CR 103.5: fast mana is judged by the hand kept, not the hand dealt. Bottoming Ornithopter, the
+/// hand's least card, would leave Mox Opal two artifacts and no metalcraft (CR 602.1b), so the
+/// Opal is bottomed instead. Bottoming Time Warp would leave Chrome Mox no colored card to
+/// exile, so the Mox is bottomed instead.
+#[test]
+fn fast_mana_the_bottoming_would_disable_is_not_kept() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Island",
+            "Swamp",
+            "Mox Opal",
+            "Ornithopter",
+            "Memnite",
+            "Grizzly Bears",
+            "Grizzly Bears",
+        ],
+        1,
+    );
+    assert_eq!(bottomed, ["Mox Opal"]);
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Island",
+            "Swamp",
+            "Chrome Mox",
+            "Time Warp",
+            "Ornithopter",
+            "Memnite",
+        ],
+        1,
+    );
+    assert_eq!(bottomed, ["Chrome Mox"]);
 }
 
 /// CR 103.5: a one-land hand kept for its artifact mana keeps that mana: Sol Ring, which the
@@ -5193,10 +5254,10 @@ fn lions_eye_diamond_is_kept_only_for_its_combo() {
 }
 
 /// CR 103.5: a rehearsal before the first turn that the clock cuts short is not counted against
-/// the game's rehearsals. Given a millisecond a search, every rehearsal of all four combos at
-/// three keep decisions (after none, one and two mulligans) is cut short and none is kept. The
-/// game's four rehearsals are all still to run, so the seat's first main phase rehearses Thassa's
-/// Oracle with Demonic Consultation to a win.
+/// the game's rehearsals. Given a millisecond a search, every rehearsal of the four combos at
+/// the first keep decision is cut short and none is kept; the keep decisions after one and two
+/// mulligans try none of them again. The game's four rehearsals are all still to run, so the
+/// seat's first main phase rehearses Thassa's Oracle with Demonic Consultation to a win.
 #[test]
 fn pregame_rehearsals_the_clock_cuts_short_leave_the_game_its_rehearsals() {
     let db = integration_card_db();
