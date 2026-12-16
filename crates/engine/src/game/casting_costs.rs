@@ -22157,6 +22157,23 @@ enum AutoTapFunding {
     IndependentSubCosts,
 }
 
+/// Engine heuristic (no CR): how Phase 2 ranks a color-locked generic source
+/// whose activation harms its controller (Ancient Tomb's `{C}{C}`, Hall of the
+/// Bandit Lord's `{C}`, an Eldrazi Spawn's sacrifice). Auto-pay prefers
+/// painless sources and spends such a row only when it has to.
+#[derive(Clone, Copy)]
+enum PenalizedColorLockedOrder<'a> {
+    /// Rank every penalized color-locked row in class 2, behind painless lands.
+    DemoteAll,
+    /// Skip every penalized color-locked row.
+    SkipAll,
+    /// Rank these sources in class 0 and skip every other penalized
+    /// color-locked row.
+    PromoteSet(&'a HashSet<ObjectId>),
+    /// Rank every penalized color-locked row in class 0 with the free ones.
+    PromoteAll,
+}
+
 /// Phase 2's rows and generic demand while it assigns generic mana.
 #[derive(Clone)]
 struct GenericPlan {
@@ -22503,50 +22520,61 @@ fn plan_auto_tap_rows_in_order(
     // were skipped here, which stranded Sol Ring (a combo with no non-combo
     // sibling ability) and made spells payable only by colorless rocks read as
     // uncastable in the shared affordability preview.
-    let color_locked = |option: &ManaSourceOption| match &option.atomic_combination {
-        Some(combo) => combo.iter().all(|m| *m == ManaType::Colorless),
-        None => option.mana_type == ManaType::Colorless,
+    let is_multicolor_nonbasic_land = |option: &ManaSourceOption| {
+        option.source_could_produce_two_or_more_colors
+            && state.objects.get(&option.object_id).is_some_and(|obj| {
+                obj.card_types
+                    .core_types
+                    .contains(&crate::types::card_type::CoreType::Land)
+                    && !obj
+                        .card_types
+                        .supertypes
+                        .contains(&crate::types::card_type::Supertype::Basic)
+            })
+    };
+    // A row whose every unit is colorless, outside a multicolor nonbasic land.
+    let color_locked = |option: &ManaSourceOption| {
+        let all_colorless = match &option.atomic_combination {
+            Some(combo) => combo.iter().all(|m| *m == ManaType::Colorless),
+            None => option.mana_type == ManaType::Colorless,
+        };
+        all_colorless && !is_multicolor_nonbasic_land(option)
     };
     let penalized_color_locked = |option: &ManaSourceOption| {
         option.penalty != mana_sources::ManaSourcePenalty::None && color_locked(option)
     };
-    // `promoted` lists the penalized color-locked sources spent first, as free
-    // ones are. Every other penalized color-locked row ranks in class 2.
-    let generic_priority = |option: &ManaSourceOption, promoted: &[ObjectId]| -> u8 {
-        let object = state.objects.get(&option.object_id);
-        let is_basic_land = object.is_some_and(|obj| {
-            obj.card_types
-                .core_types
-                .contains(&crate::types::card_type::CoreType::Land)
-                && obj
-                    .card_types
-                    .supertypes
-                    .contains(&crate::types::card_type::Supertype::Basic)
-        });
-        let is_multicolor_nonbasic_land = object.is_some_and(|obj| {
-            obj.card_types
-                .core_types
-                .contains(&crate::types::card_type::CoreType::Land)
-                && !obj
-                    .card_types
-                    .supertypes
-                    .contains(&crate::types::card_type::Supertype::Basic)
-                && option.source_could_produce_two_or_more_colors
-        });
-        if color_locked(option) && !is_multicolor_nonbasic_land {
-            if penalized_color_locked(option) && !promoted.contains(&option.object_id) {
+    // `None` skips the row.
+    let generic_priority =
+        |option: &ManaSourceOption, order: PenalizedColorLockedOrder<'_>| -> Option<u8> {
+            if penalized_color_locked(option) {
+                return match order {
+                    PenalizedColorLockedOrder::DemoteAll => Some(2),
+                    PenalizedColorLockedOrder::SkipAll => None,
+                    PenalizedColorLockedOrder::PromoteSet(promoted) => {
+                        promoted.contains(&option.object_id).then_some(0)
+                    }
+                    PenalizedColorLockedOrder::PromoteAll => Some(0),
+                };
+            }
+            let is_basic_land = state.objects.get(&option.object_id).is_some_and(|obj| {
+                obj.card_types
+                    .core_types
+                    .contains(&crate::types::card_type::CoreType::Land)
+                    && obj
+                        .card_types
+                        .supertypes
+                        .contains(&crate::types::card_type::Supertype::Basic)
+            });
+            Some(if color_locked(option) {
+                0
+            } else if is_basic_land {
+                1
+            } else if option.atomic_combination.is_none() {
                 2
             } else {
-                0
-            }
-        } else if is_basic_land {
-            1
-        } else if option.atomic_combination.is_none() {
-            2
-        } else {
-            3
-        }
-    };
+                3
+            })
+        };
     // CR 107.4b + CR 106.6: one eligible scalar is width one. Only
     // projected/atomic output needs a materialized per-producer view.
     let is_scalar = |option: &ManaSourceOption| {
@@ -22567,7 +22595,7 @@ fn plan_auto_tap_rows_in_order(
             option_units_for_context(option, payment_context, output_projection).len()
         }
     };
-    let fill_generic = |plan: &mut GenericPlan, promoted: &[ObjectId]| {
+    let fill_generic = |plan: &mut GenericPlan, order: PenalizedColorLockedOrder<'_>| {
         for class in 0u8..=3 {
             if plan.remaining_generic == 0 {
                 break;
@@ -22576,7 +22604,7 @@ fn plan_auto_tap_rows_in_order(
                 if plan.remaining_generic == 0 {
                     break;
                 }
-                if generic_priority(option, promoted) != class {
+                if generic_priority(option, order) != Some(class) {
                     continue;
                 }
                 let eligible_width = generic_width(option);
@@ -22610,66 +22638,72 @@ fn plan_auto_tap_rows_in_order(
         credited_surplus,
     };
     if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
-        // Plan first with every penalized color-locked row in class 2, behind
-        // painless lands. If that plan needs such a row anyway, promote
-        // multi-mana penalized rows (Ancient Tomb's `{C}{C}`) to class 0 one at
-        // a time, in source order: one penalty then pays two or more generic,
-        // which can spare a painless land or a second penalized row. A
-        // single-mana penalized row (Hall of the Bandit Lord, an Eldrazi Spawn)
-        // gains nothing from going first and is never promoted. Keep the first
-        // plan that covers generic without an unpromoted penalized row;
-        // otherwise keep the unpromoted plan.
+        // At most three linear passes. First pay with painless sources only. If
+        // they fall short, promote multi-mana penalized rows (Ancient Tomb's
+        // `{C}{C}`) in source order until their extra mana covers the shortfall,
+        // and pay with those spent first and every other penalized row unused:
+        // one penalty then pays two or more generic. A single-mana penalized
+        // row (Hall of the Bandit Lord, an Eldrazi Spawn) gains nothing from
+        // going first and is never promoted. If that still falls short, rank
+        // every penalized row behind painless lands.
         let first_new_row = plan.to_tap.len();
-        let multi_mana_penalized: Vec<ObjectId> = available
-            .iter()
-            .filter(|option| penalized_color_locked(option) && generic_width(option) >= 2)
-            .map(|option| option.object_id)
-            .collect();
-        let plan_with = |promoted: &[ObjectId]| {
+        let plan_with = |order: PenalizedColorLockedOrder<'_>| {
             let mut candidate = plan.clone();
-            fill_generic(&mut candidate, promoted);
+            fill_generic(&mut candidate, order);
             candidate
         };
-        let covers_without_unpromoted_penalty = |candidate: &GenericPlan, promoted: &[ObjectId]| {
-            candidate.remaining_generic == 0
-                && !candidate.to_tap[first_new_row..].iter().any(|option| {
-                    penalized_color_locked(option) && !promoted.contains(&option.object_id)
-                })
-        };
-        let unpromoted = plan_with(&[]);
-        plan = if covers_without_unpromoted_penalty(&unpromoted, &[]) {
-            unpromoted
+        let painless = plan_with(PenalizedColorLockedOrder::SkipAll);
+        plan = if painless.remaining_generic == 0 {
+            painless
         } else {
-            (1..=multi_mana_penalized.len())
-                .map(|count| &multi_mana_penalized[..count])
-                .find_map(|promoted| {
-                    let candidate = plan_with(promoted);
-                    covers_without_unpromoted_penalty(&candidate, promoted).then_some(candidate)
-                })
-                .unwrap_or(unpromoted)
+            let shortfall = painless.remaining_generic;
+            let painless_width: HashMap<ObjectId, usize> = painless.to_tap[first_new_row..]
+                .iter()
+                .map(|option| (option.object_id, generic_width(option)))
+                .collect();
+            let mut promoted = HashSet::new();
+            let mut gained = 0usize;
+            for option in available {
+                if gained >= shortfall {
+                    break;
+                }
+                if plan.used_sources.contains(&option.object_id) || !penalized_color_locked(option)
+                {
+                    continue;
+                }
+                let width = generic_width(option);
+                if width >= 2 && promoted.insert(option.object_id) {
+                    // Promoting a source gives up whatever its painless row paid.
+                    let displaced = painless_width.get(&option.object_id).copied().unwrap_or(0);
+                    gained += width.saturating_sub(displaced);
+                }
+            }
+            let promoted_plan = (gained >= shortfall)
+                .then(|| plan_with(PenalizedColorLockedOrder::PromoteSet(&promoted)))
+                .filter(|candidate| candidate.remaining_generic == 0);
+            promoted_plan.unwrap_or_else(|| plan_with(PenalizedColorLockedOrder::DemoteAll))
         };
         // Ranking decides which rows pay, not when they activate: activate the
         // chosen rows in the established order, every penalized color-locked
         // row with the free ones.
-        let chosen = plan.to_tap.split_off(first_new_row);
-        let every_penalized: Vec<ObjectId> = available
-            .iter()
-            .filter(|option| penalized_color_locked(option))
-            .map(|option| option.object_id)
+        let mut chosen: HashMap<ObjectId, ManaSourceOption> = plan
+            .to_tap
+            .split_off(first_new_row)
+            .into_iter()
+            .map(|option| (option.object_id, option))
             .collect();
-        let mut ordered = HashSet::new();
         for class in 0u8..=3 {
             for option in available {
-                if generic_priority(option, &every_penalized) == class
-                    && chosen.contains(option)
-                    && ordered.insert(option.object_id)
+                if generic_priority(option, PenalizedColorLockedOrder::PromoteAll) == Some(class)
+                    && chosen.get(&option.object_id) == Some(option)
                 {
-                    plan.to_tap.push(option.clone());
+                    plan.to_tap.extend(chosen.remove(&option.object_id));
                 }
             }
         }
+        debug_assert!(chosen.is_empty(), "every chosen generic row is reordered");
     } else {
-        fill_generic(&mut plan, &[]);
+        fill_generic(&mut plan, PenalizedColorLockedOrder::DemoteAll);
     }
     let GenericPlan {
         to_tap,

@@ -106,6 +106,7 @@ Shuffle this artifact and your graveyard into their owner's library.";
 const AETHER_SPELLBOMB_ORACLE: &str = "{U}, Sacrifice this artifact: Return target creature \
 to its owner's hand.\n{1}, Sacrifice this artifact: Draw a card.";
 const ELDRAZI_SPAWN_ORACLE: &str = "Sacrifice this creature: Add {C}.";
+const ENDLESS_ONE_ORACLE: &str = "This creature enters with X +1/+1 counters on it.";
 
 /// A dual land whose only mana ability is intrinsic to its two basic land types.
 fn add_dual_land(
@@ -289,6 +290,37 @@ fn autotap_spends_one_ancient_tomb_and_a_forest_for_three_generic() {
         .filter(|tomb| outcome.state().objects[tomb].tapped)
         .count();
     assert_eq!(tapped_tombs, 1);
+    assert_eq!(outcome.state().players[0].mana_pool.total(), 0);
+}
+
+/// A large board: Endless One with X = 399 and a Forest plus 200 Ancient
+/// Tombs. The Forest and 199 Tombs pay it exactly and one Tomb stays untapped.
+#[test]
+fn autotap_spends_the_fewest_ancient_tombs_on_a_large_board() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.with_life(P0, 1000);
+    let forest = scenario.add_basic_land(P0, ManaColor::Green);
+    let tombs: Vec<ObjectId> = (0..200).map(|_| add_ancient_tomb(&mut scenario)).collect();
+    let endless_one = scenario
+        .add_creature_to_hand_from_oracle(P0, "Endless One", 0, 0, ENDLESS_ONE_ORACLE)
+        .with_subtypes(vec!["Eldrazi"])
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::X],
+            generic: 0,
+        })
+        .id();
+
+    let outcome = scenario.build().cast(endless_one).x(399).resolve();
+
+    outcome.assert_zone(&[endless_one], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -398);
+    assert!(outcome.state().objects[&forest].tapped);
+    let untapped_tombs = tombs
+        .iter()
+        .filter(|tomb| !outcome.state().objects[tomb].tapped)
+        .count();
+    assert_eq!(untapped_tombs, 1);
     assert_eq!(outcome.state().players[0].mana_pool.total(), 0);
 }
 
