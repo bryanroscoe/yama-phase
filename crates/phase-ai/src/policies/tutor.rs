@@ -6,7 +6,7 @@ use engine::game::casting::{
     can_pay_cost_after_auto_tap, display_alternative_spell_casts, display_spell_cost,
     spell_objects_available_to_cast, DisplayAlternativeSpellCast,
 };
-use engine::game::combat::get_valid_attacker_ids;
+use engine::game::combat::attacker_declaration_pending_for;
 use engine::game::game_object::GameObject;
 use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
 use engine::game::turn_control::turn_decision_maker;
@@ -37,7 +37,7 @@ use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::ritual_sink::{
     activation_mana_cost, activation_mana_payable_now, own_face_alternative_casts, spell_cost_now,
-    sum_mana_costs, CloneBudget,
+    sum_mana_costs, too_large_to_scan, CloneBudget, ProbeBudget,
 };
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
@@ -132,6 +132,9 @@ const MAX_DRAW_SCAN_OBJECTS: usize = 128;
 /// alternative casts apart ([`creditable_alternative_casts`]).
 const MAX_TUTOR_STATE_CLONES: u32 = 4;
 
+/// How many auto-pay probes [`can_draw_this_turn`] may make.
+const MAX_AUTO_PAY_PROBES: u32 = 16;
+
 /// Whether casting this tutor now only gives information away: an instant-speed
 /// spell (CR 304.1 / CR 702.8a) whose search (CR 701.23a) puts the card on top
 /// of the library, cast on the AI's own turn once its draw step has begun
@@ -212,10 +215,11 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 /// * a permission to cast the top card of its library (CR 601.2a: the card
 ///   moves from there to the stack).
 ///
-/// Every one is the stand-down direction: the tutor is cast as before.
+/// Every one is the stand-down direction: the tutor is cast as before. So is
+/// running out of time, a state too large to scan ([`too_large_to_scan`]),
+/// more offers than the hold weighs, and more auto-pay probes than it makes.
 fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
-    // Out of time, or more offers than the hold weighs: stand down.
-    if ctx.deadline_expired() || ctx.decision.candidates.len() > MAX_TUTOR_HOLD_CANDIDATES {
+    if too_large_to_scan(ctx) || ctx.decision.candidates.len() > MAX_TUTOR_HOLD_CANDIDATES {
         return true;
     }
     let stack_access = ctx.state.stack.iter().any(|entry| {
@@ -251,6 +255,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     let available = crate::zone_eval::available_mana(ctx.state, ctx.ai_player);
     let capacity = OnceCell::new();
     let tutor_cost = spell_cost_now(ctx, tutor);
+    let probes = ProbeBudget::new(MAX_AUTO_PAY_PROBES);
     let castable_beside_tutor = |card: &GameObject, card_cost: &ManaCost| {
         let total = tutor_cost
             .mana_value()
@@ -258,12 +263,13 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         let fits = total <= available
             || total
                 <= *capacity.get_or_init(|| crate::reach::mana_capacity(ctx.state, ctx.ai_player));
-        fits && can_pay_cost_after_auto_tap(
-            ctx.state,
-            ctx.ai_player,
-            card.id,
-            &sum_mana_costs([&tutor_cost, card_cost]),
-        )
+        fits && (!probes.take(ctx)
+            || can_pay_cost_after_auto_tap(
+                ctx.state,
+                ctx.ai_player,
+                card.id,
+                &sum_mana_costs([&tutor_cost, card_cost]),
+            ))
     };
     let own_face_reaches = |card: &GameObject| {
         face_reaches_top_card(
@@ -334,12 +340,12 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
             })
         })
     };
-    // Past `MAX_DRAW_SCAN_OBJECTS` cards and permanents scanned, the rest are
-    // taken to draw: the stand-down direction.
+    // Past `MAX_DRAW_SCAN_OBJECTS` cards and permanents scanned, or out of
+    // time, the rest are taken to draw: the stand-down direction.
     let scanned = std::cell::Cell::new(0usize);
     let past_scan_limit = || {
         scanned.set(scanned.get() + 1);
-        scanned.get() > MAX_DRAW_SCAN_OBJECTS
+        scanned.get() > MAX_DRAW_SCAN_OBJECTS || ctx.deadline_expired()
     };
     let mut seen = HashSet::new();
     let cast_draw = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
@@ -379,11 +385,9 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     if hand_draw {
         return true;
     }
-    let attackers = OnceCell::new();
-    let can_attack = |id: ObjectId| {
-        attackers
-            .get_or_init(|| get_valid_attacker_ids(ctx.state))
-            .contains(&id)
+    let attacks = AttackWindow {
+        ctx,
+        any: OnceCell::new(),
     };
     ctx.state
         .battlefield
@@ -397,13 +401,13 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
             let activated_draw = obj.abilities.iter().enumerate().any(|(index, ability)| {
                 ability.kind == AbilityKind::Activated
                     && ability_reaches_top_card(ability, ctx.ai_player)
-                    && activation_payable_beside(ctx, obj, index, &tutor_cost)
+                    && activation_payable_beside(ctx, obj, index, &tutor_cost, &probes)
             });
             let triggered_draw = obj
                 .trigger_definitions
                 .iter_unchecked()
                 .map(|entry| &entry.definition)
-                .filter(|trigger| trigger_can_fire_later_this_turn(ctx, obj, trigger, &can_attack))
+                .filter(|trigger| trigger_can_fire_later_this_turn(ctx, obj, trigger, &attacks))
                 .filter_map(|trigger| trigger.execute.as_deref())
                 .any(|ability| ability_reaches_top_card(ability, ctx.ai_player));
             let casts_from_top = obj.static_definitions.iter_unchecked().any(|definition| {
@@ -420,12 +424,14 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
 /// now (the engine's activation authority: timing, restrictions, life,
 /// taps), with any mana it costs paid together with the tutor's `tutor_cost`,
 /// never by `obj` tapping for it when the cost taps `obj`
-/// ([`activation_mana_payable_now`]).
+/// ([`activation_mana_payable_now`]). A probe `probes` has no budget for
+/// reads as payable: the stand-down direction.
 fn activation_payable_beside(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     index: usize,
     tutor_cost: &ManaCost,
+    probes: &ProbeBudget,
 ) -> bool {
     if !can_activate_ability_now(ctx.state, ctx.ai_player, obj.id, index) {
         return false;
@@ -434,13 +440,14 @@ fn activation_payable_beside(
         .as_ref()
         .and_then(activation_mana_cost);
     mana.is_none_or(|mana| {
-        activation_mana_payable_now(
-            ctx.state,
-            ctx.ai_player,
-            obj.id,
-            index,
-            &sum_mana_costs([tutor_cost, &mana]),
-        )
+        !probes.take(ctx)
+            || activation_mana_payable_now(
+                ctx.state,
+                ctx.ai_player,
+                obj.id,
+                index,
+                &sum_mana_costs([tutor_cost, &mana]),
+            )
     })
 }
 
@@ -789,20 +796,47 @@ fn scope_may_include(scope: &PlayerFilter, controller: PlayerId, player: PlayerI
     }
 }
 
+/// CR 508.1 + CR 500.8: which of the AI's creatures can still be declared as
+/// attackers this turn, in this turn's combat or an extra one, as the engine
+/// reads it (`attacker_declaration_pending_for`, CR 508.1a + CR 302.6:
+/// untapped, without defender, and under the AI's control since the turn
+/// began or with haste). Whether any can is read once.
+struct AttackWindow<'c, 's> {
+    ctx: &'c PolicyContext<'s>,
+    any: OnceCell<bool>,
+}
+
+impl AttackWindow<'_, '_> {
+    fn can_attack(&self, creature: ObjectId) -> bool {
+        attacker_declaration_pending_for(self.ctx.state, creature)
+    }
+
+    fn any_can_attack(&self) -> bool {
+        let ctx = self.ctx;
+        *self.any.get_or_init(|| {
+            ctx.state.battlefield.iter().any(|&id| {
+                ctx.state
+                    .objects
+                    .get(&id)
+                    .is_some_and(|creature| creature.controller == ctx.ai_player)
+                    && self.can_attack(id)
+            })
+        })
+    }
+}
+
 /// Whether a triggered ability of the AI's permanent `obj` can still trigger
 /// later in its own turn: not one that triggers only during an opponent's
 /// turn, not a step or phase trigger whose step has passed (CR 500.1 order),
-/// not a combat-damage trigger once combat damage is over (CR 510.2), and not
-/// an attack trigger once attackers have been declared (CR 508.1 + CR
-/// 508.3a). An attack trigger also needs a creature that can attack this
-/// turn (`can_attack`, CR 508.1a + CR 302.6: untapped, without defender, and
-/// under the AI's control since the turn began or with haste): `obj` itself
-/// for "whenever this creature attacks", else any creature of the AI's.
+/// not a combat-damage trigger once combat damage is over (CR 510.2), and an
+/// attack trigger (CR 508.3a) only while a creature can still be declared
+/// as an attacker this turn ([`AttackWindow`]): `obj` itself for "whenever
+/// this creature attacks", else any creature of the AI's.
 fn trigger_can_fire_later_this_turn(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     trigger: &TriggerDefinition,
-    can_attack: &impl Fn(ObjectId) -> bool,
+    attacks: &AttackWindow<'_, '_>,
 ) -> bool {
     if matches!(
         trigger.constraint,
@@ -818,20 +852,13 @@ fn trigger_can_fire_later_this_turn(
         trigger.mode,
         TriggerMode::Attacks | TriggerMode::AttackersDeclared
     ) {
-        let attacker_ready = if trigger.mode == TriggerMode::Attacks
+        return if trigger.mode == TriggerMode::Attacks
             && matches!(trigger.valid_card, Some(TargetFilter::SelfRef))
         {
-            can_attack(obj.id)
+            attacks.can_attack(obj.id)
         } else {
-            ctx.state.battlefield.iter().any(|&id| {
-                ctx.state
-                    .objects
-                    .get(&id)
-                    .is_some_and(|creature| creature.controller == ctx.ai_player)
-                    && can_attack(id)
-            })
+            attacks.any_can_attack()
         };
-        return phase < Phase::DeclareAttackers && attacker_ready;
     }
     let combat_damage = matches!(
         trigger.mode,
@@ -2737,12 +2764,12 @@ mod tests {
     }
 
     /// The top tutor on a Swamp in `phase` of the AI's turn, beside a 3/3
-    /// creature with `oracle` that `adjust` may change, read with `offers`
-    /// candidate offers.
+    /// creature with `oracle`, the state then changed by `adjust` (given the
+    /// creature).
     fn creature_board_verdict(
         phase: engine::types::phase::Phase,
         oracle: &str,
-        adjust: impl FnOnce(&mut GameObject),
+        adjust: impl FnOnce(&mut GameState, ObjectId),
     ) -> &'static str {
         use engine::game::scenario::{GameScenario, P0};
         use engine::types::mana::{ManaColor, ManaCostShard};
@@ -2768,7 +2795,7 @@ mod tests {
         let mut state = scenario.build().state().clone();
         state.active_player = P0;
         state.priority_player = P0;
-        adjust(state.objects.get_mut(&raider).expect("raider"));
+        adjust(&mut state, raider);
         tutor_verdict_kind(&state, tutor)
     }
 
@@ -2787,33 +2814,177 @@ mod tests {
         const EACH_PLAYER: &str = "Whenever this creature attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
         const EACH_OPPONENT: &str = "Whenever this creature attacks, exile the top card of each opponent's library, then you may cast any number of spells from among those cards without paying their mana costs.";
         assert_eq!(
-            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |_| {}),
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |_, _| {}),
             "tutor_score"
         );
         assert_eq!(
-            creature_board_verdict(Phase::PostCombatMain, EACH_PLAYER, |_| {}),
+            creature_board_verdict(Phase::PostCombatMain, EACH_PLAYER, |_, _| {}),
             "tutor_hold_for_next_draw",
             "attackers have been declared"
         );
         assert_eq!(
-            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |raider| {
-                raider.tapped = true;
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |state, raider| {
+                state.objects.get_mut(&raider).unwrap().tapped = true;
             }),
             "tutor_hold_for_next_draw",
             "a tapped creature can't attack"
         );
         assert_eq!(
-            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |raider| {
-                raider.summoning_sick = true;
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |state, raider| {
+                state.objects.get_mut(&raider).unwrap().summoning_sick = true;
             }),
             "tutor_hold_for_next_draw",
             "a creature that arrived this turn can't attack"
         );
         assert_eq!(
-            creature_board_verdict(Phase::PreCombatMain, EACH_OPPONENT, |_| {}),
+            creature_board_verdict(Phase::PreCombatMain, EACH_OPPONENT, |_, _| {}),
             "tutor_hold_for_next_draw",
             "only the opponents' libraries are exiled"
         );
+    }
+
+    /// CR 500.8 + CR 508.1: an extra combat phase still to come this turn
+    /// lets the creature attack after the first combat, so the hold is
+    /// released in the postcombat main phase. "Whenever this creature
+    /// attacks" reads the creature itself: tapped, it keeps the hold beside
+    /// another creature of the AI's that could attack.
+    #[test]
+    fn an_attack_trigger_reads_extra_combats_and_its_own_creature() {
+        use engine::types::game_state::ExtraPhase;
+        use engine::types::identifiers::ExtraPhaseId;
+        use engine::types::phase::{Phase, PhaseGroup, TurnSegment};
+
+        const EACH_PLAYER: &str = "Whenever this creature attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        assert_eq!(
+            creature_board_verdict(Phase::PostCombatMain, EACH_PLAYER, |state, _| {
+                state.extra_phases.push(ExtraPhase {
+                    anchor: Phase::PostCombatMain,
+                    segment: TurnSegment::Phase(PhaseGroup::Combat),
+                    attacker_restriction: None,
+                    attacker_restriction_source: None,
+                    id: ExtraPhaseId::default(),
+                });
+            }),
+            "tutor_score"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |state, raider| {
+                state.objects.get_mut(&raider).unwrap().tapped = true;
+                let other = create_object(
+                    state,
+                    CardId(900),
+                    PlayerId(0),
+                    "Other".to_string(),
+                    Zone::Battlefield,
+                );
+                let other = state.objects.get_mut(&other).unwrap();
+                other.card_types.core_types.push(CoreType::Creature);
+                other.summoning_sick = false;
+            }),
+            "tutor_hold_for_next_draw",
+            "the attacking creature is tapped"
+        );
+    }
+
+    /// A postcombat board the hold otherwise keeps is not scanned when more
+    /// than 256 permanents are on the battlefield, or more than 1024 objects
+    /// in the game: the hold stands down.
+    #[test]
+    fn a_state_too_large_to_scan_stands_the_hold_down() {
+        use engine::types::phase::Phase;
+
+        const EACH_PLAYER: &str = "Whenever this creature attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        let crowded = |zone: Zone, count: u64| {
+            move |state: &mut GameState, _: ObjectId| {
+                for index in 0..count {
+                    create_object(
+                        state,
+                        CardId(10_000 + index),
+                        PlayerId(1),
+                        format!("Filler {index}"),
+                        zone,
+                    );
+                }
+            }
+        };
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PostCombatMain,
+                EACH_PLAYER,
+                crowded(Zone::Battlefield, 200)
+            ),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PostCombatMain,
+                EACH_PLAYER,
+                crowded(Zone::Battlefield, 260)
+            ),
+            "tutor_score"
+        );
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PostCombatMain,
+                EACH_PLAYER,
+                crowded(Zone::Graveyard, 1100)
+            ),
+            "tutor_score"
+        );
+    }
+
+    /// The top tutor on a Swamp in the AI's precombat main phase beside
+    /// `count` `{U}` instants that draw a card, none payable beside it. Each
+    /// is probed for payment; past sixteen probes the hold stands down.
+    fn unpayable_draws_verdict(count: usize) -> &'static str {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        for index in 0..count {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, &format!("Draw {index}"), true, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 0,
+                });
+        }
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        let started = std::time::Instant::now();
+        let kind = tutor_verdict_kind(&state, tutor);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "bounded: {:?}",
+            started.elapsed()
+        );
+        kind
+    }
+
+    /// CR 601.2h: ten `{U}` draw instants on two Swamps are each probed and
+    /// none pays, so the hold stands; forty, within the scan limit, run past
+    /// the probe budget, and the hold stands down.
+    #[test]
+    fn unpayable_draws_are_probed_within_a_budget() {
+        assert_eq!(unpayable_draws_verdict(10), "tutor_hold_for_next_draw");
+        assert_eq!(unpayable_draws_verdict(40), "tutor_score");
     }
 
     /// The top tutor on a Swamp in the AI's precombat main phase, with the
