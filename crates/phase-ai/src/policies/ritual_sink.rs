@@ -115,8 +115,8 @@ use engine::game::static_abilities::player_mana_spend_permission_for_spell_objec
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     cost_has_component, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, Duration, Effect, ManaProduction, ManaSpendPermission, PtValue,
-    TargetFilter,
+    AdditionalCost, ContinuousModification, Duration, Effect, ManaProduction, ManaSpendPermission,
+    PtValue, TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -307,9 +307,14 @@ struct Sink {
 
 /// Where a sink's cost comes from.
 enum SinkSource {
-    /// A spell cast from hand or the command zone; its cost is read back from
-    /// the engine when needed.
-    Spell,
+    /// A spell cast from hand or the command zone for its own cost, read back
+    /// from the engine when needed. `offered` is whether the engine's offer
+    /// for the card is this cast: it offers one cast per card, whichever way
+    /// it would be cast (CR 601.2b).
+    Spell { offered: bool },
+    /// The card's own face cast with its optional additional mana paid too
+    /// (kicker, CR 702.33a), at that total cost.
+    Kicked { mana: ManaCost },
     /// A spell cast through an alternative method or face (CR 601.2b), at the
     /// cost the engine displays for it.
     AlternativeCast { mana: ManaCost },
@@ -338,8 +343,9 @@ enum SinkDemand {
 /// engine could not pay for it without the ritual — the stand-down direction
 /// when it was withheld for another reason). Two or more live sinks need it
 /// when some of them together cost more than `available` but no more than
-/// `reach`, at their effective costs ([`effective_sink_cost`]), or when two or more fit `available` by count but not together by
-/// colour (an auto-pay probe of their summed costs, CR 601.2h).
+/// `reach`, at their effective costs ([`effective_sink_cost`]), or when two
+/// or more fit `available` by count but not together by colour (an auto-pay
+/// probe of their summed costs, CR 601.2h).
 ///
 /// A sink is live unless it is a spell with nothing to answer now
 /// ([`reactive_spell_is_idle`]), or a card the seat holds for a combo it is
@@ -405,13 +411,14 @@ struct PricedSink<'a> {
 /// cost of a spell, which a cost reducer can bring below its printed cost.
 fn effective_sink_cost(ctx: &PolicyContext<'_>, sink: &Sink) -> ManaCost {
     let cost = match &sink.source {
-        SinkSource::Activation { mana, .. } | SinkSource::AlternativeCast { mana } => {
-            Some(mana.clone())
-        }
-        SinkSource::Spell => ctx.state.objects.get(&sink.object).map(|obj| {
-            display_spell_cost(ctx.state, ctx.ai_player, obj.id)
-                .unwrap_or_else(|| obj.mana_cost.clone())
-        }),
+        SinkSource::Activation { mana, .. }
+        | SinkSource::Kicked { mana }
+        | SinkSource::AlternativeCast { mana } => Some(mana.clone()),
+        SinkSource::Spell { .. } => ctx
+            .state
+            .objects
+            .get(&sink.object)
+            .map(|obj| spell_cost_now(ctx, obj)),
     };
     match cost {
         Some(cost @ ManaCost::Cost { .. }) => cost,
@@ -489,8 +496,10 @@ fn sink_is_live(ctx: &PolicyContext<'_>, sink: &Sink) -> bool {
     };
     // An alternative cast was judged on the face it casts
     // ([`drop_idle_alternative_casts`]).
-    if matches!(sink.source, SinkSource::Spell)
-        && reactive_spell_is_idle(ctx.state, ctx.ai_player, obj)
+    if matches!(
+        sink.source,
+        SinkSource::Spell { .. } | SinkSource::Kicked { .. }
+    ) && reactive_spell_is_idle(ctx.state, ctx.ai_player, obj)
     {
         return false;
     }
@@ -510,11 +519,11 @@ fn sink_offered_now(ctx: &PolicyContext<'_>, sink: &Sink) -> bool {
                     if *source_id == sink.object && ability_index == index
             )
         }),
-        SinkSource::Spell => cast_offered_now(ctx, sink.object),
+        SinkSource::Spell { offered } => *offered,
         // CR 601.2b + CR 715.3: the engine offers one cast per card and the
-        // face or method is chosen as it is cast, so the offer alone does not
-        // say the alternative is payable.
-        SinkSource::AlternativeCast { mana } => {
+        // face, method, and optional costs are chosen as it is cast, so the
+        // offer alone does not say this cost is payable.
+        SinkSource::Kicked { mana } | SinkSource::AlternativeCast { mana } => {
             cast_offered_now(ctx, sink.object)
                 && can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, sink.object, mana)
         }
@@ -532,20 +541,31 @@ fn cast_offered_now(ctx: &PolicyContext<'_>, object: ObjectId) -> bool {
 /// once — their costs, coloured pips included, summed into one cost and probed
 /// with the engine's auto-payer.
 fn sink_costs_payable_together(ctx: &PolicyContext<'_>, live: &[&PricedSink]) -> bool {
+    let combined = sum_mana_costs(live.iter().map(|priced| &priced.cost));
+    can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, live[0].sink.object, &combined)
+}
+
+/// The costs paid together as one: their coloured pips and generic summed.
+fn sum_mana_costs<'a>(costs: impl IntoIterator<Item = &'a ManaCost>) -> ManaCost {
     let mut shards = Vec::new();
     let mut generic = 0u32;
-    for priced in live {
+    for cost in costs {
         if let ManaCost::Cost {
             shards: pips,
             generic: amount,
-        } = &priced.cost
+        } = cost
         {
             shards.extend(pips.iter().cloned());
             generic = generic.saturating_add(*amount);
         }
     }
-    let combined = ManaCost::Cost { shards, generic };
-    can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, live[0].sink.object, &combined)
+    ManaCost::Cost { shards, generic }
+}
+
+/// CR 601.2f: what a spell's own cast costs now, after cost increases and
+/// reductions (the engine's displayed cost), else its printed cost.
+fn spell_cost_now(ctx: &PolicyContext<'_>, obj: &GameObject) -> ManaCost {
+    display_spell_cost(ctx.state, ctx.ai_player, obj.id).unwrap_or_else(|| obj.mana_cost.clone())
 }
 
 /// Mana a ritual leaves in the pool, by type (CR 106.1b order: W, U, B, R, G,
@@ -843,16 +863,17 @@ fn sink_spell_price(
 /// CR 601.2b + CR 601.2f + CR 702.37c + CR 702.168b + CR 708.4: the costs of
 /// the alternative casting methods and alternate spell faces (Morph/Disguise
 /// face-down `{3}`, Prototype, Evoke, Adventure/Omen, Split/MDFC back face,
-/// etc.) that spend positive mana (or `{X}`), fit `reach` and `colors`, and
-/// are legal in this timing window, cheapest first.
+/// etc.) among the engine's `alternatives` that spend positive mana (or
+/// `{X}`), fit `reach` and `colors`, and are legal in this timing window,
+/// cheapest first.
 fn alternative_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
+    mut alternatives: Vec<DisplayAlternativeSpellCast>,
     reach: u32,
     colors: Option<&ManaSupply>,
     main_phase: bool,
 ) -> Vec<ManaCost> {
-    let mut alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
     drop_idle_alternative_casts(ctx, obj, &mut alternatives);
     let mut costs: Vec<ManaCost> = alternatives
         .into_iter()
@@ -875,10 +896,11 @@ fn alternative_casts(
 }
 
 /// Drops the alternative casts with nothing to answer now
-/// ([`reactive_face_is_idle`]). CR 709.3b + CR 715.3b: an Adventure or the
-/// back face of a split card is cast with that face's characteristics alone,
-/// so it is judged on that face; any other alternative casts the card's own
-/// face and is judged on it.
+/// ([`reactive_face_is_idle`]). CR 709.3b + CR 712.11b + CR 715.3b + CR
+/// 720.3b: an Adventure, an Omen, or the back face of a split or modal
+/// double-faced card is cast with that face's characteristics alone, so it is
+/// judged on that face; any other alternative casts the card's own face and
+/// is judged on it.
 fn drop_idle_alternative_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -919,8 +941,11 @@ fn drop_idle_alternative_casts(
 /// its cheapest fitting alternative cast ([`alternative_casts`]).
 ///
 /// CR 601.2b + CR 715.3: a card is cast one way at a time, so it is one sink.
-/// When its normal cast is offered, a fitting alternative the AI cannot pay
-/// yet stands for it instead: that cast is the one the ritual buys.
+/// The engine offers one cast per card, so when the card has alternatives the
+/// normal cast counts as offered only when its own cost is payable now. When
+/// it is, a fitting alternative the AI cannot pay yet stands for the card
+/// instead, then a kicked cast it cannot pay yet ([`optional_additional_mana`]):
+/// that cast is the one the ritual buys.
 fn spell_sink(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -935,32 +960,68 @@ fn spell_sink(
     .then(|| sink_spell_price(ctx, obj, printed_total_mv, reach, colors))
     .flatten()
     .map(|mana_value| (mana_value, obj.mana_cost.has_x()));
-    let alternative = match normal {
-        Some(_) if !cast_offered_now(ctx, obj.id) => None,
-        Some(_) => alternative_casts(ctx, obj, reach, colors, main_phase)
-            .into_iter()
-            .find(|mana| {
-                // An {X} alternative takes whatever the ritual adds, however
-                // little X the AI could pay now.
-                mana.has_x() || !can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, obj.id, mana)
-            }),
-        None => alternative_casts(ctx, obj, reach, colors, main_phase)
-            .into_iter()
-            .next(),
+    let payable_now =
+        |mana: &ManaCost| can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, obj.id, mana);
+    let alternative_sink = |mana: ManaCost| {
+        let (mana_value, open_ended) = (mana.mana_value(), mana.has_x());
+        (SinkSource::AlternativeCast { mana }, mana_value, open_ended)
     };
-    let (source, mana_value, has_x) = match (alternative, normal) {
-        (Some(mana), _) => {
-            let (mana_value, has_x) = (mana.mana_value(), mana.has_x());
-            (SinkSource::AlternativeCast { mana }, mana_value, has_x)
+    let (source, mana_value, open_ended) = match normal {
+        None => {
+            let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
+            let mana = alternative_casts(ctx, obj, alternatives, reach, colors, main_phase)
+                .into_iter()
+                .next()?;
+            alternative_sink(mana)
         }
-        (None, Some((mana_value, has_x))) => (SinkSource::Spell, mana_value, has_x),
-        (None, None) => return None,
+        Some((mana_value, has_x)) if !cast_offered_now(ctx, obj.id) => {
+            (SinkSource::Spell { offered: false }, mana_value, has_x)
+        }
+        Some((mana_value, has_x)) => {
+            let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
+            let cost = spell_cost_now(ctx, obj);
+            if !alternatives.is_empty() && !payable_now(&cost) {
+                (SinkSource::Spell { offered: false }, mana_value, has_x)
+            } else if let Some(mana) =
+                alternative_casts(ctx, obj, alternatives, reach, colors, main_phase)
+                    .into_iter()
+                    // An {X} alternative takes whatever the ritual adds,
+                    // however little X the AI could pay now.
+                    .find(|mana| mana.has_x() || !payable_now(mana))
+            {
+                alternative_sink(mana)
+            } else {
+                match optional_additional_mana(obj) {
+                    OptionalMana::Repeatable => {
+                        (SinkSource::Spell { offered: true }, mana_value, true)
+                    }
+                    OptionalMana::Once(extra) => {
+                        let kicked = sum_mana_costs([&cost, &extra]);
+                        if kicked.mana_value() <= reach
+                            && colors.is_none_or(|supply| supply.covers_pips(&kicked, None))
+                            && !payable_now(&kicked)
+                        {
+                            (
+                                SinkSource::Kicked {
+                                    mana: kicked.clone(),
+                                },
+                                kicked.mana_value(),
+                                false,
+                            )
+                        } else {
+                            (SinkSource::Spell { offered: true }, mana_value, has_x)
+                        }
+                    }
+                    OptionalMana::None => (SinkSource::Spell { offered: true }, mana_value, has_x),
+                }
+            }
+        }
     };
     // CR 702.40a: a storm spell copies itself for each spell cast before it
     // this turn, the ritual included.
     let (kind, demand) = if obj.has_keyword(&Keyword::Storm) {
         ("ritual_sink_storm", SinkDemand::CastCount)
-    } else if has_x {
+    } else if open_ended {
         (kind, SinkDemand::OpenEnded)
     } else {
         (kind, SinkDemand::Fixed)
@@ -972,6 +1033,47 @@ fn spell_sink(
         mana_value,
         demand,
     })
+}
+
+/// Optional mana a spell can take on top of its own cost.
+enum OptionalMana {
+    None,
+    /// Paid at most once: the most it adds, every optional cost paid.
+    Once(ManaCost),
+    /// Paid any number of times, so any amount of mana.
+    Repeatable,
+}
+
+/// CR 601.2b + CR 601.2f: the optional additional mana a spell can be cast
+/// with: kicker, "and/or" kicker paid both ways, multikicker (CR 702.33a-c),
+/// an optional additional cost that includes mana, or strive's cost for each
+/// target beyond the first.
+fn optional_additional_mana(obj: &GameObject) -> OptionalMana {
+    if obj.strive_cost.is_some() {
+        return OptionalMana::Repeatable;
+    }
+    let (costs, repeatability) = match &obj.additional_cost {
+        Some(AdditionalCost::Optional {
+            cost,
+            repeatability,
+            ..
+        }) => (std::slice::from_ref(cost), *repeatability),
+        Some(AdditionalCost::Kicker {
+            costs,
+            repeatability,
+        }) => (costs.as_slice(), *repeatability),
+        Some(AdditionalCost::Choice(_) | AdditionalCost::Required(_)) | None => {
+            return OptionalMana::None;
+        }
+    };
+    let mana: Vec<ManaCost> = costs.iter().filter_map(activation_mana_cost).collect();
+    if mana.is_empty() {
+        OptionalMana::None
+    } else if repeatability.is_repeatable() {
+        OptionalMana::Repeatable
+    } else {
+        OptionalMana::Once(sum_mana_costs(&mana))
+    }
 }
 
 /// Every nonland card in hand (or a card castable through an alternative
@@ -1238,21 +1340,8 @@ fn activation_mana_cost(cost: &AbilityCost) -> Option<ManaCost> {
             generic: 1,
         }),
         AbilityCost::Composite { costs } => {
-            let mut parts = costs.iter().filter_map(activation_mana_cost).peekable();
-            parts.peek()?;
-            let mut shards = Vec::new();
-            let mut generic = 0u32;
-            for part in parts {
-                if let ManaCost::Cost {
-                    shards: pips,
-                    generic: amount,
-                } = part
-                {
-                    shards.extend(pips);
-                    generic = generic.saturating_add(amount);
-                }
-            }
-            Some(ManaCost::Cost { shards, generic })
+            let parts: Vec<ManaCost> = costs.iter().filter_map(activation_mana_cost).collect();
+            (!parts.is_empty()).then(|| sum_mana_costs(&parts))
         }
         AbilityCost::OneOf { costs } => costs
             .iter()
@@ -3097,6 +3186,163 @@ You can spend mana of any type to cast creature spells.";
         assert_rejected(
             verdict_offering(&state, ritual, &offers),
             "ritual_sink_unneeded",
+        );
+    }
+
+    /// Gives `card` an Adventure face of `core_type` at `mana_cost` that deals
+    /// 2 damage to any target.
+    fn give_adventure(
+        state: &mut GameState,
+        card: ObjectId,
+        mana_cost: ManaCost,
+        core_type: CoreType,
+    ) {
+        use engine::game::game_object::BackFaceData;
+        use engine::types::card::LayoutKind;
+
+        let mut back = BackFaceData {
+            name: "Adventure Face".to_string(),
+            mana_cost,
+            layout_kind: Some(LayoutKind::Adventure),
+            ..BackFaceData::default()
+        };
+        back.card_types.core_types.push(core_type);
+        back.card_types.subtypes.push("Adventure".to_string());
+        back.abilities.push(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::DealDamage {
+                amount: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Any,
+                damage_source: None,
+                excess: None,
+            },
+        ));
+        state.objects.get_mut(&card).unwrap().back_face = Some(back);
+    }
+
+    /// CR 601.2b + CR 715.3: a {2}{R} creature with a {1}{R} Adventure on a
+    /// Swamp and a Mountain. The engine offers the card for its Adventure,
+    /// but the creature itself needs Dark Ritual, so the ritual is kept.
+    /// Three Mountains cast the creature without it.
+    #[test]
+    fn a_cast_offered_through_a_cheap_alternative_still_needs_the_ritual() {
+        let board = |mountains: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let adventurer = scenario
+                .add_creature_to_hand(P0, "Adventurer", 3, 3)
+                .with_mana_cost(cost(2, vec![ManaCostShard::Red]))
+                .id();
+            let mut state = scenario.build().state().clone();
+            give_adventure(
+                &mut state,
+                adventurer,
+                cost(1, vec![ManaCostShard::Red]),
+                CoreType::Sorcery,
+            );
+            let offers = [offer_cast(&state, adventurer)];
+            (state, ritual, offers)
+        };
+        let (state, ritual, offers) = board(1);
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+        let (state, ritual, offers) = board(3);
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 702.33a: an {R} instant with kicker {4} on four Mountains. The
+    /// unkicked cast is offered, but only Pyretic Ritual pays {4}{R}, so the
+    /// ritual is kept. Without kicker, or on five Mountains that already pay
+    /// the kicked cast, it is rejected.
+    #[test]
+    fn a_kicker_the_lands_cannot_pay_keeps_the_ritual() {
+        const PYRETIC_RITUAL_TEXT: &str = "Add {R}{R}{R}.";
+        let board = |mountains: usize, oracle: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pyretic Ritual", true, PYRETIC_RITUAL_TEXT)
+                .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+                .id();
+            let burst = scenario
+                .add_spell_to_hand_from_oracle(P0, "Burst", true, oracle)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Red]))
+                .id();
+            let state = scenario.build().state().clone();
+            let offers = [offer_cast(&state, burst)];
+            (state, ritual, offers)
+        };
+        let kicked = "Kicker {4}\nBurst deals 2 damage to any target. If this spell was kicked, it deals 4 damage instead.";
+        let unkicked = "Burst deals 2 damage to any target.";
+        let (state, ritual, offers) = board(4, kicked);
+        assert!(
+            matches!(
+                state.objects[&offers_object(&offers)].additional_cost,
+                Some(AdditionalCost::Kicker { .. })
+            ),
+            "reach guard: the kicker parses"
+        );
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+        for (mountains, oracle) in [(4, unkicked), (5, kicked)] {
+            let (state, ritual, offers) = board(mountains, oracle);
+            assert_rejected(
+                verdict_offering(&state, ritual, &offers),
+                "ritual_sink_unneeded",
+            );
+        }
+    }
+
+    fn offers_object(offers: &[GameAction]) -> ObjectId {
+        offers[0].source_object().expect("a cast offer")
+    }
+
+    /// A {U} creature with an {X}{U} Adventure on a Swamp and an Island: the
+    /// creature is payable now, and the Adventure takes whatever X the ritual
+    /// adds, so Dark Ritual is kept.
+    #[test]
+    fn an_x_alternative_beside_a_payable_cast_keeps_the_ritual() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_basic_land(P0, ManaColor::Blue);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let adventurer = scenario
+            .add_creature_to_hand(P0, "Adventurer", 1, 1)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Blue]))
+            .id();
+        let mut state = scenario.build().state().clone();
+        give_adventure(
+            &mut state,
+            adventurer,
+            cost(0, vec![ManaCostShard::X, ManaCostShard::Blue]),
+            CoreType::Sorcery,
+        );
+        let offers = [offer_cast(&state, adventurer)];
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
         );
     }
 

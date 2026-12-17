@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use engine::game::casting::display_spell_cost;
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::turn_control::turn_decision_maker;
@@ -205,7 +206,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         Phase::PreCombatMain | Phase::PostCombatMain
     );
     let left_after_tutor = crate::zone_eval::available_mana(ctx.state, ctx.ai_player)
-        .saturating_sub(tutor.mana_cost.mana_value());
+        .saturating_sub(mana_value_now(ctx, tutor));
     let hand_draw = ctx
         .state
         .players
@@ -220,12 +221,12 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                     let cast_draws = (main_phase
                         || card.card_types.core_types.contains(&CoreType::Instant)
                         || has_flash(card))
-                        && card.mana_cost.mana_value() <= left_after_tutor
                         && card
                             .abilities
                             .iter()
                             .filter(|ability| ability.kind == AbilityKind::Spell)
-                            .any(draws);
+                            .any(draws)
+                        && mana_value_now(ctx, card) <= left_after_tutor;
                     let activation_draws = card
                         .keywords
                         .iter()
@@ -349,6 +350,13 @@ fn scope_may_include(scope: &PlayerFilter, controller: PlayerId, player: PlayerI
         | PlayerFilter::TargetPlayer
         | PlayerFilter::DeclaredPlayers { .. } => true,
     }
+}
+
+/// CR 601.2f: what casting `card` costs now by mana value, after cost
+/// increases and reductions, else its printed mana value.
+fn mana_value_now(ctx: &PolicyContext<'_>, card: &GameObject) -> u32 {
+    display_spell_cost(ctx.state, ctx.ai_player, card.id)
+        .map_or_else(|| card.mana_cost.mana_value(), |cost| cost.mana_value())
 }
 
 /// Whether a triggered ability of the AI's can still trigger later in its own
@@ -1388,6 +1396,58 @@ mod tests {
 
         let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), true);
         assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+    }
+
+    /// CR 601.2f: a {2}{U} draw sorcery beside the tutor on a Swamp and two
+    /// Islands. A {1} instant-and-sorcery reducer makes it {1}{U}, castable
+    /// with the two lands the tutor leaves, so the hold is released. Without
+    /// the reducer it costs three and the tutor waits.
+    #[test]
+    fn a_reduced_draw_spell_in_hand_releases_the_hold() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let with_reducer = |reducer: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            if reducer {
+                scenario.add_creature_from_oracle(
+                    P0,
+                    "Reducer",
+                    2,
+                    2,
+                    "Instant and sorcery spells you cast cost {1} less to cast.",
+                );
+            }
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Top Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Black],
+                    generic: 0,
+                })
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Draw Sorcery", false, "Draw two cards.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 2,
+                });
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(with_reducer(true), "tutor_score");
+        assert_eq!(with_reducer(false), "tutor_hold_for_next_draw");
     }
 
     /// A draw on the stack releases the hold when it draws the AI a card,
