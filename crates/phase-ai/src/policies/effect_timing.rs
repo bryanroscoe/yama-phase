@@ -6532,6 +6532,8 @@ mod cast_prohibition_tests {
         let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
         let foe = scenario.add_creature(P1, "Their Bear", 3, 3).id();
         let aura = scenario.add_creature(P0, "Our Aura", 0, 1).id();
+        // Not a creature, so a dealer is found among the targets alone.
+        let bite = scenario.add_spell_to_hand(P0, "Bite", false).id();
         let trick_card = scenario
             .add_spell_to_hand_from_oracle(
                 P0,
@@ -6587,7 +6589,7 @@ mod cast_prohibition_tests {
         assert!(!meets(&pump(0, 3), aura, damage(None), at(foe)));
         assert!(meets(
             &pump(3, 0),
-            aura,
+            bite,
             damage(Some(DamageSource::Target)),
             vec![TargetRef::Object(ally), TargetRef::Object(foe)]
         ));
