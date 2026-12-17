@@ -580,7 +580,7 @@ pub(crate) fn usable(sight: &Sight<'_>, ai_player: PlayerId, name: &str) -> bool
 }
 
 /// On the battlefield a card is the seat's to use while the seat controls it.
-/// CR 406.3 + CR 601.2a: an exiled card is one only while a permission lets the
+/// CR 601.3 + CR 601.2a: an exiled card is one only while a permission lets the
 /// seat cast it from exile (an Adventure, a foretold or plotted card, impulse
 /// draw, a card that says "You may cast this card from exile"), by the casting
 /// authority's own admission; a card pitched to an alternative cost or exiled
@@ -6535,7 +6535,7 @@ mod tests {
         assert!(matches!(line.outcome, SearchOutcome::Found(_)));
     }
 
-    /// CR 406.3 + CR 601.2a: an exiled card is the seat's to use only while a
+    /// CR 601.3 + CR 601.2a: an exiled card is the seat's to use only while a
     /// permission lets it cast the card from exile. Brain Freeze pitched to an
     /// alternative cost is gone; Misthollow Griffin ("You may cast this card
     /// from exile") is not, and a graveyard card stays its owner's.

@@ -5361,18 +5361,29 @@ fn pregame_rehearsals_the_clock_cuts_short_leave_the_game_its_rehearsals() {
     );
 }
 
+/// What P1 casts for P0's Force of Will to answer.
+#[derive(Clone, Copy)]
+enum P1Casts {
+    /// Grizzly Bears: no threat to P0.
+    Bears,
+    /// Lightning Bolt ("Lightning Bolt deals 3 damage to any target.") at P0.
+    BoltAtP0,
+    /// An instant reading "You win the game."
+    Victory,
+}
+
 /// P0 holding Force of Will, Brain Freeze and `also_in_hand`, with `islands` Islands, at
-/// `p0_life`, Underworld Breach and Lotus Petal in its library, has announced Force of Will
-/// against P1's Grizzly Bears; P1 has `p1_attackers` Grizzly Bears on the battlefield. The game
-/// stands at Force of Will's cost choice (CR 118.9 + CR 601.2b): index 0 exiles a blue card from
-/// hand and pays 1 life, index 1 pays {3}{U}{U}.
-fn force_of_will_at_its_cost_choice(
+/// `p0_life`, Underworld Breach and Lotus Petal in its library, has priority with what P1 cast
+/// on the stack; P1 has `p1_creatures` untapped Grizzly Bears on the battlefield. Returns the
+/// state, Force of Will and P1's creatures.
+fn force_of_will_facing(
     db: &CardDatabase,
     islands: usize,
     also_in_hand: &[&str],
     p0_life: i32,
-    p1_attackers: usize,
-) -> GameState {
+    p1_creatures: usize,
+    p1_casts: P1Casts,
+) -> (GameState, ObjectId, Vec<ObjectId>) {
     let mut board = Board::new(db);
     let force = board.hand("Force of Will");
     board.hand("Brain Freeze");
@@ -5382,45 +5393,83 @@ fn force_of_will_at_its_cost_choice(
     board.lands("Island", islands);
     board.library("Underworld Breach");
     board.library("Lotus Petal");
-    let bears = board
-        .scenario
-        .add_real_card(P1, "Grizzly Bears", Zone::Hand, db);
-    for _ in 0..2 {
+    let spell = match p1_casts {
+        P1Casts::Bears => board
+            .scenario
+            .add_real_card(P1, "Grizzly Bears", Zone::Hand, db),
+        P1Casts::BoltAtP0 => board
+            .scenario
+            .add_real_card(P1, "Lightning Bolt", Zone::Hand, db),
+        P1Casts::Victory => board
+            .scenario
+            .add_spell_to_hand_from_oracle(P1, "Victory", true, "You win the game.")
+            .id(),
+    };
+    for land in ["Forest", "Forest", "Mountain"] {
         board
             .scenario
-            .add_real_card(P1, "Forest", Zone::Battlefield, db);
+            .add_real_card(P1, land, Zone::Battlefield, db);
     }
-    for _ in 0..p1_attackers {
-        board
-            .scenario
-            .add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
-    }
+    let creatures = (0..p1_creatures)
+        .map(|_| {
+            board
+                .scenario
+                .add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db)
+        })
+        .collect();
     board.scenario.with_life(P0, p0_life);
     board.knows_its_deck();
     let mut state = board.build();
     state.active_player = P1;
     state.priority_player = P1;
     state.waiting_for = WaitingFor::Priority { player: P1 };
-    for (card, player) in [(bears, P1), (force, P0)] {
-        if player == P0 {
-            engine::game::engine::apply_as_current_for_simulation(
-                &mut state,
-                GameAction::PassPriority,
-            )
-            .expect("P1 passes with Grizzly Bears on the stack");
-        }
-        let card_id = state.objects[&card].card_id;
+    let card_id = state.objects[&spell].card_id;
+    engine::game::engine::apply_as_current_for_simulation(
+        &mut state,
+        GameAction::CastSpell {
+            object_id: spell,
+            card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Auto,
+        },
+    )
+    .expect("P1's spell is announced");
+    // CR 601.2c: Lightning Bolt targets P0.
+    while matches!(state.waiting_for, WaitingFor::TargetSelection { .. }) {
         engine::game::engine::apply_as_current_for_simulation(
             &mut state,
-            GameAction::CastSpell {
-                object_id: card,
-                card_id,
-                targets: Vec::new(),
-                payment_mode: CastPaymentMode::Auto,
+            GameAction::SelectTargets {
+                targets: vec![TargetRef::Player(P0)],
             },
         )
-        .expect("the cast is announced");
+        .expect("P0 is a legal target");
     }
+    // CR 117.3c: P1 holds priority after casting; it passes to P0.
+    engine::game::engine::apply_as_current_for_simulation(&mut state, GameAction::PassPriority)
+        .expect("P1 passes with its spell on the stack");
+    assert_eq!(
+        state.waiting_for,
+        WaitingFor::Priority { player: P0 },
+        "reach: P0 answers P1's spell"
+    );
+    (state, force, creatures)
+}
+
+/// `state` once P0 announces Force of Will, at its cost choice (CR 118.9 + CR 601.2b): index 0
+/// exiles a blue card from hand and pays 1 life, index 1 pays {3}{U}{U}.
+fn announce_force_of_will(state: &GameState, force: ObjectId) -> GameState {
+    let mut state = state.clone();
+    let card_id = state.objects[&force].card_id;
+    engine::game::engine::apply_as_current_for_simulation(
+        &mut state,
+        GameAction::CastSpell {
+            object_id: force,
+            card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Auto,
+        },
+    )
+    .expect("Force of Will is announced");
     assert!(
         matches!(
             state.waiting_for,
@@ -5430,6 +5479,50 @@ fn force_of_will_at_its_cost_choice(
         state.waiting_for
     );
     state
+}
+
+/// [`force_of_will_facing`] P1's Grizzly Bears, at Force of Will's cost choice.
+fn force_of_will_at_its_cost_choice(
+    db: &CardDatabase,
+    islands: usize,
+    also_in_hand: &[&str],
+    p0_life: i32,
+    p1_attackers: usize,
+) -> GameState {
+    let (state, force, _) = force_of_will_facing(
+        db,
+        islands,
+        also_in_hand,
+        p0_life,
+        p1_attackers,
+        P1Casts::Bears,
+    );
+    announce_force_of_will(&state, force)
+}
+
+/// `state` at Force of Will's cost choice once P0 withdraws the spell, at P0's next priority:
+/// the engine forgets a withdrawn cast once priority passes (`cancelled_casts`), so only the
+/// session remembers it.
+fn withdraw_force_of_will(state: &GameState) -> GameState {
+    let mut withdrawn = state.clone();
+    engine::game::engine::apply_as_current_for_simulation(&mut withdrawn, GameAction::CancelCast)
+        .expect("the announcement is reversed");
+    withdrawn.cancelled_casts.clear();
+    withdrawn
+}
+
+/// Whether P0's tactical gate admits casting `card` at `state` with `session`: the score
+/// worker scores every candidate the gate stands, and a rejected one scores no better than
+/// negative infinity.
+fn cast_admitted(state: &GameState, session: &Arc<AiSession>, card: ObjectId) -> bool {
+    let config =
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
+    phase_ai::search::score_candidates_for_parallel_worker(state, P0, &config, Some(session))
+        .iter()
+        .any(|(action, score)| {
+            matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == card)
+                && score.is_finite()
+        })
 }
 
 /// P0's session holding a rehearsed Underworld Breach + Brain Freeze + Lotus Petal win.
@@ -5454,7 +5547,7 @@ fn breach_session(state: &GameState) -> Arc<AiSession> {
 
 /// CR 118.9 + CR 601.2b: Force of Will's alternative cost would exile Brain Freeze, the only
 /// other blue card in hand and a card of the combo P0 is putting together. With five Islands
-/// P0 pays {3}{U}{U} instead; with none it withdraws the spell (CR 733.1) rather than give up
+/// P0 pays {3}{U}{U} instead; with none it withdraws the spell rather than give up
 /// the piece, and the session keeps it from announcing Force of Will again while nothing it pays
 /// with changes.
 #[test]
@@ -5470,9 +5563,7 @@ fn a_pitch_spell_keeps_a_combo_card_when_another_payment_exists() {
     let state = force_of_will_at_its_cost_choice(&db, 0, &[], 20, 0);
     let session = breach_session(&state);
     assert_eq!(p0_answer_with(&state, &session), GameAction::CancelCast);
-    let mut withdrawn = state.clone();
-    engine::game::engine::apply_as_current_for_simulation(&mut withdrawn, GameAction::CancelCast)
-        .expect("the announcement is reversed");
+    let withdrawn = withdraw_force_of_will(&state);
     let force = withdrawn
         .objects
         .values()
@@ -5488,12 +5579,127 @@ fn a_pitch_spell_keeps_a_combo_card_when_another_payment_exists() {
         "reach: the engine issues Force of Will again"
     );
     assert!(
+        cast_admitted(
+            &withdrawn,
+            &Arc::new(AiSession::from_game(&withdrawn)),
+            force
+        ),
+        "control: a fresh session with no combo announces Force of Will"
+    );
+    assert!(
         !matches!(
             p0_answer_with(&withdrawn, &session),
             GameAction::CastSpell { object_id, .. } if object_id == force
         ),
         "a withdrawn spell is not announced again with the same resources"
     );
+    assert!(!cast_admitted(&withdrawn, &session, force));
+}
+
+/// CR 118.9 + CR 601.2b: announcing a spell commits P0 to paying for it, so a pitch spell only a
+/// combo card can pay for is not announced: with no Islands and Brain Freeze its only other blue
+/// card, P0 leaves Force of Will in hand. It may announce it once a card outside the combo can be
+/// pitched (Daze), once five Islands pay {3}{U}{U}, or when it is putting no combo together.
+#[test]
+fn a_pitch_spell_only_a_combo_card_pays_for_is_not_announced() {
+    let db = integration_card_db();
+    let (state, force, _) = force_of_will_facing(&db, 0, &[], 20, 0, P1Casts::Bears);
+    assert!(!cast_admitted(&state, &breach_session(&state), force));
+    assert!(
+        cast_admitted(&state, &Arc::new(AiSession::from_game(&state)), force),
+        "control: no combo"
+    );
+
+    let (state, force, _) = force_of_will_facing(&db, 0, &["Daze"], 20, 0, P1Casts::Bears);
+    assert!(
+        cast_admitted(&state, &breach_session(&state), force),
+        "Daze"
+    );
+
+    let (state, force, _) = force_of_will_facing(&db, 5, &[], 20, 0, P1Casts::Bears);
+    assert!(
+        cast_admitted(&state, &breach_session(&state), force),
+        "Islands"
+    );
+}
+
+/// CR 104.3b + CR 508.1k + CR 510.1a: P1's Grizzly Bears, tapped as it attacked, would deal P0 at
+/// 2 life its last 2 damage, so P0 pitches Brain Freeze to Force of Will to stay alive. The
+/// same Bears tapped but not attacking threatens nothing, and P0 withdraws the spell.
+#[test]
+fn a_pitch_spell_pays_with_a_combo_card_against_a_tapped_lethal_attacker() {
+    let db = integration_card_db();
+    let (state, force, creatures) = force_of_will_facing(&db, 0, &[], 2, 1, P1Casts::Bears);
+    let bears = creatures[0];
+    let mut tapped = state.clone();
+    tapped.objects.get_mut(&bears).unwrap().tapped = true;
+    let mut attacking = tapped.clone();
+    attacking.phase = Phase::DeclareBlockers;
+    attacking.combat = Some(engine::game::combat::CombatState {
+        attackers: vec![engine::game::combat::AttackerInfo::attacking_player(
+            bears, P0,
+        )],
+        ..Default::default()
+    });
+
+    assert!(cast_admitted(
+        &attacking,
+        &breach_session(&attacking),
+        force
+    ));
+    let at_cost = announce_force_of_will(&attacking, force);
+    assert_eq!(
+        p0_answer_with(&at_cost, &breach_session(&at_cost)),
+        GameAction::DecideOptionalCost { index: 0 }
+    );
+
+    let at_cost = announce_force_of_will(&tapped, force);
+    assert_eq!(
+        p0_answer_with(&at_cost, &breach_session(&at_cost)),
+        GameAction::CancelCast,
+        "control: a tapped creature that is not attacking"
+    );
+}
+
+/// CR 104.3b + CR 120.3a / CR 104.2b: Lightning Bolt at P0, at 3 life, or a spell that makes P1
+/// win the game, ends the game unless Force of Will counters it; P0 pitches Brain Freeze to it.
+#[test]
+fn a_pitch_spell_pays_with_a_combo_card_against_a_spell_that_ends_the_game() {
+    let db = integration_card_db();
+    for (p0_life, p1_casts) in [(3, P1Casts::BoltAtP0), (20, P1Casts::Victory)] {
+        let (state, force, _) = force_of_will_facing(&db, 0, &[], p0_life, 0, p1_casts);
+        assert!(cast_admitted(&state, &breach_session(&state), force));
+        let at_cost = announce_force_of_will(&state, force);
+        assert_eq!(
+            p0_answer_with(&at_cost, &breach_session(&at_cost)),
+            GameAction::DecideOptionalCost { index: 0 }
+        );
+    }
+    let (state, force, _) = force_of_will_facing(&db, 0, &[], 4, 0, P1Casts::BoltAtP0);
+    assert!(
+        !cast_admitted(&state, &breach_session(&state), force),
+        "control: at 4 life Lightning Bolt is not lethal"
+    );
+}
+
+/// P0 at 3 life withdraws Force of Will rather than pitch Brain Freeze while P1's only creature
+/// is a 2/2. Once three +1/+1 counters make it a 5/5 that could attack for P0's life, the
+/// position P0 withdrew in has changed (`cast_resources`) and P0 may announce it again.
+#[test]
+fn a_withdrawn_pitch_spell_returns_once_a_threat_turns_lethal() {
+    let db = integration_card_db();
+    let (state, force, creatures) = force_of_will_facing(&db, 0, &[], 3, 1, P1Casts::Bears);
+    let session = breach_session(&state);
+    let at_cost = announce_force_of_will(&state, force);
+    assert_eq!(p0_answer_with(&at_cost, &session), GameAction::CancelCast);
+    let mut withdrawn = withdraw_force_of_will(&at_cost);
+    assert!(!cast_admitted(&withdrawn, &session, force));
+
+    let bears = withdrawn.objects.get_mut(&creatures[0]).unwrap();
+    bears.counters.insert(CounterType::Plus1Plus1, 3);
+    bears.power = Some(5);
+    bears.toughness = Some(5);
+    assert!(cast_admitted(&withdrawn, &session, force));
 }
 
 /// Negative controls: the alternative cost is paid when it can exile a card outside the combo

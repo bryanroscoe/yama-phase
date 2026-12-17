@@ -19,6 +19,7 @@ use engine::game::DeckEntry;
 use engine::types::actions::GameAction;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
+use engine::types::mana::ManaType;
 use engine::types::player::PlayerId;
 use engine::util::Deadline;
 
@@ -68,36 +69,65 @@ pub(crate) type PactPlanProposals = HashMap<PlayerId, Vec<(GameAction, Certified
 /// forgotten first.
 const WITHDRAWN_CASTS_KEPT: usize = 16;
 
-/// A spell a seat announced and then withdrew before it became cast
-/// (CR 601.2h + CR 733.1: the announcement is reversed): the card, and the
-/// [`cast_resources`] the seat held once it had withdrawn it.
+/// A spell a seat announced and then withdrew before it became cast, through
+/// the engine's cancel-cast affordance: the card, and the [`cast_resources`]
+/// the seat held once it had withdrawn it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WithdrawnCast {
     pub(crate) object: ObjectId,
     pub(crate) resources: u64,
 }
 
-/// A digest of what `player` has to cast a spell with: its life and hand,
-/// which of its permanents are tapped, and which permanents are on the
-/// battlefield at all (a static ability such as one that changes land types
-/// alters what every land taps for). A spell the seat withdrew is no more
-/// payable while this is unchanged. The step, the opponents' tapped permanents
-/// and the mana pool do not enter it: mana a withdrawn payment returned to the
-/// pool (CR 733.1) empties with the step (CR 500.5) and pays no more than the
-/// permanents that made it.
+/// A digest of the position `player` decided a cast in: the turn and step;
+/// the seat's life, hand, mana pool and graveyard, and the exiled cards it may
+/// cast (`ai_support::castable_from_its_zone`); every spell and ability on the
+/// stack, by whom it is controlled; and every permanent on the battlefield, with
+/// whether it is tapped, its power and toughness, and its counters. What the
+/// seat pays with and what it is under threat from are both in it, so a spell
+/// the seat withdrew is not announced again until the position it withdrew in
+/// has changed: more mana or cards to pay with, or an attacker grown lethal, an
+/// attack declared, or a lethal spell cast.
 pub(crate) fn cast_resources(state: &GameState, player: PlayerId) -> u64 {
     let mut hasher = DefaultHasher::new();
+    state.turn_number.hash(&mut hasher);
+    state.phase.hash(&mut hasher);
     if let Some(seat) = state.players.iter().find(|seat| seat.id == player) {
         seat.life.hash(&mut hasher);
-        let mut hand: Vec<ObjectId> = seat.hand.iter().copied().collect();
-        hand.sort_unstable();
-        hand.hash(&mut hasher);
+        for zone in [&seat.hand, &seat.graveyard] {
+            let mut cards: Vec<ObjectId> = zone.iter().copied().collect();
+            cards.sort_unstable();
+            cards.hash(&mut hasher);
+        }
+        ManaType::ALL
+            .map(|mana| seat.mana_pool.count_color(mana))
+            .hash(&mut hasher);
     }
-    let mut permanents: Vec<(ObjectId, bool)> = state
+    let mut castable_exile: Vec<ObjectId> = state
+        .exile
+        .iter()
+        .copied()
+        .filter(|&card| engine::ai_support::castable_from_its_zone(state, card, player))
+        .collect();
+    castable_exile.sort_unstable();
+    castable_exile.hash(&mut hasher);
+    for entry in &state.stack {
+        (entry.id, entry.controller).hash(&mut hasher);
+    }
+    let mut permanents: Vec<_> = state
         .battlefield
         .iter()
         .filter_map(|id| state.objects.get(id))
-        .map(|object| (object.id, object.controller == player && object.tapped))
+        .map(|object| {
+            let mut counters: Vec<_> = object.counters.iter().collect();
+            counters.sort_unstable();
+            (
+                object.id,
+                object.tapped,
+                object.power,
+                object.toughness,
+                counters,
+            )
+        })
         .collect();
     permanents.sort_unstable();
     permanents.hash(&mut hasher);
@@ -1504,11 +1534,11 @@ mod tests {
         assert!(session.withdrew_cast(p0, card, || 2));
     }
 
-    /// The digest changes with the seat's hand, its permanents' tapped state,
-    /// and which permanents are on the battlefield; not with the step or an
-    /// opponent tapping its own permanent.
+    /// The digest changes with the step, the seat's hand and mana pool, and any
+    /// permanent's tapped state, power, counters or presence on the
+    /// battlefield.
     #[test]
-    fn cast_resources_follow_what_the_seat_pays_with() {
+    fn cast_resources_follow_the_position_the_seat_casts_in() {
         let mut state = GameState::new_two_player(42);
         let p0 = PlayerId(0);
         let land = engine::game::zones::create_object(
@@ -1526,11 +1556,39 @@ mod tests {
             engine::types::zones::Zone::Battlefield,
         );
         let before = cast_resources(&state, p0);
+        assert_eq!(cast_resources(&state.clone(), p0), before);
 
         let mut later = state.clone();
         later.phase = engine::types::phase::Phase::End;
-        later.objects.get_mut(&rival).unwrap().tapped = true;
-        assert_eq!(cast_resources(&later, p0), before);
+        assert_ne!(cast_resources(&later, p0), before);
+
+        let mut rival_tapped = state.clone();
+        rival_tapped.objects.get_mut(&rival).unwrap().tapped = true;
+        assert_ne!(cast_resources(&rival_tapped, p0), before);
+
+        let mut grown = state.clone();
+        grown.objects.get_mut(&rival).unwrap().power = Some(5);
+        assert_ne!(cast_resources(&grown, p0), before);
+
+        let mut countered = state.clone();
+        countered
+            .objects
+            .get_mut(&rival)
+            .unwrap()
+            .counters
+            .insert(engine::types::CounterType::Plus1Plus1, 1);
+        assert_ne!(cast_resources(&countered, p0), before);
+
+        let mut floating = state.clone();
+        floating.players[0]
+            .mana_pool
+            .add(engine::types::mana::ManaUnit::new(
+                engine::types::mana::ManaType::Black,
+                land,
+                false,
+                Vec::new(),
+            ));
+        assert_ne!(cast_resources(&floating, p0), before);
 
         let mut tapped = state.clone();
         tapped.objects.get_mut(&land).unwrap().tapped = true;

@@ -940,7 +940,7 @@ Failures from the bench games of the last two waves, each fixed for its class.
   Snapback still made the Breach line look live, and the line search spent the rest of the
   turn on it (g9 T25: 3,993 of 4,000 work at `ManaPayment`). An exiled card now counts only
   while the engine's casting authority admits a cast from there
-  (`ai_support::castable_from_its_zone`; CR 406.3 + CR 601.2a): Misthollow Griffin, an
+  (`ai_support::castable_from_its_zone`; CR 601.3 + CR 601.2a): Misthollow Griffin, an
   Adventure, a foretold or plotted card, impulse draw.
 - **Mana the spell cannot use is not tried.** At a spell's mana payment the line search no
   longer tries a mana ability whose mana pays nothing the spell still owes (CR 107.4a; CR
@@ -950,33 +950,45 @@ Failures from the bench games of the last two waves, each fixed for its class.
   609.4b), for a convoke-family payment, while a `ProduceMana` replacement (CR 614.1a) or a
   trigger on a tap or on mana (CR 605.1b) is on the battlefield, and for an activation. A
   source whose colour is chosen as it resolves (Lotus Petal, Lion's Eye Diamond) is always
-  tried, so rituals, Treasures and Petal still fix colours.
+  tried, so Treasures, Lotus Petal and Lion's Eye Diamond still fix colours.
 - **Pitch costs keep combo cards.** At a cost choice (CR 118.9 + CR 601.2b: Force of Will,
   Snapback) the seat takes the first payable branch whose card selection can give up no card
-  with a combo role (`search::choose_cost_keeping_combo_cards`). When every payable branch
-  gives one up, it pays only under lethal threat (`tactical_gate::under_lethal_threat`: the
-  opponents' creatures that could attack deal its life or more), and otherwise withdraws the
-  spell (CR 733.1). g11 T19 pitched Brain Freeze to Snapback with lands that could pay
-  {1}{U}.
+  with a combo role (`search::choose_cost_keeping_combo_cards`). A spell whose every payable
+  branch gives one up is not announced at all unless the seat is under lethal threat: the
+  tactical gate casts the spell in simulation, reads the cost choice it reaches, and rejects
+  the cast (`search::only_combo_cards_pay_cost_choice`), so the gate's rule that announcing
+  commits the caster still holds. What changes after the announcement is the chooser's to
+  catch: it pays such a branch only under threat, and otherwise withdraws the spell through
+  the engine's cancel-cast affordance. Lethal threat (`tactical_gate::under_lethal_threat`)
+  is any of: the opponents' untapped creatures could attack for the seat's life; the creatures
+  attacking it, tapped or not (CR 508.1k), would deal its life in combat damage, poison it
+  out (CR 702.90b) or deal it lethal commander damage (CR 903.10a); or the opponents' spells
+  and abilities on the stack would deal it its life or more (an unannounced X counts as
+  lethal), make it lose (CR 104.3e) or make an opponent win (CR 104.2b). The combat and stack
+  readings mirror `ComboProtectionReservePolicy`'s. g11 T19 pitched Brain Freeze to Snapback
+  with lands that could pay {1}{U}.
 - **Self-sacrificing combo permanents are kept.** `ComboHoldPolicy` now also answers
   `ManaPayment`, `ActivateAbility` and `ActivateManaAbility`: it rejects an ability whose cost
   sacrifices or exiles its own source (CR 701.21a, CR 406.2) when that source is a card of a
   live combo, and, at a mana payment, an action whose payment the engine would make with such
   a card. It does not while the spell being paid for is itself a card of that combo, nor under
   lethal threat; the certified line plays its cards before any policy is asked. When every way
-  to go on paying is rejected, the seat withdraws the spell (`search::every_payment_rejected`).
+  to go on paying is rejected, for this reason or any other, the seat withdraws the spell
+  (`search::withdrawal_from_rejected_payment`), in the native chooser and in the browser's
+  score-worker selection (`select_safe_action_from_scores`) alike.
   g13 T1 sacrificed Lotus Petal for Faerie Mastermind.
 - **A withdrawn cast is not announced again.** The engine forgets a withdrawn cast once
   priority passes (`cancelled_casts`), so a seat that could not finish paying announced and
   withdrew the same spell at every priority (g9 T25 to T29: Culling the Weak, 28 times). The
   session now keeps each cast the seat withdraws (`AiSession::withdrawn_casts`, the last 16 a
-  seat) with a digest of what it pays with (`session::cast_resources`: life, hand, which of
-  its permanents are tapped, which permanents are on the battlefield), and the tactical gate
-  rejects announcing that card again while the digest is unchanged (CR 601.2h + CR 733.1).
-  The step, the opponents' tapped permanents and the mana pool are not in it. On the repro
-  board (Magus of the Moon against six nonbasic lands, Llanowar Elves and Lotus Petal) the
-  seat now withdraws once, then again only after its draw or an attack changes its hand or its
-  tapped permanents.
+  seat) with a digest of the position it withdrew in (`session::cast_resources`: the turn and
+  step; the seat's life, hand, mana pool, graveyard and the exiled cards it may cast; the
+  stack's entries and their controllers; and every permanent's tapped state, power,
+  toughness and counters), and the tactical gate rejects announcing that card again while the
+  digest is unchanged. What the seat pays with and what threatens it are both in it, so a
+  spell withheld at 3 life against a 2/2 is castable again once the 2/2 grows lethal. On the
+  repro board (Magus of the Moon against six nonbasic lands, Llanowar Elves and Lotus Petal)
+  the seat withdraws at most once a step.
 
 The Culling the Weak withdrawal itself comes from the engine. At its mana payment
 `ai_support::witness_payment_continuations` spends its attempt budget (four reducer applies a
@@ -996,12 +1008,18 @@ Gates: `an_exiled_card_is_the_seats_only_while_it_may_cast_it_from_there`,
 `mana_pays_a_cost_where_its_type_pays_a_symbol`,
 `a_mana_ability_whose_mana_the_spell_cannot_use_is_not_tried`,
 `a_withdrawn_cast_is_remembered_for_the_resources_it_was_withdrawn_with`,
-`cast_resources_follow_what_the_seat_pays_with`,
+`cast_resources_follow_the_position_the_seat_casts_in`,
 `a_withdrawn_cast_is_not_announced_again_with_the_same_resources`,
+`score_worker_selection_withdraws_when_every_payment_is_rejected`,
 `a_combo_card_that_sacrifices_itself_is_kept_for_the_combo`,
 `a_self_sacrificing_source_is_free_without_a_combo_or_under_lethal_threat`, and in
-`combo_execution`: `a_pitch_spell_keeps_a_combo_card_when_another_payment_exists`,
-`a_pitch_spell_pitches_a_card_the_combo_does_not_need` (Daze, no combo, lethal threat) and
+`combo_execution`: `a_pitch_spell_keeps_a_combo_card_when_another_payment_exists` (control: a
+fresh session with no combo announces it), `a_pitch_spell_pitches_a_card_the_combo_does_not_need`
+(Daze, no combo, lethal threat), `a_pitch_spell_only_a_combo_card_pays_for_is_not_announced`
+(controls: Daze, Islands, no combo), `a_pitch_spell_pays_with_a_combo_card_against_a_tapped_lethal_attacker`
+(control: tapped, not attacking), `a_pitch_spell_pays_with_a_combo_card_against_a_spell_that_ends_the_game`
+(Lightning Bolt at 3 life, a "you win the game" spell; control: Bolt at 4 life),
+`a_withdrawn_pitch_spell_returns_once_a_threat_turns_lethal` and
 `a_seat_keeps_a_self_sacrificing_combo_card_for_its_combo` (with no combo, Petal pays).
 
 ## Design

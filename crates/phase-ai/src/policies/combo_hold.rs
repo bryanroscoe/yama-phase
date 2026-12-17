@@ -16,7 +16,7 @@
 //! and finishing a payment the engine would make with it, unless the spell
 //! being paid for is itself one of the combo's cards or the seat is under
 //! lethal threat. With every way to finish a payment rejected, the seat
-//! withdraws the spell (`search::every_payment_rejected`).
+//! withdraws the spell (`search::withdrawal_from_rejected_payment`).
 //!
 //! A rejection, not a score: at an ordinary root decision the search weighs a
 //! policy score at a tenth of the position it leads to, and a small creature
@@ -127,32 +127,44 @@ fn cost_gives_up_source(cost: &AbilityCost) -> bool {
 /// before any policy is asked.
 fn spends_combo_permanent(ctx: &PolicyContext<'_>) -> bool {
     let (state, action) = (ctx.state, &ctx.candidate.action);
+    let pursuit = &ctx.context.pursuit;
+    if pursuit.is_empty() {
+        return false;
+    }
     let source = source_given_up_by(state, action);
     let at_payment = matches!(state.waiting_for, WaitingFor::ManaPayment { .. })
         && !matches!(action, GameAction::CancelCast);
-    if source.is_none() && !at_payment {
+    // At a payment, only a permanent of the seat's whose own ability gives it
+    // up can be spent; a seat with none needs no roles and no simulation.
+    let spendable: Vec<ObjectId> = if source.is_none() && at_payment {
+        state
+            .battlefield
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|object| {
+                object.controller == ctx.ai_player
+                    && object
+                        .abilities
+                        .iter()
+                        .any(|ability| ability.cost.as_ref().is_some_and(cost_gives_up_source))
+            })
+            .map(|object| object.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if source.is_none() && spendable.is_empty() {
         return false;
     }
-    let pursuit = &ctx.context.pursuit;
     let Some(roles) = pursuit.roles(state) else {
         return false;
     };
     let given_up = match source {
         Some(source) => roles.of(source).is_some(),
         None => {
-            let protected: Vec<ObjectId> = state
-                .battlefield
-                .iter()
-                .filter_map(|id| state.objects.get(id))
-                .filter(|object| {
-                    object.controller == ctx.ai_player
-                        && roles.of(object.id).is_some()
-                        && object
-                            .abilities
-                            .iter()
-                            .any(|ability| ability.cost.as_ref().is_some_and(cost_gives_up_source))
-                })
-                .map(|object| object.id)
+            let protected: Vec<ObjectId> = spendable
+                .into_iter()
+                .filter(|&id| roles.of(id).is_some())
                 .collect();
             !protected.is_empty() && {
                 let mut paid = state.clone();

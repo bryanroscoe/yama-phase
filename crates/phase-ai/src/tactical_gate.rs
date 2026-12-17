@@ -18,6 +18,8 @@ use engine::game::casting::{
     StructurallySelectableAlternateSpellPayload,
 };
 use engine::game::combat::AttackTarget;
+use engine::game::effects::stack_reach::stack_entry_node_reach;
+use engine::game::effects::{matches_player_scope, resolve_player_for_context_ref};
 use engine::game::engine::apply_interaction_for_simulation;
 use engine::game::functioning_abilities::{
     active_replacements, active_trigger_definitions, battlefield_active_triggers,
@@ -27,7 +29,8 @@ use engine::game::quantity::{
     ability_definition_has_only_unbound_variable_quantities_for_pre_cast,
     ability_definition_is_cast_stable_for_pre_cast, additional_cost_is_cast_stable_for_pre_cast,
     casting_permission_is_cast_stable_for_pre_cast, modal_choice_is_cast_stable_for_pre_cast,
-    quantity_is_cast_stable_for_pre_cast, spell_casting_option_is_cast_stable_for_pre_cast,
+    quantity_is_cast_stable_for_pre_cast, resolve_quantity_with_targets,
+    spell_casting_option_is_cast_stable_for_pre_cast,
     static_definition_is_cast_stable_for_pre_cast, trigger_definition_is_cast_stable_for_pre_cast,
     try_resolve_quantity_in_source_context,
 };
@@ -372,22 +375,232 @@ fn keep_combo_cards(
     gated
 }
 
-/// Whether the creatures `player`'s opponents could attack with deal it
-/// lethal damage: the seat spends the cards of a combo it is putting together
-/// to stay alive, never otherwise.
+/// Whether `player` loses unless it spends what it holds: the seat spends the
+/// cards of a combo it is putting together to stay alive, never otherwise. It
+/// is under threat when
+///
+/// - its opponents' untapped creatures could attack it for its life;
+/// - the creatures attacking it would deal it its life in combat damage
+///   (CR 510.1a, CR 104.3b), poison it out (CR 702.90b, CR 104.3d), or deal it
+///   the commander damage it loses to (CR 903.10a), whether tapped or not
+///   (CR 508.1k: an attacking creature stays one, tapped as it attacked by
+///   CR 508.1f); or
+/// - its opponents' spells and abilities on the stack would make it lose
+///   (CR 104.3b, CR 104.3e) or an opponent win (CR 104.2b).
+///
+/// The combat and stack readings mirror `ComboProtectionReservePolicy`'s,
+/// which releases a seat's protection on the same threats.
 pub(crate) fn under_lethal_threat(state: &GameState, player: PlayerId) -> bool {
-    state
+    let Some(seat) = state.players.iter().find(|seat| seat.id == player) else {
+        return false;
+    };
+    seat.life <= crate::policies::strategy_helpers::opponent_lethal_damage(state, player)
+        || combat_threatens_loss(state, seat)
+        || stack_threatens_loss(state, player)
+}
+
+/// Whether the creatures attacking `seat` would make it lose as combat damage
+/// is dealt: before blockers are declared every creature attacking it, after
+/// the unblocked ones (CR 509.1h) and the blocked ones with trample
+/// (CR 702.19b), each dealing its power (CR 510.1a), twice with double strike
+/// (CR 702.4b). Damage from a source with infect gives poison counters instead
+/// of costing life (CR 702.90b); a commander's adds to the commander damage
+/// the seat loses to (CR 903.10a). A blocked trampler counts at its whole
+/// power: the estimate errs toward spending to survive.
+fn combat_threatens_loss(state: &GameState, seat: &engine::types::player::Player) -> bool {
+    let Some(combat) = state.combat.as_ref() else {
+        return false;
+    };
+    let mut life_lost = 0i64;
+    let mut poison = 0u32;
+    for attacker in combat
+        .attackers
+        .iter()
+        .filter(|attacker| attacker.attack_target == AttackTarget::Player(seat.id))
+    {
+        let Some(creature) = state.objects.get(&attacker.object_id) else {
+            continue;
+        };
+        if attacker.blocked && !creature.has_keyword(&Keyword::Trample) {
+            continue;
+        }
+        let strikes = if creature.has_keyword(&Keyword::DoubleStrike) {
+            2
+        } else {
+            1
+        };
+        let damage = strikes * creature.power.unwrap_or(0).max(0);
+        if damage == 0 {
+            continue;
+        }
+        if engine::game::commander::commander_lethal_headroom(state, seat.id, creature.id)
+            .is_some_and(|headroom| u32::try_from(damage).unwrap_or(0) >= headroom)
+        {
+            return true;
+        }
+        if creature.has_keyword(&Keyword::Infect) {
+            poison = poison.saturating_add(u32::try_from(damage).unwrap_or(0));
+        } else {
+            life_lost += i64::from(damage);
+        }
+    }
+    let poisoned_out = poison > 0
+        && engine::game::players::poison_loss_measure(state, seat)
+            .is_some_and(|measure| measure.count.saturating_add(poison) >= measure.threshold);
+    poisoned_out || (life_lost > 0 && life_lost >= i64::from(seat.life.max(0)))
+}
+
+/// Whether the opponents' spells and abilities on the stack would make
+/// `player` lose as they resolve: damage and life loss to it (CR 120.3a,
+/// CR 119.3) adding up to at least its life total (CR 104.3b), an amount only
+/// resolution decides (an X not yet chosen, CR 107.3a) counting as lethal; an
+/// instruction that it loses the game (CR 104.3e); or one that an opponent wins
+/// it (CR 104.2b).
+fn stack_threatens_loss(state: &GameState, player: PlayerId) -> bool {
+    let mut lost = 0i64;
+    for entry in state
+        .stack
+        .iter()
+        .filter(|entry| entry.controller != player)
+    {
+        // CR 601.2b: X is announced on casting, on the spell's root.
+        let announced_x = entry.ability().and_then(|root| root.chosen_x);
+        for reach in stack_entry_node_reach(state, entry) {
+            let node = reach.node;
+            // The chain resolver repeats a node with a player scope ("each
+            // opponent loses X life") once for each player in it, with that
+            // player as the node's controller.
+            let acting = node.player_scope.as_ref().is_some_and(|scope| {
+                matches_player_scope(state, player, scope, node.controller, node.source_id)
+            });
+            let amount = match &node.effect {
+                Effect::DealDamage { amount, .. } | Effect::LoseLife { amount, .. }
+                    if reach.acted_on.contains(&TargetRef::Player(player)) =>
+                {
+                    amount
+                }
+                Effect::LoseLife {
+                    amount,
+                    target: None | Some(TargetFilter::Controller),
+                }
+                | Effect::DealDamage {
+                    amount,
+                    target: TargetFilter::Controller,
+                    ..
+                } if acting => amount,
+                Effect::DamageAll {
+                    amount,
+                    player_filter: Some(scope),
+                    ..
+                }
+                | Effect::DamageEachPlayer {
+                    amount,
+                    player_filter: scope,
+                    ..
+                } if matches_player_scope(
+                    state,
+                    player,
+                    scope,
+                    node.controller,
+                    node.source_id,
+                ) =>
+                {
+                    amount
+                }
+                Effect::LoseTheGame { target }
+                    if game_losers(state, node, target.as_ref()).contains(&player) =>
+                {
+                    return true
+                }
+                Effect::WinTheGame { target }
+                    if game_winner(state, node, target.as_ref())
+                        .is_some_and(|winner| winner != player) =>
+                {
+                    return true
+                }
+                _ => continue,
+            };
+            match life_lost_to(state, amount, node, announced_x) {
+                Some(amount) => lost += amount,
+                None => return true,
+            }
+        }
+    }
+    let life = state
         .players
         .iter()
         .find(|seat| seat.id == player)
-        .is_some_and(|seat| {
-            seat.life <= crate::policies::strategy_helpers::opponent_lethal_damage(state, player)
-        })
+        .map_or(0, |seat| seat.life.max(0));
+    lost > 0 && lost >= i64::from(life)
 }
 
-/// CR 601.2h + CR 733.1: the seat announced this spell before and withdrew it
-/// unpaid, and nothing it pays with has changed since (`cast_resources`), so
-/// announcing it again ends the same way.
+/// The players a "loses the game" instruction makes lose, as its resolver
+/// reads them: the player its subject names; with none, each targeted player
+/// (CR 115.1), or else its controller.
+fn game_losers(
+    state: &GameState,
+    node: &ResolvedAbility,
+    target: Option<&TargetFilter>,
+) -> Vec<PlayerId> {
+    if let Some(filter) = target {
+        return resolve_player_for_context_ref(state, node, filter)
+            .into_iter()
+            .collect();
+    }
+    let targeted: Vec<PlayerId> = node
+        .targets
+        .iter()
+        .filter_map(|target| match target {
+            TargetRef::Player(id) => Some(*id),
+            TargetRef::Object(_) => None,
+        })
+        .collect();
+    if targeted.is_empty() {
+        vec![node.controller]
+    } else {
+        targeted
+    }
+}
+
+/// The player a "wins the game" instruction makes win, as its resolver reads
+/// it: the player its subject names, or its controller.
+fn game_winner(
+    state: &GameState,
+    node: &ResolvedAbility,
+    target: Option<&TargetFilter>,
+) -> Option<PlayerId> {
+    match target {
+        Some(filter) => resolve_player_for_context_ref(state, node, filter),
+        None => Some(node.controller),
+    }
+}
+
+/// The life `amount` costs as `node` resolves, with X as announced. `None`
+/// while X is unannounced: the amount could be any.
+fn life_lost_to(
+    state: &GameState,
+    amount: &QuantityExpr,
+    node: &ResolvedAbility,
+    announced_x: Option<u32>,
+) -> Option<i64> {
+    if let QuantityExpr::Fixed { value } = amount {
+        return Some(i64::from((*value).max(0)));
+    }
+    let value = match (amount.contains_x(), node.chosen_x, announced_x) {
+        (false, _, _) | (true, Some(_), _) => resolve_quantity_with_targets(state, amount, node),
+        (true, None, Some(x)) => {
+            let mut bound = node.clone();
+            bound.chosen_x = Some(x);
+            resolve_quantity_with_targets(state, amount, &bound)
+        }
+        (true, None, None) => return None,
+    };
+    Some(i64::from(value.max(0)))
+}
+
+/// The seat announced this spell before and withdrew it unpaid through the
+/// engine's cancel-cast affordance, and nothing it pays with has changed since
+/// (`cast_resources`), so announcing it again ends the same way.
 fn withdrawn_with_these_resources(ctx: &PolicyContext<'_>) -> bool {
     let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
         return false;
@@ -399,8 +612,41 @@ fn withdrawn_with_these_resources(ctx: &PolicyContext<'_>) -> bool {
         })
 }
 
+/// CR 118.9 + CR 601.2b: a spell whose every payable cost branch would give
+/// up a card of a combo the seat is putting together (a pitch spell whose only
+/// card to exile is a combo piece, with too little mana for its mana cost).
+/// Announcing a spell commits the caster (see `CancelCast` above), so the seat
+/// leaves such a spell unannounced unless it is under lethal threat. The
+/// spell is cast in simulation up to its cost choice, which the search's own
+/// chooser reads (`search::only_combo_cards_pay_cost_choice`).
+fn only_combo_cards_pay_for(ctx: &PolicyContext<'_>) -> bool {
+    if !matches!(ctx.candidate.action, GameAction::CastSpell { .. }) {
+        return false;
+    }
+    let Some(roles) = ctx.context.pursuit.roles(ctx.state) else {
+        return false;
+    };
+    let mut announced = ctx.state.clone();
+    if engine::game::engine::apply_as_current_for_simulation(
+        &mut announced,
+        ctx.candidate.action.clone(),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    matches!(
+        announced.waiting_for,
+        WaitingFor::OptionalCostChoice { player, .. } if player == ctx.ai_player
+    ) && crate::search::only_combo_cards_pay_cost_choice(&announced, &roles)
+        && !under_lethal_threat(ctx.state, ctx.ai_player)
+}
+
 fn assess_pre_cast(ctx: &PolicyContext<'_>) -> GateDecision {
-    if zero_direct_spell_is_safe_to_reject(ctx) || withdrawn_with_these_resources(ctx) {
+    if zero_direct_spell_is_safe_to_reject(ctx)
+        || withdrawn_with_these_resources(ctx)
+        || only_combo_cards_pay_for(ctx)
+    {
         return GateDecision::Reject;
     }
 
@@ -14691,7 +14937,7 @@ mod combo_cost_gate_tests {
         );
     }
 
-    /// CR 601.2h + CR 733.1: a spell P0 announced and withdrew unpaid is not announced again
+    /// A spell P0 announced and withdrew unpaid is not announced again
     /// while what P0 pays with is unchanged (`cast_resources`); a card drawn since lifts it.
     #[test]
     fn a_withdrawn_cast_is_not_announced_again_with_the_same_resources() {
