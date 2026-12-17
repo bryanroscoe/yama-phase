@@ -389,6 +389,8 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         ctx,
         any: OnceCell::new(),
     };
+    let plots_this_turn = ctx.state.active_player == ctx.ai_player
+        && !matches!(ctx.state.phase, Phase::End | Phase::Cleanup);
     ctx.state
         .battlefield
         .iter()
@@ -410,12 +412,17 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                 .filter(|trigger| trigger_can_fire_later_this_turn(ctx, obj, trigger, &attacks))
                 .filter_map(|trigger| trigger.execute.as_deref())
                 .any(|ability| ability_reaches_top_card(ability, ctx.ai_player));
-            let casts_from_top = obj.static_definitions.iter_unchecked().any(|definition| {
-                matches!(
-                    definition.mode,
-                    StaticMode::TopOfLibraryCastPermission { .. }
-                )
-            });
+            // CR 702.170a + CR 702.170f: plotting from the top of the library
+            // is a special action in the AI's own main phase, so it reaches
+            // the tutored card only on the AI's turn with a main phase left.
+            let casts_from_top =
+                obj.static_definitions
+                    .iter_unchecked()
+                    .any(|definition| match definition.mode {
+                        StaticMode::TopOfLibraryCastPermission { .. } => true,
+                        StaticMode::TopOfLibraryPlotPermission => plots_this_turn,
+                        _ => false,
+                    });
             activated_draw || triggered_draw || casts_from_top
         })
 }
@@ -2693,6 +2700,77 @@ mod tests {
             with_permanent(Phase::PostCombatMain, &combat_drawer),
             "tutor_hold_for_next_draw",
             "the beginning of combat has passed"
+        );
+    }
+
+    /// CR 702.170a + CR 702.170f: a permission to plot nonland cards from the
+    /// top of the library, as on Fblthp, Lost on the Range, reaches the
+    /// tutored card in the AI's own main phase, so Vampiric Tutor's shape is
+    /// cast there. In the AI's own end step no main phase is left, and in an
+    /// opponent's main phase whose decisions the AI makes the plot is not the
+    /// AI's own, so the hold stands in both.
+    #[test]
+    fn a_top_of_library_plot_permission_releases_the_hold_in_the_ais_main_phase() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::phase::Phase;
+
+        let verdict = |phase: Phase, active: PlayerId, plotter: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(phase);
+            scenario.add_basic_land(P0, engine::types::mana::ManaColor::Black);
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Vampiric Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::generic(1))
+                .id();
+            if plotter {
+                scenario.add_creature_from_oracle(
+                    P0,
+                    "Fblthp, Lost on the Range",
+                    1,
+                    1,
+                    "The top card of your library has plot. The plot cost is equal to its mana cost.\nYou may plot nonland cards from the top of your library.",
+                );
+            }
+            let mut state = scenario.build().state().clone();
+            assert_eq!(
+                state
+                    .battlefield
+                    .iter()
+                    .filter_map(|id| state.objects.get(id))
+                    .flat_map(|obj| obj.static_definitions.iter_unchecked())
+                    .any(|definition| matches!(
+                        definition.mode,
+                        StaticMode::TopOfLibraryPlotPermission
+                    )),
+                plotter,
+                "the permission parses"
+            );
+            state.active_player = active;
+            state.turn_decision_controller = Some(P0);
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(
+            verdict(Phase::PreCombatMain, PlayerId(0), false),
+            "tutor_hold_for_next_draw",
+            "reach guard: nothing else reaches the top card"
+        );
+        assert_eq!(
+            verdict(Phase::PreCombatMain, PlayerId(0), true),
+            "tutor_score"
+        );
+        assert_eq!(
+            verdict(Phase::End, PlayerId(0), true),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            verdict(Phase::PreCombatMain, PlayerId(1), true),
+            "tutor_hold_for_next_draw"
         );
     }
 
