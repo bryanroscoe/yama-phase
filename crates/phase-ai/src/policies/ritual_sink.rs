@@ -27,16 +27,17 @@
 //! The veto is deliberately biased toward standing down, because it is
 //! categorical:
 //!
-//! * The reach estimate counts *sources*, not payable capacity —
-//!   `zone_eval::available_mana` is a count of untapped mana sources plus pool,
-//!   with no colour or capacity sweep. It therefore over-states what the AI can
-//!   actually cast, which makes a hand card look reachable when it may not be:
-//!   the error direction is "find a sink that isn't there", i.e. decline to
-//!   veto. Same for a ritual whose `Effect::Mana` carries non-empty
-//!   `restrictions` (Cabal Coffers-style "spend this only on…"): the restricted
-//!   mana is counted toward reach as though it were free, again over-counting
-//!   sinks. Both are the safe direction; do not "fix" either into a capacity
-//!   solve, which would cost a feasibility sweep per candidate.
+//! * The reach estimate first counts *sources* — `zone_eval::available_mana`
+//!   is a count of untapped mana sources plus pool, one mana each. A source
+//!   that makes more (a land that taps for {C}{C}) leaves that count short,
+//!   so before a veto stands the assessment is asked again with
+//!   `reach::mana_capacity`, the engine's affordability sweep of what every
+//!   source really makes. Only a veto is re-asked, so the sweep runs only on
+//!   that path, and a capacity that over-states (a sacrifice source, mana
+//!   that can be spent only on some things) can only stand the veto down.
+//!   A ritual whose `Effect::Mana` carries non-empty `restrictions` (Cabal
+//!   Coffers-style "spend this only on…") is likewise counted toward reach as
+//!   though it were free. Both over-counts are the safe direction.
 //! * A ritual whose output is not a fixed colour list — `Rite of Flame`'s
 //!   graveyard-scaled second half, any `AnyOneColor`/`Colorless` quantity
 //!   expression — is never vetoed at all, because its output is not knowable
@@ -96,11 +97,15 @@
 //! the candidate's own object. Only a confirmed, fixed-output ritual pays for
 //! `available_mana` (one battlefield count), then a hand scan, a command-zone
 //! scan (a handful of objects), and one battlefield walk for activation sinks;
-//! the cast-payoff walk runs only when no sink needs the ritual. The combined
-//! auto-pay probe runs only when two or more sinks are each castable now: once
-//! when they fit together by count, and at most 16 times over the sets that
-//! fit by count when all of them do not. No `find_legal_targets`, no
-//! `feasible_mana_capacity` on ordinary single-method cards.
+//! the cast-payoff walk runs only when no sink needs the ritual. The
+//! `mana_capacity` sweep runs when the colour check needs it or before a veto,
+//! at most once per assessment, and a second sink pass follows only when it
+//! finds more mana than the count. Auto-pay probes run for a card's own cost
+//! only when the engine lists an alternative for it, for kicked costs only on
+//! cards with optional mana, and for sets only when two or more sinks are each
+//! castable now: once when they fit together by count, and at most 16 times
+//! over the sets that fit by count when all of them do not. No
+//! `find_legal_targets`.
 
 use engine::game::casting::{
     activation_cost_before_target_selection, can_pay_cost_after_auto_tap,
@@ -239,9 +244,6 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     let available = available_mana(ctx.state, ctx.ai_player);
     let ritual_cost = display_spell_cost(ctx.state, ctx.ai_player, ritual.id)
         .map_or_else(|| ritual.mana_cost.mana_value(), |cost| cost.mana_value());
-    let reach = available
-        .saturating_sub(ritual_cost)
-        .saturating_add(produced);
 
     // 3b. Colour. When paying for the ritual can use up every mana source
     //     the AI counts, the only mana left afterwards is what the ritual
@@ -253,20 +255,61 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     //     (`mana_capacity` reads every source's real yield): Dimir Aqueduct
     //     pays the ritual's {B} and still leaves {U}. That sweep runs only
     //     once the count alone leaves nothing spare.
-    let colors = (available <= ritual_cost
-        && crate::reach::mana_capacity(ctx.state, ctx.ai_player) <= available)
-        .then(|| {
-            let mut supply = output;
-            supply.add_pool(ctx.state, ctx.ai_player);
-            supply
-        });
+    let mut capacity = None;
+    let mut capacity_of =
+        || *capacity.get_or_insert_with(|| crate::reach::mana_capacity(ctx.state, ctx.ai_player));
+    let colors = (available <= ritual_cost && capacity_of() <= available).then(|| {
+        let mut supply = output;
+        supply.add_pool(ctx.state, ctx.ai_player);
+        supply
+    });
+    let by_count = assess_sinks(
+        ctx,
+        ritual.id,
+        available,
+        ritual_cost,
+        produced,
+        colors.as_ref(),
+    );
+    if !matches!(
+        by_count,
+        RitualAssessment::NoSink { .. } | RitualAssessment::Unneeded { .. }
+    ) {
+        return by_count;
+    }
+    // 7. A source that makes more than one mana (CR 106.1) leaves the count
+    //    short. Before vetoing, ask again with what the sources really make
+    //    (`mana_capacity`, the engine's affordability sweep). Only a veto
+    //    is re-asked, so a capacity that over-states can only stand the veto
+    //    down. A source to spare beyond the count also leaves mana after the
+    //    ritual's own cost, so colour stays count-only (step 3b).
+    let capacity = capacity_of();
+    if capacity <= available {
+        return by_count;
+    }
+    assess_sinks(ctx, ritual.id, capacity, ritual_cost, produced, None)
+}
+
+/// Steps 4–6 of [`assess_ritual_cast`] with `available` mana before the ritual:
+/// whether something in this window needs what the ritual adds.
+fn assess_sinks(
+    ctx: &PolicyContext<'_>,
+    ritual_id: ObjectId,
+    available: u32,
+    ritual_cost: u32,
+    produced: u32,
+    colors: Option<&ManaSupply>,
+) -> RitualAssessment {
+    let reach = available
+        .saturating_sub(ritual_cost)
+        .saturating_add(produced);
 
     // 4–6. Everything the mana could buy in this window: hand cards, a
     //      commander in the command zone (CR 903.8), and mana-costed
     //      activations on our own battlefield.
     let mut sinks = Vec::new();
-    collect_hand_sinks(ctx, ritual.id, reach, colors.as_ref(), &mut sinks);
-    collect_commander_sinks(ctx, reach, colors.as_ref(), &mut sinks);
+    collect_hand_sinks(ctx, ritual_id, reach, colors, &mut sinks);
+    collect_commander_sinks(ctx, reach, colors, &mut sinks);
     collect_activation_sinks(ctx, reach, &mut sinks);
 
     let pays_off_casts = || {
@@ -303,6 +346,10 @@ struct Sink {
     /// What it costs, by mana value (CR 202.3), after cost modification.
     mana_value: u32,
     demand: SinkDemand,
+    /// Costs of the same cast with optional mana paid too (kicker, CR
+    /// 702.33a), each within reach and payable now on its own: more prices a
+    /// set may take this sink at. Empty for anything without optional mana.
+    kicked: Vec<ManaCost>,
 }
 
 /// Where a sink's cost comes from.
@@ -380,37 +427,40 @@ fn sink_needing_the_ritual(
     if live.len() < 2 {
         return None;
     }
-    // A set is priced against what the sources really make, not one mana per
-    // source: two lands that each tap for two make four. The ritual adds the
-    // same on top either way. Colours stay exact: the auto-pay probes below
-    // pay coloured pips from the real sources.
-    let capacity = crate::reach::mana_capacity(ctx.state, ctx.ai_player);
-    let reach = reach.saturating_add(capacity.saturating_sub(available));
-    let available = available.max(capacity);
     let priced: Vec<PricedSink> = live
         .iter()
-        .map(|sink| PricedSink {
-            sink,
-            cost: effective_sink_cost(ctx, sink),
+        .map(|sink| {
+            let mut costs = vec![effective_sink_cost(ctx, sink)];
+            costs.extend(sink.kicked.iter().cloned());
+            PricedSink {
+                object: sink.object,
+                costs,
+            }
         })
         .collect();
-    let priced: Vec<&PricedSink> = priced.iter().collect();
-    let total = priced.iter().fold(0u32, |sum, priced| {
-        sum.saturating_add(priced.cost.mana_value())
-    });
+    let fullest = |priced: &PricedSink| priced.costs.last().map_or(0, ManaCost::mana_value);
+    let total = priced
+        .iter()
+        .fold(0u32, |sum, priced| sum.saturating_add(fullest(priced)));
     let unlocks_a_set = if total > available {
         some_subset_costs_between(&priced, available, reach)
             || some_affordable_subset_fails_on_colour(ctx, &priced, available)
     } else {
-        !sink_costs_payable_together(ctx, &priced)
+        !costs_payable_together(
+            ctx,
+            live[0].object,
+            priced.iter().filter_map(|priced| priced.costs.last()),
+        )
     };
     unlocks_a_set.then_some(live[0].kind)
 }
 
-/// A live sink the engine offers now, with what it costs now.
-struct PricedSink<'a> {
-    sink: &'a Sink,
-    cost: ManaCost,
+/// A live sink the engine offers now, with the prices it can be had for now,
+/// cheapest first: its effective cost, then any kicked costs the lands pay
+/// on their own ([`Sink::kicked`]). A set takes at most one price per sink.
+struct PricedSink {
+    object: ObjectId,
+    costs: Vec<ManaCost>,
 }
 
 /// CR 601.2f: what a sink costs now, after cost increases and reductions: an
@@ -433,57 +483,79 @@ fn effective_sink_cost(ctx: &PolicyContext<'_>, sink: &Sink) -> ManaCost {
     }
 }
 
-/// How many live sinks [`some_affordable_subset_fails_on_colour`] combines,
-/// and how many auto-pay probes it may spend.
-const COLOUR_SUBSET_SINKS: usize = 8;
+/// How many prices [`some_affordable_subset_fails_on_colour`] combines, and
+/// how many auto-pay probes it may spend.
+const COLOUR_SUBSET_PRICES: usize = 8;
 const COLOUR_SUBSET_PROBES: usize = 16;
 
 /// Whether two or more of `live` that fit `available` by count cannot be paid
 /// together by colour (CR 601.2h): with three {R}{R} spells and two Mountains
-/// beside two Islands, any two of them need {R}{R}{R}{R}. Checks smallest sets
-/// first, within the probe budget ([`COLOUR_SUBSET_SINKS`] sinks,
-/// [`COLOUR_SUBSET_PROBES`] probes).
+/// beside two Islands, any two of them need {R}{R}{R}{R}. Each sink takes one
+/// of its prices; every sink's own cost is considered before any kicked cost.
+/// Checks smallest sets first, within the probe budget
+/// ([`COLOUR_SUBSET_PRICES`] prices, [`COLOUR_SUBSET_PROBES`] probes).
 fn some_affordable_subset_fails_on_colour(
     ctx: &PolicyContext<'_>,
-    live: &[&PricedSink],
+    live: &[PricedSink],
     available: u32,
 ) -> bool {
-    let considered = &live[..live.len().min(COLOUR_SUBSET_SINKS)];
-    let mut subsets: Vec<u32> = (1u32..(1 << considered.len()))
-        .filter(|mask| mask.count_ones() >= 2)
-        .filter(|mask| {
-            let cost = considered
+    let mut prices: Vec<(usize, usize, &ManaCost)> = live
+        .iter()
+        .enumerate()
+        .flat_map(|(sink, priced)| {
+            priced
+                .costs
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| mask & (1 << index) != 0)
-                .fold(0u32, |sum, (_, priced)| {
-                    sum.saturating_add(priced.cost.mana_value())
-                });
-            cost <= available
+                .map(move |(option, cost)| (sink, option, cost))
+        })
+        .collect();
+    // Stable: every sink's own cost (option 0) ahead of its kicked ones.
+    prices.sort_by_key(|(_, option, _)| *option);
+    prices.truncate(COLOUR_SUBSET_PRICES);
+    let prices: Vec<(usize, &ManaCost)> = prices
+        .into_iter()
+        .map(|(sink, _, cost)| (sink, cost))
+        .collect();
+    let chosen = |mask: u32| {
+        prices
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| mask & (1 << index) != 0)
+            .map(|(_, price)| *price)
+    };
+    let mut subsets: Vec<u32> = (1u32..(1 << prices.len()))
+        .filter(|mask| {
+            let sinks: Vec<usize> = chosen(*mask).map(|(sink, _)| sink).collect();
+            let distinct = sinks
+                .iter()
+                .enumerate()
+                .all(|(index, sink)| !sinks[..index].contains(sink));
+            let cost =
+                chosen(*mask).fold(0u32, |sum, (_, cost)| sum.saturating_add(cost.mana_value()));
+            sinks.len() >= 2 && distinct && cost <= available
         })
         .collect();
     subsets.sort_by_key(|mask| mask.count_ones());
     subsets.into_iter().take(COLOUR_SUBSET_PROBES).any(|mask| {
-        let subset: Vec<&PricedSink> = considered
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| mask & (1 << index) != 0)
-            .map(|(_, priced)| *priced)
-            .collect();
-        !sink_costs_payable_together(ctx, &subset)
+        let (first, _) = chosen(mask).next().expect("a set of two or more");
+        !costs_payable_together(ctx, live[first].object, chosen(mask).map(|(_, cost)| cost))
     })
 }
 
 /// Whether some of `sinks` together cost more than `available` and no more
-/// than `reach`: a set of casts the ritual makes affordable. A subset-sum over
-/// mana values no larger than `reach`.
-fn some_subset_costs_between(sinks: &[&PricedSink], available: u32, reach: u32) -> bool {
+/// than `reach`, each at one of its prices: a set of casts the ritual makes
+/// affordable. A subset-sum over mana values no larger than `reach`.
+fn some_subset_costs_between(sinks: &[PricedSink], available: u32, reach: u32) -> bool {
     let mut affordable = vec![false; reach as usize + 1];
     affordable[0] = true;
     for priced in sinks {
-        let cost = priced.cost.mana_value() as usize;
-        for total in (cost..affordable.len()).rev() {
-            affordable[total] = affordable[total] || affordable[total - cost];
+        let before = affordable.clone();
+        for cost in &priced.costs {
+            let cost = cost.mana_value() as usize;
+            for total in cost..affordable.len() {
+                affordable[total] = affordable[total] || before[total - cost];
+            }
         }
     }
     affordable
@@ -547,9 +619,13 @@ fn cast_offered_now(ctx: &PolicyContext<'_>, object: ObjectId) -> bool {
 /// CR 601.2f + CR 601.2h: whether the AI's current mana pays every live sink at
 /// once — their costs, coloured pips included, summed into one cost and probed
 /// with the engine's auto-payer.
-fn sink_costs_payable_together(ctx: &PolicyContext<'_>, live: &[&PricedSink]) -> bool {
-    let combined = sum_mana_costs(live.iter().map(|priced| &priced.cost));
-    can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, live[0].sink.object, &combined)
+fn costs_payable_together<'a>(
+    ctx: &PolicyContext<'_>,
+    source: ObjectId,
+    costs: impl IntoIterator<Item = &'a ManaCost>,
+) -> bool {
+    let combined = sum_mana_costs(costs);
+    can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, source, &combined)
 }
 
 /// The costs paid together as one: their coloured pips and generic summed.
@@ -973,6 +1049,7 @@ fn spell_sink(
         let (mana_value, open_ended) = (mana.mana_value(), mana.has_x());
         (SinkSource::AlternativeCast { mana }, mana_value, open_ended)
     };
+    let mut kicked_options = Vec::new();
     let (source, mana_value, open_ended) = match normal {
         None => {
             let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
@@ -987,9 +1064,9 @@ fn spell_sink(
         Some((mana_value, has_x)) => {
             let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
             let cost = spell_cost_now(ctx, obj);
-            // CR 118.9: the engine lists every alternative cost it can pay
-            // now, mana or not (life, a pitched card), so with none listed the
-            // offer is for the card's own cost.
+            // CR 118.9: the engine lists every alternative whose non-mana
+            // part it can pay now (life, a pitched card), so with none listed
+            // the offer is for the card's own cost.
             if !alternatives.is_empty() && !payable_now(&cost) {
                 (SinkSource::Spell { offered: false }, mana_value, has_x)
             } else if let Some(mana) =
@@ -1005,23 +1082,32 @@ fn spell_sink(
                     OptionalMana::Repeatable => {
                         (SinkSource::Spell { offered: true }, mana_value, true)
                     }
-                    OptionalMana::Once(ways) => ways
-                        .iter()
-                        .map(|extra| sum_mana_costs([&cost, extra]))
-                        .find(|kicked| {
-                            kicked.mana_value() <= reach
-                                && colors.is_none_or(|supply| {
-                                    supply_covers_cost(ctx, supply, obj.id, kicked)
-                                })
-                                && !payable_now(kicked)
-                        })
-                        .map_or(
-                            (SinkSource::Spell { offered: true }, mana_value, has_x),
-                            |kicked| {
+                    OptionalMana::Once(ways) => {
+                        let mut fitting: Vec<ManaCost> = ways
+                            .iter()
+                            .map(|extra| sum_mana_costs([&cost, extra]))
+                            .filter(|kicked| {
+                                kicked.mana_value() <= reach
+                                    && colors.is_none_or(|supply| {
+                                        supply_covers_cost(ctx, supply, obj.id, kicked)
+                                    })
+                            })
+                            .collect();
+                        match fitting.iter().position(|kicked| !payable_now(kicked)) {
+                            Some(index) => {
+                                let kicked = fitting.swap_remove(index);
                                 let kicked_value = kicked.mana_value();
                                 (SinkSource::Kicked { mana: kicked }, kicked_value, false)
-                            },
-                        ),
+                            }
+                            // Each kicked cast is payable on its own, but
+                            // maybe not beside another sink: a set may
+                            // price this one at any of them.
+                            None => {
+                                kicked_options = fitting;
+                                (SinkSource::Spell { offered: true }, mana_value, has_x)
+                            }
+                        }
+                    }
                     OptionalMana::None => (SinkSource::Spell { offered: true }, mana_value, has_x),
                 }
             }
@@ -1042,6 +1128,7 @@ fn spell_sink(
         source,
         mana_value,
         demand,
+        kicked: kicked_options,
     })
 }
 
@@ -1256,6 +1343,7 @@ fn collect_activation_sinks(ctx: &PolicyContext<'_>, reach: u32, sinks: &mut Vec
                 source: SinkSource::Activation { index, mana },
                 mana_value,
                 demand,
+                kicked: Vec::new(),
             });
         }
     }
@@ -3344,6 +3432,82 @@ You can spend mana of any type to cast creature spells.";
         }
     }
 
+    /// CR 702.33a: an {R} instant with kicker {4} beside an {R} instant on
+    /// five Mountains. Either is castable, and the kicked one alone is too,
+    /// but kicked beside the other they cost six: Pyretic Ritual makes that,
+    /// so it is kept. Six Mountains pay both without it.
+    #[test]
+    fn a_payable_kicker_counts_toward_a_set_the_ritual_funds() {
+        const PYRETIC_RITUAL_TEXT: &str = "Add {R}{R}{R}.";
+        let board = |mountains: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pyretic Ritual", true, PYRETIC_RITUAL_TEXT)
+                .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+                .id();
+            let spells = [
+                (
+                    "Burst",
+                    "Kicker {4}\nBurst deals 2 damage to any target. If this spell was kicked, it deals 4 damage instead.",
+                ),
+                ("Zap", "Zap deals 2 damage to any target."),
+            ]
+            .map(|(name, oracle)| {
+                scenario
+                    .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                    .with_mana_cost(cost(0, vec![ManaCostShard::Red]))
+                    .id()
+            });
+            let state = scenario.build().state().clone();
+            let offers = spells.map(|spell| offer_cast(&state, spell));
+            (state, ritual, offers)
+        };
+        let (state, ritual, offers) = board(5);
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+        let (state, ritual, offers) = board(6);
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// Two lands that each tap for {C}{C} beside two Swamps make six mana from
+    /// four sources, so Dark Ritual reaches eight: a lone {7}{B} creature in
+    /// hand is a sink it funds, and it is kept. Four lands that tap for one
+    /// reach six, and there is nothing to cast.
+    #[test]
+    fn a_lone_sink_is_priced_against_what_multi_mana_sources_make() {
+        let board = |land_text: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            for name in ["First Waste", "Second Waste"] {
+                scenario.add_land_from_oracle(P0, name, land_text);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario
+                .add_creature_to_hand(P0, "Big Follow Up", 8, 8)
+                .with_mana_cost(cost(7, vec![ManaCostShard::Black]));
+            let state = scenario.build().state().clone();
+            (state, ritual)
+        };
+        let (state, ritual) = board("{T}: Add {C}{C}.");
+        assert_neutral(verdict_offering(&state, ritual, &[]), "ritual_sink_present");
+        let (state, ritual) = board("{T}: Add {C}.");
+        assert_rejected(verdict_offering(&state, ritual, &[]), "ritual_no_sink");
+    }
+
     /// CR 702.33b: a {B} instant with "kicker {3} and/or {4}" on three
     /// Swamps. The {3} leg alone costs {3}{B}, which only Dark Ritual pays, so
     /// the ritual is kept although both legs together cost more than it
@@ -3394,8 +3558,9 @@ You can spend mana of any type to cast creature spells.";
     }
 
     /// CR 118.9: a {2}{B}{B} creature that may be cast for 4 life instead, on
-    /// two Swamps. The engine offers it for the life, but its own cost needs
-    /// Dark Ritual, so the ritual is kept. Four Swamps pay the cost without it.
+    /// two Swamps, offered as a cast. The engine lists the life alternative,
+    /// so the offer may be for it, and the creature's own cost needs Dark
+    /// Ritual: the ritual is kept. Four Swamps pay the cost without it.
     #[test]
     fn a_cast_offered_through_a_life_alternative_still_needs_the_ritual() {
         use engine::types::ability::SpellCastingOption;
