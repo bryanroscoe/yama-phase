@@ -5360,3 +5360,227 @@ fn pregame_rehearsals_the_clock_cuts_short_leave_the_game_its_rehearsals() {
         session.rehearsals(P0)
     );
 }
+
+/// P0 holding Force of Will, Brain Freeze and `also_in_hand`, with `islands` Islands, at
+/// `p0_life`, Underworld Breach and Lotus Petal in its library, has announced Force of Will
+/// against P1's Grizzly Bears; P1 has `p1_attackers` Grizzly Bears on the battlefield. The game
+/// stands at Force of Will's cost choice (CR 118.9 + CR 601.2b): index 0 exiles a blue card from
+/// hand and pays 1 life, index 1 pays {3}{U}{U}.
+fn force_of_will_at_its_cost_choice(
+    db: &CardDatabase,
+    islands: usize,
+    also_in_hand: &[&str],
+    p0_life: i32,
+    p1_attackers: usize,
+) -> GameState {
+    let mut board = Board::new(db);
+    let force = board.hand("Force of Will");
+    board.hand("Brain Freeze");
+    for card in also_in_hand {
+        board.hand(card);
+    }
+    board.lands("Island", islands);
+    board.library("Underworld Breach");
+    board.library("Lotus Petal");
+    let bears = board
+        .scenario
+        .add_real_card(P1, "Grizzly Bears", Zone::Hand, db);
+    for _ in 0..2 {
+        board
+            .scenario
+            .add_real_card(P1, "Forest", Zone::Battlefield, db);
+    }
+    for _ in 0..p1_attackers {
+        board
+            .scenario
+            .add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
+    }
+    board.scenario.with_life(P0, p0_life);
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.active_player = P1;
+    state.priority_player = P1;
+    state.waiting_for = WaitingFor::Priority { player: P1 };
+    for (card, player) in [(bears, P1), (force, P0)] {
+        if player == P0 {
+            engine::game::engine::apply_as_current_for_simulation(
+                &mut state,
+                GameAction::PassPriority,
+            )
+            .expect("P1 passes with Grizzly Bears on the stack");
+        }
+        let card_id = state.objects[&card].card_id;
+        engine::game::engine::apply_as_current_for_simulation(
+            &mut state,
+            GameAction::CastSpell {
+                object_id: card,
+                card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+        )
+        .expect("the cast is announced");
+    }
+    assert!(
+        matches!(
+            state.waiting_for,
+            WaitingFor::OptionalCostChoice { player: P0, .. }
+        ),
+        "reach: Force of Will's cost choice, not {:?}",
+        state.waiting_for
+    );
+    state
+}
+
+/// P0's session holding a rehearsed Underworld Breach + Brain Freeze + Lotus Petal win.
+fn breach_session(state: &GameState) -> Arc<AiSession> {
+    let entry = combo(
+        "breach",
+        &["Underworld Breach", "Brain Freeze", "Lotus Petal"],
+    );
+    let wins = Rehearsal::Wins {
+        with: Vec::new(),
+        cast: vec!["Brain Freeze".to_string()],
+        setup: Vec::new(),
+        makes: Vec::new(),
+        finish: Vec::new(),
+    };
+    Arc::new(
+        AiSession::from_game(state)
+            .with_combos(P0, vec![entry.clone()])
+            .with_rehearsals(P0, [(entry.id, wins)]),
+    )
+}
+
+/// CR 118.9 + CR 601.2b: Force of Will's alternative cost would exile Brain Freeze, the only
+/// other blue card in hand and a card of the combo P0 is putting together. With five Islands
+/// P0 pays {3}{U}{U} instead; with none it withdraws the spell (CR 733.1) rather than give up
+/// the piece, and the session keeps it from announcing Force of Will again while nothing it pays
+/// with changes.
+#[test]
+fn a_pitch_spell_keeps_a_combo_card_when_another_payment_exists() {
+    let db = integration_card_db();
+    let state = force_of_will_at_its_cost_choice(&db, 5, &[], 20, 0);
+    assert_eq!(
+        p0_answer_with(&state, &breach_session(&state)),
+        GameAction::DecideOptionalCost { index: 1 },
+        "five Islands pay {{3}}{{U}}{{U}}"
+    );
+
+    let state = force_of_will_at_its_cost_choice(&db, 0, &[], 20, 0);
+    let session = breach_session(&state);
+    assert_eq!(p0_answer_with(&state, &session), GameAction::CancelCast);
+    let mut withdrawn = state.clone();
+    engine::game::engine::apply_as_current_for_simulation(&mut withdrawn, GameAction::CancelCast)
+        .expect("the announcement is reversed");
+    let force = withdrawn
+        .objects
+        .values()
+        .find(|object| object.name == "Force of Will" && object.zone == Zone::Hand)
+        .expect("Force of Will is back in hand")
+        .id;
+    let contract = AiDecisionContract::issue(&withdrawn, P0);
+    assert!(
+        contract
+            .candidates
+            .iter()
+            .any(|candidate| matches!(candidate.action, GameAction::CastSpell { object_id, .. } if object_id == force)),
+        "reach: the engine issues Force of Will again"
+    );
+    assert!(
+        !matches!(
+            p0_answer_with(&withdrawn, &session),
+            GameAction::CastSpell { object_id, .. } if object_id == force
+        ),
+        "a withdrawn spell is not announced again with the same resources"
+    );
+}
+
+/// Negative controls: the alternative cost is paid when it can exile a card outside the combo
+/// (Daze), when P0 is putting no combo together, and when P1's attackers would kill P0.
+#[test]
+fn a_pitch_spell_pitches_a_card_the_combo_does_not_need() {
+    let db = integration_card_db();
+    let pitch = GameAction::DecideOptionalCost { index: 0 };
+
+    let state = force_of_will_at_its_cost_choice(&db, 5, &["Daze"], 20, 0);
+    assert_eq!(p0_answer_with(&state, &breach_session(&state)), pitch);
+
+    let state = force_of_will_at_its_cost_choice(&db, 0, &[], 20, 0);
+    let no_combo = Arc::new(AiSession::from_game(&state));
+    assert_eq!(p0_answer_with(&state, &no_combo), pitch);
+
+    let state = force_of_will_at_its_cost_choice(&db, 0, &[], 3, 2);
+    assert_eq!(p0_answer_with(&state, &breach_session(&state)), pitch);
+}
+
+/// P0's main phase with Grizzly Bears ({1}{G}) in hand and Lotus Petal and a Forest on the
+/// battlefield, Underworld Breach and Brain Freeze in its library: Bears is paid for only with
+/// Petal. Returns where Bears and Petal are once P0 first passes priority.
+fn bears_beside_lotus_petal(
+    db: &CardDatabase,
+    session: impl Fn(&GameState) -> Arc<AiSession>,
+) -> (Zone, Zone) {
+    let mut board = Board::new(db);
+    let bears = board.hand("Grizzly Bears");
+    let petal = board.battlefield("Lotus Petal");
+    board.battlefield("Forest");
+    board.library("Underworld Breach");
+    board.library("Brain Freeze");
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    let session = session(&state);
+    let config =
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
+    let ai_players: HashSet<PlayerId> = [P0].into_iter().collect();
+    let ai_configs: HashMap<PlayerId, _> = [(P0, config)].into_iter().collect();
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    // Up to P0's first pass: later steps rehearse again, against a board that holds no win.
+    for _ in 0..30 {
+        let ControlFlow::Continue(result) =
+            run_ai_action(&mut state, &ai_players, &ai_configs, &mut rng, &session)
+        else {
+            break;
+        };
+        if matches!(result.action, GameAction::PassPriority) {
+            break;
+        }
+    }
+    let zone = |card: ObjectId| state.objects[&card].zone;
+    (zone(bears), zone(petal))
+}
+
+/// CR 701.21a: Lotus Petal sacrifices itself for its mana. A seat putting together a combo Petal
+/// is a card of keeps it rather than spend it on Grizzly Bears; a seat with no combo spends it.
+#[test]
+fn a_seat_keeps_a_self_sacrificing_combo_card_for_its_combo() {
+    let db = integration_card_db();
+    let breach = |state: &GameState| {
+        let entry = combo(
+            "breach",
+            &["Underworld Breach", "Brain Freeze", "Lotus Petal"],
+        );
+        let wins = Rehearsal::Wins {
+            with: Vec::new(),
+            cast: vec!["Brain Freeze".to_string()],
+            setup: Vec::new(),
+            makes: Vec::new(),
+            finish: Vec::new(),
+        };
+        Arc::new(
+            AiSession::from_game(state)
+                .with_combos(P0, vec![entry.clone()])
+                .with_rehearsals(P0, [(entry.id, wins)]),
+        )
+    };
+    assert_eq!(
+        bears_beside_lotus_petal(&db, breach),
+        (Zone::Hand, Zone::Battlefield)
+    );
+    assert_eq!(
+        bears_beside_lotus_petal(&db, |state| Arc::new(AiSession::from_game(state))),
+        (Zone::Stack, Zone::Graveyard),
+        "control: with no combo Petal pays for Bears"
+    );
+}

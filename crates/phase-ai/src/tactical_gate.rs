@@ -302,7 +302,7 @@ fn assess_candidate(ctx: &PolicyContext<'_>) -> GateDecision {
 /// cards it selects, or the same as a ward cost (CR 702.21a). Revealing,
 /// tapping, removing counters, beholding and unattaching keep the card, and
 /// returning a permanent to hand keeps it too.
-fn gives_up_selected_cards(waiting_for: &WaitingFor) -> bool {
+pub(crate) fn gives_up_selected_cards(waiting_for: &WaitingFor) -> bool {
     match waiting_for {
         WaitingFor::PayCost { kind, .. } => match kind {
             PayCostKind::Discard
@@ -372,8 +372,35 @@ fn keep_combo_cards(
     gated
 }
 
+/// Whether the creatures `player`'s opponents could attack with deal it
+/// lethal damage: the seat spends the cards of a combo it is putting together
+/// to stay alive, never otherwise.
+pub(crate) fn under_lethal_threat(state: &GameState, player: PlayerId) -> bool {
+    state
+        .players
+        .iter()
+        .find(|seat| seat.id == player)
+        .is_some_and(|seat| {
+            seat.life <= crate::policies::strategy_helpers::opponent_lethal_damage(state, player)
+        })
+}
+
+/// CR 601.2h + CR 733.1: the seat announced this spell before and withdrew it
+/// unpaid, and nothing it pays with has changed since (`cast_resources`), so
+/// announcing it again ends the same way.
+fn withdrawn_with_these_resources(ctx: &PolicyContext<'_>) -> bool {
+    let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
+        return false;
+    };
+    ctx.context
+        .session
+        .withdrew_cast(ctx.ai_player, *object_id, || {
+            crate::session::cast_resources(ctx.state, ctx.ai_player)
+        })
+}
+
 fn assess_pre_cast(ctx: &PolicyContext<'_>) -> GateDecision {
-    if zero_direct_spell_is_safe_to_reject(ctx) {
+    if zero_direct_spell_is_safe_to_reject(ctx) || withdrawn_with_these_resources(ctx) {
         return GateDecision::Reject;
     }
 
@@ -14662,5 +14689,69 @@ mod combo_cost_gate_tests {
             gate(false, &[&elves, &ballista]),
             vec![elves.action.clone(), ballista.action.clone()]
         );
+    }
+
+    /// CR 601.2h + CR 733.1: a spell P0 announced and withdrew unpaid is not announced again
+    /// while what P0 pays with is unchanged (`cast_resources`); a card drawn since lifts it.
+    #[test]
+    fn a_withdrawn_cast_is_not_announced_again_with_the_same_resources() {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let bears = scenario.add_real_card(P0, "Grizzly Bears", Zone::Hand, db);
+        scenario.add_real_card(P0, "Forest", Zone::Battlefield, db);
+        let mut runner = scenario.build();
+        let state = runner.state_mut().clone();
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: bears,
+                card_id: state.objects[&bears].card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: engine::ai_support::ActionMetadata::for_actor(
+                Some(P0),
+                engine::ai_support::TacticalClass::Spell,
+            ),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: state.waiting_for.clone(),
+            candidates: vec![candidate.clone()],
+        };
+        let config = create_config(AiDifficulty::Medium, Platform::Native);
+        let session = Arc::new(AiSession::from_game(&state));
+        let context = build_ai_context_with_session(&state, P0, &config, Arc::clone(&session));
+        let gate = |state: &GameState| {
+            assess_candidate(&PolicyContext {
+                state,
+                decision: &decision,
+                candidate: &candidate,
+                ai_player: P0,
+                config: &config,
+                context: &context,
+                cast_facts: None,
+                search_depth: crate::policies::context::SearchDepth::Root,
+            })
+        };
+        assert_ne!(gate(&state), GateDecision::Reject, "reach: the cast stands");
+
+        session.record_withdrawn_cast(
+            P0,
+            crate::session::WithdrawnCast {
+                object: bears,
+                resources: crate::session::cast_resources(&state, P0),
+            },
+        );
+        assert_eq!(gate(&state), GateDecision::Reject);
+
+        let mut drew = state.clone();
+        engine::game::zones::create_object(
+            &mut drew,
+            engine::types::identifiers::CardId(999),
+            P0,
+            "Forest".to_string(),
+            Zone::Hand,
+        );
+        assert_ne!(gate(&drew), GateDecision::Reject, "a new card may pay");
     }
 }

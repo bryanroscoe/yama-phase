@@ -333,13 +333,66 @@ pub struct AiDecisionSelection {
     pub receipt: Option<crate::decision_receipt::AiDecisionDiagnosticReceipt>,
 }
 
+/// [`decide_action`], remembering a cast the seat withdraws: the engine
+/// forgets a withdrawn cast once priority passes (`cancelled_casts`), and a
+/// seat that cannot finish paying for a spell would otherwise announce and
+/// withdraw it again at every priority while nothing it pays with changes.
+fn choose_action_with_session_inner(
+    state: &GameState,
+    config: &AiConfig,
+    rng: &mut impl Rng,
+    session: &Arc<AiSession>,
+    contract: &AiDecisionContract,
+    durable_pact_routes: bool,
+    diagnostics: bool,
+) -> AiDecisionSelection {
+    let selection = decide_action(
+        state,
+        config,
+        rng,
+        session,
+        contract,
+        durable_pact_routes,
+        diagnostics,
+    );
+    if selection.action == Some(GameAction::CancelCast) {
+        remember_withdrawn_cast(state, contract.semantic_owner, session);
+    }
+    selection
+}
+
+/// CR 601.2h + CR 733.1: withdrawing the spell `ai_player` is announcing
+/// reverses the announcement; the session keeps the card with the resources
+/// the seat holds once it is reversed.
+fn remember_withdrawn_cast(state: &GameState, ai_player: PlayerId, session: &AiSession) {
+    let Some(pending) = state.pending_cast.as_deref() else {
+        return;
+    };
+    if pending.activation_ability_index.is_some() || pending.activation_cost.is_some() {
+        return;
+    }
+    let mut withdrawn = state.clone();
+    if engine::game::engine::apply_as_current_for_simulation(&mut withdrawn, GameAction::CancelCast)
+        .is_err()
+    {
+        return;
+    }
+    session.record_withdrawn_cast(
+        ai_player,
+        crate::session::WithdrawnCast {
+            object: pending.object_id,
+            resources: crate::session::cast_resources(&withdrawn, ai_player),
+        },
+    );
+}
+
 /// The one decision routine behind every `choose_action*` entry point: given
 /// the engine's decision contract issued for this state, answer the prompts
 /// that need no search directly for the contract's semantic owner, and
 /// otherwise score the issued candidates and pick one. The contract and the
 /// outcome of the priority shortcut are handed to the scorer so it does not
 /// derive them a second time for the same state.
-fn choose_action_with_session_inner(
+fn decide_action(
     state: &GameState,
     config: &AiConfig,
     rng: &mut impl Rng,
@@ -685,6 +738,9 @@ fn choose_action_with_session_inner(
                 .filter(in_contract),
         );
     };
+    if every_payment_rejected(state, ai_player, &scored) && in_contract(&GameAction::CancelCast) {
+        return direct(Some(GameAction::CancelCast));
+    }
     let chosen = scored[index].0.clone();
     arm_certified_fetch_prompt(&chosen, ai_player, session);
     if durable_pact_routes {
@@ -709,6 +765,25 @@ fn choose_action_with_session_inner(
             .flatten(),
         action,
     }
+}
+
+/// CR 601.2h + CR 733.1: at the mana payment for a spell `ai_player` is
+/// casting, a policy rejected every way to go on paying (a combo card the
+/// payment would spend, `ComboHoldPolicy`). The seat withdraws the spell
+/// rather than take a rejected answer; the session then keeps it from
+/// announcing the spell again while nothing it pays with changes.
+fn every_payment_rejected(
+    state: &GameState,
+    ai_player: PlayerId,
+    scored: &[(GameAction, f64)],
+) -> bool {
+    matches!(state.waiting_for, WaitingFor::ManaPayment { .. })
+        && state.waiting_for.acting_player() == Some(ai_player)
+        && state.pending_cast.as_deref().is_some_and(|pending| {
+            pending.activation_ability_index.is_none() && pending.activation_cost.is_none()
+        })
+        && !scored.is_empty()
+        && scored.iter().all(|(_, score)| *score == f64::NEG_INFINITY)
 }
 
 /// One selection of the chooser's scored path: the scored candidates in the
@@ -4669,6 +4744,61 @@ fn pursuit_for(state: &GameState, player: PlayerId, session: &AiSession) -> Purs
 /// gives cards up. `None` without a view (another seat's prompt inside the
 /// search's quiescence, which keeps the scalar order) or without a live combo,
 /// so a seat with no rehearsed win decides as it always has.
+/// CR 118.9 + CR 601.2b: of the payable branches of a cost choice, in printed
+/// order, the first that gives up none of the cards of a combo the seat is
+/// putting together (an alternative cost that exiles a card from hand, such as
+/// a pitch spell's). When every payable branch gives one up, the seat pays it
+/// only under lethal threat; otherwise it withdraws the spell (CR 733.1) where
+/// it may, and the session keeps it from announcing it again while nothing it
+/// pays with changes. A seat with no live combo takes the first branch.
+fn choose_cost_keeping_combo_cards(
+    state: &GameState,
+    player: PlayerId,
+    may_withdraw: bool,
+    payable: Vec<GameAction>,
+    roles: Option<ComboRoles<'_>>,
+) -> Option<GameAction> {
+    let Some(roles) = roles else {
+        return payable.into_iter().next();
+    };
+    if let Some(keeping) = payable
+        .iter()
+        .find(|branch| !branch_gives_up_combo_card(state, branch, &roles))
+    {
+        return Some(keeping.clone());
+    }
+    if payable.is_empty() || crate::tactical_gate::under_lethal_threat(state, player) {
+        return payable.into_iter().next();
+    }
+    may_withdraw
+        .then_some(GameAction::CancelCast)
+        .or_else(|| payable.into_iter().next())
+}
+
+/// Whether choosing `branch` leads to a cost that gives up selected cards
+/// (`tactical_gate::gives_up_selected_cards`) of which every selection the
+/// engine issues gives up a combo card.
+fn branch_gives_up_combo_card(
+    state: &GameState,
+    branch: &GameAction,
+    roles: &ComboRoles<'_>,
+) -> bool {
+    let mut chosen = state.clone();
+    if engine::game::engine::apply_as_current_for_simulation(&mut chosen, branch.clone()).is_err()
+        || !crate::tactical_gate::gives_up_selected_cards(&chosen.waiting_for)
+    {
+        return false;
+    }
+    engine::ai_support::candidate_actions(&chosen)
+        .iter()
+        .filter_map(|candidate| match &candidate.action {
+            GameAction::SelectCards { cards } => Some(combo_roles_in(roles, cards)),
+            _ => None,
+        })
+        .min()
+        .is_some_and(|least| !least.is_empty())
+}
+
 fn combo_roles<'a>(
     pursuit: Option<&'a PursuitView>,
     state: &'a GameState,
@@ -4801,7 +4931,16 @@ fn deterministic_choice_in(
             .cloned();
     }
 
-    if actions.len() == 1 {
+    // A cost choice is decided below even with one branch standing: the seat
+    // may withdraw the spell rather than pay with a combo card.
+    let cost_choice = matches!(
+        state.waiting_for,
+        WaitingFor::OptionalCostChoice {
+            cost: engine::types::ability::AdditionalCost::Choice(_),
+            ..
+        }
+    );
+    if actions.len() == 1 && !cost_choice {
         return Some(actions[0].clone());
     }
 
@@ -5435,25 +5574,41 @@ fn deterministic_choice_in(
         // to scoring so the policy registry judges every branch.
         if let engine::types::ability::AdditionalCost::Choice(costs) = additional_cost {
             let issued = engine::ai_support::candidate_actions(state);
-            return costs.iter().enumerate().find_map(|(index, cost)| {
-                let action = GameAction::DecideOptionalCost { index };
-                if !actions.contains(&action)
-                    || !engine::game::cost_payability::AbilityCostPayability::is_payable_for_spell(
-                        cost,
-                        state,
-                        *player,
-                        pending_cast.object_id,
+            let payable: Vec<GameAction> = costs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cost)| {
+                    let action = GameAction::DecideOptionalCost { index };
+                    if !actions.contains(&action)
+                        || !engine::game::cost_payability::AbilityCostPayability::is_payable_for_spell(
+                            cost,
+                            state,
+                            *player,
+                            pending_cast.object_id,
+                        )
+                    {
+                        return None;
+                    }
+                    let candidate = issued.iter().find(|candidate| candidate.action == action)?;
+                    matches!(
+                        engine::game::life_safety::preview_candidate_life_safety(state, candidate),
+                        engine::game::life_safety::CandidateLifeSafety::NotUnsafe
                     )
-                {
-                    return None;
-                }
-                let candidate = issued.iter().find(|candidate| candidate.action == action)?;
-                matches!(
-                    engine::game::life_safety::preview_candidate_life_safety(state, candidate),
-                    engine::game::life_safety::CandidateLifeSafety::NotUnsafe
-                )
-                .then_some(action)
-            });
+                    .then_some(action)
+                })
+                .collect();
+            // The gate never stands CancelCast; the engine's issue of it is
+            // what says the seat may withdraw.
+            let may_withdraw = issued
+                .iter()
+                .any(|candidate| candidate.action == GameAction::CancelCast);
+            return choose_cost_keeping_combo_cards(
+                state,
+                *player,
+                may_withdraw,
+                payable,
+                combo_roles(pursuit, state),
+            );
         }
         let index = if pay { 0 } else { 1 };
         return Some(GameAction::DecideOptionalCost { index });

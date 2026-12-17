@@ -931,6 +931,79 @@ first main phase still rehearses Thassa's Oracle + Demonic Consultation to `Wins
 `a_pregame_rehearsal_that_spends_the_shared_clock_leaves_no_slice_for_the_next` and
 `a_cut_short_pregame_combo_waits_for_the_game_and_is_rehearsed_there`.
 
+### Keeping the pieces, and withdrawn casts (2026-12-16)
+
+Failures from the bench games of the last two waves, each fixed for its class.
+
+- **Exiled cards are pieces only while castable.** `certify::usable` counted every card the
+  seat owns outside its library and the stack, exile included, so a Brain Freeze pitched to
+  Snapback still made the Breach line look live, and the line search spent the rest of the
+  turn on it (g9 T25: 3,993 of 4,000 work at `ManaPayment`). An exiled card now counts only
+  while the engine's casting authority admits a cast from there
+  (`ai_support::castable_from_its_zone`; CR 406.3 + CR 601.2a): Misthollow Griffin, an
+  Adventure, a foretold or plotted card, impulse draw.
+- **Mana the spell cannot use is not tried.** At a spell's mana payment the line search no
+  longer tries a mana ability whose mana pays nothing the spell still owes (CR 107.4a; CR
+  106.6 for a restriction that keeps the mana from the spell): `certify::spell_mana_still_owed`
+  and `pays_none_of`. Such a tap can as well be made once the spell is cast (CR 605.3a). The
+  prune is off while a permission lets the seat spend mana as though it were any type (CR
+  609.4b), for a convoke-family payment, while a `ProduceMana` replacement (CR 614.1a) or a
+  trigger on a tap or on mana (CR 605.1b) is on the battlefield, and for an activation. A
+  source whose colour is chosen as it resolves (Lotus Petal, Lion's Eye Diamond) is always
+  tried, so rituals, Treasures and Petal still fix colours.
+- **Pitch costs keep combo cards.** At a cost choice (CR 118.9 + CR 601.2b: Force of Will,
+  Snapback) the seat takes the first payable branch whose card selection can give up no card
+  with a combo role (`search::choose_cost_keeping_combo_cards`). When every payable branch
+  gives one up, it pays only under lethal threat (`tactical_gate::under_lethal_threat`: the
+  opponents' creatures that could attack deal its life or more), and otherwise withdraws the
+  spell (CR 733.1). g11 T19 pitched Brain Freeze to Snapback with lands that could pay
+  {1}{U}.
+- **Self-sacrificing combo permanents are kept.** `ComboHoldPolicy` now also answers
+  `ManaPayment`, `ActivateAbility` and `ActivateManaAbility`: it rejects an ability whose cost
+  sacrifices or exiles its own source (CR 701.21a, CR 406.2) when that source is a card of a
+  live combo, and, at a mana payment, an action whose payment the engine would make with such
+  a card. It does not while the spell being paid for is itself a card of that combo, nor under
+  lethal threat; the certified line plays its cards before any policy is asked. When every way
+  to go on paying is rejected, the seat withdraws the spell (`search::every_payment_rejected`).
+  g13 T1 sacrificed Lotus Petal for Faerie Mastermind.
+- **A withdrawn cast is not announced again.** The engine forgets a withdrawn cast once
+  priority passes (`cancelled_casts`), so a seat that could not finish paying announced and
+  withdrew the same spell at every priority (g9 T25 to T29: Culling the Weak, 28 times). The
+  session now keeps each cast the seat withdraws (`AiSession::withdrawn_casts`, the last 16 a
+  seat) with a digest of what it pays with (`session::cast_resources`: life, hand, which of
+  its permanents are tapped, which permanents are on the battlefield), and the tactical gate
+  rejects announcing that card again while the digest is unchanged (CR 601.2h + CR 733.1).
+  The step, the opponents' tapped permanents and the mana pool are not in it. On the repro
+  board (Magus of the Moon against six nonbasic lands, Llanowar Elves and Lotus Petal) the
+  seat now withdraws once, then again only after its draw or an attack changes its hand or its
+  tapped permanents.
+
+The Culling the Weak withdrawal itself comes from the engine. At its mana payment
+`ai_support::witness_payment_continuations` spends its attempt budget (four reducer applies a
+root, at least 16) breadth-first across red taps that pay nothing, and tries the pass that
+finishes the payment last, so it never reaches Lotus Petal, then black, then the pass, and
+`planner::prepare_payment_candidates` keeps only `CancelCast`. Fewer roots do not help: the
+budget shrinks with them. The fix belongs in the witness (try the finishing pass first, or
+prune mana a cost cannot take), not here.
+
+Measured on an x86-64 Linux machine, card data `b255bbd7` (generated from this tree). The Breach
+bench (`breach_lines_played_by_the_ai`, `tool`) is still 16 of 16 won. `cargo ai-gate --games 10
+--seed 10573729 --difficulty medium`: 0 FAIL, 1 WARN (affinity-mirror, one paired L→W flip,
+sign-test p 0.25), no baseline refreshed. `cargo ai-perf-gate`: 0 FAIL, 45 PASS against the
+committed baseline; none of its decks has a catalog, so no live combo turns on the new checks.
+
+Gates: `an_exiled_card_is_the_seats_only_while_it_may_cast_it_from_there`,
+`mana_pays_a_cost_where_its_type_pays_a_symbol`,
+`a_mana_ability_whose_mana_the_spell_cannot_use_is_not_tried`,
+`a_withdrawn_cast_is_remembered_for_the_resources_it_was_withdrawn_with`,
+`cast_resources_follow_what_the_seat_pays_with`,
+`a_withdrawn_cast_is_not_announced_again_with_the_same_resources`,
+`a_combo_card_that_sacrifices_itself_is_kept_for_the_combo`,
+`a_self_sacrificing_source_is_free_without_a_combo_or_under_lethal_threat`, and in
+`combo_execution`: `a_pitch_spell_keeps_a_combo_card_when_another_payment_exists`,
+`a_pitch_spell_pitches_a_card_the_combo_does_not_need` (Daze, no combo, lethal threat) and
+`a_seat_keeps_a_self_sacrificing_combo_card_for_its_combo` (with no combo, Petal pays).
+
 ## Design
 
 ### 1. Deck plan

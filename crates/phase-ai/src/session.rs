@@ -18,6 +18,7 @@ use engine::game::bracket_estimate::EffectiveBracketTier;
 use engine::game::DeckEntry;
 use engine::types::actions::GameAction;
 use engine::types::game_state::GameState;
+use engine::types::identifiers::ObjectId;
 use engine::types::player::PlayerId;
 use engine::util::Deadline;
 
@@ -62,6 +63,46 @@ pub type ReachableLines = Arc<Vec<(ComboLineId, ComboReachability)>>;
 type ProspectiveFetchProposals = HashMap<PlayerId, Vec<(GameAction, CertifiedFetchPrompt)>>;
 pub(crate) type PactRouteStore = HashMap<PlayerId, CertifiedPactPlan>;
 pub(crate) type PactPlanProposals = HashMap<PlayerId, Vec<(GameAction, CertifiedPactPlan)>>;
+
+/// How many withdrawn casts a seat's session remembers; the oldest is
+/// forgotten first.
+const WITHDRAWN_CASTS_KEPT: usize = 16;
+
+/// A spell a seat announced and then withdrew before it became cast
+/// (CR 601.2h + CR 733.1: the announcement is reversed): the card, and the
+/// [`cast_resources`] the seat held once it had withdrawn it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WithdrawnCast {
+    pub(crate) object: ObjectId,
+    pub(crate) resources: u64,
+}
+
+/// A digest of what `player` has to cast a spell with: its life and hand,
+/// which of its permanents are tapped, and which permanents are on the
+/// battlefield at all (a static ability such as one that changes land types
+/// alters what every land taps for). A spell the seat withdrew is no more
+/// payable while this is unchanged. The step, the opponents' tapped permanents
+/// and the mana pool do not enter it: mana a withdrawn payment returned to the
+/// pool (CR 733.1) empties with the step (CR 500.5) and pays no more than the
+/// permanents that made it.
+pub(crate) fn cast_resources(state: &GameState, player: PlayerId) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if let Some(seat) = state.players.iter().find(|seat| seat.id == player) {
+        seat.life.hash(&mut hasher);
+        let mut hand: Vec<ObjectId> = seat.hand.iter().copied().collect();
+        hand.sort_unstable();
+        hand.hash(&mut hasher);
+    }
+    let mut permanents: Vec<(ObjectId, bool)> = state
+        .battlefield
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .map(|object| (object.id, object.controller == player && object.tapped))
+        .collect();
+    permanents.sort_unstable();
+    permanents.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Per-game cache shared by all decisions.
 #[derive(Clone, Default)]
@@ -129,6 +170,10 @@ pub struct AiSession {
     /// Scoring drafts awaiting root selection. These are never durable routes:
     /// selection atomically transfers only the chosen root's certificate.
     pub(crate) pact_proposals: Arc<RwLock<PactPlanProposals>>,
+    /// The casts each seat announced and withdrew, so it does not announce the
+    /// same card again while it holds the same resources: the engine forgets
+    /// a withdrawn cast once priority passes.
+    pub(crate) withdrawn_casts: Arc<RwLock<HashMap<PlayerId, Vec<WithdrawnCast>>>>,
     #[cfg(test)]
     pub(crate) policy_registry_override: Option<Arc<PolicyRegistry>>,
 }
@@ -159,6 +204,7 @@ impl std::fmt::Debug for AiSession {
             )
             .field("pact_routes", &self.pact_routes)
             .field("pact_proposals", &self.pact_proposals)
+            .field("withdrawn_casts", &self.withdrawn_casts)
             .finish()
     }
 }
@@ -216,6 +262,7 @@ impl AiSession {
             prospective_fetch_proposals: Arc::default(),
             pact_routes: Arc::default(),
             pact_proposals: Arc::default(),
+            withdrawn_casts: Arc::default(),
             #[cfg(test)]
             policy_registry_override: None,
             #[cfg(test)]
@@ -294,6 +341,48 @@ impl AiSession {
             .ok()?
             .get(&player)
             .map(crate::combo::certify::PlannedLine::issued)
+    }
+
+    /// Remember that `player` withdrew `cast`.
+    pub(crate) fn record_withdrawn_cast(&self, player: PlayerId, cast: WithdrawnCast) {
+        let Ok(mut withdrawn) = self.withdrawn_casts.write() else {
+            return;
+        };
+        let casts = withdrawn.entry(player).or_default();
+        if casts.contains(&cast) {
+            return;
+        }
+        if casts.len() == WITHDRAWN_CASTS_KEPT {
+            casts.remove(0);
+        }
+        casts.push(cast);
+    }
+
+    /// Whether `player` withdrew a cast of `object` while it held the
+    /// resources `resources` digests. `resources` is computed only when the
+    /// seat withdrew a cast of `object` at all.
+    pub(crate) fn withdrew_cast(
+        &self,
+        player: PlayerId,
+        object: ObjectId,
+        resources: impl FnOnce() -> u64,
+    ) -> bool {
+        let Ok(withdrawn) = self.withdrawn_casts.read() else {
+            return false;
+        };
+        let Some(casts) = withdrawn.get(&player) else {
+            return false;
+        };
+        let mut digests = casts
+            .iter()
+            .filter(|cast| cast.object == object)
+            .map(|cast| cast.resources)
+            .peekable();
+        if digests.peek().is_none() {
+            return false;
+        }
+        let now = resources();
+        digests.any(|digest| digest == now)
     }
 
     /// Build a session for a single player from an explicit deck list.
@@ -626,7 +715,10 @@ mod tests {
 
     use crate::projection::ProjectionHorizon;
 
-    use super::{deck_pools_fingerprint, AiSession, SessionCache, REACHABLE_LINES_CACHE_MAX};
+    use super::{
+        cast_resources, deck_pools_fingerprint, AiSession, SessionCache, WithdrawnCast,
+        REACHABLE_LINES_CACHE_MAX, WITHDRAWN_CASTS_KEPT,
+    };
 
     fn make_pool_with_tier(
         player: PlayerId,
@@ -1370,5 +1462,97 @@ mod tests {
             deck_pools_fingerprint(&unshared),
             "the seat-to-pool resolution is a from_game input"
         );
+    }
+
+    /// A withdrawn cast is remembered per seat and per digest of what the seat
+    /// pays with; the digest is computed only for a card the seat withdrew,
+    /// and the oldest of more than `WITHDRAWN_CASTS_KEPT` is forgotten.
+    #[test]
+    fn a_withdrawn_cast_is_remembered_for_the_resources_it_was_withdrawn_with() {
+        let session = AiSession::default();
+        let p0 = PlayerId(0);
+        let card = ObjectId(7);
+        assert!(!session.withdrew_cast(p0, card, || unreachable!("nothing withdrawn")));
+        session.record_withdrawn_cast(
+            p0,
+            WithdrawnCast {
+                object: card,
+                resources: 1,
+            },
+        );
+        assert!(session.withdrew_cast(p0, card, || 1));
+        assert!(!session.withdrew_cast(p0, card, || 2), "resources changed");
+        assert!(
+            !session.withdrew_cast(PlayerId(1), card, || 1),
+            "another seat"
+        );
+        assert!(!session.withdrew_cast(p0, ObjectId(8), || unreachable!("another card")));
+
+        for resources in 2..=WITHDRAWN_CASTS_KEPT as u64 + 1 {
+            session.record_withdrawn_cast(
+                p0,
+                WithdrawnCast {
+                    object: card,
+                    resources,
+                },
+            );
+        }
+        assert!(
+            !session.withdrew_cast(p0, card, || 1),
+            "the oldest is forgotten"
+        );
+        assert!(session.withdrew_cast(p0, card, || 2));
+    }
+
+    /// The digest changes with the seat's hand, its permanents' tapped state,
+    /// and which permanents are on the battlefield; not with the step or an
+    /// opponent tapping its own permanent.
+    #[test]
+    fn cast_resources_follow_what_the_seat_pays_with() {
+        let mut state = GameState::new_two_player(42);
+        let p0 = PlayerId(0);
+        let land = engine::game::zones::create_object(
+            &mut state,
+            engine::types::identifiers::CardId(1),
+            p0,
+            "Swamp".to_string(),
+            engine::types::zones::Zone::Battlefield,
+        );
+        let rival = engine::game::zones::create_object(
+            &mut state,
+            engine::types::identifiers::CardId(2),
+            PlayerId(1),
+            "Mountain".to_string(),
+            engine::types::zones::Zone::Battlefield,
+        );
+        let before = cast_resources(&state, p0);
+
+        let mut later = state.clone();
+        later.phase = engine::types::phase::Phase::End;
+        later.objects.get_mut(&rival).unwrap().tapped = true;
+        assert_eq!(cast_resources(&later, p0), before);
+
+        let mut tapped = state.clone();
+        tapped.objects.get_mut(&land).unwrap().tapped = true;
+        assert_ne!(cast_resources(&tapped, p0), before);
+
+        let mut drew = state.clone();
+        engine::game::zones::create_object(
+            &mut drew,
+            engine::types::identifiers::CardId(3),
+            p0,
+            "Dark Ritual".to_string(),
+            engine::types::zones::Zone::Hand,
+        );
+        assert_ne!(cast_resources(&drew, p0), before);
+
+        let mut left = state;
+        engine::game::zones::move_to_zone(
+            &mut left,
+            rival,
+            engine::types::zones::Zone::Graveyard,
+            &mut Vec::new(),
+        );
+        assert_ne!(cast_resources(&left, p0), before);
     }
 }
