@@ -73,9 +73,12 @@
 //!   Commander line of ritualing into the commander is not vetoed.
 //! * A mana-costed activated ability on our own board is a sink too — the
 //!   ritual buys an activation (an X sink, an equip, a Walking Ballista
-//!   counter) rather than a card. Mana abilities are never sinks (CR 605.1a:
-//!   they make mana, they do not spend it), and sorcery-speed activations
-//!   count only in our own main phase, mirroring the spell scan.
+//!   counter) rather than a card. So is one the engine lets the AI activate
+//!   from a card in its hand, a graveyard or exile (cycling, a graveyard
+//!   return), and a card off the battlefield is one sink however it is cast
+//!   or activated. Mana abilities are never sinks (CR 605.1a: they make
+//!   mana, they do not spend it), and sorcery-speed activations count only
+//!   in our own main phase, mirroring the spell scan.
 //! * An alternative casting method or alternate spell face on a castable card
 //!   (Morph/Disguise `{3}`, Prototype, Evoke, Adventure, Split)
 //!   that spends positive mana, fits reach and colours, and is legal in the
@@ -135,8 +138,10 @@
 //! permanent with mana ward, once per target slot of the sink.
 
 use engine::game::casting::{
-    activation_cost_before_target_selection, can_pay_ability_mana_cost_after_auto_tap_excluding,
-    can_pay_cost_after_auto_tap, display_alternative_spell_casts, display_spell_cost,
+    activated_ability_definitions, activation_cost_before_target_selection,
+    activation_source_and_activator_are_structurally_eligible,
+    can_pay_ability_mana_cost_after_auto_tap_excluding, can_pay_cost_after_auto_tap,
+    display_alternative_spell_casts, display_spell_cost, object_permits_non_controller_activation,
     spell_objects_available_to_cast, DisplayAlternativeSpellCast,
 };
 use engine::game::combat::get_valid_attacker_ids;
@@ -488,11 +493,11 @@ fn assess_sinks(
     // 4–6. Everything the mana could buy in this window: cards the AI may
     //      cast from its hand, graveyard, exile or library top, a commander
     //      in the command zone (CR 903.8), and mana-costed activations on our
-    //      own battlefield.
+    //      own battlefield or from a card off it (cycling, a graveyard return).
     let mut sinks = Vec::new();
     collect_castable_spell_sinks(ctx, ritual, reach, colors, &mut sinks);
     collect_commander_sinks(ctx, &ritual.combat, reach, colors, &mut sinks);
-    collect_activation_sinks(ctx, reach, &mut sinks);
+    collect_activation_sinks(ctx, ritual.id, reach, &mut sinks);
 
     let pays_off_casts = || {
         ctx.state
@@ -650,14 +655,34 @@ fn sink_needing_the_ritual(
                 costs.push(price);
             }
         }
-        priced.push(PricedSink {
-            object: sink.object,
-            costs,
+        // CR 601.2a + CR 702.29a: a card off the battlefield is used once,
+        // cast (it moves to the stack) or activated from where it is (cycling
+        // discards it), so its casts and activations are one sink's prices.
+        let same_card = priced.iter_mut().find(|other| {
+            other.object == sink.object
+                && ctx
+                    .state
+                    .objects
+                    .get(&sink.object)
+                    .is_some_and(|obj| obj.zone != Zone::Battlefield)
         });
+        match same_card {
+            Some(other) => {
+                for price in costs {
+                    if !other.costs.contains(&price) {
+                        other.costs.push(price);
+                    }
+                }
+            }
+            None => priced.push(PricedSink {
+                object: sink.object,
+                costs,
+            }),
+        }
     }
     // One offered sink is castable as it is, at any of its prices; only a set
     // can need the ritual.
-    if live.len() < 2 {
+    if priced.len() < 2 {
         return None;
     }
     let totals = set_totals(&priced, reach);
@@ -899,7 +924,8 @@ pub(super) fn activation_mana_payable_now(
 /// A live sink the engine offers now, with the prices it can be had for now:
 /// its effective cost, then its extra prices ([`Sink::extra_prices`]), its
 /// repeated activations ([`repeated_activation_prices`]) and its ward
-/// prices ([`ward_prices`]). A set takes at most one price per sink.
+/// prices ([`ward_prices`]). A card off the battlefield is one priced sink
+/// however it is cast or activated. A set takes at most one price per sink.
 struct PricedSink {
     object: ObjectId,
     costs: Vec<ManaCost>,
@@ -1842,17 +1868,27 @@ fn collect_commander_sinks(
     );
 }
 
-/// Every activated ability on the AI's own battlefield whose mana cost the
-/// ritual could pay: the mana buys an activation rather than a card (an X
-/// sink, an equip, a Walking Ballista counter).
+/// Every activated ability the AI can activate whose mana cost the ritual
+/// could pay: the mana buys an activation rather than a card (an X sink, an
+/// equip, a Walking Ballista counter). On its own battlefield, its permanents'
+/// abilities. Off it, the abilities the engine lets it activate from a card in
+/// its hand, a graveyard or exile (CR 113.6b + CR 602.2: cycling, CR 702.29a;
+/// a graveyard return; an ability of an exiled card), read from the same
+/// definitions the engine offers them from, so the ritual itself is skipped.
 ///
 /// CR 605.1a: a mana ability is never a sink — it makes mana rather than
 /// spending it. CR 602.2: activating pays the ability's costs, so the mana
-/// component of the cost is what the ritual buys. CR 702.6a + CR 307.1: an
-/// "activate only as a sorcery" ability (equip is the common one) is legal only
-/// in the AI's own main phase, the same window the spell scan applies to
+/// component of the cost is what the ritual buys, and a cost whose other
+/// parts can't be paid now ([`cost_payments`]) is no sink. CR 702.6a + CR
+/// 307.1: an "activate only as a sorcery" ability (equip, unearth) is legal
+/// only in the AI's own main phase, the same window the spell scan applies to
 /// sorcery-speed cards.
-fn collect_activation_sinks(ctx: &PolicyContext<'_>, reach: u32, sinks: &mut Vec<Sink>) {
+fn collect_activation_sinks(
+    ctx: &PolicyContext<'_>,
+    ritual: ObjectId,
+    reach: u32,
+    sinks: &mut Vec<Sink>,
+) {
     let main_phase = own_main_phase(ctx);
     for obj in ctx
         .state
@@ -1861,39 +1897,96 @@ fn collect_activation_sinks(ctx: &PolicyContext<'_>, reach: u32, sinks: &mut Vec
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|obj| obj.controller == ctx.ai_player)
     {
-        for (index, ability) in obj.abilities.iter().enumerate() {
-            if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
-                continue;
-            }
-            let sorcery_speed = ability
-                .activation_restrictions
+        sinks.extend(
+            obj.abilities
                 .iter()
-                .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery));
-            if (sorcery_speed && !main_phase) || ability.cost.is_none() {
-                continue;
+                .enumerate()
+                .filter_map(|(index, ability)| {
+                    activation_sink(ctx, obj, index, ability, reach, main_phase)
+                }),
+        );
+    }
+    for obj in off_battlefield_activation_sources(ctx).filter(|obj| obj.id != ritual) {
+        for (index, ability) in activated_ability_definitions(ctx.state, obj.id) {
+            if activation_source_and_activator_are_structurally_eligible(
+                ctx.state,
+                ctx.ai_player,
+                obj.id,
+                &ability,
+            ) {
+                sinks.extend(activation_sink(
+                    ctx, obj, index, &ability, reach, main_phase,
+                ));
             }
-            let Some(mana) =
-                activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
-                    .as_ref()
-                    .and_then(activation_mana_cost)
-            else {
-                continue;
-            };
-            let mana_value = mana.mana_value();
-            if mana_value == 0 || mana_value > reach {
-                continue;
-            }
-            let demand = activation_demand(ctx, obj, index, ability);
-            sinks.push(Sink {
-                kind: "ritual_sink_activation",
-                object: obj.id,
-                source: SinkSource::Activation { index, mana },
-                mana_value,
-                demand,
-                extra_prices: Vec::new(),
-            });
         }
     }
+}
+
+/// CR 113.6b + CR 108.4a: the cards off the battlefield whose activated
+/// abilities the AI may activate, as the engine enumerates them: its hand,
+/// every graveyard (a shared one once) and exile, each card the AI owns (a
+/// card there has no controller) or whose text lets it activate.
+fn off_battlefield_activation_sources<'a>(
+    ctx: &'a PolicyContext<'_>,
+) -> impl Iterator<Item = &'a GameObject> + 'a {
+    let state = ctx.state;
+    let hand = state
+        .players
+        .get(ctx.ai_player.0 as usize)
+        .into_iter()
+        .flat_map(|player| player.hand.iter());
+    let graveyards = state
+        .players
+        .iter()
+        .filter(|player| state.zone_storage_seat(Zone::Graveyard, player.id) == player.id)
+        .flat_map(|player| state.graveyard_of(player.id));
+    hand.chain(graveyards)
+        .chain(state.exile.iter())
+        .filter_map(|id| state.objects.get(id))
+        .filter(|obj| {
+            obj.owner == ctx.ai_player
+                || object_permits_non_controller_activation(state, ctx.ai_player, obj)
+        })
+}
+
+/// `obj`'s activated ability `index` as a sink: a non-mana ability that is
+/// legal in this window, whose other costs can be paid now, and whose mana
+/// cost spends some mana (or has an {X}) within `reach`.
+fn activation_sink(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    index: usize,
+    ability: &AbilityDefinition,
+    reach: u32,
+    main_phase: bool,
+) -> Option<Sink> {
+    if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
+        return None;
+    }
+    let sorcery_speed = ability
+        .activation_restrictions
+        .iter()
+        .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery));
+    if (sorcery_speed && !main_phase) || ability.cost.is_none() {
+        return None;
+    }
+    let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)?;
+    let mana = activation_mana_cost(&cost)?;
+    let mana_value = mana.mana_value();
+    if (mana_value == 0 && !mana.has_x())
+        || mana_value > reach
+        || cost_payments(ctx, obj, &cost) == 0
+    {
+        return None;
+    }
+    Some(Sink {
+        kind: "ritual_sink_activation",
+        object: obj.id,
+        demand: activation_demand(ctx, obj, index, ability),
+        source: SinkSource::Activation { index, mana },
+        mana_value,
+        extra_prices: Vec::new(),
+    })
 }
 
 /// How much of the ritual's mana `obj`'s activation `index` can use: any
@@ -5650,6 +5743,180 @@ You can spend mana of any type to cast creature spells.";
         assert_neutral(verdict(6, TWICE), "ritual_sink_present");
         assert_rejected(verdict(8, TWICE), "ritual_sink_unneeded");
         assert_neutral(verdict(8, DRAW), "ritual_sink_activation");
+    }
+
+    /// The engine's offer of `card`'s ability that functions from its hand
+    /// (cycling, CR 702.29a), if it has one.
+    fn hand_activation_offer(state: &GameState, card: ObjectId) -> Option<GameAction> {
+        activated_ability_definitions(state, card)
+            .into_iter()
+            .find(|(_, ability)| ability.activation_zone == Some(Zone::Hand))
+            .map(|(index, _)| offer_activation(card, index))
+    }
+
+    /// Dark Ritual on `swamps` Swamps beside the cards `stage` adds, the
+    /// engine offering the casts and hand activations `offered` names.
+    fn off_battlefield_board(
+        swamps: usize,
+        stage: impl FnOnce(&mut GameScenario) -> Vec<ObjectId>,
+        offered: bool,
+    ) -> PolicyVerdict {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..swamps {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let cards = stage(&mut scenario);
+        let state = scenario.build().state().clone();
+        let mut offers = Vec::new();
+        if offered {
+            for &card in &cards {
+                if state.objects[&card].zone == Zone::Hand
+                    && !state.objects[&card]
+                        .card_types
+                        .core_types
+                        .contains(&CoreType::Land)
+                {
+                    offers.push(offer_cast(&state, card));
+                }
+                offers.extend(hand_activation_offer(&state, card));
+                if state.objects[&card].zone == Zone::Graveyard {
+                    offers.push(offer_activation(card, 0));
+                }
+            }
+        }
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// CR 702.29a: cycling is an activated ability of a card in hand, so a
+    /// land with "Cycling {B}" is a sink like a spell. Beside a `{B}`
+    /// sorcery on one Swamp, Dark Ritual pays for both, so it is kept; two
+    /// Swamps pay both, and a land without cycling is no sink, so either
+    /// rejects it.
+    #[test]
+    fn a_cycling_land_in_hand_is_a_sink() {
+        let verdict = |swamps: usize, cycling: bool| {
+            off_battlefield_board(
+                swamps,
+                |scenario| {
+                    let sorcery = scenario
+                        .add_spell_to_hand(P0, "Study", false)
+                        .with_ability(Effect::Draw {
+                            count: QuantityExpr::Fixed { value: 1 },
+                            target: TargetFilter::Controller,
+                        })
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                        .id();
+                    let mut land = scenario.add_land_to_hand(P0, "Moor");
+                    if cycling {
+                        land.from_oracle_text("Cycling {B}");
+                    }
+                    vec![sorcery, land.id()]
+                },
+                true,
+            )
+        };
+        assert_neutral(verdict(1, true), "ritual_sink_present");
+        assert_rejected(verdict(2, true), "ritual_sink_unneeded");
+        assert_rejected(verdict(1, false), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.29a: a lone card with "Cycling {2}{B}" on one Swamp is cycled
+    /// only with Dark Ritual's mana, so the ritual is kept; on three Swamps
+    /// it is cycled without it, so the ritual is rejected.
+    #[test]
+    fn a_cycling_cost_only_the_ritual_pays_keeps_it() {
+        let verdict = |swamps: usize| {
+            off_battlefield_board(
+                swamps,
+                |scenario| {
+                    let mut land = scenario.add_land_to_hand(P0, "Moor");
+                    land.from_oracle_text("Cycling {2}{B}");
+                    vec![land.id()]
+                },
+                swamps >= 3,
+            )
+        };
+        assert_neutral(verdict(1), "ritual_sink_activation");
+        assert_rejected(verdict(3), "ritual_sink_unneeded");
+    }
+
+    /// CR 113.6: an activated ability with no zone named functions only on
+    /// the battlefield, so a land in hand with "{2}{B}: You gain 1 life." is
+    /// no sink.
+    #[test]
+    fn a_battlefield_ability_of_a_card_in_hand_is_no_sink() {
+        let verdict = off_battlefield_board(
+            1,
+            |scenario| {
+                let mut land = scenario.add_land_to_hand(P0, "Mine");
+                land.from_oracle_text("{2}{B}: You gain 1 life.");
+                vec![land.id()]
+            },
+            false,
+        );
+        assert_rejected(verdict, "ritual_no_sink");
+    }
+
+    /// CR 601.2a + CR 702.29a: a `{B}` sorcery with "Cycling {B}" is cast or
+    /// cycled, never both, so on one Swamp it is one sink at either price,
+    /// not a set of two, and Dark Ritual is rejected.
+    #[test]
+    fn a_card_cast_or_cycled_is_one_sink() {
+        let verdict = off_battlefield_board(
+            1,
+            |scenario| {
+                let card = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Study", false, "Draw a card.\nCycling {B}")
+                    .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                    .id();
+                vec![card]
+            },
+            true,
+        );
+        assert_rejected(verdict, "ritual_sink_unneeded");
+    }
+
+    /// CR 113.6b + CR 602.2: "{2}{B}, Pay 4 life: Return this card from
+    /// your graveyard to the battlefield." is a sink from the graveyard: on
+    /// one Swamp at 20 life only Dark Ritual's mana pays it, so the ritual is
+    /// kept; on four Swamps it is paid without it, and at 4 life the AI won't
+    /// pay the life (CR 119.4), so either rejects it.
+    #[test]
+    fn a_graveyard_activation_is_a_sink() {
+        let verdict = |swamps: usize, life: i32| {
+            off_battlefield_board(
+                swamps,
+                |scenario| {
+                    scenario.with_life(P0, life);
+                    let card = scenario
+                        .add_creature_to_graveyard(P0, "Returner", 2, 2)
+                        .from_oracle_text(
+                            "{2}{B}, Pay 4 life: Return this card from your graveyard to the battlefield.",
+                        )
+                        .id();
+                    vec![card]
+                },
+                swamps >= 4,
+            )
+        };
+        assert_neutral(verdict(1, 20), "ritual_sink_activation");
+        assert_rejected(verdict(4, 20), "ritual_sink_unneeded");
+        assert_rejected(verdict(1, 4), "ritual_no_sink");
+    }
+
+    /// CR 107.3a: an activation costing only `{X}` spends any amount, so
+    /// "{X}: You gain X life." keeps Dark Ritual on one Swamp.
+    #[test]
+    fn an_x_only_activation_is_open_ended() {
+        assert_neutral(
+            repeat_board(1, "{X}: You gain X life.", 20),
+            "ritual_sink_activation",
+        );
     }
 
     /// CR 107.3b + CR 702.34a: an `{X}{B}` sorcery with flashback `{1}{B}` in
