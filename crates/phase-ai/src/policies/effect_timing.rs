@@ -541,7 +541,10 @@ fn stack_entry_worth_shielding(ctx: &PolicyContext<'_>, entry: &StackEntry) -> b
     let Some(spell) = ctx.state.objects.get(&entry.id) else {
         return false;
     };
-    ctx.context.pursuit.names(&spell.name) || decides_the_game(spell)
+    ctx.context
+        .pursuit
+        .names(ctx.state, ctx.ai_player, &spell.name)
+        || decides_the_game(spell)
 }
 
 /// Whether `object`'s spell or triggered abilities include an effect that
@@ -595,7 +598,11 @@ pub(super) fn reactive_spell_is_idle(
     instant_speed
         && modes.peek().is_some()
         && modes.all(|mode| {
-            reactive_mode(mode).is_some_and(|reactive| !reactive.has_answer(state, player))
+            reactive_answers(mode).is_some_and(|answers| {
+                answers
+                    .iter()
+                    .all(|answer| !answer.has_answer(state, player))
+            })
         })
 }
 
@@ -614,10 +621,15 @@ impl ReactiveMode {
     fn has_answer(&self, state: &GameState, player: PlayerId) -> bool {
         match self {
             Self::StackObject => state.stack.iter().any(|entry| entry.controller != player),
-            Self::CombatTrick => state
-                .combat
-                .as_ref()
-                .is_some_and(|combat| !combat.attackers.is_empty()),
+            // CR 508 / CR 509 / CR 510.4: an attack is under way from declare
+            // attackers until regular combat damage is dealt.
+            Self::CombatTrick => state.combat.as_ref().is_some_and(|combat| {
+                !combat.attackers.is_empty()
+                    && (matches!(
+                        state.phase,
+                        Phase::DeclareAttackers | Phase::DeclareBlockers
+                    ) || (state.phase == Phase::CombatDamage && !combat.regular_damage_done))
+            }),
             Self::ColourHate(colours) => {
                 let opposing_spells = state
                     .stack
@@ -640,18 +652,34 @@ impl ReactiveMode {
     }
 }
 
+/// What each effect of a spell mode's chain answers, or `None` when any of
+/// them is not reactive — a pump that then deals damage, or a trick that also
+/// draws a card, acts on its own. A colour condition on the mode
+/// ("if it's blue") makes its first effect colour hate.
 /// See [`reactive_spell_is_idle`].
-fn reactive_mode(ability: &AbilityDefinition) -> Option<ReactiveMode> {
-    if let Some(AbilityCondition::TargetMatchesFilter { filter, .. }) = &ability.condition {
-        let colours = filter_colours(filter);
-        if !colours.is_empty() {
-            return Some(ReactiveMode::ColourHate(colours));
-        }
-    }
-    if effect_is_positive_combat_trick(&ability.effect) {
+fn reactive_answers(ability: &AbilityDefinition) -> Option<Vec<ReactiveMode>> {
+    let condition_colours = match &ability.condition {
+        Some(AbilityCondition::TargetMatchesFilter { filter, .. }) => filter_colours(filter),
+        _ => Vec::new(),
+    };
+    collect_chain_effects(ability)
+        .into_iter()
+        .enumerate()
+        .map(|(index, effect)| {
+            if index == 0 && !condition_colours.is_empty() {
+                return Some(ReactiveMode::ColourHate(condition_colours.clone()));
+            }
+            reactive_effect(effect)
+        })
+        .collect()
+}
+
+/// See [`reactive_answers`].
+fn reactive_effect(effect: &Effect) -> Option<ReactiveMode> {
+    if effect_is_positive_combat_trick(effect) {
         return Some(ReactiveMode::CombatTrick);
     }
-    let filter = extract_target_filter(&ability.effect)?;
+    let filter = extract_target_filter(effect)?;
     if filter_targets_stack(filter) {
         return Some(ReactiveMode::StackObject);
     }
@@ -4850,6 +4878,15 @@ mod cast_prohibition_tests {
     }
 
     fn verdict_in(state: &GameState, spell: ObjectId, context: &AiContext) -> PolicyVerdict {
+        verdict_for(state, spell, context, P0)
+    }
+
+    fn verdict_for(
+        state: &GameState,
+        spell: ObjectId,
+        context: &AiContext,
+        player: engine::types::player::PlayerId,
+    ) -> PolicyVerdict {
         let candidate = CandidateAction {
             action: GameAction::CastSpell {
                 object_id: spell,
@@ -4857,10 +4894,10 @@ mod cast_prohibition_tests {
                 targets: Vec::new(),
                 payment_mode: CastPaymentMode::Auto,
             },
-            metadata: ActionMetadata::for_actor(Some(P0), TacticalClass::Spell),
+            metadata: ActionMetadata::for_actor(Some(player), TacticalClass::Spell),
         };
         let decision = AiDecisionContext {
-            waiting_for: WaitingFor::Priority { player: P0 },
+            waiting_for: WaitingFor::Priority { player },
             candidates: Vec::new(),
         };
         let config = AiConfig::default();
@@ -4868,7 +4905,7 @@ mod cast_prohibition_tests {
             state,
             decision: &decision,
             candidate: &candidate,
-            ai_player: P0,
+            ai_player: player,
             config: &config,
             context,
             cast_facts: None,
@@ -5851,7 +5888,57 @@ mod cast_prohibition_tests {
             )],
             ..Default::default()
         });
+        state.phase = Phase::DeclareBlockers;
         assert!(!idle(&state, growth), "an attack under way");
+        state.phase = Phase::EndCombat;
+        assert!(idle(&state, growth), "combat damage is over (CR 510.4)");
+    }
+
+    /// A mode is reactive only when every effect of its chain is: a pump that
+    /// then deals damage, or a pump that also draws, acts on its own outside
+    /// combat.
+    #[test]
+    fn a_pump_chained_to_another_effect_is_never_idle() {
+        let mut scenario = GameScenario::new();
+        let chained = [
+            (
+                "Pump Bite",
+                "Target creature you control gets +1/+1 until end of turn. It deals damage equal to its power to target creature you don't control.",
+            ),
+            (
+                "Pump Cantrip",
+                "Target creature gets +2/+2 until end of turn.\nDraw a card.",
+            ),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let state = scenario.build().state().clone();
+        for id in chained {
+            let card = &state.objects[&id];
+            let spell = card
+                .abilities
+                .iter()
+                .find(|ability| ability.kind == AbilityKind::Spell)
+                .expect("a spell mode");
+            assert!(
+                effect_is_positive_combat_trick(&spell.effect),
+                "reach guard: {} starts with a pump",
+                card.name
+            );
+            assert!(
+                collect_chain_effects(spell).len() > 1,
+                "reach guard: {} chains another effect",
+                card.name
+            );
+            assert!(
+                !reactive_spell_is_idle(&state, P0, card),
+                "{} acts outside combat",
+                card.name
+            );
+        }
     }
 
     /// A counter or colour-hate instant is no follow-up for an own-turn
@@ -5930,18 +6017,21 @@ mod cast_prohibition_tests {
 
     const ORACLE_WIN_TEXT: &str = "When this creature enters, look at the top X cards of your library, where X is your devotion to blue. Put up to one of them on top of your library and the rest on the bottom of your library in a random order. If X is greater than or equal to the number of cards in your library, you win the game.";
 
-    /// Moves a card from `P0`'s hand onto the stack as its spell.
+    /// Moves a card from its owner's hand onto the stack as their spell.
     fn cast_from_hand(state: &mut GameState, id: ObjectId) {
         use engine::types::game_state::StackEntryKind;
 
-        state.players[0].hand.retain(|card| *card != id);
+        let owner = state.objects[&id].owner;
+        state.players[owner.0 as usize]
+            .hand
+            .retain(|card| *card != id);
         let obj = state.objects.get_mut(&id).unwrap();
         obj.zone = Zone::Stack;
         let card_id = obj.card_id;
         state.stack.push_back(StackEntry {
             id,
             source_id: id,
-            controller: P0,
+            controller: owner,
             kind: StackEntryKind::Spell {
                 ability: None,
                 card_id,
@@ -5952,35 +6042,78 @@ mod cast_prohibition_tests {
     }
 
     /// The AI's own spell on the stack opens the window when it wins the game,
-    /// when it is a card of a combo the seat pursues, or when it is an ability:
-    /// Silence in response protects the line.
+    /// when it is a card of a live combo the seat pursues, or when it is an
+    /// ability: Silence in response protects the line. A combo whose other
+    /// piece is exiled is dead, and another seat's Silence never reads the
+    /// deciding seat's combos.
     #[test]
     fn own_combo_or_game_winning_entry_on_the_stack_opens_the_window() {
         use crate::combo::plan::PursuitView;
         use crate::combo::{CatalogCombo, Rehearsal};
         use crate::session::AiSession;
+        use engine::types::player::PlayerId;
         use std::sync::Arc;
 
-        let board = || {
+        // `seat`'s Silence and its two-card combo's first piece in hand, in its
+        // own precombat main; the other piece in `other_piece_zone`.
+        let board = |seat: PlayerId, other_piece_zone: Zone| {
             let mut scenario = GameScenario::new();
             scenario.at_phase(Phase::PreCombatMain);
-            scenario.add_basic_land(P0, ManaColor::White);
+            scenario.add_basic_land(seat, ManaColor::White);
             let silence = scenario
-                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .add_spell_to_hand_from_oracle(seat, "Silence", true, SILENCE_ORACLE)
                 .with_mana_cost(white(0))
                 .id();
             let oracle = scenario
-                .add_creature_to_hand_from_oracle(P0, "Win Oracle", 1, 3, ORACLE_WIN_TEXT)
+                .add_creature_to_hand_from_oracle(seat, "Win Oracle", 1, 3, ORACLE_WIN_TEXT)
                 .with_mana_cost(ManaCost::generic(2))
                 .id();
-            let breach = scenario
-                .add_spell_to_hand_from_oracle(P0, "Combo Enchantment", false, "Draw a card.")
+            let piece = scenario
+                .add_spell_to_hand_from_oracle(seat, "Combo Enchantment", false, "Draw a card.")
                 .with_mana_cost(ManaCost::generic(2))
                 .id();
-            (scenario.build().state().clone(), silence, oracle, breach)
+            let mut state = scenario.build().state().clone();
+            engine::game::zones::create_object(
+                &mut state,
+                engine::types::identifiers::CardId(900),
+                seat,
+                "Other Piece".to_string(),
+                other_piece_zone,
+            );
+            state.active_player = seat;
+            state.priority_player = seat;
+            crate::test_support::register_deck_lists(&mut state, None);
+            (state, silence, oracle, piece)
+        };
+        let pursuing = |state: &GameState| {
+            let session = AiSession::from_game(state)
+                .with_combos(
+                    P0,
+                    vec![CatalogCombo {
+                        id: "loop".to_string(),
+                        cards: vec!["Combo Enchantment".to_string(), "Other Piece".to_string()],
+                    }],
+                )
+                .with_rehearsals(
+                    P0,
+                    [(
+                        "loop".to_string(),
+                        Rehearsal::Wins {
+                            with: Vec::new(),
+                            cast: Vec::new(),
+                            setup: Vec::new(),
+                            makes: Vec::new(),
+                            finish: Vec::new(),
+                        },
+                    )],
+                );
+            let config = AiConfig::default();
+            let mut context = AiContext::empty(&config.weights);
+            context.pursuit = Arc::new(PursuitView::of(&session, P0));
+            context
         };
 
-        let (mut state, silence, oracle, _) = board();
+        let (mut state, silence, oracle, _) = board(P0, Zone::Library);
         assert!(decides_the_game(&state.objects[&oracle]), "reach guard");
         cast_from_hand(&mut state, oracle);
         assert_eq!(
@@ -5989,44 +6122,36 @@ mod cast_prohibition_tests {
             "a game-winning spell of our own"
         );
 
-        let (mut state, silence, _, breach) = board();
-        cast_from_hand(&mut state, breach);
+        let (mut state, silence, _, piece) = board(P0, Zone::Library);
+        cast_from_hand(&mut state, piece);
         assert_eq!(
             kind(&verdict(&state, silence)),
             "cast_prohibition_empty_turn",
-            "reach guard: an ordinary spell of our own"
+            "reach guard: without a pursuit, an ordinary spell of our own"
         );
-        let session = AiSession::from_game(&state)
-            .with_combos(
-                P0,
-                vec![CatalogCombo {
-                    id: "loop".to_string(),
-                    cards: vec!["Combo Enchantment".to_string(), "Other Piece".to_string()],
-                }],
-            )
-            .with_rehearsals(
-                P0,
-                [(
-                    "loop".to_string(),
-                    Rehearsal::Wins {
-                        with: Vec::new(),
-                        cast: Vec::new(),
-                        setup: Vec::new(),
-                        makes: Vec::new(),
-                        finish: Vec::new(),
-                    },
-                )],
-            );
-        let config = AiConfig::default();
-        let mut context = AiContext::empty(&config.weights);
-        context.pursuit = Arc::new(PursuitView::of(&session, P0));
         assert_eq!(
-            kind(&verdict_in(&state, silence, &context)),
+            kind(&verdict_in(&state, silence, &pursuing(&state))),
             "cast_prohibition_live_window",
-            "a card of a combo the seat pursues"
+            "a card of a live combo the seat pursues"
         );
 
-        let (mut state, silence, oracle, _) = board();
+        let (mut state, silence, _, piece) = board(P0, Zone::Exile);
+        cast_from_hand(&mut state, piece);
+        assert_eq!(
+            kind(&verdict_in(&state, silence, &pursuing(&state))),
+            "cast_prohibition_empty_turn",
+            "the combo's other piece is exiled: a dead combo"
+        );
+
+        let (mut state, silence, _, piece) = board(P1, Zone::Library);
+        cast_from_hand(&mut state, piece);
+        assert_eq!(
+            kind(&verdict_for(&state, silence, &pursuing(&state), P1)),
+            "cast_prohibition_empty_turn",
+            "another seat's Silence does not read the deciding seat's combos"
+        );
+
+        let (mut state, silence, oracle, _) = board(P0, Zone::Library);
         state.stack.push_back(StackEntry {
             id: ObjectId(state.next_object_id),
             source_id: oracle,
@@ -6095,6 +6220,63 @@ mod cast_prohibition_tests {
             kind(&verdict(&state, silence)),
             "cast_prohibition_covers_attack",
             "infect turns one damage into poison"
+        );
+
+        let (mut state, silence) = board(1);
+        state
+            .objects
+            .get_mut(&sentinel)
+            .unwrap()
+            .keywords
+            .push(Keyword::Toxic(1));
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "toxic adds poison"
+        );
+
+        let (state, silence) = {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario.add_creature_from_oracle(
+                P0,
+                "Sentinel",
+                1,
+                1,
+                "Whenever this creature deals combat damage to a player, draw a card.",
+            );
+            scenario.add_creature(P1, "Their Bear", 2, 2);
+            (scenario.build().state().clone(), silence)
+        };
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "a combat-damage trigger of its own"
+        );
+
+        let (mut state, silence) = board(1);
+        state.objects.get_mut(&sentinel).unwrap().is_commander = true;
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "reach guard: a commander far from 21 damage"
+        );
+        state
+            .commander_damage
+            .push(engine::types::game_state::CommanderDamageEntry {
+                player: P1,
+                commander: sentinel,
+                damage: 20,
+            });
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "the 21st point of commander damage (CR 903.10a)"
         );
     }
 }

@@ -1014,9 +1014,12 @@ fn activation_scales_with_mana(ability: &AbilityDefinition) -> bool {
 
 /// Whether resolving `effect` a second time adds to the first: power and
 /// toughness changes add up (CR 613.4c), and so do counters, damage, life,
-/// cards drawn, milled, scried or searched for, and tokens. Everything else is
-/// had once however often it is repeated — an equip or other attach, a land
-/// becoming a creature, a keyword or evasion grant, a tap or untap.
+/// cards drawn, milled, scried, searched for or discarded, tokens, and
+/// regeneration shields (CR 701.19a: each is used up by the next destruction).
+/// A removal outlet — destroy, bounce, or another zone change of a target —
+/// takes one more object each time. Everything else is had once however often
+/// it is repeated — an equip or other attach, a land becoming a creature, a
+/// keyword or evasion grant, a tap or untap, a permanent moving itself.
 fn repeat_adds_to(effect: &Effect) -> bool {
     match effect {
         Effect::Pump {
@@ -1058,15 +1061,22 @@ fn repeat_adds_to(effect: &Effect) -> bool {
         | Effect::CopyTokenOf { .. }
         | Effect::Investigate
         | Effect::Populate
-        | Effect::GainEnergy { .. } => true,
+        | Effect::GainEnergy { .. }
+        | Effect::Regenerate { .. }
+        | Effect::Discard { .. }
+        | Effect::DiscardCard { .. } => true,
+        Effect::Destroy { target, .. }
+        | Effect::Bounce { target, .. }
+        | Effect::ChangeZone { target, .. } => !matches!(target, TargetFilter::SelfRef),
         _ => false,
     }
 }
 
 /// The mana part of an activation cost as one cost, coloured pips kept, or
-/// `None` when it has none — the same fold as [`activation_mana_value`]: a
-/// `Composite` cost's mana parts are summed, a `OneOf` cost takes its cheapest
-/// mana arm, legacy quantity-only mana is one generic.
+/// `None` when it has none: a `Composite` cost's mana parts are summed (CR
+/// 601.2h: the total cost is paid as one), a `OneOf` cost takes its cheapest
+/// mana arm, legacy quantity-only mana is one generic. The single fold behind
+/// [`activation_mana_value`].
 fn activation_mana_cost(cost: &AbilityCost) -> Option<ManaCost> {
     match cost {
         AbilityCost::Mana { cost } => Some(cost.clone()),
@@ -1106,16 +1116,7 @@ fn activation_mana_cost(cost: &AbilityCost) -> Option<ManaCost> {
 /// The engine has already priced a text-defined X before this fold. Every other cost shape (tap, sacrifice,
 /// life, discard, …) spends no mana and is not what a ritual buys.
 pub(super) fn activation_mana_value(cost: &AbilityCost) -> Option<u32> {
-    match cost {
-        AbilityCost::Mana { cost } => Some(cost.mana_value()),
-        AbilityCost::ManaDynamic { printed: None, .. } => Some(1),
-        AbilityCost::Composite { costs } => {
-            let parts: Vec<u32> = costs.iter().filter_map(activation_mana_value).collect();
-            (!parts.is_empty()).then(|| parts.iter().sum())
-        }
-        AbilityCost::OneOf { costs } => costs.iter().filter_map(activation_mana_value).min(),
-        _ => None,
-    }
+    activation_mana_cost(cost).map(|mana| mana.mana_value())
 }
 
 #[cfg(test)]
@@ -2995,8 +2996,9 @@ You can spend mana of any type to cast creature spells.";
         );
     }
 
-    /// Repeating an activation adds up for counters and damage, not for an
-    /// equip or a land becoming a creature.
+    /// Repeating an activation adds up for counters, damage, regeneration
+    /// shields and a removal outlet, not for an equip, a land becoming a
+    /// creature, or a permanent moving itself.
     #[test]
     fn only_activations_whose_effect_adds_up_are_open_ended() {
         let first_non_mana = |state: &GameState, id: ObjectId| {
@@ -3036,15 +3038,36 @@ You can spend mana of any type to cast creature spells.";
                 "{2}: This creature deals 1 damage to any target.",
             )
             .id();
+        let regenerator = scenario
+            .add_creature_from_oracle(P0, "Regenerator", 1, 1, "{B}: Regenerate this creature.")
+            .id();
+        let bouncer = scenario
+            .add_creature_from_oracle(
+                P0,
+                "Bouncer",
+                1,
+                1,
+                "{3}: Return target creature to its owner's hand.",
+            )
+            .id();
+        let self_bouncer = scenario
+            .add_creature_from_oracle(
+                P0,
+                "Self Bouncer",
+                1,
+                1,
+                "{2}: Return this creature to its owner's hand.",
+            )
+            .id();
         let state = scenario.build().state().clone();
-        for id in [blade, land] {
+        for id in [blade, land, self_bouncer] {
             assert!(
                 !activation_scales_with_mana(&first_non_mana(&state, id)),
                 "{} is had once",
                 state.objects[&id].name
             );
         }
-        for id in [grower, pinger] {
+        for id in [grower, pinger, regenerator, bouncer] {
             assert!(
                 activation_scales_with_mana(&first_non_mana(&state, id)),
                 "{} adds up",

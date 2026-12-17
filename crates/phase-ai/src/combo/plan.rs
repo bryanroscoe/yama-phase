@@ -1545,17 +1545,33 @@ impl PursuitView {
             .collect()
     }
 
-    /// Whether a combo the deciding seat rehearsed and won with names the card
-    /// `name`: one of its pieces, its payoff, its setup, or a card its winning
-    /// line cast. Membership only, wherever the card is: a card already on the
-    /// stack is no longer in reach, but it is still that combo being played.
-    pub(crate) fn names(&self, name: &str) -> bool {
-        self.combos.iter().any(|combo| {
-            combo
-                .cards()
-                .chain(combo.held.iter().map(String::as_str))
-                .any(|card| card.eq_ignore_ascii_case(name))
-        })
+    /// Whether a live combo of `player`'s names the card `name` (one of its
+    /// pieces, its payoff, its setup, or a card its winning line cast), with
+    /// that card counted as present: a card already on the stack is out of
+    /// reach, but it is still that combo being played. The combo is live while
+    /// every other card it needs is in reach or may still be in the library
+    /// ([`Reach::missing_besides`]). None for any seat but the deciding one,
+    /// whose rehearsals no other seat knows.
+    pub(crate) fn names(&self, state: &GameState, player: PlayerId, name: &str) -> bool {
+        let name = name.to_lowercase();
+        let mut naming = self
+            .combos_of(player)
+            .iter()
+            .filter(|combo| {
+                combo
+                    .cards()
+                    .map(str::to_lowercase)
+                    .chain(combo.held.iter().cloned())
+                    .any(|card| card == name)
+            })
+            .peekable();
+        if naming.peek().is_none() {
+            return false;
+        }
+        let Some(reach) = Reach::new(state, player, None) else {
+            return false;
+        };
+        naming.any(|combo| reach.missing_besides(combo, Some(&name)).is_some())
     }
 
     /// Whether `player` should not cast the card named `name` yet: for some
@@ -2340,8 +2356,19 @@ impl<'s> Reach<'s> {
     /// library (it sees every copy elsewhere, and one in the graveyard or exile
     /// cannot be cast from there).
     pub(super) fn missing<'c>(&self, combo: &'c PursuedCombo) -> Option<Vec<&'c str>> {
+        self.missing_besides(combo, None)
+    }
+
+    /// [`Self::missing`], with the card named `present` (lowercased) counted as
+    /// in reach wherever it is.
+    pub(super) fn missing_besides<'c>(
+        &self,
+        combo: &'c PursuedCombo,
+        present: Option<&str>,
+    ) -> Option<Vec<&'c str>> {
         let missing: Vec<&str> = combo
             .cards()
+            .filter(|card| present.is_none_or(|present| card.to_lowercase() != present))
             .filter(|card| {
                 !self
                     .names

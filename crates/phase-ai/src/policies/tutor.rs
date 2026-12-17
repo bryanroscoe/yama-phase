@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet};
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::turn_control::turn_decision_maker;
-use engine::types::ability::{AbilityDefinition, AbilityKind, Effect, LibraryPosition};
+use engine::types::ability::{
+    AbilityDefinition, AbilityKind, DamageKindFilter, Effect, LibraryPosition, PlayerFilter,
+    ResolvedAbility, TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
+};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
@@ -12,6 +15,7 @@ use engine::types::keywords::Keyword;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::statics::StaticMode;
+use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
 use crate::ability_chain::collect_chain_effects;
@@ -20,7 +24,7 @@ use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
 
 use super::activation::turn_only;
-use super::context::{collect_ability_effects, PolicyContext};
+use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
@@ -167,14 +171,15 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 /// turn, so the card the tutor puts there is not stuck until the next draw
 /// step:
 ///
-/// * a spell or ability of its own already on the stack that draws;
+/// * a spell or ability on the stack, anyone's, that draws the AI a card
+///   ([`node_draws_for`]);
 /// * another spell in hand that draws, castable in this window and affordable
 ///   beside the tutor;
 /// * an ability on a card in hand that draws (cycling, CR 702.29a, or another
 ///   hand-activated draw);
 /// * an activated ability on its battlefield that draws, whatever it costs;
 /// * a triggered ability on its battlefield that draws and can still trigger
-///   this turn — any but an untap, upkeep, or draw-step trigger;
+///   later this turn ([`trigger_can_fire_later_this_turn`]);
 /// * a permission to cast the top card of its library (CR 601.2a: the card
 ///   moves from there to the stack).
 ///
@@ -189,13 +194,9 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         .state
         .stack
         .iter()
-        .filter(|entry| entry.controller == ctx.ai_player)
         .filter_map(|entry| entry.ability())
-        .any(|ability| {
-            collect_ability_effects(ability)
-                .into_iter()
-                .any(|effect| matches!(effect, Effect::Draw { .. }))
-        });
+        .flat_map(collect_resolved_abilities)
+        .any(|node| node_draws_for(node, ctx.ai_player));
     if stack_draw {
         return true;
     }
@@ -258,12 +259,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                 .trigger_definitions
                 .iter_unchecked()
                 .map(|entry| &entry.definition)
-                .filter(|trigger| {
-                    !matches!(
-                        trigger.phase,
-                        Some(Phase::Untap | Phase::Upkeep | Phase::Draw)
-                    )
-                })
+                .filter(|trigger| trigger_can_fire_later_this_turn(trigger, ctx.state.phase))
                 .filter_map(|trigger| trigger.execute.as_deref())
                 .any(draws);
             let casts_from_top = obj.static_definitions.iter_unchecked().any(|definition| {
@@ -274,6 +270,51 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
             });
             activated_draw || triggered_draw || casts_from_top
         })
+}
+
+/// Whether this node of a stack entry makes `player` draw: a `Draw` whose
+/// recipient is its controller (CR 109.5) or, under an "each player" scope,
+/// each player it covers (CR 608.2c), or a player it targets (CR 115.1).
+fn node_draws_for(node: &ResolvedAbility, player: PlayerId) -> bool {
+    let Effect::Draw { target, .. } = &node.effect else {
+        return false;
+    };
+    if let Some(scope) = &node.player_scope {
+        return match scope {
+            PlayerFilter::Controller => node.controller == player,
+            PlayerFilter::Opponent => node.controller != player,
+            // Every other scope can include `player`: the stand-down direction.
+            _ => true,
+        };
+    }
+    match target {
+        TargetFilter::Controller | TargetFilter::SelfRef => node.controller == player,
+        _ => node
+            .targets
+            .iter()
+            .any(|target| matches!(target, TargetRef::Player(id) if *id == player)),
+    }
+}
+
+/// Whether a triggered ability of the AI's can still trigger later in its own
+/// turn, at `phase`: not one that triggers only during an opponent's turn, not
+/// a step or phase trigger whose step has passed (CR 500.1 order), and not a
+/// combat-damage trigger once combat damage is over (CR 510.2).
+fn trigger_can_fire_later_this_turn(trigger: &TriggerDefinition, phase: Phase) -> bool {
+    if matches!(
+        trigger.constraint,
+        Some(TriggerConstraint::OnlyDuringOpponentsTurn)
+    ) {
+        return false;
+    }
+    if let Some(step) = trigger.phase {
+        return step > phase;
+    }
+    let combat_damage = matches!(
+        trigger.mode,
+        TriggerMode::DamageDone | TriggerMode::DamageDoneOnce
+    ) && trigger.damage_kind == DamageKindFilter::CombatOnly;
+    !combat_damage || phase <= Phase::CombatDamage
 }
 
 #[cfg(test)]
@@ -1294,53 +1335,106 @@ mod tests {
         assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
     }
 
-    /// Other ways the card on top is drawn or cast this turn also release the
-    /// hold: a draw spell of the AI's own already on the stack, a cycling card
-    /// in hand, a permission to cast from the top of the library, and a draw
-    /// trigger that can still fire.
+    /// A draw on the stack releases the hold when it draws the AI a card,
+    /// whoever controls it: its own draw spell, an opponent's "each player
+    /// draws", an opponent's draw aimed at it. The AI's own draw aimed at an
+    /// opponent does not.
     #[test]
-    fn top_of_library_tutor_is_cast_when_the_card_can_be_reached_this_turn() {
-        use engine::game::scenario::{GameScenario, P0};
-        use engine::types::ability::{QuantityExpr, ResolvedAbility, TargetFilter};
+    fn a_draw_on_the_stack_releases_the_hold_only_when_the_ai_draws() {
+        use engine::types::ability::{PlayerFilter, QuantityExpr, ResolvedAbility, TargetFilter};
         use engine::types::game_state::{StackEntry, StackEntryKind};
         use engine::types::phase::Phase;
 
-        let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
-        let brainstorm = create_object(
-            &mut state,
-            CardId(500),
-            PlayerId(0),
-            "Brainstorm".to_string(),
-            Zone::Stack,
-        );
-        state.stack.push_back(StackEntry {
-            id: brainstorm,
-            source_id: brainstorm,
-            controller: PlayerId(0),
-            kind: StackEntryKind::Spell {
-                ability: Some(Box::new(ResolvedAbility::new(
-                    Effect::Draw {
-                        count: QuantityExpr::Fixed { value: 3 },
-                        target: TargetFilter::Controller,
-                    },
-                    Vec::new(),
-                    brainstorm,
-                    PlayerId(0),
-                ))),
-                card_id: CardId(500),
-                casting_variant: Default::default(),
-                actual_mana_spent: 0,
-            },
-        });
+        let with_draw = |controller: PlayerId,
+                         target: TargetFilter,
+                         scope: Option<PlayerFilter>,
+                         targets: Vec<TargetRef>| {
+            let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
+            let spell = create_object(
+                &mut state,
+                CardId(500),
+                controller,
+                "Draw Spell".to_string(),
+                Zone::Stack,
+            );
+            let mut ability = ResolvedAbility::new(
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 2 },
+                    target,
+                },
+                targets,
+                spell,
+                controller,
+            );
+            ability.player_scope = scope;
+            state.stack.push_back(StackEntry {
+                id: spell,
+                source_id: spell,
+                controller,
+                kind: StackEntryKind::Spell {
+                    ability: Some(Box::new(ability)),
+                    card_id: CardId(500),
+                    casting_variant: Default::default(),
+                    actual_mana_spent: 0,
+                },
+            });
+            tutor_verdict_kind(&state, tutor)
+        };
+        let (ai, opponent) = (PlayerId(0), PlayerId(1));
         assert_eq!(
-            tutor_verdict_kind(&state, tutor),
+            with_draw(ai, TargetFilter::Controller, None, Vec::new()),
             "tutor_score",
-            "a draw spell on the stack"
+            "the AI's own draw spell"
         );
+        assert_eq!(
+            with_draw(
+                opponent,
+                TargetFilter::Controller,
+                Some(PlayerFilter::All),
+                Vec::new()
+            ),
+            "tutor_score",
+            "an opponent's each-player draw"
+        );
+        assert_eq!(
+            with_draw(
+                opponent,
+                TargetFilter::Player,
+                None,
+                vec![TargetRef::Player(ai)]
+            ),
+            "tutor_score",
+            "an opponent's draw aimed at the AI"
+        );
+        assert_eq!(
+            with_draw(opponent, TargetFilter::Controller, None, Vec::new()),
+            "tutor_hold_for_next_draw",
+            "an opponent drawing for themself"
+        );
+        assert_eq!(
+            with_draw(
+                ai,
+                TargetFilter::Player,
+                None,
+                vec![TargetRef::Player(opponent)]
+            ),
+            "tutor_hold_for_next_draw",
+            "the AI's draw aimed at an opponent"
+        );
+    }
 
-        let with_permanent = |build: &dyn Fn(&mut GameScenario)| {
+    /// Other ways the card on top is drawn or cast this turn also release the
+    /// hold: a cycling card in hand, a permission to cast from the top of the
+    /// library, and a draw trigger still to come this turn. A trigger whose
+    /// step has passed does not.
+    #[test]
+    fn top_of_library_tutor_is_cast_when_the_card_can_be_reached_this_turn() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::phase::Phase;
+
+        let with_permanent = |phase: Phase, build: &dyn Fn(&mut GameScenario)| {
             let mut scenario = GameScenario::new();
-            scenario.at_phase(Phase::PreCombatMain);
+            scenario.at_phase(phase);
             scenario.add_basic_land(P0, engine::types::mana::ManaColor::Black);
             let tutor = scenario
                 .add_spell_to_hand_from_oracle(
@@ -1352,47 +1446,62 @@ mod tests {
                 .with_mana_cost(ManaCost::generic(1))
                 .id();
             build(&mut scenario);
-            (scenario.build().state().clone(), tutor)
+            let state = scenario.build().state().clone();
+            tutor_verdict_kind(&state, tutor)
         };
-        let (state, tutor) = with_permanent(&|_| {});
         assert_eq!(
-            tutor_verdict_kind(&state, tutor),
+            with_permanent(Phase::PreCombatMain, &|_| {}),
             "tutor_hold_for_next_draw",
             "reach guard: nothing else reaches the top card"
         );
-        let (state, tutor) = with_permanent(&|scenario| {
-            scenario
-                .add_creature_to_hand_from_oracle(P0, "Cycler", 2, 2, "Cycling {2}")
-                .with_mana_cost(ManaCost::generic(5));
-        });
         assert_eq!(
-            tutor_verdict_kind(&state, tutor),
+            with_permanent(Phase::PreCombatMain, &|scenario| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, "Cycler", 2, 2, "Cycling {2}")
+                    .with_mana_cost(ManaCost::generic(5));
+            }),
             "tutor_score",
             "a cycling card in hand"
         );
-        let (state, tutor) = with_permanent(&|scenario| {
-            scenario.add_enchantment_from_oracle(
-                P0,
-                "Top Caster",
-                "You may cast spells from the top of your library.",
-            );
-        });
         assert_eq!(
-            tutor_verdict_kind(&state, tutor),
+            with_permanent(Phase::PreCombatMain, &|scenario| {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Top Caster",
+                    "You may cast spells from the top of your library.",
+                );
+            }),
             "tutor_score",
             "a permission to cast from the top"
         );
-        let (state, tutor) = with_permanent(&|scenario| {
+        let end_step_drawer = |scenario: &mut GameScenario| {
             scenario.add_enchantment_from_oracle(
                 P0,
-                "Spell Drawer",
-                "Whenever you cast a noncreature spell, draw a card.",
+                "End Step Drawer",
+                "At the beginning of your end step, draw a card.",
             );
-        });
+        };
         assert_eq!(
-            tutor_verdict_kind(&state, tutor),
+            with_permanent(Phase::PreCombatMain, &end_step_drawer),
             "tutor_score",
-            "a draw trigger that can fire this turn"
+            "an end-step draw trigger still to come"
+        );
+        let combat_drawer = |scenario: &mut GameScenario| {
+            scenario.add_enchantment_from_oracle(
+                P0,
+                "Combat Drawer",
+                "At the beginning of combat on your turn, draw a card.",
+            );
+        };
+        assert_eq!(
+            with_permanent(Phase::PreCombatMain, &combat_drawer),
+            "tutor_score",
+            "reach guard: a beginning-of-combat draw trigger before combat"
+        );
+        assert_eq!(
+            with_permanent(Phase::PostCombatMain, &combat_drawer),
+            "tutor_hold_for_next_draw",
+            "the beginning of combat has passed"
         );
     }
 }
