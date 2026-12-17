@@ -294,15 +294,15 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
         return by_count;
     }
     // 7. A source that makes more than one mana (a land that taps for
-    //    {C}{C}) leaves the count short. Before vetoing, ask again with what the sources really make
-    //    (`mana_capacity`, the engine's affordability sweep). Only a veto
-    //    is re-asked, so this pass can turn a veto into a keep and never a
-    //    keep into a veto; a capacity that over-states can only stand the
-    //    veto down. A `Needed` from this pass both lifts this policy's veto
-    //    and lets `RampTimingPolicy` award its burst-mana bonus, which reads
-    //    the same assessment. A source to spare beyond the count also leaves
-    //    mana after the ritual's own cost, so colour stays count-only (step
-    //    3b).
+    //    {C}{C}) leaves the count short. Before vetoing, ask again with what
+    //    the sources really make (`mana_capacity`, the engine's
+    //    affordability sweep). Only a veto is re-asked, so this pass can
+    //    turn a veto into a keep and never a keep into a veto; a capacity
+    //    that over-states can only stand the veto down. A `Needed` from this
+    //    pass both lifts this policy's veto and lets `RampTimingPolicy` award
+    //    its burst-mana bonus, which reads the same assessment. A source to
+    //    spare beyond the count also leaves mana after the ritual's own
+    //    cost, so colour stays count-only (step 3b).
     let capacity = ritual.capacity(ctx);
     if capacity <= available {
         return by_count;
@@ -4414,6 +4414,108 @@ You can spend mana of any type to cast creature spells.";
             (true, true, true),
         ] {
             let (state, ritual) = board(instant, attacker_ready, fodder);
+            assert_rejected(
+                verdict_offering(&state, ritual, &[]),
+                "ritual_sink_unneeded",
+            );
+        }
+    }
+
+    /// CR 704.5g: a {3}{G} instant giving +7/+7, cast on a Swamp and a Forest
+    /// in the AI's main phase, saves its 2/2 from an opponent's 3 damage on
+    /// the stack, aimed at it or at every creature, so Dark Ritual is kept.
+    /// With nothing on the stack, with a draw spell there, or with a pump that
+    /// adds only power, the pump answers nothing and the ritual is rejected.
+    #[test]
+    fn a_pump_that_saves_a_creature_from_damage_on_the_stack_keeps_the_ritual() {
+        use engine::types::ability::{ResolvedAbility, TargetRef};
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+
+        enum Pending {
+            Nothing,
+            Bolt,
+            Sweep,
+            Draw,
+        }
+        let board = |pump_text: &str, pending: Pending| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario.add_basic_land(P0, ManaColor::Green);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Pump", true, pump_text)
+                .with_mana_cost(cost(3, vec![ManaCostShard::Green]));
+            let bear = scenario.add_creature(P0, "Bear", 2, 2).id();
+            let mut state = scenario.build().state().clone();
+            let three = QuantityExpr::Fixed { value: 3 };
+            let (effect, targets) = match pending {
+                Pending::Nothing => return (state, ritual),
+                Pending::Bolt => (
+                    Effect::DealDamage {
+                        amount: three,
+                        target: TargetFilter::Any,
+                        damage_source: None,
+                        excess: None,
+                    },
+                    vec![TargetRef::Object(bear)],
+                ),
+                Pending::Sweep => (
+                    Effect::DamageAll {
+                        amount: three,
+                        target: TargetFilter::Typed(engine::types::ability::TypedFilter::creature()),
+                        player_filter: None,
+                        damage_source: None,
+                    },
+                    Vec::new(),
+                ),
+                Pending::Draw => (
+                    Effect::Draw {
+                        count: QuantityExpr::Fixed { value: 2 },
+                        target: TargetFilter::Controller,
+                    },
+                    Vec::new(),
+                ),
+            };
+            let spell = create_object(
+                &mut state,
+                CardId(77),
+                OPPONENT,
+                "Their Spell".to_string(),
+                Zone::Stack,
+            );
+            state.stack.push_back(StackEntry {
+                id: spell,
+                source_id: spell,
+                controller: OPPONENT,
+                kind: StackEntryKind::Spell {
+                    ability: Some(Box::new(ResolvedAbility::new(
+                        effect, targets, spell, OPPONENT,
+                    ))),
+                    card_id: CardId(77),
+                    casting_variant: Default::default(),
+                    actual_mana_spent: 0,
+                },
+            });
+            (state, ritual)
+        };
+        const BIG_PUMP: &str = "Target creature gets +7/+7 until end of turn.";
+        for pending in [Pending::Bolt, Pending::Sweep] {
+            let (state, ritual) = board(BIG_PUMP, pending);
+            assert_neutral(verdict_offering(&state, ritual, &[]), "ritual_sink_present");
+        }
+        for (pump_text, pending) in [
+            (BIG_PUMP, Pending::Nothing),
+            (BIG_PUMP, Pending::Draw),
+            (
+                "Target creature gets +7/+0 until end of turn.",
+                Pending::Bolt,
+            ),
+        ] {
+            let (state, ritual) = board(pump_text, pending);
             assert_rejected(
                 verdict_offering(&state, ritual, &[]),
                 "ritual_sink_unneeded",

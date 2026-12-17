@@ -16,9 +16,9 @@ use engine::game::mana_abilities::is_mana_ability;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
     AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, DamageKindFilter, Duration, Effect, FilterProp, GameRestriction,
-    ProhibitedActivity, PtValue, RestrictionExpiry, RestrictionPlayerScope, StaticDefinition,
-    TargetFilter, TargetRef,
+    ContinuousModification, DamageKindFilter, DoublePTMode, Duration, Effect, FilterProp,
+    GameRestriction, ProhibitedActivity, PtValue, ResolvedAbility, RestrictionExpiry,
+    RestrictionPlayerScope, StaticDefinition, TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::{CardType, CoreType};
@@ -37,7 +37,7 @@ use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
 
 use super::activation::turn_only;
-use super::context::{collect_ability_effects, PolicyContext};
+use super::context::{collect_ability_effects, collect_resolved_abilities, PolicyContext};
 use super::effect_classify::{
     effect_is_combat_trick_payload, extract_target_filter, precombat_main_is_last_trick_window,
     pt_value_is_non_negative, spell_resolution_effects, targets_creatures_only, CombatBinding,
@@ -578,7 +578,9 @@ fn decides_the_game(object: &GameObject) -> bool {
 /// * a counter or redirect — targets only a spell or ability on the stack
 ///   (CR 601.2c + CR 701.6a) — with no opponent's entry on the stack;
 /// * a combat trick (a power/toughness bonus or a combat keyword grant) with no
-///   attack under way;
+///   attack under way, and no opponent's damage, toughness loss, or fight on
+///   the stack against a creature it can pump that its bonus answers
+///   ([`trick_meets_pending_removal`]);
 /// * colour hate — a target restricted to a colour, or an effect that happens
 ///   only if its target has a colour ("if it's blue") — with no opponent's
 ///   permanent or spell of that colour.
@@ -654,8 +656,9 @@ pub(super) fn reactive_face_is_idle(
 enum ReactiveMode<'a> {
     /// A spell or ability on the stack, as the target of a counter or redirect.
     StackObject,
-    /// An attack, for a trick whose creature is its `target` when it has one.
-    CombatTrick { target: Option<&'a TargetFilter> },
+    /// An attack for the creature `trick` pumps, or removal pending against
+    /// that creature ([`trick_meets_pending_removal`]).
+    CombatTrick { trick: &'a Effect },
     /// An opposing permanent or spell of one of these colours, as the only
     /// legal target ("target blue permanent").
     ColourTarget(Vec<ManaColor>),
@@ -683,31 +686,30 @@ impl ReactiveMode<'_> {
     ) -> bool {
         match (self, window) {
             (Self::StackObject, _) => state.stack.iter().any(|entry| entry.controller != player),
-            // CR 601.2c: a targeted trick cast before combat needs a creature
-            // that will attack among its legal targets now; "target attacking
-            // creature" has none. An untargeted trick reaches them all.
-            (Self::CombatTrick { target }, CombatTrickWindow::AttackToCome { attackers }) => {
-                match target {
-                    Some(filter) => {
-                        let context = FilterContext::from_source_with_controller(source, player);
-                        attackers
-                            .iter()
-                            .any(|id| matches_target_filter(state, *id, filter, &context))
+            (Self::CombatTrick { trick }, window) => {
+                let target = extract_target_filter(trick);
+                let meets_combat = match window {
+                    // CR 601.2c: a targeted trick cast before combat needs a
+                    // creature that will attack among its legal targets now;
+                    // "target attacking creature" has none. An untargeted
+                    // trick reaches them all.
+                    CombatTrickWindow::AttackToCome { attackers } => attackers
+                        .iter()
+                        .any(|id| trick_can_target(state, player, source, target, *id)),
+                    // CR 508 / CR 509 / CR 510.4: an attack is under way from
+                    // declare attackers until regular combat damage is dealt.
+                    CombatTrickWindow::AttackUnderWay => {
+                        state.combat.as_ref().is_some_and(|combat| {
+                            !combat.attackers.is_empty()
+                                && (matches!(
+                                    state.phase,
+                                    Phase::DeclareAttackers | Phase::DeclareBlockers
+                                ) || (state.phase == Phase::CombatDamage
+                                    && !combat.regular_damage_done))
+                        })
                     }
-                    None => !attackers.is_empty(),
-                }
-            }
-            // CR 508 / CR 509 / CR 510.4: an attack is under way from declare
-            // attackers until regular combat damage is dealt.
-            (Self::CombatTrick { .. }, CombatTrickWindow::AttackUnderWay) => {
-                state.combat.as_ref().is_some_and(|combat| {
-                    !combat.attackers.is_empty()
-                        && (matches!(
-                            state.phase,
-                            Phase::DeclareAttackers | Phase::DeclareBlockers
-                        ) || (state.phase == Phase::CombatDamage
-                            && !combat.regular_damage_done))
-                })
+                };
+                meets_combat || trick_meets_pending_removal(state, player, source, trick, target)
             }
             (Self::ColourTarget(colours) | Self::ColourCondition(colours), _) => {
                 let opposing_spells = state
@@ -775,12 +777,163 @@ fn mode_is_idle(
             .all(|answer| !answer.has_answer(state, player, source, window))
 }
 
+/// Whether a trick cast by `player` from `source` can pump `creature`: its
+/// target filter matches it (CR 601.2c), or it has no target.
+fn trick_can_target(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    target: Option<&TargetFilter>,
+    creature: ObjectId,
+) -> bool {
+    target.is_none_or(|filter| {
+        let context = FilterContext::from_source_with_controller(source, player);
+        matches_target_filter(state, creature, filter, &context)
+    })
+}
+
+/// Which side of a creature's power and toughness a pump raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtSide {
+    Power,
+    Toughness,
+}
+
+/// What an opponent's spell or ability on the stack does to a creature that a
+/// pump can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRemoval {
+    /// Damage to it (CR 120.3e), lethal once it reaches its toughness (CR
+    /// 704.5g).
+    Damage,
+    /// A toughness reduction, lethal at 0 (CR 704.5f).
+    ToughnessLoss,
+    /// A fight (CR 701.14a): each creature deals damage equal to its power
+    /// to the other.
+    Fight,
+}
+
+impl PendingRemoval {
+    /// More toughness survives each of these; more power answers a fight
+    /// only, by killing the other creature first.
+    fn answered_by(self, side: PtSide) -> bool {
+        match (self, side) {
+            (_, PtSide::Toughness) | (Self::Fight, PtSide::Power) => true,
+            (Self::Damage | Self::ToughnessLoss, PtSide::Power) => false,
+        }
+    }
+}
+
+/// Whether a combat trick has removal to answer outside combat: an
+/// opponent's spell or ability on the stack would damage, shrink, or fight a
+/// creature `player` controls that the trick can target, and the trick
+/// raises the side that answers it ([`PendingRemoval::answered_by`]).
+fn trick_meets_pending_removal(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    trick: &Effect,
+    target: Option<&TargetFilter>,
+) -> bool {
+    if state.stack.is_empty() {
+        return false;
+    }
+    let sides: Vec<PtSide> = [PtSide::Power, PtSide::Toughness]
+        .into_iter()
+        .filter(|side| trick_raises(trick, *side))
+        .collect();
+    if sides.is_empty() {
+        return false;
+    }
+    state
+        .stack
+        .iter()
+        .filter(|entry| entry.controller != player)
+        .filter_map(|entry| entry.ability())
+        .flat_map(collect_resolved_abilities)
+        .any(|node| {
+            let Some((removal, matching)) = pending_removal(node) else {
+                return false;
+            };
+            if !sides.iter().any(|side| removal.answered_by(*side)) {
+                return false;
+            }
+            let threatened = |id: ObjectId| {
+                state.battlefield.contains(&id)
+                    && state.objects.get(&id).is_some_and(|object| {
+                        object.controller == player
+                            && object.card_types.core_types.contains(&CoreType::Creature)
+                    })
+                    && trick_can_target(state, player, source, target, id)
+            };
+            match matching {
+                None => node.targets.iter().any(
+                    |target_ref| matches!(target_ref, TargetRef::Object(id) if threatened(*id)),
+                ),
+                Some(filter) => {
+                    let context = FilterContext::from_ability(node);
+                    state.battlefield.iter().any(|&id| {
+                        threatened(id) && matches_target_filter(state, id, filter, &context)
+                    })
+                }
+            }
+        })
+}
+
+/// What a stack node does to creatures a pump can answer, and which ones: its
+/// targets (`None`), or every creature matching a filter (`Some`).
+fn pending_removal(node: &ResolvedAbility) -> Option<(PendingRemoval, Option<&TargetFilter>)> {
+    match &node.effect {
+        Effect::DealDamage { .. } => Some((PendingRemoval::Damage, None)),
+        Effect::Fight { .. } => Some((PendingRemoval::Fight, None)),
+        Effect::Pump { toughness, .. } if !pt_value_is_non_negative(toughness) => {
+            Some((PendingRemoval::ToughnessLoss, None))
+        }
+        Effect::DamageAll { target, .. } => Some((PendingRemoval::Damage, Some(target))),
+        Effect::PumpAll {
+            toughness, target, ..
+        } if !pt_value_is_non_negative(toughness) => {
+            Some((PendingRemoval::ToughnessLoss, Some(target)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a combat-trick payload raises `side` of its creature's power and
+/// toughness.
+fn trick_raises(trick: &Effect, side: PtSide) -> bool {
+    let raises = |value: &PtValue| pt_value_is_non_negative(value) && *value != PtValue::Fixed(0);
+    match trick {
+        Effect::Pump {
+            power, toughness, ..
+        } => match side {
+            PtSide::Power => raises(power),
+            PtSide::Toughness => raises(toughness),
+        },
+        Effect::DoublePT { mode, .. } => matches!(
+            (mode, side),
+            (DoublePTMode::PowerAndToughness, _)
+                | (DoublePTMode::Power, PtSide::Power)
+                | (DoublePTMode::Toughness, PtSide::Toughness)
+        ),
+        Effect::GenericEffect {
+            static_abilities, ..
+        } => static_abilities
+            .iter()
+            .flat_map(|definition| &definition.modifications)
+            .any(|modification| match (modification, side) {
+                (ContinuousModification::AddPower { value }, PtSide::Power)
+                | (ContinuousModification::AddToughness { value }, PtSide::Toughness) => *value > 0,
+                _ => false,
+            }),
+        _ => false,
+    }
+}
+
 /// See [`mode_is_idle`].
 fn reactive_effect(effect: &Effect) -> Option<ReactiveMode<'_>> {
     if effect_is_positive_combat_trick(effect) {
-        return Some(ReactiveMode::CombatTrick {
-            target: extract_target_filter(effect),
-        });
+        return Some(ReactiveMode::CombatTrick { trick: effect });
     }
     let filter = extract_target_filter(effect)?;
     if filter_targets_stack(filter) {
