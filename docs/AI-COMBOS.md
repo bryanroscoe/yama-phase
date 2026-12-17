@@ -118,12 +118,16 @@ Added 2026-11-15 (`combo/plan.rs`). Until now a seat played a combo only once it
 every card. It did nothing to get there, and nothing told it which of its combos it could
 play at all.
 
-- **Learning.** Once a turn, at its first decision in its own main phase, a seat rehearses
-  one combo it has not tried: on a copy of the game it puts the combo's cards out as though
-  earlier turns had played them, with up to fourteen of its own lands, and runs the same
-  search it runs in a real game. Permanents go onto the battlefield; instants, sorceries,
-  Auras and anything cast for X go into hand. If that makes nothing, the combo is tried
-  once more with every card in hand, for a combo that wins as a card is cast or enters. The copy is built by a new engine function,
+- **Learning.** Before the first turn, at its first keep decision or opening-hand bottoming,
+  a seat rehearses every combo it has not tried (see "Rehearsing before the first turn"
+  below). A combo the clock cut short there is rehearsed in the game: once a turn, at its
+  first decision in its own main phase, the seat rehearses one combo it has not tried. On a
+  copy of the game it puts the combo's cards out as though earlier turns had played them,
+  with up to fourteen of its own lands, and runs the same search it runs in a real game.
+  Permanents go onto the battlefield; instants, sorceries, Auras and anything cast for X go
+  into hand. If that makes nothing, the combo is tried once more with every card in hand,
+  for a combo that wins as a card is cast or enters. The copy is built by a new engine
+  function,
   `ai_support::practice_position`, through the zone-change pipeline. Up to four combos a
   game are rehearsed, in the order the host listed them.
 - **Payoffs.** A combo that makes an unbounded resource and wins nothing is rehearsed once
@@ -676,7 +680,7 @@ would exile an empty library with nothing to stop it, the CR 104.4b draw the eng
 - **Played out in `settle`.** The walk's answers are no choice of the search's: one step per
   card, no depth spent. With the last-card replays below, a search over a 30-card library
   spends 222 work and one over 85 cards 607, against `MAX_WORK` 4,000 and `REHEARSAL_WORK`
-  2,500.
+  2,500 (3,500 since 2026-12-16).
 - **Order-free steps.** The steps name no library card, and the fingerprint reads counts only,
   so the line is the same steps in any library order and replays through `PlannedLine` and the
   go-off gate (`timing.rs`) like any other.
@@ -783,6 +787,149 @@ on its first pass, at depth 8:
 | Lotus Petal, 4p | 294 work, 254 ms | 215 work | 140 actions, 0.94 to 1.01 s |
 
 phase-ai ships no catalog: the two entries live in the bench and tests.
+
+### Rehearsing before the first turn (2026-12-16)
+
+Until now a seat rehearsed one combo a turn, at its first decision in its own main phase. Two
+things followed. The keep decision and the cards bottomed (CR 103.5) came before any
+rehearsal, so a seat whose host handed in no rehearsals had no live combo there:
+`ComboAccessMulligan` abstained and `PursuitView::roles` was `None`, and whole games bottomed
+Demonic Consultation and Vampiric Tutor from opening hands. And the later rehearsals ran on
+crowded boards: on turns 5 to 16, with 20 to 45 permanents in play, every apply costs more,
+and 9 of 64 rehearsals (3 Tainted Pact, 6 Breach) ran out of `REHEARSAL_WORK` and were kept
+as `NoWin` for the rest of the game.
+
+- **When.** `plan::rehearse_pregame` runs in `search.rs` right before the context of a
+  `MulliganDecision` or `OpeningHandBottomCards` decision is built, so the decision reads what
+  it showed. It rehearses each combo not yet rehearsed, in catalog order, up to
+  `MAX_REHEARSALS` a game, whether or not the opening hand holds all its cards (no live search
+  answers for them before the first turn). It runs nothing for a seat without a catalog, and
+  for the configurations that never search for a line (no play lookahead, determinized
+  search, or a zero time budget outside measurement mode, as `rehearsal_budget` reads it).
+  `combo_work_due` reads the same `combo_search_budget`.
+- **Where.** On a copy of the game set to the seat's own precombat main phase of the first
+  turn, the seat active and to act, the stack empty, loop detection interactive. Every card
+  stays where it is, so the battlefield is empty and each apply is as cheap as it will ever
+  be. `rehearse` keeps its own `search_may_start` contract.
+- **The clock.** Outside measurement mode the rehearsals of one decision share
+  `PREGAME_BUDGET_MS` (3 s), each also held to `REHEARSAL_BUDGET_MS`; measurement mode runs
+  on work alone. No rehearsal starts with less than `MIN_PREGAME_SLICE_MS` (10 ms) of the
+  shared clock left; a rehearsal the shared clock cuts short has spent it, so none follows.
+  Each combo is tried before the first turn once a game (`DeckPlan::pregame_tried`), so a
+  slow machine does not spend the clock on the same searches again at each keep decision
+  after a mulligan. A rehearsal the clock cut short is not kept and does not count against
+  `MAX_REHEARSALS`, so the seat's first main phases still try that combo (`next_to_rehearse`
+  reads only what is kept and counted), however many mulligans or however short a
+  `time_budget_ms` came first. A rehearsal before the first turn names no turn, so the first
+  turn may still rehearse.
+- **More work.** `REHEARSAL_WORK` is 3,500 (was 2,500), still under `MAX_WORK` 4,000, so a
+  rehearsal the game itself runs on a crowded board has room for a Tainted Pact walk.
+
+The bottoming after a mulligan also reads the hand's mana and early plays
+(`search.rs::plan_aware_bottom_cards`). Before, every card that was not a combo card or a land
+was ranked by `intrinsic_value`, half a point per mana: a zero-cost Mox scored 0 and went to
+the bottom first, a one-mana tutor scored 0.5, below any four- or five-mana spell, and a
+one-land hand kept for its fast mana bottomed that mana.
+
+The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < NeededMana`.
+
+- **Fast mana** (`BottomTier::FastMana`, above every ranked card): a nonland card cast for a
+  fixed cost of at most two (CR 202.3) with a mana ability (CR 605.1a) that costs only
+  tapping or sacrificing itself and makes mana spent on anything (CR 106.6: an empty
+  `restrictions`; Jeweled Lotus's mana, spent only on a commander, is not)
+  (`mulligan::cheap_mana_sources`): Moxen, Sol Ring, Mana Vault, Arcane Signet, Talismans,
+  mana creatures. A `{1}, {T}` guild Signet spends mana to tap, so it is not fast mana; nor
+  is Lion's Eye Diamond, whose ability discards the hand: it is kept only as a card of a
+  live combo. What the card's mana reads from the rest of the hand, the hand must hold, read
+  on a board with every permanent card of the hand and the player's commanders in play, one
+  of each legendary name (CR 704.5j): a condition on activating it holds there (CR 602.1b:
+  Mox Opal's metalcraft needs three artifacts, the Mox among them, and a second Mox Opal is
+  not one); a color among permanents comes from a colored (CR 105.2) permanent of its filter
+  there (Mox Amber needs a legendary creature or planeswalker, in hand or the commander);
+  Chrome Mox needs a colored card to exile; Mox Diamond needs a land card to discard besides
+  one land the hand keeps to play (CR 614.1a: beside the hand's only land it nets no mana);
+  Arcane Signet needs a commander (CR 903.4f) whose color identity has a color (CR 903.4); a
+  mana ability whose amount counts permanents makes some on that board (Rofellos, Llanowar
+  Emissary needs a Forest in hand). A card spent as a source enters is spent once: two
+  Chrome Moxes need two colored cards to exile, two Mox Diamonds two spare lands, and an
+  exile takes a card that is no cheap mana-source candidate first, then one that is no
+  legendary permanent. A card spent so is off that board: Mox Amber cannot read the legend
+  Chrome Mox exiles, and a count that read one is counted again without it. Of two legendary
+  cards of one name only the first is fast mana (CR 704.5j).
+- **Judged by the hand kept.** Once the cards to bottom are chosen, the fast mana and the
+  one-land hand's rocks kept are read again against the cards kept. One that no longer makes
+  mana there (bottoming Ornithopter leaves Mox Opal two artifacts; bottoming the only
+  colored card leaves Chrome Mox nothing to exile, as fast mana or as a one-land hand's
+  rock) is ranked as surplus mana and the bottoming is chosen again, until every card kept
+  as mana still makes it. Each pass rules out at least one more card, so it ends.
+- **Only the fast mana the hand needs.** With `kept = min(lands, land target) + one-land
+  rocks`, at most `min(land target + 2 − kept, final hand size − kept − 1)` cards of fast mana
+  are promoted, the cheapest first (ties to the higher `intrinsic_value`). The rest is surplus
+  mana, ranked at −2: above a surplus land (−5), below every spell. Two Forests and four
+  one-mana dorks in a six-card hand bottom a dork, not the hand's one spell.
+- **Payoffs** of the deck's plan (`BottomTier::Payoff`, was ranked at +25) are kept over its
+  fast mana.
+- **A one-land hand's rocks** (`mulligan::one_land_fast_mana_rocks`, the rocks
+  `one_land_fast_mana` counts) are kept with the lands the hand needs
+  (`BottomTier::NeededMana`, formerly `NeededLand`), even when the rock is a combo card
+  (Lotus Petal with Underworld Breach). A needed land is tiered whenever a combo role, a
+  plan payoff, promoted fast mana or such a rock is, so it stays above them. A modal DFC
+  with a land back face counts toward the land target (CR 712.12); surplus lands are cut
+  from land-only cards first, and a modal DFC the target does not need is ranked as the
+  spell it also is.
+- **Ranked cards** use `opening_hand_keep_value`, read only here (`intrinsic_value`, which
+  scry, dig and discard read, is unchanged): five points for a card of fixed mana value 0 to
+  2, falling by one a mana to one at six and up, and one for a card whose cost holds {X}
+  (CR 107.3 + CR 202.3e: X is 0 in the hand, so its mana value says nothing of when it is
+  cast). A creature adds its body, halved for each mana its fixed cost exceeds the hand's
+  kept mana plus one more land drop. A library search of mana value 2 or less (a search that
+  delivers its card, cheap land-search ramp included, or a reveal until a named card) adds
+  10; an {X} search is read at X 0 (Green Sun's Zenith, Finale of Devastation: its base cost
+  is low, so it is cast for a small X in the early turns), while an {X} spell that is no
+  search (Exsanguinate, which needs a large X to matter) is left at 1. A permanent of fixed
+  mana value 3 or less that draws from a triggered ability that can fire again and again
+  adds 6 (Rhystic Study, Mystic Remora, Esper Sentinel; not a trigger on the card's own zone
+  change, such as Wall of Omens entering). Cards it cannot tell apart go in
+  `intrinsic_value`'s order. Surplus lands (−5) and the combo tiers are as they were.
+
+Measured on an x86-64 Linux machine. The keep-decision gate, which rehearses all four combos
+and makes a second keep decision without them, takes 0.65 s in the `tool` profile. The Breach
+bench (`breach_lines_played_by_the_ai`, `tool`) is still 16 of 16 won. `cargo ai-gate --games 10
+--seed 10573729 --difficulty medium`: 0 FAIL, 1 WARN (affinity-mirror, as on `main` with the
+same card data), no baseline refreshed. Against the old perf baseline, recorded on other card
+data (hash `bbb7a5bf`), `cargo ai-perf-gate` failed three whole-game counters
+(`crew_eligibility_scans`, `mana_display_swept_objects`, `raw_validation_state_clones`) while
+every per-decision counter passed; none of its decks has a catalog. The baseline is refreshed
+on this card data (hash `977bd245`, the card data CI builds) with
+`scripts/validate-ai-perf-reproducibility.sh`: 25 median-of-five runs, 0 of 45 counters over
+margin, the slowest run 90 s and the cold build 322 s, well inside the 25-minute CI budget.
+
+Gates: `a_seat_rehearses_its_combos_at_its_first_keep_decision` (a singleton deck with
+Thassa's Oracle + Demonic Consultation, Thassa's Oracle + Tainted Pact, and Underworld Breach
++ Brain Freeze with Lotus Petal or Lion's Eye Diamond: all four rehearsed to `Wins` at the
+first keep decision with nothing in play, and the hand is kept on combo access),
+`a_seat_rehearses_its_combos_before_it_bottoms_its_opening_hand`,
+`pregame_rehearsals_the_clock_cuts_short_leave_the_game_its_rehearsals` (a millisecond a
+search at the first keep decision keeps nothing and spends none of the game's rehearsals,
+and the two keep decisions after it try none of them again; the
+first main phase still rehearses Thassa's Oracle + Demonic Consultation to `Wins`),
+`an_opening_hand_keeps_its_fast_mana_and_cheap_tutors`,
+`an_opening_hand_bottoms_the_fast_mana_it_does_not_need`,
+`a_plan_payoff_is_kept_over_the_fast_mana_the_hand_needs`,
+`fast_mana_that_needs_the_rest_of_the_hand_is_kept_only_with_it`,
+`fast_mana_the_bottoming_would_disable_is_not_kept`,
+`a_one_land_hand_keeps_the_rock_that_makes_its_mana`,
+`a_one_land_rock_the_bottoming_would_disable_is_not_kept`,
+`an_x_tutor_is_kept_over_an_x_spell_that_is_no_search`,
+`lions_eye_diamond_is_kept_only_for_its_combo`, and the unit tests
+`fast_mana_needs_what_its_mana_ability_reads_from_the_rest_of_the_hand`,
+`fast_mana_that_counts_permanents_needs_them_in_the_hand`,
+`fast_mana_makes_mana_spent_on_anything`,
+`a_card_spent_as_fast_mana_enters_is_spent_once`,
+`a_card_spent_as_fast_mana_enters_is_not_on_the_board`,
+`no_pregame_rehearsal_starts_on_less_than_the_least_slice`,
+`a_pregame_rehearsal_that_spends_the_shared_clock_leaves_no_slice_for_the_next` and
+`a_cut_short_pregame_combo_waits_for_the_game_and_is_rehearsed_there`.
 
 ## Design
 

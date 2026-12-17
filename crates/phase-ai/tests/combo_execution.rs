@@ -4804,3 +4804,559 @@ fn breach_lines_played_by_the_ai() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Before the first turn: the seat rehearses its combos at its first keep decision.
+// ---------------------------------------------------------------------------------------------
+
+/// The four combos of the pregame deck: Thassa's Oracle with Demonic Consultation and with
+/// Tainted Pact, and Underworld Breach with Brain Freeze and either Lotus Petal or Lion's Eye
+/// Diamond, finished by the Oracle cast from the graveyard.
+fn pregame_combos() -> Vec<CatalogCombo> {
+    vec![
+        combo("consultation", &["Thassa's Oracle", "Demonic Consultation"]),
+        pact_combo(),
+        combo("breach-petal", &breach_pieces("Lotus Petal")),
+        combo("breach-led", &breach_pieces("Lion's Eye Diamond")),
+    ]
+}
+
+/// A singleton deck holding the four [`pregame_combos`], P0 to decide whether it keeps the
+/// opening `hand` (CR 103.5): the rest of the deck in its library over thirty distinct names,
+/// nothing on any battlefield, the deck list registered and the card database attached.
+fn pregame_deck(db: &CardDatabase, hand: &[&str], waiting_for: WaitingFor) -> GameState {
+    let deck = [
+        "Thassa's Oracle",
+        "Demonic Consultation",
+        "Tainted Pact",
+        "Underworld Breach",
+        "Brain Freeze",
+        "Lotus Petal",
+        "Lion's Eye Diamond",
+        "Island",
+        "Snow-Covered Island",
+        "Spirebluff Canal",
+        "Swamp",
+        "Snow-Covered Swamp",
+        "Sunken Hollow",
+        "Mountain",
+        "Snow-Covered Mountain",
+    ];
+    let mut board = Board::with_p0_library(db, 2, &DISTINCT_LIBRARY);
+    for card in hand {
+        board.hand(card);
+    }
+    for card in deck.iter().filter(|card| !hand.contains(card)) {
+        board.library(card);
+    }
+    board.knows_its_deck();
+    board.reads_the_card_database();
+    let mut state = board.build();
+    state.turn_number = 0;
+    state.waiting_for = waiting_for;
+    state
+}
+
+fn p0_declares() -> WaitingFor {
+    p0_declares_after(0)
+}
+
+/// P0 to decide whether it keeps, having taken `mulligans` mulligans (CR 103.5).
+fn p0_declares_after(mulligans: u8) -> WaitingFor {
+    WaitingFor::MulliganDecision {
+        pending: vec![MulliganDecisionEntry {
+            free_reveals_taken: 0,
+            player: P0,
+            mulligan_count: mulligans,
+            phase: MulliganDecisionPhase::Declare,
+        }],
+        free_first_mulligan: false,
+        declared: Vec::new(),
+    }
+}
+
+fn p0_bottoms(count: u8) -> WaitingFor {
+    WaitingFor::OpeningHandBottomCards {
+        pending: vec![MulliganBottomEntry { player: P0, count }],
+        reason: OpeningHandBottomReason::TinyLeadersMultiCommander,
+    }
+}
+
+/// P0's session for the pregame tests: `combos` in its catalog, none rehearsed.
+fn unrehearsed_session(state: &GameState, combos: Vec<CatalogCombo>) -> Arc<AiSession> {
+    let mut session = AiSession::from_game(state);
+    if !combos.is_empty() {
+        session = session.with_combos(P0, combos);
+    }
+    Arc::new(session)
+}
+
+/// CR 103.5: at its first keep decision, with nothing on any battlefield, the seat rehearses
+/// all four of its combos (Thassa's Oracle with Demonic Consultation and with Tainted Pact,
+/// Underworld Breach with Brain Freeze and Lotus Petal or Lion's Eye Diamond) and wins with
+/// each, before the first turn. The keep decision reads them at once: a hand that holds the
+/// Oracle and the Consultation, in a deck whose other plans mark a hand without their cards
+/// down, is kept; without the catalog it is mulliganed.
+#[test]
+fn a_seat_rehearses_its_combos_at_its_first_keep_decision() {
+    let db = integration_card_db();
+    let hand = [
+        "Thassa's Oracle",
+        "Demonic Consultation",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Grizzly Bears",
+        "Shivan Dragon",
+    ];
+    let state = pregame_deck(&db, &hand, p0_declares());
+    assert!(
+        state.battlefield.is_empty(),
+        "fixture premise: no permanent"
+    );
+    let mut features = features_at(CommanderBracketTier::Core);
+    features.landfall.commitment = 0.9;
+    features.aristocrats.commitment = 0.9;
+    features.tokens_wide.commitment = 0.9;
+    let with_features = |combos: Vec<CatalogCombo>| {
+        let mut session = AiSession::from_game(&state);
+        if !combos.is_empty() {
+            session = session.with_combos(P0, combos);
+        }
+        session.features.insert(P0, features.clone());
+        Arc::new(session)
+    };
+
+    let session = with_features(pregame_combos());
+    assert!(p0_keeps(&state, &session, 2));
+    let rehearsed: HashMap<String, Rehearsal> = session.rehearsals(P0).into_iter().collect();
+    assert_eq!(rehearsed.len(), 4, "{rehearsed:?}");
+    for combo in pregame_combos() {
+        assert!(
+            matches!(rehearsed.get(&combo.id), Some(Rehearsal::Wins { .. })),
+            "{}: {:?}",
+            combo.id,
+            rehearsed.get(&combo.id)
+        );
+    }
+    assert!(!p0_keeps(&state, &with_features(Vec::new()), 2));
+}
+
+/// CR 103.5 + TL:R 906.6: the seat's first decision is the cards it bottoms from its opening
+/// hand. It rehearses its combos there too, and keeps the Oracle and the Consultation, bottoming
+/// Grizzly Bears and Shivan Dragon; without the catalog it bottoms the Oracle with the Dragon.
+#[test]
+fn a_seat_rehearses_its_combos_before_it_bottoms_its_opening_hand() {
+    let db = integration_card_db();
+    let hand = [
+        "Thassa's Oracle",
+        "Demonic Consultation",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Grizzly Bears",
+        "Shivan Dragon",
+    ];
+    let state = pregame_deck(&db, &hand, p0_bottoms(2));
+    let session = unrehearsed_session(&state, pregame_combos());
+    let mut pursuing = selected_names(&state, &p0_answer_with(&state, &session));
+    pursuing.sort();
+    assert_eq!(pursuing, ["Grizzly Bears", "Shivan Dragon"]);
+    assert_eq!(session.rehearsals(P0).len(), 4);
+    let mut plain = selected_names(
+        &state,
+        &p0_answer_with(&state, &unrehearsed_session(&state, Vec::new())),
+    );
+    plain.sort();
+    assert_eq!(plain, ["Shivan Dragon", "Thassa's Oracle"]);
+}
+
+/// P0's answer to bottoming `count` cards of the opening `hand` (CR 103.5), with no catalog,
+/// by card name.
+fn bottomed_without_a_catalog(db: &CardDatabase, hand: &[&str], count: u8) -> Vec<String> {
+    bottomed_with_features(db, hand, count, DeckFeatures::default())
+}
+
+/// P0's answer to bottoming `count` cards of the opening `hand` (CR 103.5), with no catalog and
+/// the deck's `features`, by card name.
+fn bottomed_with_features(
+    db: &CardDatabase,
+    hand: &[&str],
+    count: u8,
+    features: DeckFeatures,
+) -> Vec<String> {
+    let mut board = Board::with_p0_library(db, 2, &["Wastes"; 30]);
+    for card in hand {
+        board.hand(card);
+    }
+    board.knows_its_deck();
+    let mut state = board.build();
+    state.waiting_for = p0_bottoms(count);
+    let mut session = AiSession::from_game(&state);
+    session.features.insert(P0, features);
+    let mut names = selected_names(&state, &p0_answer_with(&state, &Arc::new(session)));
+    names.sort();
+    names
+}
+
+/// CR 103.5: an opening hand keeps its fast mana and its cheap tutors over the spells that cost
+/// more: Mox Opal (with Chrome Mox and Sol Ring, three artifacts for its metalcraft), Chrome Mox
+/// (with a colored card to exile) and Sol Ring each make mana for a card or two, Vampiric Tutor
+/// and Demonic Consultation find a card, and the four bottomed are the hand's four- to six-mana
+/// spells.
+#[test]
+fn an_opening_hand_keeps_its_fast_mana_and_cheap_tutors() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Mox Opal",
+            "Chrome Mox",
+            "Sol Ring",
+            "Vampiric Tutor",
+            "Demonic Consultation",
+            "Island",
+            "Swamp",
+            "Wrath of God",
+            "Damnation",
+            "Time Warp",
+            "Shivan Dragon",
+        ],
+        4,
+    );
+    assert_eq!(
+        bottomed,
+        ["Damnation", "Shivan Dragon", "Time Warp", "Wrath of God"]
+    );
+}
+
+/// CR 103.5: fast mana is kept only up to what the hand needs. Two Forests and four one-mana
+/// mana creatures are more mana than a six-card hand spends, so one of the creatures is bottomed,
+/// not the hand's one spell: a three-mana payoff of the deck's plan (Tireless Tracker, a
+/// landfall payoff), or an ordinary spell (Grizzly Bears).
+#[test]
+fn an_opening_hand_bottoms_the_fast_mana_it_does_not_need() {
+    let db = integration_card_db();
+    let dorks = [
+        "Llanowar Elves",
+        "Elvish Mystic",
+        "Fyndhorn Elves",
+        "Birds of Paradise",
+    ];
+    let landfall = DeckFeatures {
+        landfall: phase_ai::features::LandfallFeature {
+            payoff_names: vec!["Tireless Tracker".to_string()],
+            commitment: 1.0,
+            ..Default::default()
+        },
+        ..DeckFeatures::default()
+    };
+    for (spell, features) in [
+        ("Tireless Tracker", landfall),
+        ("Grizzly Bears", DeckFeatures::default()),
+    ] {
+        let mut hand = vec!["Forest", "Forest", spell];
+        hand.extend(dorks);
+        let bottomed = bottomed_with_features(&db, &hand, 1, features);
+        assert!(
+            matches!(bottomed.as_slice(), [card] if dorks.contains(&card.as_str())),
+            "{spell}: {bottomed:?}"
+        );
+    }
+}
+
+/// CR 103.5: two payoffs of the deck's plan (Tireless Tracker and Lotus Cobra, landfall
+/// payoffs) are kept over fast mana the hand needs: with two Forests, two one-mana mana creatures
+/// are within what a five-card hand spends, and still one of them is bottomed, not a payoff.
+#[test]
+fn a_plan_payoff_is_kept_over_the_fast_mana_the_hand_needs() {
+    let db = integration_card_db();
+    let dorks = ["Llanowar Elves", "Elvish Mystic"];
+    let landfall = DeckFeatures {
+        landfall: phase_ai::features::LandfallFeature {
+            payoff_names: vec!["Tireless Tracker".to_string(), "Lotus Cobra".to_string()],
+            commitment: 1.0,
+            ..Default::default()
+        },
+        ..DeckFeatures::default()
+    };
+    let mut hand = vec!["Forest", "Forest", "Tireless Tracker", "Lotus Cobra"];
+    hand.extend(dorks);
+    let bottomed = bottomed_with_features(&db, &hand, 1, landfall);
+    assert!(
+        matches!(bottomed.as_slice(), [card] if dorks.contains(&card.as_str())),
+        "{bottomed:?}"
+    );
+}
+
+/// CR 103.5: fast mana whose mana ability reads the rest of the hand is kept only when the hand
+/// it keeps supplies it. Mox Opal needs three artifacts for metalcraft (CR 602.1b), Mox Amber a
+/// colored (CR 105.2) legendary creature or planeswalker. Without them each is an ordinary
+/// zero-cost card, bottomed before Ornithopter. With them each is kept: Mox Opal with
+/// Ornithopter and Memnite, Time Warp bottomed; Mox Amber with Isamaru, Ornithopter bottomed.
+#[test]
+fn fast_mana_that_needs_the_rest_of_the_hand_is_kept_only_with_it() {
+    let db = integration_card_db();
+    let with = |cards: &[&'static str]| {
+        let mut hand = vec!["Island", "Swamp", "Ornithopter"];
+        hand.extend(cards);
+        while hand.len() < 7 {
+            hand.push("Grizzly Bears");
+        }
+        bottomed_without_a_catalog(&db, &hand, 1)
+    };
+    assert_eq!(with(&["Mox Opal"]), ["Mox Opal"]);
+    assert_eq!(with(&["Mox Opal", "Memnite", "Time Warp"]), ["Time Warp"]);
+    assert_eq!(with(&["Mox Amber"]), ["Mox Amber"]);
+    assert_eq!(
+        with(&["Mox Amber", "Isamaru, Hound of Konda"]),
+        ["Ornithopter"]
+    );
+}
+
+/// CR 103.5: fast mana is judged by the hand kept, not the hand dealt. Bottoming Ornithopter, the
+/// hand's least card, would leave Mox Opal two artifacts and no metalcraft (CR 602.1b), so the
+/// Opal is bottomed instead. Bottoming Time Warp would leave Chrome Mox no colored card to
+/// exile, so the Mox is bottomed instead.
+#[test]
+fn fast_mana_the_bottoming_would_disable_is_not_kept() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Island",
+            "Swamp",
+            "Mox Opal",
+            "Ornithopter",
+            "Memnite",
+            "Grizzly Bears",
+            "Grizzly Bears",
+        ],
+        1,
+    );
+    assert_eq!(bottomed, ["Mox Opal"]);
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Island",
+            "Swamp",
+            "Chrome Mox",
+            "Time Warp",
+            "Ornithopter",
+            "Memnite",
+        ],
+        1,
+    );
+    assert_eq!(bottomed, ["Chrome Mox"]);
+}
+
+/// CR 103.5: a one-land hand kept for its artifact mana keeps that mana: Sol Ring, which the
+/// Island casts on the first turn, stays with the Island, and the hand bottoms its most
+/// expensive spells. The rock is the hand's mana even when it is a card of a live combo: with
+/// Underworld Breach, Brain Freeze and Lotus Petal rehearsed to a win, a hand of the three, a
+/// Mountain and three other spells that keeps three cards keeps the Mountain, the Petal and one
+/// of the other two pieces.
+#[test]
+fn a_one_land_hand_keeps_the_rock_that_makes_its_mana() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Island",
+            "Sol Ring",
+            "Brainstorm",
+            "Counterspell",
+            "Wrath of God",
+            "Time Warp",
+            "Shivan Dragon",
+        ],
+        2,
+    );
+    assert!(
+        !bottomed
+            .iter()
+            .any(|card| card == "Sol Ring" || card == "Island"),
+        "{bottomed:?}"
+    );
+
+    let hand = [
+        "Mountain",
+        "Lotus Petal",
+        "Underworld Breach",
+        "Brain Freeze",
+        "Grizzly Bears",
+        "Shivan Dragon",
+        "Wrath of God",
+    ];
+    let state = pregame_deck(&db, &hand, p0_bottoms(4));
+    let breach = combo("breach-petal", &breach_pieces("Lotus Petal"));
+    let session = unrehearsed_session(&state, vec![breach]);
+    let mut bottomed = selected_names(&state, &p0_answer_with(&state, &session));
+    assert!(
+        matches!(
+            session.rehearsals(P0).as_slice(),
+            [(_, Rehearsal::Wins { .. })]
+        ),
+        "{:?}",
+        session.rehearsals(P0)
+    );
+    bottomed.sort();
+    assert!(
+        bottomed
+            == [
+                "Brain Freeze",
+                "Grizzly Bears",
+                "Shivan Dragon",
+                "Wrath of God"
+            ]
+            || bottomed
+                == [
+                    "Grizzly Bears",
+                    "Shivan Dragon",
+                    "Underworld Breach",
+                    "Wrath of God"
+                ],
+        "{bottomed:?}"
+    );
+}
+
+/// CR 103.5: a one-land hand's rock is judged by the hand kept too. With an Island, Chrome Mox
+/// casts on the first turn by exiling Counterspell, the hand's one colored card; bottoming the
+/// Counterspell, the hand's least spell, would leave the Mox nothing to exile and no mana, so
+/// the Mox is bottomed instead.
+#[test]
+fn a_one_land_rock_the_bottoming_would_disable_is_not_kept() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Island",
+            "Chrome Mox",
+            "Counterspell",
+            "Ornithopter",
+            "Memnite",
+            "Juggernaut",
+        ],
+        1,
+    );
+    assert_eq!(bottomed, ["Chrome Mox"]);
+}
+
+/// CR 103.5 + CR 107.3: an {X} tutor is read at X 0, so Green Sun's Zenith, whose base cost is
+/// one mana, keeps the cheap-tutor bonus and is kept over the hand's costlier spells, while
+/// Exsanguinate, an {X} spell that is no search, is left at the floor and bottomed.
+#[test]
+fn an_x_tutor_is_kept_over_an_x_spell_that_is_no_search() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Forest",
+            "Swamp",
+            "Island",
+            "Green Sun's Zenith",
+            "Exsanguinate",
+            "Wrath of God",
+            "Time Warp",
+        ],
+        2,
+    );
+    assert_eq!(bottomed, ["Exsanguinate", "Time Warp"]);
+}
+
+/// Lion's Eye Diamond's mana ability discards the hand, so it is no fast mana to an opening hand:
+/// without a catalog it is the card bottomed, where Lotus Petal is kept. With Underworld Breach,
+/// Brain Freeze and the Diamond rehearsed to a win before the first turn, the Diamond is a card
+/// of the combo and is kept, and Shivan Dragon goes instead.
+#[test]
+fn lions_eye_diamond_is_kept_only_for_its_combo() {
+    let db = integration_card_db();
+    let hand = [
+        "Lion's Eye Diamond",
+        "Lotus Petal",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Grizzly Bears",
+        "Shivan Dragon",
+    ];
+    let state = pregame_deck(&db, &hand, p0_bottoms(1));
+    let plain = p0_answer_with(&state, &unrehearsed_session(&state, Vec::new()));
+    assert_eq!(selected_names(&state, &plain), ["Lion's Eye Diamond"]);
+    let breach = combo("breach-led", &breach_pieces("Lion's Eye Diamond"));
+    let session = unrehearsed_session(&state, vec![breach]);
+    let pursuing = p0_answer_with(&state, &session);
+    assert!(
+        matches!(
+            session.rehearsals(P0).as_slice(),
+            [(_, Rehearsal::Wins { .. })]
+        ),
+        "{:?}",
+        session.rehearsals(P0)
+    );
+    assert_eq!(selected_names(&state, &pursuing), ["Shivan Dragon"]);
+}
+
+/// CR 103.5: a rehearsal before the first turn that the clock cuts short is not counted against
+/// the game's rehearsals. Given a millisecond a search, every rehearsal of the four combos at
+/// the first keep decision is cut short and none is kept; the keep decisions after one and two
+/// mulligans try none of them again. The game's four rehearsals are all still to run, so the
+/// seat's first main phase rehearses Thassa's Oracle with Demonic Consultation to a win.
+#[test]
+fn pregame_rehearsals_the_clock_cuts_short_leave_the_game_its_rehearsals() {
+    let db = integration_card_db();
+    let hand = [
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Grizzly Bears",
+        "Shivan Dragon",
+        "Wrath of God",
+        "Time Warp",
+    ];
+    let state = pregame_deck(&db, &hand, p0_declares());
+    let session = unrehearsed_session(&state, pregame_combos());
+    let mut hurried = create_config_for_players(AiDifficulty::Medium, Platform::Native, 2);
+    hurried.search.time_budget_ms = Some(1);
+    for mulligans in 0..3 {
+        let mut keep = state.clone();
+        keep.waiting_for = p0_declares_after(mulligans);
+        let contract = AiDecisionContract::issue(&keep, P0);
+        let mut rng = SmallRng::seed_from_u64(SEED);
+        choose_action_with_issued_contract(&keep, &hurried, &mut rng, &session, &contract)
+            .expect("P0 owes an answer");
+    }
+    assert!(
+        session.rehearsals(P0).is_empty(),
+        "{:?}",
+        session.rehearsals(P0)
+    );
+
+    let mut main = state.clone();
+    main.turn_number = 1;
+    main.active_player = P0;
+    main.priority_player = P0;
+    main.phase = Phase::PreCombatMain;
+    main.waiting_for = WaitingFor::Priority { player: P0 };
+    main.loop_detection = LoopDetectionMode::Interactive;
+    let config =
+        create_config_for_players(AiDifficulty::Medium, Platform::Native, 2).into_measurement(SEED);
+    let ai_players: HashSet<PlayerId> = [P0].into_iter().collect();
+    let ai_configs: HashMap<PlayerId, _> = [(P0, config)].into_iter().collect();
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    drop(run_ai_action(
+        &mut main,
+        &ai_players,
+        &ai_configs,
+        &mut rng,
+        &session,
+    ));
+    assert!(
+        matches!(
+            session.rehearsals(P0).as_slice(),
+            [(id, Rehearsal::Wins { .. })] if id == "consultation"
+        ),
+        "{:?}",
+        session.rehearsals(P0)
+    );
+}

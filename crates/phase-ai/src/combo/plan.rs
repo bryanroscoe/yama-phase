@@ -29,10 +29,17 @@
 //! What the loop made is kept either way, as the engine's loop certificates
 //! named it ([`Rehearsal`]).
 //!
-//! One combo is rehearsed a turn, at the seat's first decision in its own main
-//! phase, up to [`MAX_REHEARSALS`] a game. A host that has rehearsed a deck
-//! before can hand the results in ([`crate::session::AiSession::with_rehearsals`])
-//! and none are run.
+//! Before the first turn, at the seat's first keep decision or opening-hand
+//! bottoming (CR 103.5), every combo not yet rehearsed is rehearsed on a copy
+//! of the game set to the seat's own main phase ([`rehearse_pregame`]), so the
+//! keep decision and the cards it bottoms read what the seat can win with.
+//! The battlefield is empty then, so each search is as cheap as it will ever
+//! be. Each combo is tried there once a game. One the clock cut short is
+//! rehearsed in the game instead, one a turn, at the seat's first decision in
+//! its own main phase; the cut-short try is not counted. Either way a seat
+//! rehearses at most [`MAX_REHEARSALS`] a game. A host that has rehearsed a
+//! deck before can hand the results in
+//! ([`crate::session::AiSession::with_rehearsals`]) and none are run.
 //!
 //! ## Playing (every decision)
 //!
@@ -100,9 +107,10 @@ use engine::types::ability::{
 };
 use engine::types::card::{CardFace, LayoutKind, PrintedCardRef};
 use engine::types::card_type::{CardType, CoreType};
-use engine::types::game_state::{GameState, PlayerDeckPool};
+use engine::types::game_state::{GameState, LoopDetectionMode, PlayerDeckPool, WaitingFor};
 use engine::types::identifiers::{CardId, ObjectId};
 use engine::types::mana::ManaCost;
+use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 use engine::util::Deadline;
@@ -124,10 +132,19 @@ const MAX_REHEARSALS: usize = 4;
 /// The work one rehearsal search may spend. A line the live search can find is
 /// found well inside this; a combo that needs more is one the seat could not
 /// play in a real game either.
-const REHEARSAL_WORK: usize = 2500;
+const REHEARSAL_WORK: usize = 3500;
 
 /// Wall-clock budget of one rehearsal outside measurement mode.
 const REHEARSAL_BUDGET_MS: u32 = 1500;
+
+/// Wall-clock budget, outside measurement mode, shared by every rehearsal one
+/// decision before the first turn runs ([`rehearse_pregame`]): it bounds how
+/// long a keep decision waits on them.
+const PREGAME_BUDGET_MS: u32 = 3000;
+
+/// The least of [`PREGAME_BUDGET_MS`] a rehearsal before the first turn is
+/// started with: a search given less shows nothing.
+const MIN_PREGAME_SLICE_MS: u32 = 10;
 
 /// Lands a practice position has beyond the mana value of the cards it puts in
 /// hand: enough for an activation or two.
@@ -197,6 +214,10 @@ pub(crate) struct DeckPlan {
     last_turn: Option<u32>,
     /// Rehearsals run in this game.
     run: usize,
+    /// The combos a rehearsal before the first turn has tried, by catalog id:
+    /// each is tried there once a game, so a clock that cut one short is not
+    /// spent on it again at the next keep decision.
+    pregame_tried: HashSet<String>,
     /// The turns on which the seat held back a certified line it had found,
     /// waiting for a turn in which an opponent is less likely to answer it
     /// ([`super::timing`]).
@@ -1054,16 +1075,163 @@ pub(crate) fn rehearse_due(
     let Some(combo) = next_to_rehearse(state, player, session, combos) else {
         return;
     };
-    let deadline = if config.execution_mode.is_measurement() {
-        Deadline::none()
-    } else {
-        match config.search.time_budget_ms {
-            Some(0) => return,
-            Some(budget) => Deadline::after(budget.min(REHEARSAL_BUDGET_MS)),
-            None => Deadline::after(REHEARSAL_BUDGET_MS),
-        }
+    let Some(budget) = rehearsal_budget(config) else {
+        return;
+    };
+    let deadline = match budget {
+        RehearsalBudget::Unbounded => Deadline::none(),
+        RehearsalBudget::Ms(ms) => Deadline::after(ms),
     };
     keep_rehearsal(state, player, session, combo, RehearsalClock::of(deadline));
+}
+
+/// The wall-clock budget of one rehearsal.
+#[derive(Debug, Clone, Copy)]
+enum RehearsalBudget {
+    /// Measurement mode: bounded by work alone, so a run is reproducible.
+    Unbounded,
+    /// At most this many milliseconds.
+    Ms(u32),
+}
+
+/// The budget of one rehearsal `config` allows; `None` for a decision given no
+/// time to search outside measurement mode.
+fn rehearsal_budget(config: &AiConfig) -> Option<RehearsalBudget> {
+    if config.execution_mode.is_measurement() {
+        return Some(RehearsalBudget::Unbounded);
+    }
+    match config.search.time_budget_ms {
+        Some(0) => None,
+        Some(budget) => Some(RehearsalBudget::Ms(budget.min(REHEARSAL_BUDGET_MS))),
+        None => Some(RehearsalBudget::Ms(REHEARSAL_BUDGET_MS)),
+    }
+}
+
+/// The budget of one rehearsal for a configuration that searches for combo
+/// lines at all (`certify`: it looks ahead, over the real hidden zones rather
+/// than determinized samples); `None` for one that never does, or that gives a
+/// decision no time to search ([`rehearsal_budget`]).
+fn combo_search_budget(config: &AiConfig) -> Option<RehearsalBudget> {
+    if !config.play_lookahead || config.search.determinization_samples != 0 {
+        return None;
+    }
+    rehearsal_budget(config)
+}
+
+/// Rehearse, before the first turn (CR 103.5: while players decide whether to
+/// keep their opening hands, and put cards on the bottom), each of `player`'s
+/// combos not yet rehearsed, up to [`MAX_REHEARSALS`] a game, and keep what
+/// each showed, so the keep decision and the cards bottomed read the seat's
+/// wins. A combo whose cards are all in the opening hand is rehearsed too:
+/// there is no live search before the first turn to answer for it.
+///
+/// Each runs on [`pregame_practice_root`], where the battlefield is empty, and
+/// each combo is tried there once a game. Outside measurement mode they share
+/// one clock ([`PREGAME_BUDGET_MS`]); none starts with less than
+/// [`MIN_PREGAME_SLICE_MS`] of it left, and a combo the clock cut short is left
+/// for a rehearsal in the game without spending one of the game's
+/// [`MAX_REHEARSALS`]. Nothing is run for a configuration that never searches
+/// for a combo line ([`combo_search_budget`]).
+pub(crate) fn rehearse_pregame(
+    state: &GameState,
+    player: PlayerId,
+    config: &AiConfig,
+    session: &AiSession,
+) {
+    if !matches!(
+        state.waiting_for,
+        WaitingFor::MulliganDecision { .. } | WaitingFor::OpeningHandBottomCards { .. }
+    ) {
+        return;
+    }
+    let Some(combos) = session.combos.get(&player) else {
+        return;
+    };
+    let Some(budget) = combo_search_budget(config) else {
+        return;
+    };
+    rehearse_pregame_within(
+        state,
+        player,
+        session,
+        combos,
+        budget,
+        Deadline::after(PREGAME_BUDGET_MS),
+    );
+}
+
+/// [`rehearse_pregame`]'s rehearsals, each held to `budget` and, outside
+/// measurement mode, all to the `shared` clock.
+fn rehearse_pregame_within(
+    state: &GameState,
+    player: PlayerId,
+    session: &AiSession,
+    combos: &[CatalogCombo],
+    budget: RehearsalBudget,
+    shared: Deadline,
+) {
+    let due = untried_before_the_first_turn(player, session, combos);
+    if due.is_empty() {
+        return;
+    }
+    let root = pregame_practice_root(state, player);
+    for combo in due {
+        let deadline = match budget {
+            RehearsalBudget::Unbounded => Deadline::none(),
+            RehearsalBudget::Ms(each) => {
+                let left = shared.remaining().map_or(0, |left| {
+                    u32::try_from(left.as_millis()).unwrap_or(u32::MAX)
+                });
+                if left < MIN_PREGAME_SLICE_MS {
+                    break;
+                }
+                Deadline::after(each.min(left))
+            }
+        };
+        let rehearsed = rehearse_on(&root, player, combo, RehearsalClock::of(deadline));
+        record_rehearsal(session, player, combo, rehearsed, None);
+    }
+}
+
+/// `player`'s combos it has neither rehearsed nor tried before the first turn,
+/// at most as many as it may still run this game ([`MAX_REHEARSALS`]), in
+/// catalog order.
+fn untried_before_the_first_turn<'a>(
+    player: PlayerId,
+    session: &AiSession,
+    combos: &'a [CatalogCombo],
+) -> Vec<&'a CatalogCombo> {
+    let Ok(plans) = session.combo_plans.read() else {
+        return Vec::new();
+    };
+    let plan = plans.get(&player);
+    let left = MAX_REHEARSALS.saturating_sub(plan.map_or(0, |plan| plan.run));
+    combos
+        .iter()
+        .filter(|combo| {
+            !plan.is_some_and(|plan| {
+                plan.known.contains_key(&combo.id) || plan.pregame_tried.contains(&combo.id)
+            })
+        })
+        .take(left)
+        .collect()
+}
+
+/// The position a rehearsal before the first turn starts from: `state` with
+/// `player` active and to act in its precombat main phase on the first turn,
+/// the stack empty and loop detection interactive (CR 117.1a, CR 732.2a), so a
+/// rehearsal may start there ([`certify::search_may_start`]). Every card stays
+/// where it is: the opening hand in hand, the rest in the library.
+fn pregame_practice_root(state: &GameState, player: PlayerId) -> GameState {
+    let mut root = state.clone();
+    root.active_player = player;
+    root.priority_player = player;
+    root.phase = Phase::PreCombatMain;
+    root.turn_number = state.turn_number.max(1);
+    root.waiting_for = WaitingFor::Priority { player };
+    root.loop_detection = LoopDetectionMode::Interactive;
+    root.stack.clear();
+    root
 }
 
 /// Rehearse `combo` for `player` on `clock` and keep what it showed, a game's
@@ -1075,36 +1243,75 @@ fn keep_rehearsal(
     combo: &CatalogCombo,
     clock: RehearsalClock,
 ) {
-    let Rehearsed { outcome, cut_short } =
-        rehearse_within(state, player, combo, clock, GAME_SET_OUT_PAYOFFS).unwrap_or_else(|| {
-            Rehearsed {
-                outcome: Rehearsal::NoWin,
-                cut_short: clock.searches.expired(),
-            }
-        });
+    let rehearsed = rehearse_on(state, player, combo, clock);
+    record_rehearsal(session, player, combo, rehearsed, Some(state.turn_number));
+}
+
+/// Rehearse `combo` for `player` from `state` on `clock`, a game's rehearsal
+/// ([`GAME_SET_OUT_PAYOFFS`]). A position no rehearsal can start from shows no
+/// win.
+fn rehearse_on(
+    state: &GameState,
+    player: PlayerId,
+    combo: &CatalogCombo,
+    clock: RehearsalClock,
+) -> Rehearsed {
+    rehearse_within(state, player, combo, clock, GAME_SET_OUT_PAYOFFS).unwrap_or_else(|| {
+        Rehearsed {
+            outcome: Rehearsal::NoWin,
+            cut_short: clock.searches.expired(),
+        }
+    })
+}
+
+/// Keep what rehearsing `combo` showed in `player`'s plan, counting the
+/// rehearsal against [`MAX_REHEARSALS`]. A rehearsal in the game names its
+/// `turn`, so the seat runs no other that turn; one before the first turn names
+/// none, is marked tried before the first turn, and counts only if the clock
+/// did not cut it short, so a slow machine or a short budget before the first
+/// turn leaves the game its rehearsals.
+fn record_rehearsal(
+    session: &AiSession,
+    player: PlayerId,
+    combo: &CatalogCombo,
+    Rehearsed { outcome, cut_short }: Rehearsed,
+    turn: Option<u32>,
+) {
     // A rehearsal the clock cut short before main's own searches were done
     // showed nothing either way ([`Rehearsed::cut_short`]). It is not kept as an
     // answer, so a later turn may try the combo again. A payoff pass the clock
     // cuts off still keeps main's answer (`Makes` / `NoWin`), so a later combo is
     // not starved of rehearsals; a faster machine might have found the payoff's
     // `Wins`, so that answer can depend on this machine's speed.
-    tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, "combo rehearsed");
+    tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, ?turn, "combo rehearsed");
     if let Ok(mut plans) = session.combo_plans.write() {
         let plan = plans.entry(player).or_default();
         if !cut_short {
             plan.known.insert(combo.id.clone(), outcome);
         }
-        plan.last_turn = Some(state.turn_number);
-        plan.run += 1;
+        match turn {
+            Some(turn) => {
+                plan.last_turn = Some(turn);
+                plan.run += 1;
+            }
+            None => {
+                plan.pregame_tried.insert(combo.id.clone());
+                if !cut_short {
+                    plan.run += 1;
+                }
+            }
+        }
     }
 }
 
 /// Whether `player`'s next decision at `state`, made with `config`, would
-/// rehearse a combo or search for a combo line. Both need the game's loop
-/// detection to be interactive, so a host that shows the AI a copy of the game
-/// with detection off (it is slower) asks this first and hands over the game
-/// itself when it is true. The later steps of a line already found need no
-/// such care: they are read from the session.
+/// rehearse a combo or search for a combo line in its own main phase. Both
+/// need the game's loop detection to be interactive, so a host that shows the
+/// AI a copy of the game with detection off (it is slower) asks this first and
+/// hands over the game itself when it is true. The rehearsals before the first
+/// turn ([`rehearse_pregame`]) need no such care: they run on a practice copy
+/// with detection on. Nor do the later steps of a line already found: they
+/// are read from the session.
 pub fn combo_work_due(
     state: &GameState,
     session: &AiSession,
@@ -1114,11 +1321,7 @@ pub fn combo_work_due(
     let Some(combos) = session.combos.get(&player) else {
         return false;
     };
-    // The configurations that never search for a line (`certify`).
-    if !config.play_lookahead
-        || config.search.determinization_samples != 0
-        || config.search.time_budget_ms == Some(0)
-    {
+    if combo_search_budget(config).is_none() {
         return false;
     }
     !combos.is_empty()
@@ -3993,5 +4196,142 @@ mod tests {
         assert_eq!(certain(&state), 1, "control: the exiled Island is seen");
         state.objects.get_mut(&exiled).unwrap().face_down = true;
         assert_eq!(certain(&state), 0);
+    }
+
+    /// P0's game before the first turn: Thassa's Oracle, Demonic Consultation and Tainted
+    /// Pact in its library among lands, lands in its hand, its deck list registered and the
+    /// card database attached.
+    fn before_the_first_turn() -> GameState {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        let library = [
+            "Thassa's Oracle",
+            "Demonic Consultation",
+            "Tainted Pact",
+            "Snow-Covered Island",
+            "Snow-Covered Swamp",
+            "Spirebluff Canal",
+            "Sunken Hollow",
+        ];
+        for card in library {
+            scenario.add_real_card(P0, card, Zone::Library, db);
+        }
+        for card in ["Island", "Swamp", "Mountain"] {
+            scenario.add_real_card(P0, card, Zone::Hand, db);
+        }
+        for _ in 0..3 {
+            scenario.add_real_card(P1, "Island", Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        state.card_db = Some(crate::test_support::shared_integration_card_db_handle());
+        state.turn_number = 0;
+        state
+    }
+
+    fn consultation() -> CatalogCombo {
+        combo("consultation", &["Thassa's Oracle", "Demonic Consultation"])
+    }
+
+    fn pact() -> CatalogCombo {
+        combo("pact", &["Thassa's Oracle", "Tainted Pact"])
+    }
+
+    /// What P0's plan holds: the combos tried before the first turn, the outcomes kept, and
+    /// the rehearsals counted against [`MAX_REHEARSALS`].
+    fn p0_plan(session: &AiSession) -> (Vec<String>, Vec<String>, usize) {
+        let plans = session.combo_plans.read().unwrap();
+        let Some(plan) = plans.get(&P0) else {
+            return (Vec::new(), Vec::new(), 0);
+        };
+        let mut tried: Vec<String> = plan.pregame_tried.iter().cloned().collect();
+        tried.sort();
+        let mut known: Vec<String> = plan.known.keys().cloned().collect();
+        known.sort();
+        (tried, known, plan.run)
+    }
+
+    /// With less than [`MIN_PREGAME_SLICE_MS`] of the shared clock left, no rehearsal starts.
+    #[test]
+    fn no_pregame_rehearsal_starts_on_less_than_the_least_slice() {
+        let state = before_the_first_turn();
+        let session = AiSession::from_game(&state).with_combos(P0, vec![consultation(), pact()]);
+        rehearse_pregame_within(
+            &state,
+            P0,
+            &session,
+            &session.combos[&P0],
+            RehearsalBudget::Ms(REHEARSAL_BUDGET_MS),
+            Deadline::after(MIN_PREGAME_SLICE_MS - 1),
+        );
+        assert_eq!(p0_plan(&session), (Vec::new(), Vec::new(), 0));
+    }
+
+    /// Margin over [`MIN_PREGAME_SLICE_MS`] for the shared clock of the tests whose first
+    /// rehearsal it cuts short: room for the setup before the first slice on a busy machine, far
+    /// under what Tainted Pact's rehearsal takes uncut here (hundreds of milliseconds).
+    const CUT_SHORT_CLOCK_MS: u32 = MIN_PREGAME_SLICE_MS + 50;
+
+    /// A rehearsal that spends the shared clock leaves less than the least slice, so no other
+    /// starts: the first combo is cut short, tried, kept as nothing and not counted, and the
+    /// second is not started.
+    #[test]
+    fn a_pregame_rehearsal_that_spends_the_shared_clock_leaves_no_slice_for_the_next() {
+        let state = before_the_first_turn();
+        let session = AiSession::from_game(&state).with_combos(P0, vec![pact(), consultation()]);
+        rehearse_pregame_within(
+            &state,
+            P0,
+            &session,
+            &session.combos[&P0],
+            RehearsalBudget::Ms(REHEARSAL_BUDGET_MS),
+            Deadline::after(CUT_SHORT_CLOCK_MS),
+        );
+        assert_eq!(p0_plan(&session), (vec!["pact".to_string()], Vec::new(), 0));
+    }
+
+    /// A combo whose rehearsal before the first turn was cut short is not tried again at the
+    /// next keep decision, however much time that one has, and is still rehearsed in the game:
+    /// at the seat's first main phase, as the game's first counted rehearsal. (That such a combo
+    /// wins there is pinned end to end by the `combo_execution` integration test
+    /// `pregame_rehearsals_the_clock_cuts_short_leave_the_game_its_rehearsals`.)
+    #[test]
+    fn a_cut_short_pregame_combo_waits_for_the_game_and_is_rehearsed_there() {
+        let state = before_the_first_turn();
+        let session = AiSession::from_game(&state).with_combos(P0, vec![pact()]);
+        let combos = session.combos[&P0].clone();
+        let tried = (vec!["pact".to_string()], Vec::new(), 0);
+        rehearse_pregame_within(
+            &state,
+            P0,
+            &session,
+            &combos,
+            RehearsalBudget::Ms(REHEARSAL_BUDGET_MS),
+            Deadline::after(CUT_SHORT_CLOCK_MS),
+        );
+        assert_eq!(p0_plan(&session), tried);
+        rehearse_pregame_within(
+            &state,
+            P0,
+            &session,
+            &combos,
+            RehearsalBudget::Unbounded,
+            Deadline::after(PREGAME_BUDGET_MS),
+        );
+        assert_eq!(p0_plan(&session), tried);
+
+        let main = pregame_practice_root(&state, P0);
+        let config = crate::config::create_config(
+            crate::config::AiDifficulty::Medium,
+            crate::config::Platform::Native,
+        )
+        .into_measurement(7);
+        rehearse_due(&main, P0, &config, &session, &combos);
+        assert_eq!(
+            p0_plan(&session),
+            (vec!["pact".to_string()], vec!["pact".to_string()], 1)
+        );
     }
 }
