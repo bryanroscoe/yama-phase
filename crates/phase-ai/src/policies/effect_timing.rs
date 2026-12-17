@@ -9,6 +9,7 @@ use engine::game::combat::{
     defending_player_for_attacker, is_on_attacking_team, MaximumBlockDeclarationBlockability,
 };
 use engine::game::commander::commander_tax;
+use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
@@ -591,21 +592,21 @@ pub(super) fn reactive_spell_is_idle(
     player: PlayerId,
     object: &GameObject,
 ) -> bool {
-    reactive_spell_is_idle_in(state, player, object, CombatTrickWindow::AttackUnderWay)
+    reactive_spell_is_idle_in(state, player, object, &CombatTrickWindow::AttackUnderWay)
 }
 
 /// When a combat trick has its answer ([`ReactiveMode::CombatTrick`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CombatTrickWindow {
     /// An attack under way, from declare attackers until regular combat
     /// damage is dealt.
     AttackUnderWay,
     /// An attack still to come this turn: the trick is cast in the main phase
     /// before combat with mana that empties when that phase ends (CR 106.4),
-    /// so it cannot wait for the attack, and a creature that can attack is
-    /// there to take it. Ritual-funded casts only; the timing policy's own
-    /// judgement keeps [`CombatTrickWindow::AttackUnderWay`].
-    AttackToCome,
+    /// so it cannot wait for the attack, and `attackers` are the creatures
+    /// that can attack to take it. Ritual-funded casts only; the timing
+    /// policy's own judgement keeps [`CombatTrickWindow::AttackUnderWay`].
+    AttackToCome { attackers: Vec<ObjectId> },
 }
 
 /// [`reactive_spell_is_idle`] with combat tricks answered in `window`.
@@ -613,11 +614,12 @@ pub(super) fn reactive_spell_is_idle_in(
     state: &GameState,
     player: PlayerId,
     object: &GameObject,
-    window: CombatTrickWindow,
+    window: &CombatTrickWindow,
 ) -> bool {
     reactive_face_is_idle(
         state,
         player,
+        object.id,
         &object.card_types,
         has_flash(object),
         &object.abilities,
@@ -627,14 +629,15 @@ pub(super) fn reactive_spell_is_idle_in(
 
 /// [`reactive_spell_is_idle_in`] for one face's characteristics, such as an
 /// Adventure or the back face of a split card, which is cast with its own
-/// characteristics (CR 709.3b + CR 715.3b).
+/// characteristics (CR 709.3b + CR 715.3b). `source` is the card.
 pub(super) fn reactive_face_is_idle(
     state: &GameState,
     player: PlayerId,
+    source: ObjectId,
     card_types: &CardType,
     flash: bool,
     abilities: &[AbilityDefinition],
-    window: CombatTrickWindow,
+    window: &CombatTrickWindow,
 ) -> bool {
     let instant_speed = card_types.core_types.contains(&CoreType::Instant) || flash;
     let mut modes = abilities
@@ -643,16 +646,16 @@ pub(super) fn reactive_face_is_idle(
         .peekable();
     instant_speed
         && modes.peek().is_some()
-        && modes.all(|mode| mode_is_idle(state, player, mode, window))
+        && modes.all(|mode| mode_is_idle(state, player, source, mode, window))
 }
 
 /// What a reactive spell mode answers ([`reactive_spell_is_idle`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ReactiveMode {
+enum ReactiveMode<'a> {
     /// A spell or ability on the stack, as the target of a counter or redirect.
     StackObject,
-    /// An attack in progress.
-    CombatTrick,
+    /// An attack, for a trick whose creature is its `target` when it has one.
+    CombatTrick { target: Option<&'a TargetFilter> },
     /// An opposing permanent or spell of one of these colours, as the only
     /// legal target ("target blue permanent").
     ColourTarget(Vec<ManaColor>),
@@ -661,30 +664,52 @@ enum ReactiveMode {
     ColourCondition(Vec<ManaColor>),
 }
 
-impl ReactiveMode {
+impl ReactiveMode<'_> {
     /// Whether the mode needs this answer as a target to be cast at all
     /// (CR 601.2c): without it, riders on the same mode never happen either.
     fn is_required_target(&self) -> bool {
         match self {
             Self::StackObject | Self::ColourTarget(_) => true,
-            Self::CombatTrick | Self::ColourCondition(_) => false,
+            Self::CombatTrick { .. } | Self::ColourCondition(_) => false,
         }
     }
 
-    fn has_answer(&self, state: &GameState, player: PlayerId, window: CombatTrickWindow) -> bool {
-        match self {
-            Self::StackObject => state.stack.iter().any(|entry| entry.controller != player),
-            Self::CombatTrick if window == CombatTrickWindow::AttackToCome => true,
+    fn has_answer(
+        &self,
+        state: &GameState,
+        player: PlayerId,
+        source: ObjectId,
+        window: &CombatTrickWindow,
+    ) -> bool {
+        match (self, window) {
+            (Self::StackObject, _) => state.stack.iter().any(|entry| entry.controller != player),
+            // CR 601.2c: a targeted trick cast before combat needs a creature
+            // that will attack among its legal targets now; "target attacking
+            // creature" has none. An untargeted trick reaches them all.
+            (Self::CombatTrick { target }, CombatTrickWindow::AttackToCome { attackers }) => {
+                match target {
+                    Some(filter) => {
+                        let context = FilterContext::from_source_with_controller(source, player);
+                        attackers
+                            .iter()
+                            .any(|id| matches_target_filter(state, *id, filter, &context))
+                    }
+                    None => !attackers.is_empty(),
+                }
+            }
             // CR 508 / CR 509 / CR 510.4: an attack is under way from declare
             // attackers until regular combat damage is dealt.
-            Self::CombatTrick => state.combat.as_ref().is_some_and(|combat| {
-                !combat.attackers.is_empty()
-                    && (matches!(
-                        state.phase,
-                        Phase::DeclareAttackers | Phase::DeclareBlockers
-                    ) || (state.phase == Phase::CombatDamage && !combat.regular_damage_done))
-            }),
-            Self::ColourTarget(colours) | Self::ColourCondition(colours) => {
+            (Self::CombatTrick { .. }, CombatTrickWindow::AttackUnderWay) => {
+                state.combat.as_ref().is_some_and(|combat| {
+                    !combat.attackers.is_empty()
+                        && (matches!(
+                            state.phase,
+                            Phase::DeclareAttackers | Phase::DeclareBlockers
+                        ) || (state.phase == Phase::CombatDamage
+                            && !combat.regular_damage_done))
+                })
+            }
+            (Self::ColourTarget(colours) | Self::ColourCondition(colours), _) => {
                 let opposing_spells = state
                     .stack
                     .iter()
@@ -718,8 +743,9 @@ impl ReactiveMode {
 fn mode_is_idle(
     state: &GameState,
     player: PlayerId,
+    source: ObjectId,
     ability: &AbilityDefinition,
-    window: CombatTrickWindow,
+    window: &CombatTrickWindow,
 ) -> bool {
     let condition_colours = match &ability.condition {
         Some(AbilityCondition::TargetMatchesFilter { filter, .. }) => filter_colours(filter),
@@ -730,7 +756,7 @@ fn mode_is_idle(
     for (index, effect) in collect_chain_effects(ability).into_iter().enumerate() {
         let reactive = reactive_effect(effect);
         if reactive.as_ref().is_some_and(|answer| {
-            answer.is_required_target() && !answer.has_answer(state, player, window)
+            answer.is_required_target() && !answer.has_answer(state, player, source, window)
         }) {
             return true;
         }
@@ -746,13 +772,15 @@ fn mode_is_idle(
         && !answers.is_empty()
         && answers
             .iter()
-            .all(|answer| !answer.has_answer(state, player, window))
+            .all(|answer| !answer.has_answer(state, player, source, window))
 }
 
 /// See [`mode_is_idle`].
-fn reactive_effect(effect: &Effect) -> Option<ReactiveMode> {
+fn reactive_effect(effect: &Effect) -> Option<ReactiveMode<'_>> {
     if effect_is_positive_combat_trick(effect) {
-        return Some(ReactiveMode::CombatTrick);
+        return Some(ReactiveMode::CombatTrick {
+            target: extract_target_filter(effect),
+        });
     }
     let filter = extract_target_filter(effect)?;
     if filter_targets_stack(filter) {

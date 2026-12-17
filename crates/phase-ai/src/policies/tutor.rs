@@ -1,6 +1,7 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-use engine::game::casting::display_spell_cost;
+use engine::game::casting::can_pay_cost_after_auto_tap;
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::turn_control::turn_decision_maker;
@@ -27,6 +28,7 @@ use crate::features::DeckFeatures;
 use super::activation::turn_only;
 use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
+use super::ritual_sink::{spell_cost_now, sum_mana_costs};
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
 
@@ -174,8 +176,8 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 ///
 /// * a spell or ability on the stack, anyone's, that draws the AI a card
 ///   ([`node_draws_for`]);
-/// * another spell in hand that draws, castable in this window and affordable
-///   beside the tutor;
+/// * another spell in hand that draws, castable in this window and payable
+///   together with the tutor;
 /// * an ability on a card in hand that draws (cycling, CR 702.29a, or another
 ///   hand-activated draw);
 /// * an activated ability on its battlefield that draws, whatever it costs;
@@ -205,8 +207,29 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         ctx.state.phase,
         Phase::PreCombatMain | Phase::PostCombatMain
     );
-    let left_after_tutor = crate::zone_eval::available_mana(ctx.state, ctx.ai_player)
-        .saturating_sub(mana_value_now(ctx, tutor));
+    // CR 601.2f + CR 601.2h: the tutor and the draw spell are paid together,
+    // at their costs now. `available_mana` counts sources, one mana each, so
+    // when that count is short `mana_capacity` reads what every source really
+    // makes (a rock that taps for {C}{C}); an auto-pay probe of the two costs
+    // together then settles colour.
+    let available = crate::zone_eval::available_mana(ctx.state, ctx.ai_player);
+    let capacity = OnceCell::new();
+    let tutor_cost = spell_cost_now(ctx, tutor);
+    let castable_beside_tutor = |card: &GameObject| {
+        let card_cost = spell_cost_now(ctx, card);
+        let total = tutor_cost
+            .mana_value()
+            .saturating_add(card_cost.mana_value());
+        let fits = total <= available
+            || total
+                <= *capacity.get_or_init(|| crate::reach::mana_capacity(ctx.state, ctx.ai_player));
+        fits && can_pay_cost_after_auto_tap(
+            ctx.state,
+            ctx.ai_player,
+            card.id,
+            &sum_mana_costs([&tutor_cost, &card_cost]),
+        )
+    };
     let hand_draw = ctx
         .state
         .players
@@ -226,7 +249,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                             .iter()
                             .filter(|ability| ability.kind == AbilityKind::Spell)
                             .any(draws)
-                        && mana_value_now(ctx, card) <= left_after_tutor;
+                        && castable_beside_tutor(card);
                     let activation_draws = card
                         .keywords
                         .iter()
@@ -350,13 +373,6 @@ fn scope_may_include(scope: &PlayerFilter, controller: PlayerId, player: PlayerI
         | PlayerFilter::TargetPlayer
         | PlayerFilter::DeclaredPlayers { .. } => true,
     }
-}
-
-/// CR 601.2f: what casting `card` costs now by mana value, after cost
-/// increases and reductions, else its printed mana value.
-fn mana_value_now(ctx: &PolicyContext<'_>, card: &GameObject) -> u32 {
-    display_spell_cost(ctx.state, ctx.ai_player, card.id)
-        .map_or_else(|| card.mana_cost.mana_value(), |cost| cost.mana_value())
 }
 
 /// Whether a triggered ability of the AI's can still trigger later in its own
@@ -1448,6 +1464,62 @@ mod tests {
         };
         assert_eq!(with_reducer(true), "tutor_score");
         assert_eq!(with_reducer(false), "tutor_hold_for_next_draw");
+    }
+
+    /// A Swamp, an Island, and a rock that taps for {C}{C} make four mana
+    /// from three sources: the {B} tutor and a {2}{U} draw sorcery are paid
+    /// together, so the hold is released. With a rock that taps for {C} they
+    /// cost more than the board makes, and with two {C}{C} rocks and no
+    /// Island the {U} is missing, so the tutor waits.
+    #[test]
+    fn a_draw_spell_paid_by_a_multi_mana_source_releases_the_hold() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let verdict = |second_land: ManaColor, rocks: &[&str]| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario.add_basic_land(P0, second_land);
+            for (index, rock) in rocks.iter().enumerate() {
+                scenario.add_artifact_from_oracle(P0, &format!("Rock {index}"), rock);
+            }
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Top Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Black],
+                    generic: 0,
+                })
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Draw Sorcery", false, "Draw two cards.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 2,
+                });
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(
+            verdict(ManaColor::Blue, &["{T}: Add {C}{C}."]),
+            "tutor_score"
+        );
+        assert_eq!(
+            verdict(ManaColor::Blue, &["{T}: Add {C}."]),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            verdict(ManaColor::Black, &["{T}: Add {C}{C}.", "{T}: Add {C}{C}."]),
+            "tutor_hold_for_next_draw"
+        );
     }
 
     /// A draw on the stack releases the hold when it draws the AI a card,
