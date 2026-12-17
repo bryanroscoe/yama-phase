@@ -21103,8 +21103,9 @@ fn collect_sorted_auto_tap_source_options(
         let is_land = obj.is_some_and(|o| o.card_types.core_types.contains(&CoreType::Land));
         let is_creature =
             obj.is_some_and(|o| o.card_types.core_types.contains(&CoreType::Creature));
-        let row_is_free_colorless =
-            option.atomic_combination.is_none() && option.mana_type == ManaType::Colorless;
+        let row_is_free_colorless = option.atomic_combination.is_none()
+            && option.mana_type == ManaType::Colorless
+            && option.penalty == mana_sources::ManaSourcePenalty::None;
         let card_tier: u32 = if deprioritize_source == Some(option.object_id) {
             5
         } else if is_land && is_creature {
@@ -22156,6 +22157,37 @@ enum AutoTapFunding {
     IndependentSubCosts,
 }
 
+/// Engine heuristic (no CR): how Phase 2 ranks a color-locked generic source
+/// whose activation harms its controller (Ancient Tomb's `{C}{C}`, Hall of the
+/// Bandit Lord's `{C}`, an Eldrazi Spawn's sacrifice), and when sacrifice rows
+/// (Treasure, Lotus Petal) and rows with a mana activation cost (a Signet) may
+/// pay. Auto-pay spends such a row only when it has to.
+#[derive(Clone, Copy)]
+enum PenalizedColorLockedOrder<'a> {
+    /// Rank every penalized color-locked row in class 2, behind painless lands.
+    /// The only pass where sacrifice rows and rows with a mana activation cost
+    /// pay.
+    DemoteAll,
+    /// Skip every penalized color-locked row, every sacrifice row, and every
+    /// row with a mana activation cost.
+    SkipAll,
+    /// Rank these sources in class 0 and skip every other penalized
+    /// color-locked row, every sacrifice row, and every row with a mana
+    /// activation cost.
+    PromoteSet(&'a HashSet<ObjectId>),
+    /// Rank every penalized color-locked row in class 0 with the free ones.
+    PromoteAll,
+}
+
+/// Phase 2's rows and generic demand while it assigns generic mana.
+#[derive(Clone)]
+struct GenericPlan {
+    to_tap: Vec<ManaSourceOption>,
+    used_sources: HashSet<ObjectId>,
+    remaining_generic: usize,
+    credited_surplus: usize,
+}
+
 /// Source ordering is a pure planning choice, not a persisted payment policy.
 #[derive(Clone, Copy)]
 enum AutoTapSourceOrder {
@@ -22454,7 +22486,7 @@ fn plan_auto_tap_rows_in_order(
     // even a free Lotus's surplus can be spent on a different source's cost.
     // Unverified costed plans retain the prior conservative funding allowance;
     // independently funded plans are accepted only after the sub-cost proof.
-    let mut credited_surplus = if funding == AutoTapFunding::Conservative
+    let credited_surplus = if funding == AutoTapFunding::Conservative
         && to_tap
             .iter()
             .any(|option| mana_source_has_mana_sub_cost(state, option))
@@ -22476,7 +22508,11 @@ fn plan_auto_tap_rows_in_order(
     //             Stone) fills generic before a colored land is tapped. A
     //             colorless row of a multicolor nonbasic land is excluded: it
     //             stays flexible at the object level and must not leapfrog a
-    //             basic land.
+    //             basic land. A penalized color-locked row (Ancient Tomb, Hall
+    //             of the Bandit Lord, an Eldrazi Spawn) is skipped unless a
+    //             multi-mana one is promoted to class 0 because its penalty is
+    //             unavoidable, and ranks in class 2 in the last-resort pass
+    //             (see below).
     //   class 1 — basic lands.
     //   class 2 — other flexible single-mana sources, including colorless rows
     //             of multicolor nonbasic lands.
@@ -22490,90 +22526,220 @@ fn plan_auto_tap_rows_in_order(
     // were skipped here, which stranded Sol Ring (a combo with no non-combo
     // sibling ability) and made spells payable only by colorless rocks read as
     // uncastable in the shared affordability preview.
-    let generic_priority = |option: &ManaSourceOption| -> u8 {
-        let color_locked = match &option.atomic_combination {
+    let is_multicolor_nonbasic_land = |option: &ManaSourceOption| {
+        option.source_could_produce_two_or_more_colors
+            && state.objects.get(&option.object_id).is_some_and(|obj| {
+                obj.card_types
+                    .core_types
+                    .contains(&crate::types::card_type::CoreType::Land)
+                    && !obj
+                        .card_types
+                        .supertypes
+                        .contains(&crate::types::card_type::Supertype::Basic)
+            })
+    };
+    // A row whose every unit is colorless, outside a multicolor nonbasic land.
+    let color_locked = |option: &ManaSourceOption| {
+        let all_colorless = match &option.atomic_combination {
             Some(combo) => combo.iter().all(|m| *m == ManaType::Colorless),
             None => option.mana_type == ManaType::Colorless,
         };
-        let object = state.objects.get(&option.object_id);
-        let is_basic_land = object.is_some_and(|obj| {
-            obj.card_types
-                .core_types
-                .contains(&crate::types::card_type::CoreType::Land)
-                && obj
-                    .card_types
-                    .supertypes
-                    .contains(&crate::types::card_type::Supertype::Basic)
-        });
-        let is_multicolor_nonbasic_land = object.is_some_and(|obj| {
-            obj.card_types
-                .core_types
-                .contains(&crate::types::card_type::CoreType::Land)
-                && !obj
-                    .card_types
-                    .supertypes
-                    .contains(&crate::types::card_type::Supertype::Basic)
-                && option.source_could_produce_two_or_more_colors
-        });
-        if color_locked && !is_multicolor_nonbasic_land {
-            0
-        } else if is_basic_land {
-            1
-        } else if option.atomic_combination.is_none() {
-            2
+        all_colorless && !is_multicolor_nonbasic_land(option)
+    };
+    let penalized_color_locked = |option: &ManaSourceOption| {
+        option.penalty != mana_sources::ManaSourcePenalty::None && color_locked(option)
+    };
+    // A sacrificed permanent never comes back, so sacrifice rows wait for the
+    // last-resort pass. So do rows with a mana activation cost: their width is
+    // gross output, and the earlier passes count it as net.
+    let held_for_last_pass = |option: &ManaSourceOption| {
+        option.penalty == mana_sources::ManaSourcePenalty::Sacrifices
+            || mana_source_has_mana_sub_cost(state, option)
+    };
+    // `None` skips the row.
+    let generic_priority =
+        |option: &ManaSourceOption, order: PenalizedColorLockedOrder<'_>| -> Option<u8> {
+            if held_for_last_pass(option)
+                && matches!(
+                    order,
+                    PenalizedColorLockedOrder::SkipAll | PenalizedColorLockedOrder::PromoteSet(_)
+                )
+            {
+                return None;
+            }
+            if penalized_color_locked(option) {
+                return match order {
+                    PenalizedColorLockedOrder::DemoteAll => Some(2),
+                    PenalizedColorLockedOrder::SkipAll => None,
+                    PenalizedColorLockedOrder::PromoteSet(promoted) => {
+                        promoted.contains(&option.object_id).then_some(0)
+                    }
+                    PenalizedColorLockedOrder::PromoteAll => Some(0),
+                };
+            }
+            let is_basic_land = state.objects.get(&option.object_id).is_some_and(|obj| {
+                obj.card_types
+                    .core_types
+                    .contains(&crate::types::card_type::CoreType::Land)
+                    && obj
+                        .card_types
+                        .supertypes
+                        .contains(&crate::types::card_type::Supertype::Basic)
+            });
+            Some(if color_locked(option) {
+                0
+            } else if is_basic_land {
+                1
+            } else if option.atomic_combination.is_none() {
+                2
+            } else {
+                3
+            })
+        };
+    // CR 107.4b + CR 106.6: one eligible scalar is width one. Only
+    // projected/atomic output needs a materialized per-producer view.
+    let is_scalar = |option: &ManaSourceOption| {
+        option.atomic_combination.is_none()
+            && projected_mana_output(option, output_projection).is_none()
+    };
+    let generic_width = |option: &ManaSourceOption| -> usize {
+        if is_scalar(option) {
+            usize::from(option_satisfies(
+                option,
+                &[],
+                false,
+                None,
+                output_projection,
+                payment_context,
+            ))
         } else {
-            3
+            option_units_for_context(option, payment_context, output_projection).len()
         }
     };
-    for class in 0u8..=3 {
-        if remaining_generic == 0 {
-            break;
-        }
-        for option in available {
-            if remaining_generic == 0 {
+    let fill_generic = |plan: &mut GenericPlan, order: PenalizedColorLockedOrder<'_>| {
+        for class in 0u8..=3 {
+            if plan.remaining_generic == 0 {
                 break;
             }
-            if generic_priority(option) != class {
-                continue;
-            }
-            // CR 107.4b + CR 106.6: one eligible scalar is width one. Only
-            // projected/atomic output needs a materialized per-producer view.
-            let scalar = option.atomic_combination.is_none()
-                && projected_mana_output(option, output_projection).is_none();
-            let eligible_width = if scalar {
-                usize::from(option_satisfies(
-                    option,
-                    &[],
-                    false,
-                    None,
-                    output_projection,
-                    payment_context,
-                ))
-            } else {
-                option_units_for_context(option, payment_context, output_projection).len()
-            };
-            if eligible_width == 0 {
-                continue;
-            }
-            if used_sources.insert(option.object_id) {
-                #[cfg(test)]
-                if scalar {
-                    record_auto_tap_row_work(option, output_projection, "generic width");
+            for option in available {
+                if plan.remaining_generic == 0 {
+                    break;
                 }
-                // CR 118.10: a costed source selected for generic demand can
-                // also consume earlier surplus. Revoke that credit before
-                // continuing the same ordered scan for the missing funding.
-                if funding == AutoTapFunding::Conservative
-                    && mana_source_has_mana_sub_cost(state, option)
-                {
-                    remaining_generic += credited_surplus;
-                    credited_surplus = 0;
+                if generic_priority(option, order) != Some(class) {
+                    continue;
                 }
-                to_tap.push(option.clone());
-                remaining_generic = remaining_generic.saturating_sub(eligible_width);
+                let eligible_width = generic_width(option);
+                if eligible_width == 0 {
+                    continue;
+                }
+                if plan.used_sources.insert(option.object_id) {
+                    #[cfg(test)]
+                    if is_scalar(option) {
+                        record_auto_tap_row_work(option, output_projection, "generic width");
+                    }
+                    // CR 118.10: a costed source selected for generic demand can
+                    // also consume earlier surplus. Revoke that credit before
+                    // continuing the same ordered scan for the missing funding.
+                    if funding == AutoTapFunding::Conservative
+                        && mana_source_has_mana_sub_cost(state, option)
+                    {
+                        plan.remaining_generic += plan.credited_surplus;
+                        plan.credited_surplus = 0;
+                    }
+                    plan.to_tap.push(option.clone());
+                    plan.remaining_generic = plan.remaining_generic.saturating_sub(eligible_width);
+                }
             }
         }
+    };
+    let mut plan = GenericPlan {
+        to_tap,
+        used_sources,
+        remaining_generic,
+        credited_surplus,
+    };
+    if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
+        // At most three linear passes. First pay without penalized color-locked
+        // rows, sacrifice rows, or rows with a mana activation cost. If that
+        // falls short, promote multi-mana
+        // penalized color-locked rows (Ancient Tomb's `{C}{C}`) in source order
+        // until their extra mana covers the shortfall, and pay with those spent
+        // first and the other skipped rows still unused: one penalty then pays
+        // two or more generic. A single-mana penalized row (Hall of the Bandit
+        // Lord), a sacrifice row (Crystal Vein's `{C}{C}` included), or a row
+        // with a mana activation cost is never promoted. If that still falls
+        // short, rank every penalized color-locked row in class 2 and let the
+        // held rows pay.
+        let first_new_row = plan.to_tap.len();
+        let plan_with = |order: PenalizedColorLockedOrder<'_>| {
+            let mut candidate = plan.clone();
+            fill_generic(&mut candidate, order);
+            candidate
+        };
+        let first_pass = plan_with(PenalizedColorLockedOrder::SkipAll);
+        plan = if first_pass.remaining_generic == 0 {
+            first_pass
+        } else {
+            let shortfall = first_pass.remaining_generic;
+            let first_pass_width: HashMap<ObjectId, usize> = first_pass.to_tap[first_new_row..]
+                .iter()
+                .map(|option| (option.object_id, generic_width(option)))
+                .collect();
+            let mut promoted = HashSet::new();
+            let mut gained = 0usize;
+            for option in available {
+                if gained >= shortfall {
+                    break;
+                }
+                if plan.used_sources.contains(&option.object_id)
+                    || !penalized_color_locked(option)
+                    || held_for_last_pass(option)
+                {
+                    continue;
+                }
+                let width = generic_width(option);
+                if width >= 2 && promoted.insert(option.object_id) {
+                    // Promoting a source gives up whatever its first-pass row paid.
+                    let displaced = first_pass_width
+                        .get(&option.object_id)
+                        .copied()
+                        .unwrap_or(0);
+                    gained += width.saturating_sub(displaced);
+                }
+            }
+            let promoted_plan = (gained >= shortfall)
+                .then(|| plan_with(PenalizedColorLockedOrder::PromoteSet(&promoted)))
+                .filter(|candidate| candidate.remaining_generic == 0);
+            promoted_plan.unwrap_or_else(|| plan_with(PenalizedColorLockedOrder::DemoteAll))
+        };
+        // Ranking decides which rows pay, not when they activate: activate the
+        // chosen rows in the established order, every penalized color-locked
+        // row with the free ones.
+        let mut chosen: HashMap<ObjectId, ManaSourceOption> = plan
+            .to_tap
+            .split_off(first_new_row)
+            .into_iter()
+            .map(|option| (option.object_id, option))
+            .collect();
+        for class in 0u8..=3 {
+            for option in available {
+                if generic_priority(option, PenalizedColorLockedOrder::PromoteAll) == Some(class)
+                    && chosen.get(&option.object_id) == Some(option)
+                {
+                    plan.to_tap.extend(chosen.remove(&option.object_id));
+                }
+            }
+        }
+        debug_assert!(chosen.is_empty(), "every chosen generic row is reordered");
+    } else {
+        fill_generic(&mut plan, PenalizedColorLockedOrder::DemoteAll);
     }
+    let GenericPlan {
+        to_tap,
+        used_sources,
+        remaining_generic,
+        ..
+    } = plan;
 
     AutoTapPlan {
         to_tap,
