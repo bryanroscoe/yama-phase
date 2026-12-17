@@ -74,17 +74,30 @@
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
 //!   the mana buys. That is the last stand-down.
 //!
+//! A sink must also *need* the ritual. When every sink in the window is one the
+//! engine already offers as a legal action — castable with the mana the AI has
+//! — and together they cost no more than that mana, the ritual's output
+//! empties unspent just the same (CR 106.4), so the cast is vetoed as
+//! `ritual_sink_unneeded`. The ritual is needed when a sink is open-ended (an
+//! {X} spell, a repeatable activation whose effect adds up), when a sink is not
+//! offered now, when the sinks together cost more than the AI has, or when two
+//! or more fit by count but not by colour. A spell that only answers an
+//! opponent (a counter with nothing to counter) and a card held for a combo
+//! line are not sinks that make a multi-spell turn.
+//!
 //! Perf: the card-local `is_ritual_parts` check and the output fold run first
 //! and exit every non-ritual `CastSpell` candidate before any state read beyond
 //! the candidate's own object. Only a confirmed, fixed-output ritual pays for
-//! `available_mana` (one battlefield count), then a hand scan, then a
-//! command-zone scan (a handful of objects), then — only if all three fail —
-//! one battlefield walk that checks activation sinks and cast payoffs
-//! together. No `find_legal_targets`, no `feasible_mana_capacity`, no full
-//! state clones on ordinary single-method cards.
+//! `available_mana` (one battlefield count), then a hand scan, a command-zone
+//! scan (a handful of objects), and one battlefield walk for activation sinks;
+//! the cast-payoff walk runs only when no sink needs the ritual. The combined
+//! auto-pay probe runs only when two or more sinks are each castable now and
+//! fit together by count. No `find_legal_targets`, no
+//! `feasible_mana_capacity` on ordinary single-method cards.
 
 use engine::game::casting::{
-    activation_cost_before_target_selection, display_alternative_spell_casts, display_spell_cost,
+    activation_cost_before_target_selection, can_pay_cost_after_auto_tap,
+    display_alternative_spell_casts, display_spell_cost,
 };
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
@@ -94,8 +107,8 @@ use engine::game::mana_abilities::is_mana_ability;
 use engine::game::static_abilities::player_mana_spend_permission_for_spell_object;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
-    Duration, Effect, ManaProduction, ManaSpendPermission, TargetFilter,
+    cost_has_component, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
+    ContinuousModification, Duration, Effect, ManaProduction, ManaSpendPermission, TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -106,8 +119,10 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 
 use super::context::PolicyContext;
+use super::effect_timing::is_reactive_only_spell;
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use crate::ability_chain::collect_chain_effects;
+use crate::cast_facts::is_cast_family_action;
 use crate::features::mana_ramp::is_ritual_parts;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
@@ -139,92 +154,262 @@ impl TacticalPolicy for RitualSinkPolicy {
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
         let neutral = |kind: &'static str| PolicyVerdict::neutral(PolicyReason::new(kind));
-
-        // Only the plain hard-cast path. The alternative-cost family
-        // (`CastSpellForFree`, `CastSpellAsMadness`, `CastSpellAsMiracle`, …)
-        // is left neutral: those windows are not the reported one and each
-        // carries its own reason to cast now that this policy does not model.
-        let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
-            return neutral("ritual_sink_na");
-        };
-        let Some(ritual) = ctx.state.objects.get(object_id) else {
-            return neutral("ritual_sink_na");
-        };
-
-        // 1–2. Card-local class check and output fold, before anything that
-        //      reads the board. A ritual's output is its fixed colour list; a
-        //      temporary mana-ability grant (Rain of Filth) is checked
-        //      card-locally first and only then counts the permanents it grants
-        //      to. A non-fixed producer is not knowable here.
-        let output = if is_ritual_parts(&ritual.card_types.core_types, &ritual.abilities) {
-            let Some(colors) = fixed_mana_output(&ritual.abilities) else {
-                return neutral("ritual_sink_output_unknown");
-            };
-            colors
-        } else if let Some(grants) = temporary_mana_grant_parts(ritual) {
-            granted_mana_output(ctx, ritual.id, &grants)
-        } else {
-            return neutral("ritual_sink_na");
-        };
-        let produced = output.total();
-        if produced == 0 {
-            return neutral("ritual_sink_output_unknown");
+        match assess_ritual_cast(ctx) {
+            RitualAssessment::NotRitual => neutral("ritual_sink_na"),
+            RitualAssessment::OutputUnknown => neutral("ritual_sink_output_unknown"),
+            RitualAssessment::Needed(kind) => neutral(kind),
+            // CR 106.4: the mana empties at the end of this step or phase, so a
+            // ritual with nothing to spend it on burns a card for nothing.
+            RitualAssessment::NoSink { reach } => PolicyVerdict::reject(
+                PolicyReason::new("ritual_no_sink").with_fact("reach", reach as i64),
+            ),
+            // CR 106.4: every sink is already castable without it, so the
+            // ritual's mana empties unspent just the same.
+            RitualAssessment::Unneeded { reach } => PolicyVerdict::reject(
+                PolicyReason::new("ritual_sink_unneeded").with_fact("reach", reach as i64),
+            ),
         }
-
-        // 3. What the pool can reach once the ritual has been paid for and has
-        //    resolved, using the engine's cost-modification authority
-        //    (`display_spell_cost`, CR 601.2f) so cost reductions set both
-        //    remaining reach and whether payment exhausts every counted source.
-        //    `saturating_sub` handles `available_mana` counting sources rather
-        //    than solving payment, so it can read below `ritual_cost` when the
-        //    cast is nonetheless legal.
-        let available = available_mana(ctx.state, ctx.ai_player);
-        let ritual_cost = display_spell_cost(ctx.state, ctx.ai_player, ritual.id)
-            .map_or_else(|| ritual.mana_cost.mana_value(), |cost| cost.mana_value());
-        let reach = available
-            .saturating_sub(ritual_cost)
-            .saturating_add(produced);
-
-        // 3b. Colour. When paying for the ritual can use up every mana source
-        //     the AI counts, the only mana left afterwards is what the ritual
-        //     adds plus what was already floating, so a follow-up's coloured
-        //     pips must come out of that (CR 106.4 + CR 601.2h): Cabal Ritual's
-        //     {B}{B}{B} does not cast a {U} spell. With a source to spare the
-        //     check stays count-only, the stand-down direction. So does it when
-        //     a source yields more than `available_mana`'s one per source
-        //     (`mana_capacity` reads every source's real yield): Dimir Aqueduct
-        //     pays the ritual's {B} and still leaves {U}. That sweep runs only
-        //     once the count alone leaves nothing spare.
-        let colors = (available <= ritual_cost
-            && crate::reach::mana_capacity(ctx.state, ctx.ai_player) <= available)
-            .then(|| {
-                let mut supply = output;
-                supply.add_pool(ctx.state, ctx.ai_player);
-                supply
-            });
-
-        // 4. Hand scan for something the mana could actually buy.
-        if hand_has_sink(ctx, *object_id, reach, colors.as_ref()) {
-            return neutral("ritual_sink_present");
-        }
-
-        // 5. CR 903.8: a commander in the command zone is castable from there
-        //    and is not in `player.hand`, so the hand scan cannot see it.
-        if command_zone_has_sink(ctx, reach, colors.as_ref()) {
-            return neutral("ritual_sink_commander");
-        }
-
-        // 6. One own-battlefield walk, last and only once 1–5 hold: a
-        //    mana-costed activation the ritual could buy, or a payoff that
-        //    makes the cast itself the value.
-        if let Some(kind) = battlefield_sink(ctx, reach) {
-            return neutral(kind);
-        }
-
-        // CR 106.4: the mana empties at the end of this step or phase, so a
-        // ritual with nothing to spend it on burns a card for nothing.
-        PolicyVerdict::reject(PolicyReason::new("ritual_no_sink").with_fact("reach", reach as i64))
     }
+}
+
+/// What casting a ritual-class spell would buy in this window.
+pub(super) enum RitualAssessment {
+    /// Not a fixed-output ritual or temporary mana-ability grant.
+    NotRitual,
+    /// A ritual whose output is not knowable card-locally.
+    OutputUnknown,
+    /// Nothing in this window could spend the mana.
+    NoSink { reach: u32 },
+    /// Every sink in this window is already castable without the ritual.
+    Unneeded { reach: u32 },
+    /// A sink needs the ritual's mana, or the cast itself pays off; the reason
+    /// kind of the first such sink.
+    Needed(&'static str),
+}
+
+/// Assess the ritual cast `ctx.candidate` proposes ([`RitualAssessment`]).
+pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
+    // Only the plain hard-cast path. The alternative-cost family
+    // (`CastSpellForFree`, `CastSpellAsMadness`, `CastSpellAsMiracle`, …)
+    // is left neutral: those windows are not the reported one and each
+    // carries its own reason to cast now that this policy does not model.
+    let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
+        return RitualAssessment::NotRitual;
+    };
+    let Some(ritual) = ctx.state.objects.get(object_id) else {
+        return RitualAssessment::NotRitual;
+    };
+
+    // 1–2. Card-local class check and output fold, before anything that
+    //      reads the board. A ritual's output is its fixed colour list; a
+    //      temporary mana-ability grant (Rain of Filth) is checked
+    //      card-locally first and only then counts the permanents it grants
+    //      to. A non-fixed producer is not knowable here.
+    let output = if is_ritual_parts(&ritual.card_types.core_types, &ritual.abilities) {
+        let Some(colors) = fixed_mana_output(&ritual.abilities) else {
+            return RitualAssessment::OutputUnknown;
+        };
+        colors
+    } else if let Some(grants) = temporary_mana_grant_parts(ritual) {
+        granted_mana_output(ctx, ritual.id, &grants)
+    } else {
+        return RitualAssessment::NotRitual;
+    };
+    let produced = output.total();
+    if produced == 0 {
+        return RitualAssessment::OutputUnknown;
+    }
+
+    // 3. What the pool can reach once the ritual has been paid for and has
+    //    resolved, using the engine's cost-modification authority
+    //    (`display_spell_cost`, CR 601.2f) so cost reductions set both
+    //    remaining reach and whether payment exhausts every counted source.
+    //    `saturating_sub` handles `available_mana` counting sources rather
+    //    than solving payment, so it can read below `ritual_cost` when the
+    //    cast is nonetheless legal.
+    let available = available_mana(ctx.state, ctx.ai_player);
+    let ritual_cost = display_spell_cost(ctx.state, ctx.ai_player, ritual.id)
+        .map_or_else(|| ritual.mana_cost.mana_value(), |cost| cost.mana_value());
+    let reach = available
+        .saturating_sub(ritual_cost)
+        .saturating_add(produced);
+
+    // 3b. Colour. When paying for the ritual can use up every mana source
+    //     the AI counts, the only mana left afterwards is what the ritual
+    //     adds plus what was already floating, so a follow-up's coloured
+    //     pips must come out of that (CR 106.4 + CR 601.2h): Cabal Ritual's
+    //     {B}{B}{B} does not cast a {U} spell. With a source to spare the
+    //     check stays count-only, the stand-down direction. So does it when
+    //     a source yields more than `available_mana`'s one per source
+    //     (`mana_capacity` reads every source's real yield): Dimir Aqueduct
+    //     pays the ritual's {B} and still leaves {U}. That sweep runs only
+    //     once the count alone leaves nothing spare.
+    let colors = (available <= ritual_cost
+        && crate::reach::mana_capacity(ctx.state, ctx.ai_player) <= available)
+        .then(|| {
+            let mut supply = output;
+            supply.add_pool(ctx.state, ctx.ai_player);
+            supply
+        });
+
+    // 4–6. Everything the mana could buy in this window: hand cards, a
+    //      commander in the command zone (CR 903.8), and mana-costed
+    //      activations on our own battlefield.
+    let mut sinks = Vec::new();
+    collect_hand_sinks(ctx, ritual.id, reach, colors.as_ref(), &mut sinks);
+    collect_commander_sinks(ctx, reach, colors.as_ref(), &mut sinks);
+    collect_activation_sinks(ctx, reach, &mut sinks);
+
+    let pays_off_casts = || {
+        ctx.state
+            .battlefield
+            .iter()
+            .filter_map(|id| ctx.state.objects.get(id))
+            .any(|obj| obj.controller == ctx.ai_player && object_pays_off_casts(obj))
+    };
+    let Some(first) = sinks.first() else {
+        return if pays_off_casts() {
+            RitualAssessment::Needed("ritual_sink_cast_payoff")
+        } else {
+            RitualAssessment::NoSink { reach }
+        };
+    };
+    if ritual_unlocks_a_sink(ctx, &sinks, available) {
+        return RitualAssessment::Needed(first.kind);
+    }
+    // A storm or prowess payoff makes the cast itself the value, whatever the
+    // mana buys.
+    if pays_off_casts() {
+        return RitualAssessment::Needed("ritual_sink_cast_payoff");
+    }
+    RitualAssessment::Unneeded { reach }
+}
+
+/// One thing in this window the ritual's mana could pay for.
+struct Sink {
+    /// The reason kind reported when this sink keeps the ritual.
+    kind: &'static str,
+    object: ObjectId,
+    /// The activated ability's index for an activation sink; `None` for a
+    /// spell cast from hand or the command zone.
+    ability_index: Option<usize>,
+    /// What it costs, by mana value (CR 202.3), after cost modification.
+    mana_value: u32,
+    /// Whether it spends any amount: an {X} cost (CR 107.3a), or an
+    /// activation that can be repeated for more effect.
+    open_ended: bool,
+}
+
+/// Whether the ritual buys something the AI could not have without it.
+///
+/// It does when a sink is open-ended (an {X} spell or a repeatable, stacking
+/// activation), when a live sink is not offered as a legal action right now
+/// (the engine could not pay for it without the ritual — the stand-down
+/// direction when it was withheld for another reason), when the live sinks
+/// together cost more than `available`, or when two or more of them fit by
+/// count but not together by colour (an auto-pay probe of their summed costs,
+/// CR 601.2h). Otherwise every live sink is castable as it is and the
+/// ritual's mana is spare.
+///
+/// A sink is live unless it is a spell that only answers what an opponent does
+/// with nothing of theirs on the stack ([`is_reactive_only_spell`]), or a card
+/// the seat holds for a combo it is putting together
+/// ([`crate::combo::plan::PursuitView::holds`]): neither is cast for what the
+/// ritual makes now, so neither turns the ritual into a multi-spell turn.
+fn ritual_unlocks_a_sink(ctx: &PolicyContext<'_>, sinks: &[Sink], available: u32) -> bool {
+    if sinks.iter().any(|sink| sink.open_ended) {
+        return true;
+    }
+    let opponent_on_stack = ctx
+        .state
+        .stack
+        .iter()
+        .any(|entry| entry.controller != ctx.ai_player);
+    let live: Vec<&Sink> = sinks
+        .iter()
+        .filter(|sink| sink_is_live(ctx, sink, opponent_on_stack))
+        .collect();
+    if live.iter().any(|sink| !sink_offered_now(ctx, sink)) {
+        return true;
+    }
+    let total = live
+        .iter()
+        .fold(0u32, |sum, sink| sum.saturating_add(sink.mana_value));
+    if total > available {
+        return true;
+    }
+    live.len() >= 2 && !sink_costs_payable_together(ctx, &live)
+}
+
+/// See [`ritual_unlocks_a_sink`]: activations are always live; a spell is live
+/// unless it is reactive-only with no opposing stack entry to answer, or held
+/// for a combo.
+fn sink_is_live(ctx: &PolicyContext<'_>, sink: &Sink, opponent_on_stack: bool) -> bool {
+    if sink.ability_index.is_some() {
+        return true;
+    }
+    let Some(obj) = ctx.state.objects.get(&sink.object) else {
+        return false;
+    };
+    if !opponent_on_stack && is_reactive_only_spell(obj) {
+        return false;
+    }
+    !ctx.context
+        .pursuit
+        .holds(ctx.state, ctx.ai_player, &obj.name)
+}
+
+/// Whether the engine offers this sink as a legal action in the current
+/// decision — i.e. it can be cast or activated now, without the ritual.
+fn sink_offered_now(ctx: &PolicyContext<'_>, sink: &Sink) -> bool {
+    ctx.decision
+        .candidates
+        .iter()
+        .any(|candidate| match (&candidate.action, sink.ability_index) {
+            (
+                GameAction::ActivateAbility {
+                    source_id,
+                    ability_index,
+                    ..
+                },
+                Some(index),
+            ) => *source_id == sink.object && *ability_index == index,
+            (action, None) => {
+                is_cast_family_action(action) && action.source_object() == Some(sink.object)
+            }
+            _ => false,
+        })
+}
+
+/// CR 601.2f + CR 601.2h: whether the AI's current mana pays every live sink at
+/// once — their spell costs summed into one cost (activations add their mana
+/// value as generic), probed with the engine's auto-payer.
+fn sink_costs_payable_together(ctx: &PolicyContext<'_>, live: &[&Sink]) -> bool {
+    let mut shards = Vec::new();
+    let mut generic = 0u32;
+    for sink in live {
+        let spell_cost = sink
+            .ability_index
+            .is_none()
+            .then(|| ctx.state.objects.get(&sink.object))
+            .flatten()
+            .map(|obj| {
+                display_spell_cost(ctx.state, ctx.ai_player, obj.id)
+                    .unwrap_or_else(|| obj.mana_cost.clone())
+            });
+        match spell_cost {
+            Some(ManaCost::Cost {
+                shards: pips,
+                generic: amount,
+            }) => {
+                shards.extend(pips);
+                generic = generic.saturating_add(amount);
+            }
+            _ => generic = generic.saturating_add(sink.mana_value),
+        }
+    }
+    let combined = ManaCost::Cost { shards, generic };
+    can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, live[0].object, &combined)
 }
 
 /// Mana a ritual leaves in the pool, by type (CR 106.1b order: W, U, B, R, G,
@@ -491,45 +676,49 @@ fn supply_covers_cost(
     supply.covers_pips(cost, Some(permission))
 }
 
-/// CR 601.2f + CR 601.2h + CR 609.4b + CR 118.14: fast-path check against
-/// printed mana value and raw pips, falling back to the engine's
-/// cost-reduction authority (`display_spell_cost`) and spend permissions
-/// only when the raw check fails.
-fn sink_spell_covered(
+/// CR 601.2f + CR 601.2h + CR 609.4b + CR 118.14: the mana value the sink
+/// costs when it fits `reach` and `colors`, or `None` when it does not. A
+/// fast-path check against printed mana value and raw pips, falling back to
+/// the engine's cost-reduction authority (`display_spell_cost`) and spend
+/// permissions only when the raw check fails.
+fn sink_spell_price(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     printed_total_mv: u32,
     reach: u32,
     colors: Option<&ManaSupply>,
-) -> bool {
+) -> Option<u32> {
     if printed_total_mv <= reach
         && colors.is_none_or(|supply| supply.covers_pips(&obj.mana_cost, None))
     {
-        return true;
+        return Some(printed_total_mv);
     }
     if let Some(effective) = display_spell_cost(ctx.state, ctx.ai_player, obj.id) {
-        return effective.mana_value() <= reach
-            && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &effective));
+        let mana_value = effective.mana_value();
+        return (mana_value <= reach
+            && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &effective)))
+        .then_some(mana_value);
     }
-    printed_total_mv <= reach
-        && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &obj.mana_cost))
+    (printed_total_mv <= reach
+        && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &obj.mana_cost)))
+    .then_some(printed_total_mv)
 }
 
-/// CR 601.2b + CR 601.2f + CR 702.37c + CR 702.168b + CR 708.4: whether any
-/// alternative casting method or alternate spell face (Morph/Disguise face-down
-/// `{3}`, Prototype, Evoke, Adventure/Omen, Split/MDFC back face, etc.) spends
-/// positive mana (or `{X}`), fits `reach` and `colors`, and is legal in this
-/// timing window.
-fn alternative_cast_is_covered(
+/// CR 601.2b + CR 601.2f + CR 702.37c + CR 702.168b + CR 708.4: the cheapest
+/// alternative casting method or alternate spell face (Morph/Disguise
+/// face-down `{3}`, Prototype, Evoke, Adventure/Omen, Split/MDFC back face,
+/// etc.) that spends positive mana (or `{X}`), fits `reach` and `colors`, and
+/// is legal in this timing window, as `(mana value, has X)`.
+fn alternative_cast_price(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     reach: u32,
     colors: Option<&ManaSupply>,
     main_phase: bool,
-) -> bool {
+) -> Option<(u32, bool)> {
     display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id)
         .into_iter()
-        .any(|alt| {
+        .filter(|alt| {
             (alt.instant_speed || main_phase)
                 && matches!(alt.mana_cost, ManaCost::Cost { .. })
                 && (alt.mana_cost.mana_value() > 0 || alt.mana_cost.has_x())
@@ -541,11 +730,41 @@ fn alternative_cast_is_covered(
                             .is_some_and(|perm| supply.covers_pips(&alt.mana_cost, Some(perm)))
                 })
         })
+        .map(|alt| (alt.mana_cost.mana_value(), alt.mana_cost.has_x()))
+        .min()
 }
 
-/// True when some nonland card in hand (or a card castable through an
-/// alternative method, such as a Morph land) other than `ritual_id` costs at
-/// most `reach` AND can legally be cast in this window.
+/// The spell sink a hand or command-zone card offers: its normal cast when it
+/// is nonland, castable in this window, and fits ([`sink_spell_price`]), else
+/// its cheapest fitting alternative cast ([`alternative_cast_price`]).
+fn spell_sink(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    printed_total_mv: u32,
+    reach: u32,
+    colors: Option<&ManaSupply>,
+    kind: &'static str,
+) -> Option<Sink> {
+    let main_phase = own_main_phase(ctx);
+    let normal = (!obj.card_types.core_types.contains(&CoreType::Land)
+        && castable_in_window(obj, main_phase))
+    .then(|| sink_spell_price(ctx, obj, printed_total_mv, reach, colors))
+    .flatten()
+    .map(|mana_value| (mana_value, obj.mana_cost.has_x()));
+    let (mana_value, open_ended) =
+        normal.or_else(|| alternative_cast_price(ctx, obj, reach, colors, main_phase))?;
+    Some(Sink {
+        kind,
+        object: obj.id,
+        ability_index: None,
+        mana_value,
+        open_ended,
+    })
+}
+
+/// Every nonland card in hand (or a card castable through an alternative
+/// method, such as a Morph land) other than `ritual_id` that costs at most
+/// `reach` AND can legally be cast in this window.
 ///
 /// CR 304.1 + CR 702.8a: an instant, or a card with flash, is castable whenever
 /// the AI has priority, so it counts unconditionally. CR 307.1: everything else
@@ -558,33 +777,36 @@ fn alternative_cast_is_covered(
 /// policy is asking rather than answering it.
 ///
 /// `colors` is `Some` when the ritual's own output (plus floating mana) is all
-/// the mana left (see the verdict's step 3b); a sink must then also have its
-/// coloured pips covered by it.
-fn hand_has_sink(
+/// the mana left (see step 3b of [`assess_ritual_cast`]); a sink must then also
+/// have its coloured pips covered by it.
+fn collect_hand_sinks(
     ctx: &PolicyContext<'_>,
     ritual_id: ObjectId,
     reach: u32,
     colors: Option<&ManaSupply>,
-) -> bool {
+    sinks: &mut Vec<Sink>,
+) {
     let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
-        return false;
+        return;
     };
-    let main_phase = own_main_phase(ctx);
-    player.hand.iter().any(|&oid| {
-        if oid == ritual_id {
-            return false;
-        }
-        let Some(obj) = ctx.state.objects.get(&oid) else {
-            return false;
-        };
-        if is_mana_producer_spell(obj) {
-            return false;
-        }
-        let normal_covered = !obj.card_types.core_types.contains(&CoreType::Land)
-            && castable_in_window(obj, main_phase)
-            && sink_spell_covered(ctx, obj, obj.mana_cost.mana_value(), reach, colors);
-        normal_covered || alternative_cast_is_covered(ctx, obj, reach, colors, main_phase)
-    })
+    sinks.extend(
+        player
+            .hand
+            .iter()
+            .filter(|&&oid| oid != ritual_id)
+            .filter_map(|oid| ctx.state.objects.get(oid))
+            .filter(|obj| !is_mana_producer_spell(obj))
+            .filter_map(|obj| {
+                spell_sink(
+                    ctx,
+                    obj,
+                    obj.mana_cost.mana_value(),
+                    reach,
+                    colors,
+                    "ritual_sink_present",
+                )
+            }),
+    );
 }
 
 /// CR 307.1: whether this is a main phase of the AI's own turn — the window in
@@ -604,60 +826,44 @@ fn castable_in_window(obj: &GameObject, main_phase: bool) -> bool {
     obj.card_types.core_types.contains(&CoreType::Instant) || has_flash(obj) || main_phase
 }
 
-/// True when a commander the AI owns sits in the command zone and could be cast
-/// from there with `reach` in this window. CR 903.8: the cast costs the
-/// commander's mana cost plus {2} for each previous cast from the command zone,
-/// so the tax is part of the price the ritual has to cover.
-fn command_zone_has_sink(ctx: &PolicyContext<'_>, reach: u32, colors: Option<&ManaSupply>) -> bool {
-    let main_phase = own_main_phase(ctx);
-    ctx.state.command_zone.iter().any(|&id| {
-        let Some(obj) = ctx.state.objects.get(&id) else {
-            return false;
-        };
-        let printed_with_tax = obj
-            .mana_cost
-            .mana_value()
-            .saturating_add(commander_tax(ctx.state, id));
-        obj.owner == ctx.ai_player
-            && obj.is_commander
-            && !is_mana_producer_spell(obj)
-            && ((castable_in_window(obj, main_phase)
-                && sink_spell_covered(ctx, obj, printed_with_tax, reach, colors))
-                || alternative_cast_is_covered(ctx, obj, reach, colors, main_phase))
-    })
+/// Every commander the AI owns in the command zone that could be cast from
+/// there with `reach` in this window. CR 903.8: the cast costs the commander's
+/// mana cost plus {2} for each previous cast from the command zone, so the tax
+/// is part of the price the ritual has to cover.
+fn collect_commander_sinks(
+    ctx: &PolicyContext<'_>,
+    reach: u32,
+    colors: Option<&ManaSupply>,
+    sinks: &mut Vec<Sink>,
+) {
+    sinks.extend(
+        ctx.state
+            .command_zone
+            .iter()
+            .filter_map(|id| ctx.state.objects.get(id).map(|obj| (*id, obj)))
+            .filter(|(_, obj)| {
+                obj.owner == ctx.ai_player && obj.is_commander && !is_mana_producer_spell(obj)
+            })
+            .filter_map(|(id, obj)| {
+                let printed_with_tax = obj
+                    .mana_cost
+                    .mana_value()
+                    .saturating_add(commander_tax(ctx.state, id));
+                spell_sink(
+                    ctx,
+                    obj,
+                    printed_with_tax,
+                    reach,
+                    colors,
+                    "ritual_sink_commander",
+                )
+            }),
+    );
 }
 
-/// One walk over the AI's own battlefield permanents for either kind of sink,
-/// returning the reason kind of the first one found:
-///
-/// * `ritual_sink_activation` — a permanent with an activated ability whose
-///   mana cost the ritual could pay: the mana buys an activation rather than a
-///   card (an X sink, an equip, a Walking Ballista counter).
-/// * `ritual_sink_cast_payoff` — a permanent that pays off the *cast* itself:
-///   prowess (CR 702.108a) or a caster-scoped spell-cast trigger (CR 601.2i),
-///   the Guttersnipe / Aetherflux / magecraft shapes. For those, the ritual's
-///   own cast is value even if the mana it makes is wasted.
-fn battlefield_sink(ctx: &PolicyContext<'_>, reach: u32) -> Option<&'static str> {
-    let main_phase = own_main_phase(ctx);
-    ctx.state
-        .battlefield
-        .iter()
-        .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|obj| obj.controller == ctx.ai_player)
-        .find_map(|obj| {
-            if obj.abilities.iter().enumerate().any(|(index, ability)| {
-                activation_is_sink(ctx, obj.id, index, ability, reach, main_phase)
-            }) {
-                Some("ritual_sink_activation")
-            } else if object_pays_off_casts(obj) {
-                Some("ritual_sink_cast_payoff")
-            } else {
-                None
-            }
-        })
-}
-
-/// True when `ability` is an activated ability the ritual's mana could pay for.
+/// Every activated ability on the AI's own battlefield whose mana cost the
+/// ritual could pay: the mana buys an activation rather than a card (an X
+/// sink, an equip, a Walking Ballista counter).
 ///
 /// CR 605.1a: a mana ability is never a sink — it makes mana rather than
 /// spending it. CR 602.2: activating pays the ability's costs, so the mana
@@ -665,31 +871,104 @@ fn battlefield_sink(ctx: &PolicyContext<'_>, reach: u32) -> Option<&'static str>
 /// "activate only as a sorcery" ability (equip is the common one) is legal only
 /// in the AI's own main phase, the same window the hand scan applies to
 /// sorcery-speed cards.
-fn activation_is_sink(
-    ctx: &PolicyContext<'_>,
-    source: ObjectId,
-    index: usize,
-    ability: &AbilityDefinition,
-    reach: u32,
-    main_phase: bool,
-) -> bool {
-    if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
-        return false;
-    }
-    let sorcery_speed = ability
-        .activation_restrictions
+fn collect_activation_sinks(ctx: &PolicyContext<'_>, reach: u32, sinks: &mut Vec<Sink>) {
+    let main_phase = own_main_phase(ctx);
+    for obj in ctx
+        .state
+        .battlefield
         .iter()
-        .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery));
-    if sorcery_speed && !main_phase {
-        return false;
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player)
+    {
+        for (index, ability) in obj.abilities.iter().enumerate() {
+            if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
+                continue;
+            }
+            let sorcery_speed = ability
+                .activation_restrictions
+                .iter()
+                .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery));
+            if (sorcery_speed && !main_phase) || ability.cost.is_none() {
+                continue;
+            }
+            let Some(mana_value) =
+                activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
+                    .as_ref()
+                    .and_then(activation_mana_value)
+            else {
+                continue;
+            };
+            if mana_value == 0 || mana_value > reach {
+                continue;
+            }
+            sinks.push(Sink {
+                kind: "ritual_sink_activation",
+                object: obj.id,
+                ability_index: Some(index),
+                mana_value,
+                open_ended: activation_scales_with_mana(ability),
+            });
+        }
     }
-    if ability.cost.is_none() {
-        return false;
+}
+
+/// Whether more mana buys more of this activation: an {X} in its cost
+/// (CR 107.3a), or a cost that is mana alone with no "activate only once"
+/// limit (CR 602.5b) and an effect a second activation adds to. A grant of a
+/// quality ("can't be blocked this turn", a keyword) is had once however many
+/// times it is granted; a power/toughness change adds up (CR 613.4c), as do
+/// counters, damage, cards, and tokens.
+fn activation_scales_with_mana(ability: &AbilityDefinition) -> bool {
+    let x_cost = cost_has_component(&ability.cost, |cost| match cost {
+        AbilityCost::Mana { cost } => cost.has_x(),
+        AbilityCost::ManaDynamic { .. } => true,
+        _ => false,
+    });
+    if x_cost {
+        return true;
     }
-    let amount = activation_cost_before_target_selection(ctx.state, ctx.ai_player, source, index)
-        .as_ref()
-        .and_then(activation_mana_value);
-    amount.is_some_and(|mana_value| mana_value >= 1 && mana_value <= reach)
+    let mana_only = match &ability.cost {
+        Some(AbilityCost::Mana { .. }) => true,
+        Some(AbilityCost::Composite { costs }) => costs
+            .iter()
+            .all(|cost| matches!(cost, AbilityCost::Mana { .. })),
+        _ => false,
+    };
+    let limited = ability.activation_restrictions.iter().any(|restriction| {
+        matches!(
+            restriction,
+            ActivationRestriction::OnlyOnceEachTurn
+                | ActivationRestriction::OnlyOnce
+                | ActivationRestriction::MaxTimesEachTurn { .. }
+        )
+    });
+    mana_only
+        && !limited
+        && collect_chain_effects(ability)
+            .into_iter()
+            .any(repeat_adds_to)
+}
+
+/// Whether resolving `effect` a second time adds to the first (see
+/// [`activation_scales_with_mana`]).
+fn repeat_adds_to(effect: &Effect) -> bool {
+    match effect {
+        Effect::GenericEffect {
+            static_abilities, ..
+        } => static_abilities
+            .iter()
+            .flat_map(|definition| &definition.modifications)
+            .any(|modification| {
+                matches!(
+                    modification,
+                    ContinuousModification::AddPower { .. }
+                        | ContinuousModification::AddToughness { .. }
+                        | ContinuousModification::AddDynamicPower { .. }
+                        | ContinuousModification::AddDynamicToughness { .. }
+                )
+            }),
+        _ => true,
+    }
 }
 
 /// Mana value of the mana component of an activation cost, or `None` when the
@@ -1532,7 +1811,8 @@ mod tests {
             "reach guard: the engine issues the Cabal Ritual cast"
         );
         assert!(!casts(&state, ritual), "the off-colour ritual is vetoed");
-        let (state, ritual) = cabal_board(2, cost(0, vec![ManaCostShard::Black; 2]));
+        // {1}{B}{B}: two Swamps cannot cast it, so the ritual is needed.
+        let (state, ritual) = cabal_board(2, cost(1, vec![ManaCostShard::Black; 2]));
         assert!(casts(&state, ritual), "the on-colour ritual is kept");
         let (state, ritual) = dark_ritual_board(true);
         assert!(
@@ -2215,5 +2495,253 @@ You can spend mana of any type to cast creature spells.";
         ));
         state.objects.get_mut(&dragon).unwrap().back_face = Some(omen_back);
         assert_neutral(verdict_of(&state, ritual), "ritual_sink_present");
+    }
+
+    const DARK_RITUAL_TEXT: &str = "Add {B}{B}{B}.";
+
+    /// [`verdict`] with `offers` as the decision's issued candidates: the
+    /// actions the engine says are legal, and so payable, right now.
+    fn verdict_offering(
+        state: &GameState,
+        ritual: ObjectId,
+        offers: &[GameAction],
+    ) -> PolicyVerdict {
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: ritual,
+                card_id: state.objects[&ritual].card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority { player: AI },
+            candidates: offers
+                .iter()
+                .map(|action| CandidateAction {
+                    action: action.clone(),
+                    metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+                })
+                .collect(),
+        };
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        RitualSinkPolicy.verdict(&PolicyContext {
+            state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: AI,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        })
+    }
+
+    fn offer_cast(state: &GameState, object_id: ObjectId) -> GameAction {
+        GameAction::CastSpell {
+            object_id,
+            card_id: state.objects[&object_id].card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Auto,
+        }
+    }
+
+    fn offer_activation(source_id: ObjectId, ability_index: usize) -> GameAction {
+        GameAction::ActivateAbility {
+            source_id,
+            ability_index,
+            payment_mode: CastPaymentMode::Auto,
+        }
+    }
+
+    /// Two lands and a two-drop the engine already offers: the ritual's mana
+    /// buys nothing the lands could not (CR 106.4).
+    #[test]
+    fn ritual_into_an_already_castable_sink_is_rejected() {
+        let mut state = GameState::new_two_player(42);
+        own_main_phase(&mut state);
+        untapped_land(&mut state, CardId(90));
+        untapped_land(&mut state, CardId(91));
+        let ritual = dark_ritual(&mut state);
+        let two_drop = hand_card(&mut state, CardId(2), CoreType::Creature, 2);
+        assert_rejected(
+            verdict_offering(&state, ritual, &[offer_cast(&state, two_drop)]),
+            "ritual_sink_unneeded",
+        );
+        assert_neutral(verdict_offering(&state, ritual, &[]), "ritual_sink_present");
+    }
+
+    /// Two castable two-drops on two lands: the ritual turns a one-spell turn
+    /// into a two-spell turn.
+    #[test]
+    fn ritual_for_a_multi_spell_turn_is_kept() {
+        let mut state = GameState::new_two_player(42);
+        own_main_phase(&mut state);
+        untapped_land(&mut state, CardId(90));
+        untapped_land(&mut state, CardId(91));
+        let ritual = dark_ritual(&mut state);
+        let first = hand_card(&mut state, CardId(2), CoreType::Creature, 2);
+        let second = hand_card(&mut state, CardId(3), CoreType::Creature, 2);
+        let offers = [offer_cast(&state, first), offer_cast(&state, second)];
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+    }
+
+    /// An {X} spell spends whatever the ritual adds (CR 107.3a).
+    #[test]
+    fn ritual_into_an_x_spell_is_kept() {
+        let mut state = GameState::new_two_player(42);
+        own_main_phase(&mut state);
+        untapped_land(&mut state, CardId(90));
+        untapped_land(&mut state, CardId(91));
+        let ritual = dark_ritual(&mut state);
+        let x_spell = hand_card(&mut state, CardId(2), CoreType::Sorcery, 0);
+        state.objects.get_mut(&x_spell).unwrap().mana_cost = ManaCost::Cost {
+            shards: vec![ManaCostShard::X],
+            generic: 1,
+        };
+        assert_neutral(
+            verdict_offering(&state, ritual, &[offer_cast(&state, x_spell)]),
+            "ritual_sink_present",
+        );
+    }
+
+    /// The AI's own creature with a `{1}` activation, from Oracle text.
+    fn activation_board(activation_text: &str) -> (GameState, ObjectId, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let creature = scenario
+            .add_creature_from_oracle(P0, "Golem", 1, 1, activation_text)
+            .id();
+        (scenario.build().state().clone(), ritual, creature)
+    }
+
+    /// A `{1}` evasion grant is had once however often it is activated, and
+    /// the lands already pay for it: no reason to ritual.
+    #[test]
+    fn idempotent_affordable_activation_does_not_need_the_ritual() {
+        let (state, ritual, golem) = activation_board(
+            "{1}: This creature can't be blocked this turn except by creatures with haste.",
+        );
+        assert_rejected(
+            verdict_offering(&state, ritual, &[offer_activation(golem, 0)]),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// A `{1}: +1/+0` pump adds up with every activation (CR 613.4c), so the
+    /// ritual's extra mana is more damage.
+    #[test]
+    fn stacking_activation_keeps_the_ritual() {
+        let (state, ritual, golem) =
+            activation_board("{1}: This creature gets +1/+0 until end of turn.");
+        assert_neutral(
+            verdict_offering(&state, ritual, &[offer_activation(golem, 0)]),
+            "ritual_sink_activation",
+        );
+    }
+
+    /// A counterspell answers nothing with an empty stack, so it is no reason
+    /// to ritual at the opponent's end step; with an opponent's spell to
+    /// answer, it is.
+    #[test]
+    fn counterspell_is_a_ritual_sink_only_with_a_spell_to_counter() {
+        let board = || {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::End);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Counterspell", true, "Counter target spell.")
+                .with_mana_cost(cost(2, Vec::new()));
+            let mut state = scenario.build().state().clone();
+            state.active_player = OPPONENT;
+            state.priority_player = AI;
+            (state, ritual)
+        };
+        let (state, ritual) = board();
+        assert_rejected(
+            verdict_offering(&state, ritual, &[]),
+            "ritual_sink_unneeded",
+        );
+
+        let (mut state, ritual) = board();
+        let spell = create_object(
+            &mut state,
+            CardId(77),
+            OPPONENT,
+            "Their Spell".to_string(),
+            Zone::Stack,
+        );
+        state.objects.get_mut(&spell).unwrap().mana_cost = generic_cost(3);
+        state
+            .stack
+            .push_back(engine::types::game_state::StackEntry {
+                id: spell,
+                source_id: spell,
+                controller: OPPONENT,
+                kind: engine::types::game_state::StackEntryKind::Spell {
+                    ability: None,
+                    card_id: CardId(77),
+                    casting_variant: Default::default(),
+                    actual_mana_spent: 0,
+                },
+            });
+        assert_neutral(verdict_offering(&state, ritual, &[]), "ritual_sink_present");
+    }
+
+    /// End to end through the engine's own offers: Dark Ritual on two Swamps
+    /// into a {1}{B} creature the Swamps already cast is vetoed; into a
+    /// {2}{B}{B} creature they cannot, it is kept.
+    #[test]
+    fn ritual_into_an_already_castable_creature_is_dropped_from_the_scored_pool() {
+        let config = AiConfig::default();
+        let casts = |state: &GameState, spell: ObjectId| {
+            crate::search::score_candidates(state, P0, &config)
+                .iter()
+                .any(|(action, score)| {
+                    matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+                        && score.is_finite()
+                })
+        };
+        let dark_ritual_cost = cost(0, vec![ManaCostShard::Black]);
+        let (state, ritual) = producer_board(
+            2,
+            "Dark Ritual",
+            DARK_RITUAL_TEXT,
+            dark_ritual_cost.clone(),
+            cost(1, vec![ManaCostShard::Black]),
+        );
+        assert!(
+            engine::ai_support::candidate_actions(&state)
+                .iter()
+                .any(|candidate| matches!(
+                    candidate.action,
+                    GameAction::CastSpell { object_id, .. } if object_id == ritual
+                )),
+            "reach guard: the engine issues the Dark Ritual cast"
+        );
+        assert!(!casts(&state, ritual), "the spare ritual is vetoed");
+        let (state, ritual) = producer_board(
+            2,
+            "Dark Ritual",
+            DARK_RITUAL_TEXT,
+            dark_ritual_cost,
+            cost(2, vec![ManaCostShard::Black; 2]),
+        );
+        assert!(casts(&state, ritual), "the ritual into a four-drop is kept");
     }
 }

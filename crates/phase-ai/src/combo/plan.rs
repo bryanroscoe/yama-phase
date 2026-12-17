@@ -166,6 +166,12 @@ const MAX_PAYOFFS: usize = 6;
 /// out on the battlefield as a payoff, one at a time.
 const GAME_SET_OUT_PAYOFFS: usize = 2;
 
+/// The share of its weight a wanted card gains for each further live combo
+/// missing it ([`PursuitView::wanted`]): a tie-break between cards equally far
+/// from a win. Small enough that the last piece of a combo still outranks one
+/// of two pieces shared by up to ten combos.
+const SHARED_COMBO_WEIGHT_STEP: f64 = 0.1;
+
 /// What rehearsing a combo showed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rehearsal {
@@ -1506,21 +1512,32 @@ impl PursuitView {
 
     /// How much `player` wants each card it does not have yet, by lowercased
     /// name: 1 for the last card a combo is missing, a half for one of two, and
-    /// so on. Only combos a rehearsal won with count, and only while every
+    /// so on, raised by [`SHARED_COMBO_WEIGHT_STEP`] of that for each further
+    /// live combo that is also missing it — a card two combos share finishes
+    /// either, so of two cards equally far from a win the shared one is wanted
+    /// more. Only combos a rehearsal won with count, and only while every
     /// missing card is still in the library to be found.
     pub(crate) fn wanted(&self, state: &GameState, player: PlayerId) -> HashMap<String, f64> {
-        let mut wanted: HashMap<String, f64> = HashMap::new();
+        // Per card: its best weight and how many live combos are missing it.
+        let mut wanted: HashMap<String, (f64, u32)> = HashMap::new();
         for missing in self.live(state, player) {
             if missing.is_empty() {
                 continue;
             }
             let weight = 1.0 / missing.len() as f64;
             for card in missing {
-                let entry = wanted.entry(card.to_lowercase()).or_insert(0.0);
-                *entry = entry.max(weight);
+                let entry = wanted.entry(card.to_lowercase()).or_insert((0.0, 0));
+                entry.0 = entry.0.max(weight);
+                entry.1 += 1;
             }
         }
         wanted
+            .into_iter()
+            .map(|(card, (weight, combos))| {
+                let shared = f64::from(combos.saturating_sub(1));
+                (card, weight * (1.0 + SHARED_COMBO_WEIGHT_STEP * shared))
+            })
+            .collect()
     }
 
     /// Whether `player` should not cast the card named `name` yet: for some

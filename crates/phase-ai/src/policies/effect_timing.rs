@@ -15,8 +15,8 @@ use engine::game::mana_abilities::is_mana_ability;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
     AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, Duration, Effect, GameRestriction, ProhibitedActivity,
-    RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TargetRef,
+    ContinuousModification, Duration, Effect, FilterProp, GameRestriction, ProhibitedActivity,
+    RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -223,23 +223,27 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 }
 
 /// A spell that only stops opponents casting spells this turn, cast on the
-/// AI's own turn with an empty stack while it has nothing to do under that
-/// cover, just spends the card: no opponent spell was coming in a window the
-/// AI uses. Rejected only then:
+/// AI's own turn with nothing on the stack worth shielding while it has
+/// nothing to do under that cover, just spends the card: no opponent spell was
+/// coming in a window the AI uses. Rejected only then:
 ///
-/// * the AI's own turn (`turn_decision_maker`) and an empty stack — on an
-///   opponent's turn or in response, the prohibition stops a real play;
-/// * no affordable follow-up in this window: no other nonland, non-prohibition
-///   spell in hand, the command zone (`commander_tax`), or another castable
+/// * the AI's own turn (`turn_decision_maker`) and no stack entry worth
+///   shielding ([`stack_entry_worth_shielding`]) — on an opponent's turn, in
+///   response to an opponent, or over a high-stakes spell of its own, the
+///   prohibition stops a real play;
+/// * no affordable follow-up in this window: no other nonland, non-prohibition,
+///   proactive ([`is_reactive_only_spell`]) spell in hand, the command zone
+///   (`commander_tax`), or another castable
 ///   zone (`spell_objects_available_to_cast`) — nor any legal alternative
 ///   casting method (`display_alternative_spell_casts`, e.g. Morph/Disguise,
 ///   Prototype, Evoke, Adventure/Omen, Split/MDFC back face) — whose effective
 ///   cost fits within what `mana_capacity` leaves after `display_spell_cost`
 ///   and whose timing is castable now (CR 307.1, CR 304.1, CR 702.8a), and no
 ///   non-mana activated ability on the AI's battlefield whose mana cost fits;
-/// * no attack in progress (`DeclareAttackers` / `DeclareBlockers`, or
-///   `CombatDamage` before regular combat damage is dealt: CR 510.4) or still
-///   to come before combat (with an untapped creature that can attack: CR 302.6);
+/// * no meaningful attack ([`is_meaningful_attack`]) in progress
+///   (`DeclareAttackers` / `DeclareBlockers`, or `CombatDamage` before regular
+///   combat damage is dealt: CR 510.4) or still to come before combat (from
+///   untapped creatures that can attack: CR 302.6);
 /// * no cast payoff on the AI's battlefield.
 ///
 /// Card-local class check first; then reads `mana_capacity`,
@@ -255,7 +259,12 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         return None;
     }
     let neutral = |kind: &'static str| Some(PolicyVerdict::neutral(PolicyReason::new(kind)));
-    if turn_control::turn_decision_maker(ctx.state) != ctx.ai_player || !ctx.state.stack.is_empty()
+    if turn_control::turn_decision_maker(ctx.state) != ctx.ai_player
+        || ctx
+            .state
+            .stack
+            .iter()
+            .any(|entry| stack_entry_worth_shielding(ctx, entry))
     {
         return neutral("cast_prohibition_live_window");
     }
@@ -272,6 +281,7 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     let follow_up_card = |card: &GameObject| {
         !card.card_types.core_types.contains(&CoreType::Land)
             && !is_cast_prohibition_only(card)
+            && !is_reactive_only_spell(card)
             && (main_phase
                 || card.card_types.core_types.contains(&CoreType::Instant)
                 || has_flash(card))
@@ -359,20 +369,42 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     // DeclareBlockers, and the first-strike priority window of CombatDamage
     // before regular combat damage is dealt. Once regular damage has resolved,
     // no further combat damage step remains to shield.
-    let attacking_now = ctx.state.combat.as_ref().is_some_and(|combat| {
+    let attacking_now = ctx.state.combat.as_ref().filter(|combat| {
         !combat.attackers.is_empty()
             && (matches!(
                 ctx.state.phase,
                 Phase::DeclareAttackers | Phase::DeclareBlockers
             ) || (ctx.state.phase == Phase::CombatDamage && !combat.regular_damage_done))
     });
-    if attacking_now {
-        return neutral("cast_prohibition_covers_attack");
+    if let Some(combat) = attacking_now {
+        let attackers = combat
+            .attackers
+            .iter()
+            .filter_map(|attacker| ctx.state.objects.get(&attacker.object_id));
+        if is_meaningful_attack(ctx, attackers) {
+            return neutral("cast_prohibition_covers_attack");
+        }
     }
     let before_combat = matches!(
         ctx.state.phase,
         Phase::Untap | Phase::Upkeep | Phase::Draw | Phase::PreCombatMain | Phase::BeginCombat
     );
+    // CR 508.1a: an attacker must be untapped and able to attack (CR 302.6).
+    let potential_attackers = ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|object| {
+            before_combat
+                && object.controller == ctx.ai_player
+                && !object.tapped
+                && object.card_types.core_types.contains(&CoreType::Creature)
+                && !has_summoning_sickness(object)
+        });
+    if is_meaningful_attack(ctx, potential_attackers) {
+        return neutral("cast_prohibition_covers_attack");
+    }
     for object in ctx
         .state
         .battlefield
@@ -380,13 +412,6 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|object| object.controller == ctx.ai_player)
     {
-        if before_combat
-            && !object.tapped
-            && object.card_types.core_types.contains(&CoreType::Creature)
-            && !has_summoning_sickness(object)
-        {
-            return neutral("cast_prohibition_covers_attack");
-        }
         if object.abilities.iter().enumerate().any(|(index, ability)| {
             activation_fits(ctx, object.id, index, ability, reach, main_phase)
         }) {
@@ -399,6 +424,116 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     Some(PolicyVerdict::reject(PolicyReason::new(
         "cast_prohibition_empty_turn",
     )))
+}
+
+/// Total combat damage at which an attack is worth shielding even from a
+/// single creature.
+const MEANINGFUL_ATTACK_DAMAGE: i32 = 2;
+
+/// Whether these attackers are pressure worth a prohibition's cover: two or
+/// more of them, at least [`MEANINGFUL_ATTACK_DAMAGE`] total combat damage, or
+/// enough damage to take an opponent's last life (CR 119.6 + CR 704.5a). A
+/// lone one-power creature is not; the card would be spent to protect almost
+/// nothing. A double striker counts its power twice (CR 702.4b: it deals
+/// damage in both combat damage steps).
+fn is_meaningful_attack<'a>(
+    ctx: &PolicyContext<'_>,
+    attackers: impl Iterator<Item = &'a GameObject>,
+) -> bool {
+    let (count, damage) = attackers.fold((0usize, 0i32), |(count, damage), attacker| {
+        (count + 1, damage.saturating_add(combat_damage_of(attacker)))
+    });
+    if count == 0 {
+        return false;
+    }
+    count >= 2
+        || damage >= MEANINGFUL_ATTACK_DAMAGE
+        || players::opponents(ctx.state, ctx.ai_player)
+            .into_iter()
+            .filter_map(|opponent| ctx.state.players.get(opponent.0 as usize))
+            .any(|opponent| damage >= opponent.life)
+}
+
+fn combat_damage_of(attacker: &GameObject) -> i32 {
+    let power = attacker.power.unwrap_or(0).max(0);
+    if attacker.has_keyword(&Keyword::DoubleStrike) {
+        power.saturating_mul(2)
+    } else {
+        power
+    }
+}
+
+/// Whether a stack entry is something a prohibition cast now would shield.
+/// An opponent's spell or ability is the live window the prohibition answers
+/// (CR 117.7: cast in response). The AI's own entry counts only when it is
+/// high-stakes — impact worth a counter
+/// ([`COUNTER_IMPACT_THRESHOLD`], [`assess_spell_impact`]) — since a cheap
+/// creature on the stack is not worth a card's protection.
+fn stack_entry_worth_shielding(ctx: &PolicyContext<'_>, entry: &StackEntry) -> bool {
+    entry.controller != ctx.ai_player
+        || assess_spell_impact(ctx.state, entry) >= COUNTER_IMPACT_THRESHOLD
+}
+
+/// A spell that only answers what an opponent does or has, so it is never a
+/// proactive play: an instant (or flash card) every one of whose modes
+/// (CR 700.2) either
+///
+/// * targets only a spell or ability on the stack — a counter or a redirect
+///   (CR 601.2c + CR 701.6a: with nothing on the stack it has no target),
+/// * does something only if its target has a quality — a `TargetMatchesFilter`
+///   condition ("if it's blue") or a colour-restricted target ("target blue
+///   permanent") — the conditional colour-hate shape, or
+/// * is a combat-trick payload ([`effect_is_combat_trick_payload`]), whose
+///   window is combat.
+pub(super) fn is_reactive_only_spell(object: &GameObject) -> bool {
+    let instant_speed =
+        object.card_types.core_types.contains(&CoreType::Instant) || has_flash(object);
+    let mut modes = object
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .peekable();
+    instant_speed && modes.peek().is_some() && modes.all(mode_is_reactive)
+}
+
+/// See [`is_reactive_only_spell`].
+fn mode_is_reactive(ability: &AbilityDefinition) -> bool {
+    if matches!(
+        ability.condition,
+        Some(AbilityCondition::TargetMatchesFilter { .. })
+    ) || effect_is_combat_trick_payload(&ability.effect)
+    {
+        return true;
+    }
+    extract_target_filter(&ability.effect)
+        .is_some_and(|filter| filter_targets_stack(filter) || filter_requires_color(filter))
+}
+
+/// Whether every object `filter` matches is a spell or ability on the stack.
+fn filter_targets_stack(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::StackSpell | TargetFilter::StackAbility { .. } => true,
+        TargetFilter::And { filters } => filters.iter().any(filter_targets_stack),
+        TargetFilter::Or { filters } => {
+            !filters.is_empty() && filters.iter().all(filter_targets_stack)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every object `filter` matches must have a particular colour.
+fn filter_requires_color(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => typed
+            .properties
+            .iter()
+            .any(|property| matches!(property, FilterProp::HasColor { .. })),
+        TargetFilter::And { filters } => filters.iter().any(filter_requires_color),
+        TargetFilter::Or { filters } => {
+            !filters.is_empty() && filters.iter().all(filter_requires_color)
+        }
+        _ => false,
+    }
 }
 
 /// A non-mana activated ability (CR 605.1a) whose effective mana cost from
@@ -5390,6 +5525,184 @@ mod cast_prohibition_tests {
         assert_eq!(
             kind(&verdict(&state, silence)),
             "cast_prohibition_follow_up"
+        );
+    }
+
+    const PYROBLAST_ORACLE: &str =
+        "Choose one —\n• Counter target spell if it's blue.\n• Destroy target permanent if it's blue.";
+    const COUNTERSPELL_ORACLE: &str = "Counter target spell.";
+    const RED_BLAST_ORACLE: &str =
+        "Choose one —\n• Counter target blue spell.\n• Destroy target blue permanent.";
+    const BOLT_ORACLE: &str = "Lightning Bolt deals 3 damage to any target.";
+
+    /// A creature spell of `controller`'s on the stack, of `mana_value` and
+    /// power/toughness 1/1.
+    fn push_creature_spell(
+        state: &mut GameState,
+        controller: engine::types::player::PlayerId,
+        mana_value: u32,
+    ) {
+        use engine::game::zones::create_object;
+        use engine::types::ability::ResolvedAbility;
+        use engine::types::game_state::StackEntryKind;
+        use engine::types::identifiers::CardId;
+
+        let source_id = create_object(
+            state,
+            CardId(state.next_object_id),
+            controller,
+            "Stack Creature".to_string(),
+            Zone::Stack,
+        );
+        let obj = state.objects.get_mut(&source_id).unwrap();
+        obj.mana_cost = ManaCost::generic(mana_value);
+        obj.card_types.core_types.push(CoreType::Creature);
+        obj.power = Some(1);
+        obj.toughness = Some(1);
+        let ability = ResolvedAbility::new(
+            Effect::GainLife {
+                amount: engine::types::ability::QuantityExpr::Fixed { value: 1 },
+                player: TargetFilter::Controller,
+            },
+            Vec::new(),
+            source_id,
+            controller,
+        );
+        state.stack.push_back(StackEntry {
+            id: source_id,
+            source_id,
+            controller,
+            kind: StackEntryKind::Spell {
+                ability: Some(Box::new(ability)),
+                card_id: CardId(source_id.0),
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+    }
+
+    /// The reactive-only class is read from parsed text: counters, conditional
+    /// colour hate (either parse shape), and nothing that acts on its own.
+    #[test]
+    fn reactive_only_spells_are_recognised_from_their_parsed_text() {
+        let mut scenario = GameScenario::new();
+        let reactive = [
+            ("Pyroblast", PYROBLAST_ORACLE),
+            ("Counterspell", COUNTERSPELL_ORACLE),
+            ("Red Elemental Blast", RED_BLAST_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let bolt = scenario
+            .add_spell_to_hand_from_oracle(P0, "Lightning Bolt", true, BOLT_ORACLE)
+            .id();
+        let state = scenario.build().state().clone();
+        for id in reactive {
+            let card = &state.objects[&id];
+            assert!(is_reactive_only_spell(card), "{} is reactive", card.name);
+        }
+        assert!(
+            !is_reactive_only_spell(&state.objects[&bolt]),
+            "a burn spell acts on its own"
+        );
+    }
+
+    /// A counter or colour-hate instant is no follow-up for an own-turn
+    /// Silence: nothing of an opponent's is there for it to answer.
+    #[test]
+    fn reactive_only_spell_is_not_a_cast_prohibition_follow_up() {
+        for (name, oracle) in [
+            ("Pyroblast", PYROBLAST_ORACLE),
+            ("Counterspell", COUNTERSPELL_ORACLE),
+        ] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::White);
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .with_mana_cost(ManaCost::generic(1));
+            let state = scenario.build().state().clone();
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_empty_turn",
+                "{name} is no follow-up"
+            );
+        }
+        // Negative control: a proactive instant of the same cost still is.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..3 {
+            scenario.add_basic_land(P0, ManaColor::White);
+        }
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Lightning Bolt", true, BOLT_ORACLE)
+            .with_mana_cost(ManaCost::generic(1));
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_follow_up"
+        );
+    }
+
+    /// The AI's own cheap creature on the stack is not worth a card's cover;
+    /// an opponent's spell on the stack is the live window.
+    #[test]
+    fn own_low_impact_spell_on_the_stack_does_not_open_the_window() {
+        let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        push_creature_spell(&mut state, P0, 1);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "own one-drop on the stack"
+        );
+        let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        push_creature_spell(&mut state, P1, 1);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_live_window",
+            "an opponent's spell on the stack"
+        );
+    }
+
+    /// A lone 1/1 is no attack worth covering; two of them are.
+    #[test]
+    fn lone_one_power_attacker_does_not_justify_a_cast_prohibition() {
+        let board = |attackers: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            for _ in 0..attackers {
+                scenario.add_creature(P0, "Sentinel", 1, 1);
+            }
+            scenario.add_creature(P1, "Their Bear", 2, 2);
+            (scenario.build().state().clone(), silence)
+        };
+        let (state, silence) = board(1);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        let (state, silence) = board(2);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack"
         );
     }
 }

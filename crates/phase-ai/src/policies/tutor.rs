@@ -1,13 +1,19 @@
 use std::collections::{HashMap, HashSet};
 
 use engine::game::game_object::GameObject;
+use engine::game::keywords::has_flash;
+use engine::game::turn_control::turn_decision_maker;
+use engine::types::ability::{AbilityDefinition, AbilityKind, Effect, LibraryPosition};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
+use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
 
+use crate::ability_chain::collect_chain_effects;
 use crate::deck_knowledge::remaining_deck_view;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
@@ -80,11 +86,133 @@ impl TacticalPolicy for TutorPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if top_of_library_tutor_can_wait(ctx) {
+            return PolicyVerdict::preference(
+                -TOP_OF_LIBRARY_TUTOR_HOLD,
+                PolicyReason::new("tutor_hold_for_next_draw"),
+            );
+        }
         PolicyVerdict::Score {
             delta: self.score(ctx),
             reason: PolicyReason::new("tutor_score"),
         }
     }
+}
+
+/// What holding an instant-speed top-of-library tutor is worth on the AI's own
+/// turn, when the card it finds would only sit on the library until the next
+/// draw step.
+const TOP_OF_LIBRARY_TUTOR_HOLD: f64 = 0.6;
+
+/// Whether casting this tutor now only gives information away: an instant-speed
+/// spell (CR 304.1 / CR 702.8a) whose search (CR 701.23a) puts the card on top
+/// of the library, cast on the AI's own turn once its draw step has begun
+/// (CR 504.1), with no way to draw this turn. The found card waits for the next
+/// draw step either way, so casting it at the end of the turn before the AI's
+/// keeps the mana open and the card hidden in hand until then. In the AI's own
+/// upkeep it is drawn this turn, so it is not held there.
+fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
+    let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
+        return false;
+    };
+    let Some(tutor) = ctx.state.objects.get(object_id) else {
+        return false;
+    };
+    let instant_speed =
+        tutor.card_types.core_types.contains(&CoreType::Instant) || has_flash(tutor);
+    if !instant_speed
+        || turn_decision_maker(ctx.state) != ctx.ai_player
+        || matches!(ctx.state.phase, Phase::Untap | Phase::Upkeep)
+        || !search_puts_card_on_top(tutor)
+    {
+        return false;
+    }
+    !can_draw_this_turn(ctx, tutor)
+}
+
+/// Whether the spell's search ends with the found card on top of the library
+/// rather than in hand or on the battlefield (Vampiric Tutor's shape).
+fn search_puts_card_on_top(spell: &GameObject) -> bool {
+    let effects: Vec<&Effect> = spell
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .flat_map(collect_chain_effects)
+        .collect();
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::SearchLibrary { .. }))
+        && effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::PutAtLibraryPosition {
+                    position: LibraryPosition::Top,
+                    ..
+                }
+            )
+        })
+        && !effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::ChangeZone {
+                    destination: Zone::Hand | Zone::Battlefield,
+                    ..
+                }
+            )
+        })
+}
+
+/// Whether the AI holds a way to draw this turn: another spell in hand that
+/// draws, castable in this window and affordable beside the tutor, or an
+/// activated ability on its battlefield that draws. Activations are counted
+/// whatever they cost, the stand-down direction.
+fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
+    let draws = |ability: &AbilityDefinition| {
+        collect_chain_effects(ability)
+            .into_iter()
+            .any(|effect| matches!(effect, Effect::Draw { .. }))
+    };
+    let main_phase = matches!(
+        ctx.state.phase,
+        Phase::PreCombatMain | Phase::PostCombatMain
+    );
+    let left_after_tutor = crate::zone_eval::available_mana(ctx.state, ctx.ai_player)
+        .saturating_sub(tutor.mana_cost.mana_value());
+    let hand_draw = ctx
+        .state
+        .players
+        .get(ctx.ai_player.0 as usize)
+        .is_some_and(|player| {
+            player
+                .hand
+                .iter()
+                .filter(|id| **id != tutor.id)
+                .filter_map(|id| ctx.state.objects.get(id))
+                .any(|card| {
+                    (main_phase
+                        || card.card_types.core_types.contains(&CoreType::Instant)
+                        || has_flash(card))
+                        && card.mana_cost.mana_value() <= left_after_tutor
+                        && card
+                            .abilities
+                            .iter()
+                            .filter(|ability| ability.kind == AbilityKind::Spell)
+                            .any(draws)
+                })
+        });
+    hand_draw
+        || ctx
+            .state
+            .battlefield
+            .iter()
+            .filter_map(|id| ctx.state.objects.get(id))
+            .filter(|obj| obj.controller == ctx.ai_player)
+            .any(|obj| {
+                obj.abilities
+                    .iter()
+                    .filter(|ability| ability.kind == AbilityKind::Activated)
+                    .any(draws)
+            })
 }
 
 #[cfg(test)]
@@ -124,7 +252,15 @@ pub(crate) fn score_search_choice_selection(
     let available_mana = crate::zone_eval::available_mana(state, ai_player);
     let intent = crate::eval::strategic_intent(state, ai_player);
     let mana_constrained = materially_mana_constrained_state(state, ai_player);
-    let combo_targets = combo_missing_piece_names(state, ai_player);
+    // A seat that has rehearsed what it is missing ranks by that: the
+    // rehearsal proved each line wins from this seat's own cards, and weighs a
+    // piece by how close its combos are and how many share it. The static
+    // registry's curated names stand in only for a seat with no rehearsed want.
+    let combo_targets = if wanted.is_empty() {
+        combo_missing_piece_names(state, ai_player)
+    } else {
+        HashSet::new()
+    };
 
     let mut scored: Vec<(&str, f64)> = chosen
         .iter()
@@ -819,5 +955,217 @@ mod tests {
             piece_score > titan_score,
             "piece={piece_score}, titan={titan_score}"
         );
+    }
+
+    /// With Heliod on the battlefield the static registry names Walking
+    /// Ballista; once the seat has a rehearsed want, the rehearsal ranks the
+    /// search instead.
+    #[test]
+    fn a_rehearsed_want_outranks_the_static_registry() {
+        let mut state = GameState::new_two_player(42);
+        let heliod = create_object(
+            &mut state,
+            CardId(100),
+            PlayerId(0),
+            "Heliod, Sun-Crowned".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&heliod)
+            .unwrap()
+            .card_types
+            .core_types
+            .push(CoreType::Creature);
+        let ballista = create_object(
+            &mut state,
+            CardId(201),
+            PlayerId(0),
+            "Walking Ballista".to_string(),
+            Zone::Library,
+        );
+        let piece = create_object(
+            &mut state,
+            CardId(202),
+            PlayerId(0),
+            "Rehearsed Piece".to_string(),
+            Zone::Library,
+        );
+        for id in [ballista, piece] {
+            state
+                .objects
+                .get_mut(&id)
+                .unwrap()
+                .card_types
+                .core_types
+                .push(CoreType::Creature);
+        }
+        let nothing = HashMap::new();
+        assert!(
+            score_search_choice_selection(&state, PlayerId(0), &[ballista], &nothing)
+                > score_search_choice_selection(&state, PlayerId(0), &[piece], &nothing),
+            "reach guard: without a rehearsal the registry's piece wins"
+        );
+        let wanted = HashMap::from([("rehearsed piece".to_string(), 1.0)]);
+        assert!(
+            score_search_choice_selection(&state, PlayerId(0), &[piece], &wanted)
+                > score_search_choice_selection(&state, PlayerId(0), &[ballista], &wanted)
+        );
+    }
+
+    /// Two rehearsed combos share a card and each is missing two: the shared
+    /// card is wanted more than either combo's own other half, and a search
+    /// takes it.
+    #[test]
+    fn a_card_two_live_combos_share_is_wanted_most() {
+        use crate::combo::plan::PursuitView;
+        use crate::combo::{CatalogCombo, Rehearsal};
+        use crate::session::AiSession;
+
+        let mut state = GameState::new_two_player(42);
+        let [shared, first, second] = [
+            (CardId(400), "Shared Piece"),
+            (CardId(401), "First Piece"),
+            (CardId(402), "Second Piece"),
+        ]
+        .map(|(card_id, name)| {
+            create_object(
+                &mut state,
+                card_id,
+                PlayerId(0),
+                name.to_string(),
+                Zone::Library,
+            )
+        });
+        crate::test_support::register_deck_lists(&mut state, None);
+        let combo = |id: &str, other: &str| CatalogCombo {
+            id: id.to_string(),
+            cards: vec!["Shared Piece".to_string(), other.to_string()],
+        };
+        let wins = || Rehearsal::Wins {
+            with: Vec::new(),
+            cast: Vec::new(),
+            setup: Vec::new(),
+            makes: Vec::new(),
+            finish: Vec::new(),
+        };
+        let session = AiSession::from_game(&state)
+            .with_combos(
+                PlayerId(0),
+                vec![combo("a", "First Piece"), combo("b", "Second Piece")],
+            )
+            .with_rehearsals(
+                PlayerId(0),
+                [("a".to_string(), wins()), ("b".to_string(), wins())],
+            );
+        let wanted = PursuitView::of(&session, PlayerId(0)).wanted(&state, PlayerId(0));
+        assert_eq!(wanted.get("first piece"), Some(&0.5));
+        assert_eq!(wanted.get("second piece"), Some(&0.5));
+        assert!(wanted["shared piece"] > 0.5, "{wanted:?}");
+        assert!(wanted["shared piece"] < 1.0, "still below a last piece");
+
+        let shared_score = score_search_choice_selection(&state, PlayerId(0), &[shared], &wanted);
+        for other in [first, second] {
+            assert!(
+                shared_score
+                    > score_search_choice_selection(&state, PlayerId(0), &[other], &wanted)
+            );
+        }
+    }
+
+    /// Vampiric Tutor's shape, parsed from its Oracle text, in the AI's hand at
+    /// `phase` of `active`'s turn, with two Swamps and optionally a cantrip.
+    fn top_tutor_board(
+        phase: engine::types::phase::Phase,
+        active: PlayerId,
+        cantrip: bool,
+    ) -> (GameState, ObjectId) {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        if cantrip {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Cantrip", true, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: Vec::new(),
+                    generic: 1,
+                });
+        }
+        let mut state = scenario.build().state().clone();
+        state.active_player = active;
+        state.priority_player = P0;
+        (state, tutor)
+    }
+
+    fn tutor_verdict_kind(state: &GameState, tutor: ObjectId) -> &'static str {
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: tutor,
+                card_id: state.objects[&tutor].card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: ActionMetadata::for_actor(Some(PlayerId(0)), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority {
+                player: PlayerId(0),
+            },
+            candidates: Vec::new(),
+        };
+        let config = AiConfig::default();
+        let context = crate::context::AiContext::empty(&config.weights);
+        match TutorPolicy.verdict(&PolicyContext {
+            state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: PlayerId(0),
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        }) {
+            PolicyVerdict::Score { reason, .. } | PolicyVerdict::Reject { reason } => reason.kind,
+        }
+    }
+
+    /// An instant top-of-library tutor in the AI's own main phase waits; the
+    /// same card at an opponent's end step, in the AI's own upkeep, or with a
+    /// cantrip to draw the card now is cast.
+    #[test]
+    fn instant_top_of_library_tutor_waits_for_the_turn_before_its_draw() {
+        use engine::types::phase::Phase;
+
+        let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
+        assert!(search_puts_card_on_top(&state.objects[&tutor]));
+        assert_eq!(
+            tutor_verdict_kind(&state, tutor),
+            "tutor_hold_for_next_draw"
+        );
+
+        let (state, tutor) = top_tutor_board(Phase::End, PlayerId(1), false);
+        assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+
+        let (state, tutor) = top_tutor_board(Phase::Upkeep, PlayerId(0), false);
+        assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+
+        let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), true);
+        assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
     }
 }
