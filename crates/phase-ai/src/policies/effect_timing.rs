@@ -623,9 +623,9 @@ fn decides_the_game(object: &GameObject) -> bool {
 /// * a counter or redirect — targets only a spell or ability on the stack
 ///   (CR 601.2c + CR 701.6a) — with no opponent's entry on the stack;
 /// * a combat trick (a power/toughness bonus or a combat keyword grant) with no
-///   attack under way, and no opponent's damage, toughness loss, or fight on
-///   the stack against a creature it can pump that its bonus answers
-///   ([`trick_meets_pending_removal`]);
+///   attack under way, and no damage, toughness loss, or fight on the stack,
+///   whoever controls it, against a creature it can pump that its bonus
+///   answers ([`trick_meets_pending_removal`]);
 /// * colour hate — a target restricted to a colour, or an effect that happens
 ///   only if its target has a colour ("if it's blue") — with no opponent's
 ///   permanent or spell of that colour.
@@ -856,6 +856,9 @@ enum PendingRemoval {
     /// A fight (CR 701.14a): each creature deals damage equal to its power
     /// to the other, at the same time.
     Fight,
+    /// Damage a named object deals (CR 120.2b), such as a creature dealing
+    /// damage equal to its power: the creature may deal it or be dealt it.
+    DealtBy,
 }
 
 impl PendingRemoval {
@@ -866,16 +869,25 @@ impl PendingRemoval {
     /// the other.
     fn answered_by(self, side: PtSide) -> bool {
         match (self, side) {
-            (_, PtSide::Toughness) | (Self::Fight, PtSide::Power) => true,
+            (_, PtSide::Toughness) | (Self::Fight | Self::DealtBy, PtSide::Power) => true,
             (Self::Damage | Self::ToughnessLoss, PtSide::Power) => false,
         }
     }
 }
 
-/// Whether a combat trick has removal to answer outside combat: an
-/// opponent's spell or ability on the stack would damage, shrink, or fight a
-/// creature `player` controls that the trick can target, and the trick
-/// raises the side that answers it ([`PendingRemoval::answered_by`]).
+/// Which creatures a stack node's [`PendingRemoval`] reaches.
+enum Threatened<'a> {
+    /// Its object targets, and the object named besides them, if any.
+    Targets(Option<ObjectId>),
+    /// Every creature matching a filter.
+    Matching(&'a TargetFilter),
+}
+
+/// Whether a combat trick has removal to answer outside combat: a spell or
+/// ability on the stack, whoever controls it, would damage, shrink, or fight
+/// a creature `player` controls that the trick can target, or have it deal
+/// damage, and the trick raises the side that answers it
+/// ([`PendingRemoval::answered_by`]).
 ///
 /// A conservative liveness check, not a survival solve: it compares no
 /// damage or toughness amounts and ignores deathtouch (CR 704.5h), so a pump
@@ -902,31 +914,31 @@ fn trick_meets_pending_removal(
     if sides.is_empty() {
         return false;
     }
+    let threatened = |id: ObjectId| {
+        state.objects.get(&id).is_some_and(|object| {
+            object.zone == Zone::Battlefield
+                && object.controller == player
+                && object.card_types.core_types.contains(&CoreType::Creature)
+        }) && trick_can_target(state, player, source, target, id)
+    };
     state
         .stack
         .iter()
-        .filter(|entry| entry.controller != player)
         .filter_map(|entry| entry.ability())
         .flat_map(collect_resolved_abilities)
         .any(|node| {
-            let Some((removal, matching)) = pending_removal(node) else {
+            let Some((removal, reach)) = pending_removal(state, node) else {
                 return false;
             };
             if !sides.iter().any(|side| removal.answered_by(*side)) {
                 return false;
             }
-            let threatened = |id: ObjectId| {
-                state.objects.get(&id).is_some_and(|object| {
-                    object.zone == Zone::Battlefield
-                        && object.controller == player
-                        && object.card_types.core_types.contains(&CoreType::Creature)
-                }) && trick_can_target(state, player, source, target, id)
-            };
-            match matching {
-                None => node.targets.iter().any(
-                    |target_ref| matches!(target_ref, TargetRef::Object(id) if threatened(*id)),
-                ),
-                Some(filter) => {
+            match reach {
+                Threatened::Targets(named) => named.is_some_and(threatened)
+                    || node.targets.iter().any(
+                        |target_ref| matches!(target_ref, TargetRef::Object(id) if threatened(*id)),
+                    ),
+                Threatened::Matching(filter) => {
                     let context = FilterContext::from_ability(node);
                     state.battlefield.iter().any(|&id| {
                         threatened(id) && matches_target_filter(state, id, filter, &context)
@@ -936,20 +948,49 @@ fn trick_meets_pending_removal(
         })
 }
 
-/// What a stack node does to creatures a pump can answer, and which ones: its
-/// targets (`None`), or every creature matching a filter (`Some`).
-fn pending_removal(node: &ResolvedAbility) -> Option<(PendingRemoval, Option<&TargetFilter>)> {
+/// What a stack node does to creatures a pump can answer, and which ones
+/// ([`Threatened`]). A fight's subject is its source (CR 701.14a), or the
+/// creature its source is attached to, when not a target; damage a named
+/// object deals (CR 120.2b) reaches its targets and its source, either of
+/// which may be the creature dealing it.
+fn pending_removal<'a>(
+    state: &GameState,
+    node: &'a ResolvedAbility,
+) -> Option<(PendingRemoval, Threatened<'a>)> {
     match &node.effect {
-        Effect::DealDamage { .. } => Some((PendingRemoval::Damage, None)),
-        Effect::Fight { .. } => Some((PendingRemoval::Fight, None)),
-        Effect::Pump { toughness, .. } if !pt_value_is_non_negative(toughness) => {
-            Some((PendingRemoval::ToughnessLoss, None))
+        Effect::DealDamage {
+            damage_source: Some(_),
+            ..
+        } => Some((
+            PendingRemoval::DealtBy,
+            Threatened::Targets(Some(node.source_id)),
+        )),
+        Effect::DealDamage {
+            damage_source: None,
+            ..
+        } => Some((PendingRemoval::Damage, Threatened::Targets(None))),
+        Effect::Fight { subject, .. } => {
+            let subject = match subject {
+                TargetFilter::SelfRef => Some(node.source_id),
+                TargetFilter::AttachedTo => state
+                    .objects
+                    .get(&node.source_id)
+                    .and_then(|source| source.attached_to.as_ref())
+                    .and_then(|host| host.as_object()),
+                _ => None,
+            };
+            Some((PendingRemoval::Fight, Threatened::Targets(subject)))
         }
-        Effect::DamageAll { target, .. } => Some((PendingRemoval::Damage, Some(target))),
+        Effect::Pump { toughness, .. } if !pt_value_is_non_negative(toughness) => {
+            Some((PendingRemoval::ToughnessLoss, Threatened::Targets(None)))
+        }
+        Effect::DamageAll { target, .. } => {
+            Some((PendingRemoval::Damage, Threatened::Matching(target)))
+        }
         Effect::PumpAll {
             toughness, target, ..
         } if !pt_value_is_non_negative(toughness) => {
-            Some((PendingRemoval::ToughnessLoss, Some(target)))
+            Some((PendingRemoval::ToughnessLoss, Threatened::Matching(target)))
         }
         _ => None,
     }
@@ -6442,6 +6483,115 @@ mod cast_prohibition_tests {
         assert!(!meets(&crowded), "a full stack of draws is still walked");
         push_opposing_triggers(&mut crowded, draw, 1);
         assert!(meets(&crowded));
+    }
+
+    /// Puts an ability of `controller`'s from `source` that does `effect` to
+    /// `targets` on the stack.
+    fn push_ability(
+        state: &mut GameState,
+        controller: engine::types::player::PlayerId,
+        source: ObjectId,
+        effect: Effect,
+        targets: Vec<TargetRef>,
+    ) {
+        use engine::types::game_state::StackEntry;
+
+        let id = ObjectId(state.next_object_id);
+        state.next_object_id += 1;
+        state.stack.push_back(StackEntry {
+            id,
+            source_id: source,
+            controller,
+            kind: StackEntryKind::TriggeredAbility {
+                source_id: source,
+                ability: Box::new(ResolvedAbility::new(effect, targets, source, controller)),
+                condition: None,
+                trigger_event: None,
+                description: None,
+                source_name: String::new(),
+                subject_match_count: None,
+                damage_total: None,
+                die_result: None,
+                provenance: None,
+            },
+        });
+    }
+
+    /// Removal the AI itself put on the stack threatens its creature too.
+    /// CR 701.14a: its creature fights as the ability's source, or as the
+    /// creature its source is attached to, not as a target; damage to each
+    /// creature threatens its own; damage its creature deals (CR 120.2b)
+    /// is answered by power. Its damage aimed only at an opponent's creature
+    /// threatens nothing of its own.
+    #[test]
+    fn a_pump_meets_removal_the_ai_itself_put_on_the_stack() {
+        use engine::game::game_object::AttachTarget;
+        use engine::types::ability::{DamageSource, QuantityExpr, TypedFilter};
+
+        let mut scenario = GameScenario::new();
+        let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
+        let foe = scenario.add_creature(P1, "Their Bear", 3, 3).id();
+        let aura = scenario.add_creature(P0, "Our Aura", 0, 1).id();
+        let trick_card = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Trick",
+                true,
+                "Target creature gets +1/+1 until end of turn.",
+            )
+            .id();
+        let mut base = scenario.build().state().clone();
+        base.objects.get_mut(&aura).unwrap().attached_to = Some(AttachTarget::Object(ally));
+        let creature = TargetFilter::Typed(TypedFilter::creature());
+        let pump = |power: i32, toughness: i32| Effect::Pump {
+            power: PtValue::Fixed(power),
+            toughness: PtValue::Fixed(toughness),
+            target: creature.clone(),
+        };
+        let fight = |subject: TargetFilter| Effect::Fight {
+            target: creature.clone(),
+            subject,
+        };
+        let damage = |damage_source| Effect::DealDamage {
+            amount: QuantityExpr::Fixed { value: 3 },
+            target: TargetFilter::Any,
+            damage_source,
+            excess: None,
+        };
+        let meets = |trick: &Effect, source: ObjectId, effect: Effect, targets: Vec<TargetRef>| {
+            let mut state = base.clone();
+            push_ability(&mut state, P0, source, effect, targets);
+            trick_meets_pending_removal(&state, P0, trick_card, trick, extract_target_filter(trick))
+        };
+        let at = |id: ObjectId| vec![TargetRef::Object(id)];
+
+        assert!(meets(
+            &pump(3, 0),
+            ally,
+            fight(TargetFilter::SelfRef),
+            at(foe)
+        ));
+        assert!(meets(
+            &pump(3, 0),
+            aura,
+            fight(TargetFilter::AttachedTo),
+            at(foe)
+        ));
+        let sweep = Effect::DamageAll {
+            amount: QuantityExpr::Fixed { value: 3 },
+            target: creature.clone(),
+            player_filter: None,
+            damage_source: None,
+        };
+        assert!(meets(&pump(0, 3), aura, sweep, Vec::new()));
+        assert!(!meets(&pump(0, 3), aura, damage(None), at(foe)));
+        assert!(meets(
+            &pump(3, 0),
+            aura,
+            damage(Some(DamageSource::Target)),
+            vec![TargetRef::Object(ally), TargetRef::Object(foe)]
+        ));
+        assert!(!meets(&pump(3, 0), aura, damage(None), at(ally)));
     }
 
     /// Reactive spells, read from parsed text, are idle only while what they

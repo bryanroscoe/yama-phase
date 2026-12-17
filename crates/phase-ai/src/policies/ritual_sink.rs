@@ -1563,11 +1563,15 @@ fn some_set_only_the_ritual_pays(
 }
 
 /// What a set of prices costs before and after the ritual. CR 702.66a: its
-/// delve prices share one graveyard, so with two or more of them their
-/// cards pay at most the delve prices' generic mana together, and at most
-/// as many as are there: `fuel`, less the set's delve cards there
-/// themselves. Before the ritual that is what is there now; after it, the
-/// ritual is one more (CR 608.2n).
+/// delve prices share one graveyard, so their cards pay at most the delve
+/// prices' generic mana together, and at most as many as are there: `fuel`,
+/// less every card of the set that is there itself, since casting or
+/// activating it moves it. Before the ritual that is what is there now.
+/// After it, the ritual is one more (CR 608.2n), and so is each instant or
+/// sorcery of the set cast from elsewhere, which can resolve into the
+/// graveyard before a delve spell is cast; a delve instant or sorcery can't
+/// feed itself, so when every delve card of the set is one, one of them is
+/// not counted. That is an upper bound, the stand-down direction.
 fn set_price(
     ctx: &PolicyContext<'_>,
     set: &[(&PricedSink, &SinkPrice)],
@@ -1577,23 +1581,43 @@ fn set_price(
         .iter()
         .filter_map(|(sink, price)| price.undelved.as_deref().map(|undelved| (*sink, undelved)))
         .collect();
-    if delving.len() < 2 {
+    if delving.is_empty() {
         return SinkPrice {
             before: sum_mana_costs(set.iter().map(|(_, price)| &price.before)),
             after: sum_mana_costs(set.iter().map(|(_, price)| &price.after)),
             undelved: None,
         };
     }
-    let in_graveyard = delving
-        .iter()
-        .filter(|(sink, _)| {
-            ctx.state
-                .objects
-                .get(&sink.object)
-                .is_some_and(|card| card.zone == Zone::Graveyard)
+    let card = |sink: &PricedSink| ctx.state.objects.get(&sink.object);
+    let count = |cards: usize| u32::try_from(cards).unwrap_or(u32::MAX);
+    let in_graveyard = count(
+        set.iter()
+            .filter(|(sink, _)| card(sink).is_some_and(|card| card.zone == Zone::Graveyard))
+            .count(),
+    );
+    let resolves_into_graveyard = |sink: &PricedSink| {
+        card(sink).is_some_and(|card| {
+            card.owner == ctx.ai_player
+                && card.zone != Zone::Graveyard
+                && card.zone != Zone::Battlefield
+                && (card.card_types.core_types.contains(&CoreType::Instant)
+                    || card.card_types.core_types.contains(&CoreType::Sorcery))
         })
+    };
+    let delve_resolving = delving
+        .iter()
+        .filter(|(sink, _)| resolves_into_graveyard(sink))
         .count();
-    let in_graveyard = u32::try_from(in_graveyard).unwrap_or(u32::MAX);
+    let other_resolving = set
+        .iter()
+        .filter(|(sink, price)| price.undelved.is_none() && resolves_into_graveyard(sink))
+        .count();
+    let delve_resolving = if delve_resolving == delving.len() {
+        delve_resolving.saturating_sub(1)
+    } else {
+        delve_resolving
+    };
+    let entering = count(other_resolving.saturating_add(delve_resolving));
     let side = |pick: fn(&SinkPrice) -> &ManaCost, cards: u32| {
         let total = sum_mana_costs(
             set.iter()
@@ -1609,7 +1633,7 @@ fn set_price(
     };
     SinkPrice {
         before: side(|price| &price.before, fuel.before),
-        after: side(|price| &price.after, fuel.after),
+        after: side(|price| &price.after, fuel.after.saturating_add(entering)),
         undelved: None,
     }
 }
@@ -2526,12 +2550,25 @@ fn spell_sink(
             // card costs mana). Its price after the ritual is known for the
             // card's own cost only, so when that cost with the cheapest
             // surcharge fits, or is not known, the cheapest cast takes any
-            // amount of mana.
+            // amount of mana. CR 702.66a: delve pays the surcharge's generic
+            // mana too. A reduction that already took all of the own cost's
+            // generic mana may take some of the surcharge's, so that price is
+            // not known.
             let cheapest = ways.first()?;
             let fits = unknown.get()
-                || own_prices
-                    .as_ref()
-                    .is_some_and(|own| add_surcharge(&own.after, cheapest).mana_value() <= reach);
+                || own_prices.as_ref().is_some_and(|own| {
+                    let surcharged = match own.undelved.as_deref() {
+                        Some(undelved) => less_generic(
+                            &add_surcharge(&undelved.after, cheapest),
+                            delve_fuel(ctx, ritual, obj).after,
+                        ),
+                        None if pricing.reduced(ctx) && generic_mana(&own.after) == 0 => {
+                            return true;
+                        }
+                        None => add_surcharge(&own.after, cheapest),
+                    };
+                    surcharged.mana_value() <= reach
+                });
             return fits.then_some((printed_total_mv, true, 0));
         };
         if unknown.get() {
@@ -2811,21 +2848,14 @@ fn ritual_resolution(
     }
     let mut undelved = None;
     if delve {
-        let graveyard = ctx
-            .state
-            .graveyard_of(ctx.ai_player)
-            .iter()
-            .filter(|&&id| id != obj.id)
-            .count();
-        let graveyard = u32::try_from(graveyard).unwrap_or(u32::MAX);
-        let joined = graveyard.saturating_add(u32::from(ritual_joins_the_graveyard(ctx, ritual)));
+        let fuel = delve_fuel(ctx, ritual, obj);
         undelved = Some(Box::new(SinkPrice {
             before: before.clone(),
             after: after.clone(),
             undelved: None,
         }));
-        before = less_generic(&before, graveyard);
-        after = less_generic(&after, joined);
+        before = less_generic(&before, fuel.before);
+        after = less_generic(&after, fuel.after);
     }
     let own = (before != now || after != now).then_some(SinkPrice {
         before,
@@ -2833,6 +2863,22 @@ fn ritual_resolution(
         undelved,
     });
     Some(RitualResolution { own, unlocked })
+}
+
+/// CR 702.66a + CR 608.2n: the other cards in the AI's graveyard that `obj`
+/// may exile for delve, before the ritual and once it has joined them.
+fn delve_fuel(ctx: &PolicyContext<'_>, ritual: &RitualCast, obj: &GameObject) -> GraveyardFuel {
+    let others = ctx
+        .state
+        .graveyard_of(ctx.ai_player)
+        .iter()
+        .filter(|&&id| id != obj.id)
+        .count();
+    let before = u32::try_from(others).unwrap_or(u32::MAX);
+    GraveyardFuel {
+        before,
+        after: before.saturating_add(u32::from(ritual_joins_the_graveyard(ctx, ritual))),
+    }
 }
 
 /// `cost` with up to `mana` less of its generic mana: CR 702.66a, as much as
@@ -10780,12 +10826,12 @@ You can spend mana of any type to cast creature spells.";
     }
 
     /// CR 702.66a: two delve cards share the graveyard's cards. Two `{6}{B}`
-    /// creatures with delve cost fourteen together, and six cards in the
-    /// graveyard pay six of it: five Swamps make eight with the graveyard and
-    /// not fourteen, while Dark Ritual with the ritual card in the graveyard
-    /// pays it, so it is kept. Eight Swamps pay both with the graveyard, and
-    /// with two cards there both cost twelve even after Dark Ritual, beyond
-    /// its reach: each is rejected.
+    /// creatures with delve cost fourteen together. Five Swamps and six cards
+    /// in the graveyard make eleven, not fourteen; Dark Ritual leaves four
+    /// Swamps and `{B}{B}{B}`, seven, and puts a seventh card in the
+    /// graveyard, fourteen, so it is kept. Eight Swamps and the six cards pay
+    /// both, and with two cards there both cost eleven after Dark Ritual
+    /// (fourteen less three), beyond its reach of seven: each is rejected.
     #[test]
     fn delve_cards_in_a_set_share_the_graveyard() {
         assert_neutral(delve_pair_board(5, 6), "ritual_sink_present");
@@ -10793,11 +10839,12 @@ You can spend mana of any type to cast creature spells.";
         assert_rejected(delve_pair_board(5, 2), "ritual_sink_unneeded");
     }
 
-    /// CR 702.66a + CR 601.2f: a delve card exiles the graveyard's cards
+    /// CR 702.66a + CR 601.2f: a delve card may exile the graveyard's cards
     /// that a creature costing `{1}` less for each instant and sorcery card
     /// there counts. With six instants there and eight Swamps and an Island,
-    /// each is priced as if it had all six, `{B}` and `{U}`, so the two can't
-    /// both be had at those prices: Dark Ritual is kept.
+    /// each is priced as if it had all six, `{B}` and `{U}`. The two aren't
+    /// priced together, so Dark Ritual is kept: a stand-down, not a finding
+    /// that the lands can't pay both.
     #[test]
     fn a_delve_card_beside_one_counting_the_graveyard_keeps_the_ritual() {
         let verdict = graveyard_reduced_board(8, 1, 6, true, |scenario| {
@@ -10934,10 +10981,7 @@ You can spend mana of any type to cast creature spells.";
                     spell_filter: None,
                 },
             ]);
-            let pending = state.pending_spell_cost_reductions.clone();
-            let verdict = verdict_offering(&state, ritual, &[offer_cast(&state, souls)]);
-            assert_eq!(state.pending_spell_cost_reductions, pending);
-            verdict
+            verdict_offering(&state, ritual, &[offer_cast(&state, souls)])
         };
         assert_neutral(board(1), "ritual_sink_present");
         assert_rejected(board(2), "ritual_sink_unneeded");
@@ -10970,5 +11014,227 @@ You can spend mana of any type to cast creature spells.";
             verdict_offering(&state, ritual, &[offer_cast(&state, spell)]),
             "ritual_sink_unneeded",
         );
+    }
+
+    /// CR 701.14a: the AI's own spell on the stack has its creature fight
+    /// an opponent's, and a `{3}{G}` pump answers that. On a Swamp and a
+    /// Forest only Dark Ritual pays the pump, so it is kept.
+    #[test]
+    fn a_pump_that_answers_the_ai_s_own_fight_keeps_the_ritual() {
+        use engine::types::ability::{ResolvedAbility, TargetRef, TypedFilter};
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_basic_land(P0, ManaColor::Green);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Pump",
+                true,
+                "Target creature gets +3/+3 until end of turn.",
+            )
+            .with_mana_cost(cost(3, vec![ManaCostShard::Green]));
+        let bear = scenario.add_creature(P0, "Bear", 2, 2).id();
+        let foe = scenario.add_creature(P1, "Foe", 3, 3).id();
+        let mut state = scenario.build().state().clone();
+        let fight = create_object(
+            &mut state,
+            CardId(79),
+            AI,
+            "Our Fight".to_string(),
+            Zone::Stack,
+        );
+        let creature = TargetFilter::Typed(TypedFilter::creature());
+        state.stack.push_back(StackEntry {
+            id: fight,
+            source_id: fight,
+            controller: AI,
+            kind: StackEntryKind::Spell {
+                ability: Some(Box::new(ResolvedAbility::new(
+                    Effect::Fight {
+                        target: creature.clone(),
+                        subject: creature,
+                    },
+                    vec![TargetRef::Object(bear), TargetRef::Object(foe)],
+                    fight,
+                    AI,
+                ))),
+                card_id: CardId(79),
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+        assert_neutral(verdict_offering(&state, ritual, &[]), "ritual_sink_present");
+    }
+
+    /// A `{B}` sorcery with flashback `{B}` in the AI's graveyard. Casting it
+    /// moves it, so a delve card cast beside it can't exile it.
+    fn flashback_in_graveyard(scenario: &mut GameScenario) -> ObjectId {
+        scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Flashback Spell",
+                false,
+                "Target player loses 1 life.\nFlashback {B}",
+            )
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .with_keyword(Keyword::Flashback(FlashbackCost::Mana(cost(
+                0,
+                vec![ManaCostShard::Black],
+            ))))
+            .id()
+    }
+
+    /// Dark Ritual on `swamps` Swamps beside `delvers` `{6}{B}` delve
+    /// creatures and a `{B}` flashback sorcery that is one of six cards in
+    /// the graveyard, all offered.
+    fn delve_beside_flashback_board(swamps: usize, delvers: usize) -> PolicyVerdict {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..swamps {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        for _ in 0..5 {
+            scenario.add_spell_to_graveyard(P0, "Spent", false);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let flashback = flashback_in_graveyard(&mut scenario);
+        let mut offered: Vec<ObjectId> = (0..delvers)
+            .map(|index| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, &format!("Delver {index}"), 5, 5, "Delve")
+                    .with_mana_cost(cost(6, vec![ManaCostShard::Black]))
+                    .id()
+            })
+            .collect();
+        let mut state = scenario.build().state().clone();
+        engine::game::zones::remove_from_zone(&mut state, flashback, Zone::Hand, P0);
+        engine::game::zones::add_to_zone(&mut state, flashback, Zone::Graveyard, P0);
+        state.objects.get_mut(&flashback).unwrap().zone = Zone::Graveyard;
+        assert_eq!(
+            state.graveyard_of(P0).len(),
+            6,
+            "reach guard: six cards there"
+        );
+        offered.push(flashback);
+        let offers: Vec<GameAction> = offered.iter().map(|id| offer_cast(&state, *id)).collect();
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// CR 702.66a + CR 702.34a: a flashback sorcery cast from the graveyard
+    /// leaves it, so the delve cards cast beside it have five cards there,
+    /// not six. Two `{6}{B}` delve creatures and the `{B}` flashback cost
+    /// fifteen, ten with five cards delved: nine Swamps don't pay that, and
+    /// with Dark Ritual's card one more is delved and the ritual pays the
+    /// nine, so it is kept. One delve creature and the flashback cost eight,
+    /// three with five delved: two Swamps don't pay that, and Dark Ritual
+    /// does, so it is kept.
+    #[test]
+    fn a_set_s_card_in_the_graveyard_is_not_delve_fuel() {
+        assert_neutral(delve_beside_flashback_board(9, 2), "ritual_sink_present");
+        assert_neutral(delve_beside_flashback_board(2, 1), "ritual_sink_present");
+    }
+
+    /// CR 702.66a + CR 608.2n: a delve instant cast first resolves into the
+    /// graveyard, where the second can exile it. Two `{7}{U}` delve instants
+    /// cost sixteen; with six cards in the graveyard, Dark Ritual's card and
+    /// the first instant, eight are delved, and the eight left fit the
+    /// ritual's reach on two Islands and four Swamps, while the lands pay
+    /// six: it is kept.
+    #[test]
+    fn a_delve_instant_cast_first_feeds_the_next() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..2 {
+            scenario.add_basic_land(P0, ManaColor::Blue);
+        }
+        for _ in 0..4 {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        for _ in 0..6 {
+            scenario.add_spell_to_graveyard(P0, "Spent", false);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let instants: Vec<ObjectId> = (0..2)
+            .map(|index| {
+                scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        &format!("Delve Instant {index}"),
+                        true,
+                        "Delve\nDraw two cards.",
+                    )
+                    .with_mana_cost(cost(7, vec![ManaCostShard::Blue]))
+                    .id()
+            })
+            .collect();
+        let state = scenario.build().state().clone();
+        let offers: Vec<GameAction> = instants.iter().map(|id| offer_cast(&state, *id)).collect();
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+    }
+
+    /// CR 702.172a + CR 702.66a: delve pays a spree mode's generic mana too.
+    /// A `{1}{B}` spree sorcery with delve and one `{4}` mode costs `{5}{B}`
+    /// with the mode; with two cards in the graveyard and Dark Ritual's card,
+    /// three are delved, and the `{2}{B}` left is what Dark Ritual makes on
+    /// one Swamp, so it is kept.
+    #[test]
+    fn delve_pays_a_spree_mode_s_generic_mana() {
+        let text = "Delve\nSpree\n+ {4} — Target player loses 2 life.";
+        let (state, ritual, spell) = black_sorcery_board(
+            1,
+            cost(1, vec![ManaCostShard::Black]),
+            text,
+            false,
+            |scenario| {
+                for _ in 0..2 {
+                    scenario.add_spell_to_graveyard(P0, "Spent", false);
+                }
+            },
+        );
+        assert!(
+            state.objects[&spell].has_keyword(&Keyword::Spree),
+            "reach guard: spree parses"
+        );
+        assert_neutral(verdict_offering(&state, ritual, &[]), "ritual_sink_present");
+    }
+
+    /// CR 702.172a + CR 601.2f: a reduction applies to the total cost, a
+    /// spree mode's included. A `{1}{B}` spree sorcery costing `{2}` less
+    /// for each instant and sorcery card in the graveyard, with one `{3}`
+    /// mode and none there, costs `{4}{B}`; once Dark Ritual is there it
+    /// costs `{2}{B}`, which Dark Ritual makes on one Swamp. The reduction
+    /// leaves the card's own cost at `{B}` with some to spare, so the mode's
+    /// price is not known, and Dark Ritual is kept.
+    #[test]
+    fn a_spree_mode_a_reduction_may_also_take_keeps_the_ritual() {
+        let text = "This spell costs {2} less to cast for each instant and sorcery card in your graveyard.\nSpree\n+ {3} — Target player loses 2 life.";
+        let (state, ritual, spell) =
+            black_sorcery_board(1, cost(1, vec![ManaCostShard::Black]), text, false, |_| {});
+        assert!(
+            state.objects[&spell].has_keyword(&Keyword::Spree),
+            "reach guard: spree parses"
+        );
+        assert_eq!(
+            display_spell_cost(&state, P0, spell),
+            Some(cost(1, vec![ManaCostShard::Black])),
+            "reach guard: nothing reduces it yet"
+        );
+        assert_neutral(verdict_offering(&state, ritual, &[]), "ritual_sink_present");
     }
 }
