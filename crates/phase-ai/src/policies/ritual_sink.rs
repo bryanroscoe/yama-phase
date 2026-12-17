@@ -85,8 +85,13 @@
 //!   current timing window is a sink too (CR 601.2b, CR 708.4, CR 715.3a).
 //!   A card is one sink however it is cast: an alternative the AI cannot pay
 //!   yet stands for the card even when its normal cast is offered, and
-//!   alternatives and kicked casts it can pay are extra prices a set may take
-//!   the card at.
+//!   alternatives and surcharged casts it can pay are extra prices a set may
+//!   take the card at.
+//! * A spell is priced with the mana its cast may add (CR 601.2f): what every
+//!   cast adds (Spree's cheapest legal mode), and each other way of paying
+//!   its mode costs, entwine, escalate, kicker, offspring or splice costs.
+//!   One paid any number of times (multikicker, squad, replicate) takes any
+//!   amount of mana.
 //! * Storm/prowess payoffs on our own board (Aetherflux Reservoir, Guttersnipe,
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
 //!   the mana buys. That is the last stand-down.
@@ -140,6 +145,10 @@
 //! `find_legal_targets` runs for a live sink only when an opponent controls a
 //! permanent with mana ward, once per target slot of the sink.
 
+use engine::game::ability_utils::{
+    generate_modal_index_sequences, modal_choice_for_player, modal_spell_mode_abilities,
+    spell_modal_unavailable_modes,
+};
 use engine::game::casting::{
     activated_ability_definitions, activation_cost_before_target_selection,
     activation_source_and_activator_are_structurally_eligible,
@@ -152,7 +161,9 @@ use engine::game::combat::get_valid_attacker_ids;
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
-use engine::game::keywords::has_flash;
+use engine::game::keywords::{
+    effective_keyword_instances, has_flash, object_has_effective_keyword_kind,
+};
 use engine::game::mana_abilities::is_mana_ability;
 use engine::game::players;
 use engine::game::restrictions::ability_usage_key;
@@ -163,16 +174,16 @@ use engine::types::ability::{
     cost_has_component, extract_target_filter_from_effect, is_variable_remove_counter_cost_count,
     AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, AdditionalCost,
     ContinuousModification, CostCategory, Duration, Effect, ManaProduction, ManaSpendPermission,
-    PreventionAmount, PtValue, QuantityExpr, SacrificeCost, SacrificeRequirement,
-    TapCreaturesRequirement, TargetFilter, TargetRef, TriggerDefinition, EXILE_COST_ANY_NUMBER,
-    EXILE_COST_X,
+    ModalChoice, PreventionAmount, PtValue, QuantityExpr, SacrificeCost, SacrificeRequirement,
+    SpellContext, TapCreaturesRequirement, TargetFilter, TargetRef, TriggerDefinition,
+    EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::counter::CounterMatch;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
-use engine::types::keywords::{Keyword, WardCost};
+use engine::types::keywords::{Keyword, KeywordKind, ReplicateCost, WardCost};
 use engine::types::mana::{ManaCost, ManaType, ManaTypeSet, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -503,7 +514,7 @@ fn assess_sinks(
     //      own battlefield or from a card off it (cycling, a graveyard return).
     let mut sinks = Vec::new();
     collect_castable_spell_sinks(ctx, ritual, reach, colors, &mut sinks);
-    collect_commander_sinks(ctx, &ritual.combat, reach, colors, &mut sinks);
+    collect_commander_sinks(ctx, ritual, reach, colors, &mut sinks);
     collect_activation_sinks(ctx, ritual.id, reach, &mut sinks);
 
     let pays_off_casts = || {
@@ -541,8 +552,9 @@ struct Sink {
     mana_value: u32,
     demand: SinkDemand,
     /// Other prices an offered spell can be had for: its alternative casts
-    /// (CR 601.2b) and its own face with optional mana paid too (kicker, CR
-    /// 702.33a), each fitting reach and colours and payable now on its own,
+    /// (CR 601.2b) and its own face with other surcharges paid (kicker, CR
+    /// 702.33a; another mode choice, CR 700.2), each fitting reach and colours
+    /// and payable now on its own,
     /// none equal to its own cost or to another, cheapest first. A set may
     /// take this sink at any one of them. Empty for anything else.
     extra_prices: Vec<ManaCost>,
@@ -555,8 +567,9 @@ enum SinkSource {
     /// `offered` is whether the engine's offer for the card is this cast: it
     /// offers one cast per card, whichever way it would be cast (CR 601.2b).
     Spell { offered: bool },
-    /// The card's own face cast with its optional additional mana paid too
-    /// (kicker, CR 702.33a), at that total cost.
+    /// The card's own face cast with surcharges that add mana paid too
+    /// (kicker, CR 702.33a; the chosen modes' costs, CR 702.172a), at that
+    /// total cost ([`Surcharges`]).
     Kicked { mana: ManaCost },
     /// A spell cast through an alternative method or face (CR 601.2b), at the
     /// cost the engine displays for it.
@@ -590,7 +603,7 @@ enum SinkDemand {
 /// stand-down direction when it was withheld for another reason). Two or more
 /// live sinks need it as a set, each taken at one of its prices: its effective
 /// cost ([`effective_sink_cost`]), one of its extra prices
-/// ([`Sink::extra_prices`]: an alternative cast or a kicked cast, each payable
+/// ([`Sink::extra_prices`]: an alternative or surcharged cast, each payable
 /// now on its own), or, for a repeatable activation, that activation taken
 /// more than once ([`repeated_activation_prices`]). A set
 /// needs the ritual when it costs more than the AI's sources make and no more
@@ -693,23 +706,16 @@ fn sink_needing_the_ritual(
     if priced.len() < 2 {
         return None;
     }
-    let totals = set_totals(&priced, reach);
+    let most = max_set_total(&priced, reach);
     // `available_mana` counts sources; a source that makes more than one mana
     // can pay a set above that count, so a set costing more is taken as
     // beyond the sources only above what they really make.
-    let sources_make = if totals
-        .iter()
-        .skip(available as usize + 1)
-        .any(|&reached| reached)
-    {
+    let sources_make = if most > available {
         ritual.capacity(ctx).max(available)
     } else {
         available
     };
-    let beyond_the_sources = totals
-        .iter()
-        .skip(sources_make as usize + 1)
-        .any(|&reached| reached);
+    let beyond_the_sources = most > sources_make;
     (beyond_the_sources
         || some_set_only_the_ritual_pays(ctx, ritual, &priced, sources_make.min(reach)))
     .then_some(live[0].kind)
@@ -734,30 +740,40 @@ fn ritual_buys_another_activation(
         return false;
     };
     let each = mana.mana_value().max(1);
-    let repeated = |times: u32| sum_mana_costs(std::iter::repeat_n(mana, times as usize));
-    let mut with_ritual = (reach / each).min(limit);
-    while with_ritual > 0
-        && colors.is_some_and(|supply| !supply.covers_pips(&repeated(with_ritual), None))
-    {
-        with_ritual -= 1;
-    }
+    let without_ritual = (available / each).min(limit);
+    let with_ritual = colors.map_or(u32::MAX, |supply| supply.copies_covered(mana, None));
+    let with_ritual = with_ritual.min(reach / each).min(limit);
     if with_ritual == 0 {
         return false;
     }
-    with_ritual > (available / each).min(limit)
-        || !activation_mana_payable_now(
-            ctx.state,
-            ctx.ai_player,
-            sink.object,
-            *index,
-            &repeated(with_ritual),
-        )
+    if with_ritual > without_ritual {
+        return true;
+    }
+    // The sources pay this many by count; the probe settles colour. It
+    // builds at most `MAX_REPEATED_PROBE_TIMES` activations, so a count past
+    // that is taken as payable, which can only reject the ritual.
+    let probed = with_ritual.min(MAX_REPEATED_PROBE_TIMES);
+    !activation_mana_payable_now(
+        ctx.state,
+        ctx.ai_player,
+        sink.object,
+        *index,
+        &sum_mana_costs(std::iter::repeat_n(mana, probed as usize)),
+    )
 }
+
+/// The most activations [`ritual_buys_another_activation`] builds into one
+/// cost for an auto-pay probe.
+const MAX_REPEATED_PROBE_TIMES: u32 = 64;
+
+/// The most repetitions [`repeated_activation_prices`] prices.
+const MAX_REPEATED_ACTIVATION_PRICES: u32 = 32;
 
 /// CR 602.5b: a repeatable activation ([`SinkDemand::Repeatable`]) taken two
 /// up to `limit` times, as one price each, cheapest first: each fits `reach`
-/// and, when the ritual's output is all the mana left, `colors`. A set takes
-/// one of them, or the activation once, beside its other sinks. Empty for any
+/// and, when the ritual's output is all the mana left, `colors`. At most
+/// [`MAX_REPEATED_ACTIVATION_PRICES`] repetitions are priced. A set takes one
+/// of them, or the activation once, beside its other sinks. Empty for any
 /// other sink.
 fn repeated_activation_prices(
     sink: &Sink,
@@ -770,9 +786,13 @@ fn repeated_activation_prices(
         return Vec::new();
     };
     let each = mana.mana_value().max(1);
-    (2..=limit.min(reach / each))
+    let covered = colors.map_or(u32::MAX, |supply| supply.copies_covered(mana, None));
+    let most = limit
+        .min(reach / each)
+        .min(covered)
+        .min(MAX_REPEATED_ACTIVATION_PRICES);
+    (2..=most)
         .map(|times| sum_mana_costs(std::iter::repeat_n(mana, times as usize)))
-        .filter(|price| colors.is_none_or(|supply| supply.covers_pips(price, None)))
         .collect()
 }
 
@@ -1047,43 +1067,78 @@ fn some_set_only_the_ritual_pays(
 }
 
 /// CR 106.4 + CR 601.2h: whether `cost` and the ritual's own cost are payable
-/// together once the ritual's output is in the AI's pool.
+/// together once the ritual's output is in the AI's pool. No more of each
+/// type goes in than the two costs could spend, nor more than
+/// [`MAX_RITUAL_POOL_UNITS`].
 fn payable_with_the_ritual(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
     source: ObjectId,
     cost: &ManaCost,
 ) -> bool {
+    let both = sum_mana_costs([cost, &ritual.cost]);
+    let spendable = both.mana_value().min(MAX_RITUAL_POOL_UNITS);
     let mut with_output = ctx.state.clone();
     let Some(player) = with_output.players.get_mut(ctx.ai_player.0 as usize) else {
         return false;
     };
     for mana_type in ManaType::ALL {
-        for _ in 0..ritual.output.0[mana_type as usize] {
+        for _ in 0..ritual.output.0[mana_type as usize].min(spendable) {
             player
                 .mana_pool
                 .add(ManaUnit::new(mana_type, ritual.id, false, Vec::new()));
         }
     }
-    let both = sum_mana_costs([cost, &ritual.cost]);
     can_pay_cost_after_auto_tap(&with_output, ctx.ai_player, source, &both)
 }
 
-/// Which totals up to `reach` some set of `sinks` costs by mana value, each
-/// at one of its prices: a subset-sum, indexed by total.
-fn set_totals(sinks: &[PricedSink], reach: u32) -> Vec<bool> {
-    let mut reached = vec![false; reach as usize + 1];
-    reached[0] = true;
-    for priced in sinks {
-        let before = reached.clone();
-        for cost in &priced.costs {
-            let cost = cost.mana_value() as usize;
-            for total in cost..reached.len() {
-                reached[total] = reached[total] || before[total - cost];
-            }
-        }
+/// The most mana of one type [`payable_with_the_ritual`] puts in the pool.
+const MAX_RITUAL_POOL_UNITS: u32 = 256;
+
+/// The most distinct totals [`max_set_total`] tracks before it stops.
+const SUBSET_TOTAL_LIMIT: usize = 4096;
+
+/// The largest total up to `reach` that some set of `sinks` costs by mana
+/// value, each at one of its prices: a subset-sum. When every sink's dearest
+/// price that fits adds up within `reach`, that sum is it. Otherwise the
+/// distinct totals are tracked; past [`SUBSET_TOTAL_LIMIT`] of them the
+/// answer is taken as `reach`, which can only keep the ritual.
+fn max_set_total(sinks: &[PricedSink], reach: u32) -> u32 {
+    let dearest_fitting = |priced: &PricedSink| {
+        priced
+            .costs
+            .iter()
+            .map(ManaCost::mana_value)
+            .filter(|&cost| cost <= reach)
+            .max()
+            .unwrap_or(0)
+    };
+    let all_dearest = sinks
+        .iter()
+        .map(dearest_fitting)
+        .try_fold(0u32, |sum, cost| sum.checked_add(cost));
+    if let Some(sum) = all_dearest.filter(|&sum| sum <= reach) {
+        return sum;
     }
-    reached
+    let mut totals = vec![0u32];
+    for priced in sinks {
+        let mut next = totals.clone();
+        for cost in priced.costs.iter().map(ManaCost::mana_value) {
+            next.extend(
+                totals
+                    .iter()
+                    .filter_map(|total| total.checked_add(cost))
+                    .filter(|&total| total <= reach),
+            );
+        }
+        next.sort_unstable();
+        next.dedup();
+        if next.len() > SUBSET_TOTAL_LIMIT {
+            return reach;
+        }
+        totals = next;
+    }
+    totals.last().copied().unwrap_or(0)
 }
 
 /// See [`sink_needing_the_ritual`]: a spell is live unless it is reactive
@@ -1218,8 +1273,15 @@ impl ManaSupply {
     /// way, so leaving it out over-states what is castable — the stand-down
     /// direction.
     fn covers_pips(&self, cost: &ManaCost, permission: Option<ManaSpendPermission>) -> bool {
+        self.copies_covered(cost, permission) >= 1
+    }
+
+    /// How many copies of `cost` paid together the supply's types cover:
+    /// for every set of types, the pips only those types can pay, times the
+    /// copies, are no more than the supply of those types.
+    fn copies_covered(&self, cost: &ManaCost, permission: Option<ManaSpendPermission>) -> u32 {
         let ManaCost::Cost { shards, .. } = cost else {
-            return true;
+            return u32::MAX;
         };
         let all_types: ManaTypeSet = ManaType::ALL.into_iter().collect();
         let pips: Vec<ManaTypeSet> = shards
@@ -1238,22 +1300,25 @@ impl ManaSupply {
             })
             .collect();
         if pips.is_empty() {
-            return true;
+            return u32::MAX;
         }
-        (1u8..64).all(|mask| {
-            let types = ManaType::ALL
-                .into_iter()
-                .enumerate()
-                .filter(|(index, _)| mask & (1 << index) != 0)
-                .fold(ManaTypeSet::EMPTY, |set, (_, mana_type)| {
-                    set.with(mana_type)
+        (1u8..64)
+            .map(|mask| {
+                let types = ManaType::ALL
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask & (1 << index) != 0)
+                    .fold(ManaTypeSet::EMPTY, |set, (_, mana_type)| {
+                        set.with(mana_type)
+                    });
+                let demand = pips.iter().filter(|pip| pip.is_subset_of(types)).count() as u32;
+                let supply = types.iter().fold(0u32, |sum, mana_type| {
+                    sum.saturating_add(self.0[mana_type as usize])
                 });
-            let demand = pips.iter().filter(|pip| pip.is_subset_of(types)).count() as u32;
-            let supply = types.iter().fold(0u32, |sum, mana_type| {
-                sum.saturating_add(self.0[mana_type as usize])
-            });
-            demand <= supply
-        })
+                supply.checked_div(demand).unwrap_or(u32::MAX)
+            })
+            .min()
+            .unwrap_or(u32::MAX)
     }
 }
 
@@ -1436,8 +1501,9 @@ fn supply_covers_cost(
 }
 
 /// CR 601.2f + CR 601.2h + CR 609.4b + CR 118.14: the mana value the sink
-/// costs when it fits `reach` and `colors`, and whether that cost has an {X},
-/// or `None` when it does not fit. For a
+/// costs when it fits `reach` and `colors` with the first of the surcharge
+/// `ways` that does ([`Surcharges::ways`]), whether that cost has an {X}, and
+/// which way it is, or `None` when no way fits. For a
 /// card in hand or the command zone, a fast-path check against printed mana
 /// value and raw pips, falling back to the engine's cost-reduction authority
 /// (`display_spell_cost`) and spend permissions only when the raw check
@@ -1452,30 +1518,55 @@ fn sink_spell_price(
     printed_total_mv: u32,
     reach: u32,
     colors: Option<&ManaSupply>,
-) -> Option<(u32, bool)> {
+    ways: &[ManaCost],
+) -> Option<(u32, bool, usize)> {
     let printed_applies = matches!(obj.zone, Zone::Hand | Zone::Command);
-    let printed = (printed_total_mv, obj.mana_cost.has_x());
-    if printed_applies
-        && printed_total_mv <= reach
-        && colors.is_none_or(|supply| supply.covers_pips(&obj.mana_cost, None))
-    {
-        return Some(printed);
-    }
-    if let Some(effective) = display_spell_cost(ctx.state, ctx.ai_player, obj.id) {
-        let mana_value = effective.mana_value();
-        let has_x = if printed_applies {
-            obj.mana_cost.has_x()
-        } else {
-            effective.has_x()
+    let effective = display_spell_cost(ctx.state, ctx.ai_player, obj.id);
+    ways.iter().enumerate().find_map(|(index, way)| {
+        let fits = |mana_value: u32| {
+            mana_value
+                .checked_add(way.mana_value())
+                .filter(|&total| total <= reach)
         };
-        return (mana_value <= reach
-            && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &effective)))
-        .then_some((mana_value, has_x));
+        let printed = add_surcharge(&obj.mana_cost, way);
+        let printed_has_x = printed.has_x();
+        if printed_applies {
+            if let Some(total) = fits(printed_total_mv)
+                .filter(|_| colors.is_none_or(|supply| supply.covers_pips(&printed, None)))
+            {
+                return Some((total, printed_has_x, index));
+            }
+        }
+        if let Some(effective) = &effective {
+            let total_cost = add_surcharge(effective, way);
+            let has_x = if printed_applies {
+                printed_has_x
+            } else {
+                total_cost.has_x()
+            };
+            return fits(effective.mana_value())
+                .filter(|_| {
+                    colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &total_cost))
+                })
+                .map(|total| (total, has_x, index));
+        }
+        fits(printed_total_mv)
+            .filter(|_| {
+                printed_applies
+                    && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &printed))
+            })
+            .map(|total| (total, printed_has_x, index))
+    })
+}
+
+/// `cost` with the surcharge `way` paid too; `cost` itself when `way` adds
+/// nothing.
+fn add_surcharge(cost: &ManaCost, way: &ManaCost) -> ManaCost {
+    if *way == NO_SURCHARGE {
+        cost.clone()
+    } else {
+        sum_mana_costs([cost, way])
     }
-    (printed_applies
-        && printed_total_mv <= reach
-        && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &obj.mana_cost)))
-    .then_some(printed)
 }
 
 /// CR 601.2b + CR 601.2f + CR 702.37c + CR 702.168b + CR 708.4: the costs of
@@ -1483,34 +1574,54 @@ fn sink_spell_price(
 /// face-down `{3}`, Prototype, Evoke, Adventure/Omen, Split/MDFC back face,
 /// etc.) among the engine's `alternatives` that spend positive mana (or
 /// `{X}`), fit `reach` and `colors`, and are legal in this timing window,
-/// cheapest first.
+/// cheapest first, each with whether it takes any amount of mana. CR 118.9d:
+/// an alternative that casts the card's own face face up
+/// ([`own_face_up_alternative_casts`]) takes the spell's `surcharges` too, so
+/// it is priced with each way of paying them.
+#[allow(clippy::too_many_arguments)]
 fn alternative_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     mut alternatives: Vec<DisplayAlternativeSpellCast>,
+    surcharges: &Surcharges,
     reach: u32,
     colors: Option<&ManaSupply>,
     main_phase: bool,
     combat: &CombatTrickWindow,
-) -> Vec<ManaCost> {
+) -> Vec<(ManaCost, bool)> {
     drop_idle_alternative_casts(ctx, obj, combat, &mut alternatives);
-    let mut costs: Vec<ManaCost> = alternatives
-        .into_iter()
-        .filter(|alt| {
-            (alt.instant_speed || main_phase)
-                && matches!(alt.mana_cost, ManaCost::Cost { .. })
-                && (alt.mana_cost.mana_value() > 0 || alt.mana_cost.has_x())
-                && alt.mana_cost.mana_value() <= reach
+    let own_face_up = (!alternatives.is_empty() && surcharges.add_mana())
+        .then(|| own_face_up_alternative_casts(ctx, obj));
+    let unsurcharged = [NO_SURCHARGE];
+    let mut costs: Vec<(ManaCost, bool)> = Vec::new();
+    for alt in alternatives.iter().filter(|alt| {
+        (alt.instant_speed || main_phase) && matches!(alt.mana_cost, ManaCost::Cost { .. })
+    }) {
+        let surcharged = own_face_up
+            .as_ref()
+            .is_some_and(|casts| casts.contains(alt));
+        let ways = if surcharged {
+            surcharges.ways.as_slice()
+        } else {
+            unsurcharged.as_slice()
+        };
+        for way in ways {
+            let mana = add_surcharge(&alt.mana_cost, way);
+            let fits = (mana.mana_value() > 0 || mana.has_x())
+                && mana.mana_value() <= reach
                 && colors.is_none_or(|supply| {
-                    supply.covers_pips(&alt.mana_cost, None)
+                    supply.covers_pips(&mana, None)
                         || alt
                             .spend_permission
-                            .is_some_and(|perm| supply.covers_pips(&alt.mana_cost, Some(perm)))
-                })
-        })
-        .map(|alt| alt.mana_cost)
-        .collect();
-    costs.sort_by_key(ManaCost::mana_value);
+                            .is_some_and(|perm| supply.covers_pips(&mana, Some(perm)))
+                });
+            if fits {
+                let open_ended = mana.has_x() || surcharged && surcharges.repeatable;
+                costs.push((mana, open_ended));
+            }
+        }
+    }
+    costs.sort_by_key(|(mana, _)| mana.mana_value());
     costs
 }
 
@@ -1569,43 +1680,104 @@ pub(super) fn own_face_alternative_casts(
     display_alternative_spell_casts(&own_face_only, player, object_id)
 }
 
+/// The alternative casts of `obj` that cast its own face face up, with its
+/// text, so its modes and additional costs come with them (CR 118.9d). A back
+/// face is another face (CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b), and a
+/// face-down cast has no text (CR 708.2a: morph, CR 702.37c; disguise, CR
+/// 702.168b), so neither does. A card whose own morph, megamorph or disguise
+/// lists a face-down cast is asked again without that keyword, which drops
+/// only that cast; when the keyword comes from another object, the face-down
+/// cast cannot be told from the rest, so none of them counts.
+fn own_face_up_alternative_casts(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+) -> Vec<DisplayAlternativeSpellCast> {
+    let own_face = |state: &GameState| {
+        if obj.back_face.is_some() {
+            own_face_alternative_casts(state, ctx.ai_player, obj.id)
+        } else {
+            display_alternative_spell_casts(state, ctx.ai_player, obj.id)
+        }
+    };
+    let face_down_kinds = [
+        KeywordKind::Morph,
+        KeywordKind::Megamorph,
+        KeywordKind::Disguise,
+    ];
+    let cast_face_down = |state: &GameState| {
+        face_down_kinds
+            .into_iter()
+            .any(|kind| object_has_effective_keyword_kind(state, obj.id, kind))
+    };
+    if !cast_face_down(ctx.state) {
+        return own_face(ctx.state);
+    }
+    let mut face_up = ctx.state.clone();
+    if let Some(card) = face_up.objects.get_mut(&obj.id) {
+        let face_down = |keyword: &Keyword| face_down_kinds.contains(&keyword.kind());
+        card.keywords.retain(|keyword| !face_down(keyword));
+        card.base_keywords.retain(|keyword| !face_down(keyword));
+    }
+    if cast_face_down(&face_up) {
+        return Vec::new();
+    }
+    own_face(&face_up)
+}
+
 /// The spell sink a castable card offers, wherever it is: its normal cast when it
 /// is nonland, castable in this window, and fits ([`sink_spell_price`]), else
 /// its live fitting alternative casts ([`alternative_face_sink`]). An own face
 /// with nothing to answer now ([`reactive_spell_is_idle_in`]) gives way to a
-/// live alternative face, taking its kicked casts with it: a split card whose
-/// idle counterspell half is offered beside a live back half is priced at the
-/// back half alone.
+/// live alternative face, taking its surcharged casts with it: a split card
+/// whose idle counterspell half is offered beside a live back half is priced
+/// at the back half alone. A card no legal mode choice lets be cast is no
+/// sink ([`spell_surcharges`]).
 ///
 /// CR 601.2b + CR 715.3: a card is cast one way at a time, so it is one sink.
-/// The engine offers one cast per card, so when the card has alternatives the
-/// normal cast counts as offered only when its own cost is payable now. When
-/// it is, a fitting alternative the AI cannot pay yet stands for the card
-/// instead, then a kicked cast it cannot pay yet ([`optional_additional_mana`]):
-/// that cast is the one the ritual buys. When every fitting alternative and
-/// kicked cast is payable on its own, they are the sink's extra prices
-/// ([`Sink::extra_prices`]), since two of them may still not be payable
-/// together. Each fitting alternative and kicked cost is probed once.
+/// The engine offers one cast per card, so when the card has alternatives or
+/// a surcharge every cast pays (Spree), the normal cast counts as offered
+/// only when its own cost, with the cheapest fitting surcharge, is payable
+/// now. When it is, a fitting alternative the AI cannot pay yet stands for
+/// the card instead, then a cast with another way of paying its surcharges
+/// ([`Surcharges::ways`]) it cannot pay yet: that cast is the one the ritual
+/// buys. When every fitting alternative and surcharged cast is payable on its
+/// own, they are the sink's extra prices ([`Sink::extra_prices`]), since two
+/// of them may still not be payable together. Each fitting alternative and
+/// surcharged cost is probed once.
 fn spell_sink(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     printed_total_mv: u32,
     reach: u32,
     colors: Option<&ManaSupply>,
-    combat: &CombatTrickWindow,
+    ritual: &RitualCast,
     kind: &'static str,
 ) -> Option<Sink> {
+    let combat = &ritual.combat;
+    let surcharges = spell_surcharges(ctx, obj, ritual.id)?;
+    let ways = surcharges.ways.as_slice();
     let main_phase = own_main_phase(ctx);
     let normal = (!obj.card_types.core_types.contains(&CoreType::Land)
         && castable_in_window(obj, main_phase))
-    .then(|| sink_spell_price(ctx, obj, printed_total_mv, reach, colors))
+    .then(|| sink_spell_price(ctx, obj, printed_total_mv, reach, colors, ways))
     .flatten();
     let payable_now =
         |mana: &ManaCost| can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, obj.id, mana);
+    let fitting_alternatives = |alternatives| {
+        alternative_casts(
+            ctx,
+            obj,
+            alternatives,
+            &surcharges,
+            reach,
+            colors,
+            main_phase,
+            combat,
+        )
+    };
     let live_alternatives = || {
         let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
-        let fitting = alternative_casts(ctx, obj, alternatives, reach, colors, main_phase, combat);
-        alternative_face_sink(fitting, payable_now)
+        alternative_face_sink(fitting_alternatives(alternatives), payable_now)
     };
     // An idle own face gives way to a live alternative face; with none, it
     // stays a sink that is not live ([`sink_is_live`]).
@@ -1613,73 +1785,98 @@ fn spell_sink(
         .filter(|_| reactive_spell_is_idle_in(ctx.state, ctx.ai_player, obj, combat))
         .and_then(|_| live_alternatives());
     let normal = normal.filter(|_| idle_face_alternatives.is_none());
-    let alternative_sink = |mana: ManaCost| {
-        let (mana_value, open_ended) = (mana.mana_value(), mana.has_x());
+    let alternative_sink = |(mana, open_ended): (ManaCost, bool)| {
+        let mana_value = mana.mana_value();
         (SinkSource::AlternativeCast { mana }, mana_value, open_ended)
+    };
+    // The card's own face cast with the surcharge `way` paid: at its own
+    // cost when that adds nothing, else at that total.
+    let own_source = |cost: &ManaCost, way: &ManaCost, offered: bool| {
+        if *way == NO_SURCHARGE {
+            SinkSource::Spell { offered }
+        } else {
+            SinkSource::Kicked {
+                mana: add_surcharge(cost, way),
+            }
+        }
     };
     let mut extra_prices = Vec::new();
     let (source, mana_value, open_ended) = match normal {
         None => {
-            let (mana, others) = match idle_face_alternatives {
+            let (cast, others) = match idle_face_alternatives {
                 Some(found) => found,
                 None => live_alternatives()?,
             };
             extra_prices = others;
-            alternative_sink(mana)
+            alternative_sink(cast)
         }
-        Some((mana_value, has_x)) if !cast_offered_now(ctx, obj.id) => {
-            (SinkSource::Spell { offered: false }, mana_value, has_x)
-        }
-        Some((mana_value, has_x)) => {
-            let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
+        Some((mana_value, has_x, index)) => {
             let cost = spell_cost_now(ctx, obj);
-            // CR 118.9: the engine lists every alternative whose non-mana
-            // part it can pay now (life, a pitched card), so with none listed
-            // the offer is for the card's own cost.
-            if !alternatives.is_empty() && !payable_now(&cost) {
-                (SinkSource::Spell { offered: false }, mana_value, has_x)
+            let way = &ways[index];
+            let open_ended = has_x || surcharges.repeatable;
+            let alternatives = if cast_offered_now(ctx, obj.id) {
+                Some(display_alternative_spell_casts(
+                    ctx.state,
+                    ctx.ai_player,
+                    obj.id,
+                ))
             } else {
-                let mut fitting =
-                    alternative_casts(ctx, obj, alternatives, reach, colors, main_phase, combat);
-                // An {X} alternative takes whatever the ritual adds, however
-                // little X the AI could pay now.
-                if let Some(index) = fitting
-                    .iter()
-                    .position(|mana| mana.has_x() || !payable_now(mana))
+                None
+            };
+            let own = add_surcharge(&cost, way);
+            match alternatives {
+                None => (own_source(&cost, way, false), mana_value, open_ended),
+                // CR 118.9: the engine lists every alternative whose non-mana
+                // part it can pay now (life, a pitched card), so with none
+                // listed and nothing every cast adds, the offer is for the
+                // card's own cost.
+                Some(alternatives)
+                    if (!alternatives.is_empty() || *way != NO_SURCHARGE) && !payable_now(&own) =>
                 {
-                    alternative_sink(fitting.swap_remove(index))
-                } else {
-                    let optional = optional_additional_mana(obj);
-                    let mut kicked: Vec<ManaCost> = match &optional {
-                        OptionalMana::Once(ways) => ways
+                    (own_source(&cost, way, false), mana_value, open_ended)
+                }
+                Some(alternatives) => {
+                    let mut fitting = fitting_alternatives(alternatives);
+                    // An {X} alternative takes whatever the ritual adds, however
+                    // little X the AI could pay now.
+                    if let Some(position) = fitting
+                        .iter()
+                        .position(|(mana, open_ended)| *open_ended || !payable_now(mana))
+                    {
+                        alternative_sink(fitting.swap_remove(position))
+                    } else {
+                        let mut surcharged: Vec<ManaCost> = ways
                             .iter()
-                            .map(|extra| sum_mana_costs([&cost, extra]))
-                            .filter(|kicked| {
-                                kicked.mana_value() <= reach
+                            .enumerate()
+                            .filter(|&(other, _)| other != index)
+                            .map(|(_, other)| add_surcharge(&cost, other))
+                            .filter(|total| {
+                                total.mana_value() <= reach
                                     && colors.is_none_or(|supply| {
-                                        supply_covers_cost(ctx, supply, obj.id, kicked)
+                                        supply_covers_cost(ctx, supply, obj.id, total)
                                     })
                             })
-                            .collect(),
-                        OptionalMana::None | OptionalMana::Repeatable => Vec::new(),
-                    };
-                    if let Some(index) = kicked.iter().position(|kicked| !payable_now(kicked)) {
-                        let mana = kicked.swap_remove(index);
-                        let kicked_value = mana.mana_value();
-                        (SinkSource::Kicked { mana }, kicked_value, false)
-                    } else {
-                        // Each fitting alternative and kicked cast is payable
-                        // on its own, but maybe not beside another sink: a
-                        // set may price this one at any of them.
-                        fitting.extend(kicked);
-                        for price in fitting {
-                            if price != cost && !extra_prices.contains(&price) {
-                                extra_prices.push(price);
+                            .collect();
+                        if let Some(position) =
+                            surcharged.iter().position(|total| !payable_now(total))
+                        {
+                            let mana = surcharged.swap_remove(position);
+                            let total_value = mana.mana_value();
+                            let open_ended = mana.has_x() || surcharges.repeatable;
+                            (SinkSource::Kicked { mana }, total_value, open_ended)
+                        } else {
+                            // Each fitting alternative and surcharged cast is
+                            // payable on its own, but maybe not beside another
+                            // sink: a set may price this one at any of them.
+                            let prices = fitting.into_iter().map(|(mana, _)| mana);
+                            for price in prices.chain(surcharged) {
+                                if price != own && !extra_prices.contains(&price) {
+                                    extra_prices.push(price);
+                                }
                             }
+                            extra_prices.sort_by_key(ManaCost::mana_value);
+                            (own_source(&cost, way, true), mana_value, open_ended)
                         }
-                        extra_prices.sort_by_key(ManaCost::mana_value);
-                        let open_ended = has_x || matches!(optional, OptionalMana::Repeatable);
-                        (SinkSource::Spell { offered: true }, mana_value, open_ended)
                     }
                 }
             }
@@ -1706,20 +1903,21 @@ fn spell_sink(
 
 /// With the card's own cast out (idle, not castable now, or beyond reach),
 /// the alternative casts in `fitting` (live, cheapest first) are the sink: the
-/// cheapest one the AI cannot pay yet, or an `{X}` one, needs the ritual on
-/// its own; otherwise the cheapest is its price and the rest are its extra
-/// prices ([`Sink::extra_prices`]). `None` when nothing fits.
+/// cheapest one the AI cannot pay yet, or one that takes any amount of mana,
+/// needs the ritual on its own; otherwise the cheapest is its price and the
+/// rest are its extra prices ([`Sink::extra_prices`]). `None` when nothing
+/// fits.
 fn alternative_face_sink(
-    mut fitting: Vec<ManaCost>,
+    mut fitting: Vec<(ManaCost, bool)>,
     payable_now: impl Fn(&ManaCost) -> bool,
-) -> Option<(ManaCost, Vec<ManaCost>)> {
+) -> Option<((ManaCost, bool), Vec<ManaCost>)> {
     if let Some(index) = fitting
         .iter()
-        .position(|mana| mana.has_x() || !payable_now(mana))
+        .position(|(mana, open_ended)| *open_ended || !payable_now(mana))
     {
         return Some((fitting.swap_remove(index), Vec::new()));
     }
-    let mut prices = fitting.into_iter();
+    let mut prices = fitting.into_iter().map(|(mana, _)| mana);
     let cheapest = prices.next()?;
     let mut others: Vec<ManaCost> = Vec::new();
     for price in prices {
@@ -1727,67 +1925,248 @@ fn alternative_face_sink(
             others.push(price);
         }
     }
-    Some((cheapest, others))
+    Some(((cheapest, false), others))
 }
 
-/// Optional mana a spell can take on top of its own cost.
-enum OptionalMana {
-    None,
-    /// Each optional cost paid at most once: what each way of paying them
-    /// adds, cheapest first.
-    Once(Vec<ManaCost>),
-    /// Paid any number of times, so any amount of mana.
-    Repeatable,
+/// The surcharge that adds no mana.
+const NO_SURCHARGE: ManaCost = ManaCost::Cost {
+    shards: Vec::new(),
+    generic: 0,
+};
+
+/// The mana a cast of a spell may add to the cost it is cast for (CR 601.2f).
+struct Surcharges {
+    /// The mana each way of paying the spell's surcharges adds, cheapest
+    /// first, at most [`SURCHARGE_WAYS`] of them. The first is the least a
+    /// cast adds: nothing, unless every mode choice costs mana (Spree, Tiered).
+    ways: Vec<ManaCost>,
+    /// Whether a surcharge may be paid any number of times, so a cast takes
+    /// any amount of mana.
+    repeatable: bool,
 }
 
-/// How many independent optional costs [`optional_additional_mana`] combines.
+impl Surcharges {
+    /// Whether some cast adds mana.
+    fn add_mana(&self) -> bool {
+        self.repeatable || self.ways.iter().any(|way| *way != NO_SURCHARGE)
+    }
+}
+
+/// How many ways of paying a spell's surcharges [`spell_surcharges`] keeps.
+const SURCHARGE_WAYS: usize = 16;
+
+/// How many independent optional costs [`spell_surcharges`] combines.
 const OPTIONAL_COST_LEGS: usize = 4;
 
-/// CR 601.2b + CR 601.2f: the optional additional mana a spell can be cast
-/// with: kicker (CR 702.33a), "and/or" kicker paid either way or both (CR
-/// 702.33b), multikicker (CR 702.33c), an optional additional cost that
-/// includes mana, or strive's cost for each target beyond the first.
-fn optional_additional_mana(obj: &GameObject) -> OptionalMana {
-    if obj.strive_cost.is_some() {
-        return OptionalMana::Repeatable;
-    }
-    let (costs, repeatability) = match &obj.additional_cost {
+/// CR 601.2b + CR 601.2f: the mana a cast of `obj` may add to its cost, with
+/// the AI's other cards beside `ritual`: its mode choices
+/// ([`modal_surcharges`]); kicker (CR 702.33a), "and/or" kicker paid either
+/// way or both (CR 702.33b), or another optional additional cost that
+/// includes mana; offspring (CR 702.175a); and splicing each card in hand
+/// whose splice quality the spell has (CR 702.47a). Multikicker (CR
+/// 702.33c), strive's cost for each target beyond the first, squad (CR
+/// 702.157a) and replicate (CR 702.56a) may be paid any number of times. A
+/// cost whose non-mana part [`cost_payments`] counts no payment of is not
+/// offered. `None` when no legal mode choice exists.
+fn spell_surcharges(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    ritual: ObjectId,
+) -> Option<Surcharges> {
+    let payable = |cost: &AbilityCost| cost_payments(ctx, obj, None, cost, ritual) > 0;
+    let mut groups = match &obj.modal {
+        Some(modal) => modal_surcharges(ctx, obj, modal, ritual)?,
+        None => Vec::new(),
+    };
+    let mut repeatable = obj.strive_cost.is_some();
+    let mut legs: Vec<ManaCost> = Vec::new();
+    let optional = match &obj.additional_cost {
         Some(AdditionalCost::Optional {
             cost,
             repeatability,
             ..
-        }) => (std::slice::from_ref(cost), *repeatability),
+        }) => Some((std::slice::from_ref(cost), *repeatability)),
         Some(AdditionalCost::Kicker {
             costs,
             repeatability,
-        }) => (costs.as_slice(), *repeatability),
-        Some(AdditionalCost::Choice(_) | AdditionalCost::Required(_)) | None => {
-            return OptionalMana::None;
-        }
+        }) => Some((costs.as_slice(), *repeatability)),
+        Some(AdditionalCost::Choice(_) | AdditionalCost::Required(_)) | None => None,
     };
-    let legs: Vec<ManaCost> = costs
+    if let Some((costs, repeatability)) = optional {
+        for cost in costs.iter().filter(|cost| payable(cost)) {
+            let Some(mana) = activation_mana_cost(cost).filter(adds_mana) else {
+                continue;
+            };
+            if repeatability.is_repeatable() {
+                repeatable = true;
+            } else {
+                legs.push(mana);
+            }
+        }
+    }
+    let keywords = |kind| effective_keyword_instances(ctx.state, obj.id, kind);
+    for keyword in keywords(KeywordKind::Offspring) {
+        if let Keyword::Offspring(mana) = keyword {
+            if adds_mana(&mana) && !legs.contains(&mana) {
+                legs.push(mana);
+            }
+        }
+    }
+    let self_cost_adds_mana = adds_mana(&obj.mana_cost);
+    // Squad has no keyword kind of its own, so it is read off the card.
+    repeatable |= obj
+        .keywords
         .iter()
-        .filter_map(activation_mana_cost)
-        .take(OPTIONAL_COST_LEGS)
-        .collect();
-    if legs.is_empty() {
-        return OptionalMana::None;
+        .chain(&keywords(KeywordKind::Replicate))
+        .any(|keyword| match keyword {
+            Keyword::Squad(mana) | Keyword::Replicate(ReplicateCost::Mana(mana)) => match mana {
+                ManaCost::Cost { .. } => adds_mana(mana),
+                ManaCost::NoCost => false,
+                ManaCost::SelfManaCost
+                | ManaCost::SelfManaValue
+                | ManaCost::SelfManaCostReduced { .. } => self_cost_adds_mana,
+            },
+            _ => false,
+        });
+    legs.extend(splice_costs(ctx, obj, ritual));
+    legs.truncate(OPTIONAL_COST_LEGS);
+    groups.extend(legs.into_iter().map(|leg| vec![NO_SURCHARGE, leg]));
+    let mut ways = vec![NO_SURCHARGE];
+    for group in groups {
+        let mut combined: Vec<ManaCost> = Vec::new();
+        for way in &ways {
+            for extra in &group {
+                let total = add_surcharge(way, extra);
+                if !combined.contains(&total) {
+                    combined.push(total);
+                }
+            }
+        }
+        combined.sort_by_key(ManaCost::mana_value);
+        combined.truncate(SURCHARGE_WAYS);
+        ways = combined;
     }
-    if repeatability.is_repeatable() {
-        return OptionalMana::Repeatable;
-    }
-    let mut ways: Vec<ManaCost> = (1u32..(1 << legs.len()))
-        .map(|mask| {
-            sum_mana_costs(
-                legs.iter()
-                    .enumerate()
-                    .filter(|(index, _)| mask & (1 << index) != 0)
-                    .map(|(_, leg)| leg),
-            )
+    Some(Surcharges { ways, repeatable })
+}
+
+/// Whether paying `cost` takes mana: a positive amount, or an {X}.
+fn adds_mana(cost: &ManaCost) -> bool {
+    matches!(cost, ManaCost::Cost { .. }) && (cost.mana_value() > 0 || cost.has_x())
+}
+
+/// CR 702.47a: the splice cost of each other card in the AI's hand, beside
+/// `ritual`, that may be spliced onto `obj`: one whose "splice onto
+/// [subtype]" names a subtype the spell has.
+fn splice_costs(ctx: &PolicyContext<'_>, obj: &GameObject, ritual: ObjectId) -> Vec<ManaCost> {
+    let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
+        return Vec::new();
+    };
+    player
+        .hand
+        .iter()
+        .filter(|&&id| id != obj.id && id != ritual)
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter_map(|card| {
+            card.keywords.iter().find_map(|keyword| match keyword {
+                Keyword::Splice { subtype, cost } => Some((subtype, cost)),
+                _ => None,
+            })
         })
-        .collect();
-    ways.sort_by_key(ManaCost::mana_value);
-    OptionalMana::Once(ways)
+        .filter(|(subtype, cost)| obj.card_types.subtypes.contains(subtype) && adds_mana(cost))
+        .map(|(_, cost)| cost.clone())
+        .collect()
+}
+
+/// CR 700.2 + CR 601.2b: the mana each legal mode choice of `obj` adds, one
+/// group per independent choice: the costs of the chosen modes (Spree, CR
+/// 702.172a; Tiered, CR 702.183a), the escalate cost for each mode beyond the
+/// first (CR 702.120a), and the entwine cost for choosing every mode (CR
+/// 702.42a). A mode with no legal target cannot be chosen
+/// (`spell_modal_unavailable_modes`), and a cost whose non-mana part
+/// [`cost_payments`] counts too few payments of, beside `ritual`, is not
+/// offered. `None` when no choice of the modes that cost mana is legal.
+fn modal_surcharges(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    modal: &ModalChoice,
+    ritual: ObjectId,
+) -> Option<Vec<Vec<ManaCost>>> {
+    let mut modal = modal_choice_for_player(
+        ctx.state,
+        ctx.ai_player,
+        obj.id,
+        modal,
+        &SpellContext::default(),
+    );
+    // CR 700.2i: a pawprint modal's maximum is a point budget, not a count.
+    if modal.mode_pawprints.is_empty() {
+        modal.max_choices = modal.max_choices.min(modal.mode_count);
+    }
+    let modes = modal_spell_mode_abilities(obj);
+    let unavailable =
+        spell_modal_unavailable_modes(ctx.state, obj.id, ctx.ai_player, &modal, &modes);
+    let available = (0..modal.mode_count)
+        .filter(|mode| !unavailable.contains(mode))
+        .count();
+    let payments = |cost: &AbilityCost| cost_payments(ctx, obj, None, cost, ritual);
+    let mut groups = Vec::new();
+    if !modal.mode_costs.is_empty() {
+        let mut choices: Vec<ManaCost> = Vec::new();
+        for indices in generate_modal_index_sequences(&modal) {
+            if indices.iter().any(|mode| unavailable.contains(mode)) {
+                continue;
+            }
+            let Some(costs) = indices
+                .iter()
+                .map(|&mode| modal.mode_costs.get(mode))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let total = sum_mana_costs(costs);
+            if !choices.contains(&total) {
+                choices.push(total);
+            }
+        }
+        if choices.is_empty() {
+            return None;
+        }
+        groups.push(choices);
+    }
+    let escalate = effective_keyword_instances(ctx.state, obj.id, KeywordKind::Escalate)
+        .into_iter()
+        .find_map(|keyword| match keyword {
+            Keyword::Escalate(cost) => Some(cost),
+            _ => None,
+        });
+    if let Some(cost) = escalate {
+        if let Some(mana) = activation_mana_cost(&cost).filter(adds_mana) {
+            let extra_modes = modal
+                .max_choices
+                .min(modal.mode_count)
+                .min(available)
+                .saturating_sub(1);
+            let extra_modes = u32::try_from(extra_modes)
+                .unwrap_or(u32::MAX)
+                .min(payments(&cost))
+                .min(SURCHARGE_WAYS as u32);
+            groups.push(
+                (0..=extra_modes)
+                    .map(|times| sum_mana_costs(std::iter::repeat_n(&mana, times as usize)))
+                    .collect(),
+            );
+        }
+    }
+    if let Some(cost) = modal.entwine_cost.as_deref() {
+        let every_mode = available == modal.mode_count && modal.mode_count > modal.min_choices;
+        if let Some(mana) = activation_mana_cost(cost)
+            .filter(adds_mana)
+            .filter(|_| every_mode && payments(cost) > 0)
+        {
+            groups.push(vec![NO_SURCHARGE, mana]);
+        }
+    }
+    Some(groups)
 }
 
 /// Every nonland card the AI may cast (or a card castable through an
@@ -1835,7 +2214,7 @@ fn collect_castable_spell_sinks(
                     obj.mana_cost.mana_value(),
                     reach,
                     colors,
-                    &ritual.combat,
+                    ritual,
                     "ritual_sink_present",
                 )
             }),
@@ -1865,7 +2244,7 @@ fn castable_in_window(obj: &GameObject, main_phase: bool) -> bool {
 /// is part of the price the ritual has to cover.
 fn collect_commander_sinks(
     ctx: &PolicyContext<'_>,
-    combat: &CombatTrickWindow,
+    ritual: &RitualCast,
     reach: u32,
     colors: Option<&ManaSupply>,
     sinks: &mut Vec<Sink>,
@@ -1889,7 +2268,7 @@ fn collect_commander_sinks(
                     printed_with_tax,
                     reach,
                     colors,
-                    combat,
+                    ritual,
                     "ritual_sink_commander",
                 )
             }),
@@ -2007,7 +2386,7 @@ fn activation_sink(
     let mana_value = mana.mana_value();
     if (mana_value == 0 && !mana.has_x())
         || mana_value > reach
-        || cost_payments(ctx, obj, ability, &cost, ritual) == 0
+        || cost_payments(ctx, obj, Some(ability), &cost, ritual) == 0
     {
         return None;
     }
@@ -2100,7 +2479,9 @@ fn repeat_limit(
             count.saturating_sub(used)
         });
     let payments = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
-        .map_or(1, |cost| cost_payments(ctx, obj, ability, &cost, ritual));
+        .map_or(1, |cost| {
+            cost_payments(ctx, obj, Some(ability), &cost, ritual)
+        });
     turn_limit.min(payments)
 }
 
@@ -2110,15 +2491,16 @@ fn repeat_limit(
 /// ([`cost_spends_source`]) is paid once. A cost paid from a resource is
 /// paid as often as the resource covers it: life, energy, the library, the
 /// source's counters, cards in hand, permanents to sacrifice, return or tap,
-/// cards to exile. A resource the activation gets back is no limit once
-/// paid ([`replenished_payments`]). A cost of any other kind, or whose amount
+/// cards to exile. A resource the activation `ability` gets back is no limit
+/// once paid ([`replenished_payments`]); a spell's additional cost, with no
+/// `ability`, is not refilled. A cost of any other kind, or whose amount
 /// is not a fixed number (any non-`Fixed` quantity, an X or other count
 /// chosen on payment), is not counted against: it is taken as payable each
 /// time, which can only keep the ritual.
 fn cost_payments(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
-    ability: &AbilityDefinition,
+    ability: Option<&AbilityDefinition>,
     cost: &AbilityCost,
     ritual: ObjectId,
 ) -> u32 {
@@ -2160,8 +2542,11 @@ fn cost_payments(
             })
             .count()
     };
-    let refilled =
-        |base: u32, resource: SpentResource<'_>| replenished_payments(ctx, ability, resource, base);
+    let refilled = |base: u32, resource: SpentResource<'_>| {
+        ability.map_or(base, |ability| {
+            replenished_payments(ctx, ability, resource, base)
+        })
+    };
     match cost {
         AbilityCost::Mana { .. } | AbilityCost::ManaDynamic { .. } => u32::MAX,
         AbilityCost::Composite { costs } => costs
@@ -2558,8 +2943,9 @@ fn cost_spends_source(cost: &AbilityCost) -> bool {
 /// discovered (CR 701.57a) or cascaded into (CR 702.85a); conniving,
 /// exploring, manifesting and cloaking, seeking or conjuring a card; fights,
 /// edicts and copies of a spell; doubling a life total, counters or mana
-/// (CR 701.10d / CR 701.10e / CR 701.10f), adding a chosen kind of counter,
-/// and time travel (CR 701.56a); player counters, dungeon and ring progress,
+/// (CR 701.10d / CR 701.10e / CR 701.10f), adding a chosen kind of counter
+/// with no condition on how many are already there (CR 608.2c), and time
+/// travel (CR 701.56a); player counters, dungeon and ring progress,
 /// and "prevent the next N damage" shields (CR 615.7). A removal outlet —
 /// destroy, bounce, counter, gain control of, goad (CR 701.15a), remove
 /// counters from, or another zone change of a target — takes one more
@@ -2644,7 +3030,10 @@ fn repeat_adds_to(effect: &Effect) -> bool {
         | Effect::RingTemptsYou
         | Effect::Intensify { .. }
         | Effect::Double { .. }
-        | Effect::PutChosenCounter { .. }
+        | Effect::PutChosenCounter {
+            target_condition: None,
+            ..
+        }
         | Effect::TimeTravel => true,
         // CR 615.7: "prevent the next N damage" shields add up; "prevent all"
         // is had once.
@@ -6701,5 +7090,342 @@ You can spend mana of any type to cast creature spells.";
         };
         assert_rejected(verdict_with(true), "ritual_sink_unneeded");
         assert_neutral(verdict_with(false), "ritual_sink_present");
+    }
+
+    /// Pyretic Ritual ({1}{R}: add {R}{R}{R}) on `mountains` Mountains, with
+    /// the spells `add` puts in hand offered as casts.
+    fn red_ritual_board(
+        mountains: usize,
+        add: impl FnOnce(&mut GameScenario) -> Vec<ObjectId>,
+    ) -> PolicyVerdict {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..mountains {
+            scenario.add_basic_land(P0, ManaColor::Red);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Pyretic Ritual", true, "Add {R}{R}{R}.")
+            .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+            .id();
+        let offered = add(&mut scenario);
+        let state = scenario.build().state().clone();
+        let offers: Vec<GameAction> = offered
+            .iter()
+            .map(|&spell| offer_cast(&state, spell))
+            .collect();
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// An {R} instant from `oracle` in hand.
+    fn red_instant(scenario: &mut GameScenario, name: &str, oracle: &str) -> ObjectId {
+        scenario
+            .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Red]))
+            .id()
+    }
+
+    /// CR 702.42a + CR 601.2f: a {5}{G}{G} sorcery with two modes and entwine
+    /// {2} on five Swamps and two Forests. One mode is offered, but both cost
+    /// nine, which only Dark Ritual reaches, so the ritual is kept. Nine lands
+    /// pay the entwined cast; and a second mode with no legal target cannot
+    /// be chosen (CR 601.2c), so there is nothing to entwine: each rejects it.
+    #[test]
+    fn an_entwine_cost_the_lands_cannot_pay_keeps_the_ritual() {
+        const PUT: &str = "• You may put a creature card from your hand onto the battlefield.";
+        let board = |swamps: usize, second_mode: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            for _ in 0..2 {
+                scenario.add_basic_land(P0, ManaColor::Green);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let oracle = format!(
+                "Choose one —\n• Search your library for a creature card, reveal it, put it into your hand, then shuffle.\n{second_mode}\nEntwine {{2}}"
+            );
+            let spell = scenario
+                .add_spell_to_hand_from_oracle(P0, "Both Ways", false, &oracle)
+                .with_mana_cost(cost(5, vec![ManaCostShard::Green, ManaCostShard::Green]))
+                .id();
+            let state = scenario.build().state().clone();
+            assert!(
+                state.objects[&spell]
+                    .modal
+                    .as_ref()
+                    .is_some_and(|modal| modal.entwine_cost.is_some()),
+                "reach guard: entwine parses"
+            );
+            verdict_offering(&state, ritual, &[offer_cast(&state, spell)])
+        };
+        assert_neutral(board(5, PUT), "ritual_sink_present");
+        assert_rejected(board(7, PUT), "ritual_sink_unneeded");
+        assert_rejected(
+            board(5, "• Destroy target artifact."),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    const SPREE_TEXT: &str = "Spree\n+ {1} — Volley deals 2 damage to any target.\n+ {2}{R} — Volley deals 4 damage to any target.";
+
+    /// CR 702.172a + CR 601.2f: an {R} spree instant with modes costing {1}
+    /// and {2}{R}. On three Mountains its {1} mode is offered, but its {2}{R}
+    /// mode costs four, which only Pyretic Ritual reaches, so the ritual is
+    /// kept. Five Mountains pay every fitting choice, so it is rejected.
+    #[test]
+    fn a_spree_mode_the_lands_cannot_pay_keeps_the_ritual() {
+        let board = |mountains: usize| {
+            red_ritual_board(mountains, |scenario| {
+                vec![red_instant(scenario, "Volley", SPREE_TEXT)]
+            })
+        };
+        assert_neutral(board(3), "ritual_sink_present");
+        assert_rejected(board(5), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.172a: a spree spell is cast with at least one mode, so beside
+    /// an {R} instant on two Mountains it costs at least {1}{R}, not its bare
+    /// {R}: the pair costs three, which only Pyretic Ritual reaches, so the
+    /// ritual is kept. Six Mountains pay any choice beside the instant.
+    #[test]
+    fn a_spree_spell_joins_a_set_at_its_cheapest_mode() {
+        let board = |mountains: usize| {
+            red_ritual_board(mountains, |scenario| {
+                vec![
+                    red_instant(scenario, "Volley", SPREE_TEXT),
+                    red_instant(scenario, "Zap", "Zap deals 2 damage to any target."),
+                ]
+            })
+        };
+        assert_neutral(board(2), "ritual_sink_present");
+        assert_rejected(board(6), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.172a: an {R} spree instant whose cheapest mode costs {4} is out
+    /// of reach of Pyretic Ritual on two Mountains, so nothing can use the
+    /// mana; on four Mountains the ritual reaches it and the lands do not.
+    #[test]
+    fn a_spree_spell_is_in_reach_only_with_a_mode() {
+        let board = |mountains: usize| {
+            red_ritual_board(mountains, |scenario| {
+                vec![red_instant(
+                    scenario,
+                    "Volley",
+                    "Spree\n+ {4} — Volley deals 2 damage to any target.\n+ {5} — Volley deals 4 damage to any target.",
+                )]
+            })
+        };
+        assert_rejected(board(2), "ritual_no_sink");
+        assert_neutral(board(4), "ritual_sink_present");
+    }
+
+    /// CR 702.120a: an {R} instant with three modes and escalate {2}. On four
+    /// Mountains one mode is offered, but all three cost five, which only
+    /// Pyretic Ritual reaches, so the ritual is kept. Five Mountains pay all
+    /// three.
+    #[test]
+    fn an_escalate_cost_the_lands_cannot_pay_keeps_the_ritual() {
+        let board = |mountains: usize| {
+            red_ritual_board(mountains, |scenario| {
+                vec![red_instant(
+                    scenario,
+                    "Spark",
+                    "Escalate {2}\nChoose one or more —\n• Spark deals 1 damage to any target.\n• You gain 2 life.\n• Draw a card.",
+                )]
+            })
+        };
+        assert_neutral(board(4), "ritual_sink_present");
+        assert_rejected(board(5), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.157a + CR 702.175a: squad may be paid any number of times, so a
+    /// {1}{B} creature with squad {2} and offspring {1}, offered on three
+    /// Swamps, takes whatever Dark Ritual adds, and the ritual is kept. With
+    /// offspring alone, the lands pay it either way and it is rejected.
+    #[test]
+    fn a_squad_cost_takes_any_amount_of_mana() {
+        let board = |oracle: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let soldier = scenario
+                .add_creature_to_hand(P0, "Soldier", 2, 2)
+                .from_oracle_text(oracle)
+                .with_mana_cost(cost(1, vec![ManaCostShard::Black]))
+                .id();
+            let state = scenario.build().state().clone();
+            verdict_offering(&state, ritual, &[offer_cast(&state, soldier)])
+        };
+        assert_neutral(board("Squad {2}\nOffspring {1}"), "ritual_sink_present");
+        assert_rejected(board("Offspring {1}"), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.47a: a {1}{R} Arcane instant beside a card in hand with "splice
+    /// onto Arcane {1}{R}", on three Mountains. The instant is offered, but
+    /// spliced it costs four, which only Pyretic Ritual reaches, so the ritual
+    /// is kept. When the instant is not Arcane, nothing can be spliced onto
+    /// it and it is rejected.
+    #[test]
+    fn a_splice_cost_the_lands_cannot_pay_keeps_the_ritual() {
+        let board = |subtypes: Vec<&'static str>| {
+            red_ritual_board(3, |scenario| {
+                let bolt = scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Glacier Bolt",
+                        true,
+                        "Glacier Bolt deals 2 damage to any target.",
+                    )
+                    .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+                    .with_subtypes(subtypes)
+                    .id();
+                scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Splash",
+                        true,
+                        "Splice onto Arcane {1}{R}\nSplash deals 1 damage to any target.",
+                    )
+                    .with_mana_cost(cost(6, vec![ManaCostShard::Red]));
+                vec![bolt]
+            })
+        };
+        assert_neutral(board(vec!["Arcane"]), "ritual_sink_present");
+        assert_rejected(board(Vec::new()), "ritual_sink_unneeded");
+    }
+
+    /// CR 601.2f: the subset-sum, repeat and pool bounds hold at an
+    /// `i32::MAX` reach and capacity. Two {0} instants offered beside Dark
+    /// Ritual leave its mana spare, so it is unneeded; a "{1}: You gain 1
+    /// life." activation is paid once more with it, so it is needed. Each
+    /// answer comes at once.
+    #[test]
+    fn a_huge_reach_is_assessed_in_bounded_time() {
+        let huge = i32::MAX as u32;
+        let assess = |with_activation: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let mut offers = Vec::new();
+            let spells: Vec<ObjectId> = ["Zap", "Ping"]
+                .into_iter()
+                .map(|name| {
+                    scenario
+                        .add_spell_to_hand_from_oracle(
+                            P0,
+                            name,
+                            true,
+                            "Deal 1 damage to any target.",
+                        )
+                        .with_mana_cost(ManaCost::zero())
+                        .id()
+                })
+                .collect();
+            let engine = with_activation.then(|| {
+                scenario
+                    .add_artifact_from_oracle(P0, "Engine", "{1}: You gain 1 life.")
+                    .id()
+            });
+            let state = scenario.build().state().clone();
+            offers.extend(spells.iter().map(|&spell| offer_cast(&state, spell)));
+            offers.extend(engine.map(|engine| offer_activation(engine, 0)));
+            let candidate = CandidateAction {
+                action: offer_cast(&state, ritual),
+                metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+            };
+            let decision = AiDecisionContext {
+                waiting_for: WaitingFor::Priority { player: AI },
+                candidates: offers
+                    .into_iter()
+                    .map(|action| CandidateAction {
+                        action,
+                        metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+                    })
+                    .collect(),
+            };
+            let config = AiConfig::default();
+            let context = AiContext::empty(&config.weights);
+            let ctx = PolicyContext {
+                state: &state,
+                decision: &decision,
+                candidate: &candidate,
+                ai_player: AI,
+                config: &config,
+                context: &context,
+                cast_facts: None,
+                search_depth: crate::policies::context::SearchDepth::Root,
+            };
+            let ritual_obj = &state.objects[&ritual];
+            let mut output = ManaSupply::default();
+            output.add(ManaType::Black, huge);
+            let cast = RitualCast {
+                id: ritual,
+                cost: ritual_obj.mana_cost.clone(),
+                output,
+                combat: combat_trick_window(&ctx, ritual_obj),
+                capacity: OnceCell::from(huge),
+            };
+            let started = std::time::Instant::now();
+            let assessment = assess_sinks(&ctx, &cast, huge, None);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "bounded: {:?}",
+                started.elapsed()
+            );
+            assessment
+        };
+        assert!(matches!(assess(false), RitualAssessment::Unneeded { .. }));
+        assert!(matches!(
+            assess(true),
+            RitualAssessment::Needed("ritual_sink_activation")
+        ));
+    }
+
+    fn priced(costs: &[u32]) -> PricedSink {
+        PricedSink {
+            object: ObjectId(1),
+            costs: costs.iter().map(|&mana| ManaCost::generic(mana)).collect(),
+        }
+    }
+
+    /// The largest set total up to reach, each sink at one of its prices.
+    #[test]
+    fn max_set_total_takes_the_largest_total_within_reach() {
+        assert_eq!(max_set_total(&[priced(&[2]), priced(&[3])], 4), 3);
+        assert_eq!(max_set_total(&[priced(&[1, 4]), priced(&[2])], 5), 4);
+        assert_eq!(max_set_total(&[priced(&[1]), priced(&[2])], 10), 3);
+        let huge = i32::MAX as u32;
+        assert_eq!(
+            max_set_total(&[priced(&[huge]), priced(&[huge])], u32::MAX),
+            2 * huge
+        );
+        assert_eq!(
+            max_set_total(&[priced(&[u32::MAX]), priced(&[u32::MAX])], u32::MAX),
+            u32::MAX
+        );
+    }
+
+    /// Past [`SUBSET_TOTAL_LIMIT`] distinct totals, reach stands in for the
+    /// largest: fourteen sinks costing 2, 4, …, 16384 make every even total
+    /// up to 16000, more than the limit, so 16001 is returned for 16000.
+    #[test]
+    fn max_set_total_stops_at_the_total_limit() {
+        let sinks: Vec<PricedSink> = (1..=14).map(|power| priced(&[1 << power])).collect();
+        assert_eq!(max_set_total(&sinks, 16_001), 16_001);
+        assert_eq!(max_set_total(&sinks[..11], 4_001), 4_000);
     }
 }
