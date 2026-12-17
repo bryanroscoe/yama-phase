@@ -40,9 +40,10 @@ use engine::game::triggers::{
 };
 use engine::types::ability::{
     AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, ControllerRef, CostCategory, Effect, ObjectScope, PtValue,
-    QuantityExpr, ResolvedAbility, TargetFilter, TargetRef, TargetSelectionMode, TriggerConstraint,
-    TriggerDefinition, TriggerDefinitionRef, TriggerLimitSpend, TypeFilter, TypedFilter,
+    AdditionalCost, ContinuousModification, ControllerRef, CostCategory, Effect, ObjectScope,
+    PtValue, QuantityExpr, ResolvedAbility, SpellCastingOptionKind, TargetFilter, TargetRef,
+    TargetSelectionMode, TriggerConstraint, TriggerDefinition, TriggerDefinitionRef,
+    TriggerLimitSpend, TypeFilter, TypedFilter,
 };
 use engine::types::ability_visit::visit_ability_def;
 use engine::types::actions::GameAction;
@@ -184,6 +185,7 @@ pub(crate) fn gate_prepared_candidates(
     config: &AiConfig,
     context: &AiContext,
 ) -> Vec<GatedCandidate> {
+    let pitch_costs = ComboCardCosts::new(state, ai_player, context);
     let gated = candidates
         .into_iter()
         .filter_map(|prepared| {
@@ -200,7 +202,13 @@ pub(crate) fn gate_prepared_candidates(
                     cast_facts: None,
                     search_depth: crate::policies::context::SearchDepth::Root,
                 };
-                assess_candidate(&policy_ctx)
+                match assess_candidate(&policy_ctx) {
+                    GateDecision::Reject => GateDecision::Reject,
+                    _ if pitch_costs.only_combo_cards_pay_for(&candidate.action) => {
+                        GateDecision::Reject
+                    }
+                    standing => standing,
+                }
             };
             match decision_result {
                 GateDecision::Reject => None,
@@ -302,7 +310,7 @@ fn assess_candidate(ctx: &PolicyContext<'_>) -> GateDecision {
 /// cards it selects, or the same as a ward cost (CR 702.21a). Revealing,
 /// tapping, removing counters, beholding and unattaching keep the card, and
 /// returning a permanent to hand keeps it too.
-fn gives_up_selected_cards(waiting_for: &WaitingFor) -> bool {
+pub(crate) fn gives_up_selected_cards(waiting_for: &WaitingFor) -> bool {
     match waiting_for {
         WaitingFor::PayCost { kind, .. } => match kind {
             PayCostKind::Discard
@@ -372,8 +380,125 @@ fn keep_combo_cards(
     gated
 }
 
+/// Whether `player` loses unless it spends what it holds: the seat spends the
+/// cards of a combo it is putting together to stay alive, never otherwise. It
+/// is under threat when its opponents' untapped creatures could attack it for
+/// its life, or when what is already under way against it (attackers and the
+/// stack, `combo_protection::combat_or_stack_threatens_loss`) would make it
+/// lose.
+pub(crate) fn under_lethal_threat(state: &GameState, player: PlayerId) -> bool {
+    let Some(seat) = state.players.iter().find(|seat| seat.id == player) else {
+        return false;
+    };
+    seat.life <= crate::policies::strategy_helpers::opponent_lethal_damage(state, player)
+        || crate::policies::combo_protection::combat_or_stack_threatens_loss(state, player)
+}
+
+/// The seat announced this spell before and withdrew it unpaid through the
+/// engine's cancel-cast affordance, and the position it withdrew in has not
+/// changed since (`cast_resources`), so announcing it again ends the same way.
+fn withdrawn_with_these_resources(ctx: &PolicyContext<'_>) -> bool {
+    cast_withdrawn_in_this_position(
+        ctx.state,
+        ctx.ai_player,
+        &ctx.context.session,
+        &ctx.candidate.action,
+    )
+}
+
+/// Whether `action` casts a spell `player`'s `session` remembers withdrawing in
+/// the position `state` stands in.
+pub(crate) fn cast_withdrawn_in_this_position(
+    state: &GameState,
+    player: PlayerId,
+    session: &crate::session::AiSession,
+    action: &GameAction,
+) -> bool {
+    let GameAction::CastSpell { object_id, .. } = action else {
+        return false;
+    };
+    session.withdrew_cast(player, *object_id, || {
+        crate::session::cast_resources(state, player)
+    })
+}
+
+/// CR 118.9 + CR 601.2b: a spell whose every payable cost branch would give
+/// up a card of a combo the seat is putting together (a pitch spell whose only
+/// card to exile is a combo piece, with too little mana for its mana cost).
+/// Announcing a spell commits the caster (see `CancelCast` above), so the seat
+/// leaves such a spell unannounced unless it is under lethal threat. What the
+/// check reads of the position (the combo roles, the threat) is read once per
+/// gate pass, and only for a spell that can offer a cost choice.
+struct ComboCardCosts<'a> {
+    state: &'a GameState,
+    player: PlayerId,
+    context: &'a AiContext,
+    roles: std::cell::OnceCell<Option<crate::combo::plan::ComboRoles<'a>>>,
+    threatened: std::cell::OnceCell<bool>,
+}
+
+impl<'a> ComboCardCosts<'a> {
+    fn new(state: &'a GameState, player: PlayerId, context: &'a AiContext) -> Self {
+        Self {
+            state,
+            player,
+            context,
+            roles: std::cell::OnceCell::new(),
+            threatened: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Whether `action` casts a spell only a combo card can pay for. The spell
+    /// is cast in simulation up to its cost choice, which the search's own
+    /// chooser reads (`search::only_combo_cards_pay_cost_choice`).
+    fn only_combo_cards_pay_for(&self, action: &GameAction) -> bool {
+        let GameAction::CastSpell { object_id, .. } = action else {
+            return false;
+        };
+        if !self
+            .state
+            .objects
+            .get(object_id)
+            .is_some_and(may_offer_a_cost_choice)
+        {
+            return false;
+        }
+        let Some(roles) = self
+            .roles
+            .get_or_init(|| self.context.pursuit.roles(self.state))
+        else {
+            return false;
+        };
+        if *self
+            .threatened
+            .get_or_init(|| under_lethal_threat(self.state, self.player))
+        {
+            return false;
+        }
+        let mut announced = self.state.clone();
+        engine::game::engine::apply_as_current_for_simulation(&mut announced, action.clone())
+            .is_ok()
+            && matches!(
+                announced.waiting_for,
+                WaitingFor::OptionalCostChoice { player, .. } if player == self.player
+            )
+            && crate::search::only_combo_cards_pay_cost_choice(&announced, roles)
+    }
+}
+
+/// CR 118.9 + CR 601.2b: whether casting `spell` can stop at a choice between
+/// costs: it prints an alternative cost (Force of Will's and Snapback's "exile
+/// a blue card from your hand"), or an additional cost with branches.
+fn may_offer_a_cost_choice(spell: &engine::game::game_object::GameObject) -> bool {
+    spell
+        .casting_options
+        .iter()
+        .any(|option| option.kind == SpellCastingOptionKind::AlternativeCost)
+        || matches!(spell.additional_cost, Some(AdditionalCost::Choice(_)))
+}
+
 fn assess_pre_cast(ctx: &PolicyContext<'_>) -> GateDecision {
-    if zero_direct_spell_is_safe_to_reject(ctx) {
+    if zero_direct_spell_is_safe_to_reject(ctx) || withdrawn_with_these_resources(ctx) {
         return GateDecision::Reject;
     }
 
@@ -14662,5 +14787,69 @@ mod combo_cost_gate_tests {
             gate(false, &[&elves, &ballista]),
             vec![elves.action.clone(), ballista.action.clone()]
         );
+    }
+
+    /// A spell P0 announced and withdrew unpaid is not announced again
+    /// while what P0 pays with is unchanged (`cast_resources`); a card drawn since lifts it.
+    #[test]
+    fn a_withdrawn_cast_is_not_announced_again_with_the_same_resources() {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let bears = scenario.add_real_card(P0, "Grizzly Bears", Zone::Hand, db);
+        scenario.add_real_card(P0, "Forest", Zone::Battlefield, db);
+        let mut runner = scenario.build();
+        let state = runner.state_mut().clone();
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: bears,
+                card_id: state.objects[&bears].card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: engine::ai_support::ActionMetadata::for_actor(
+                Some(P0),
+                engine::ai_support::TacticalClass::Spell,
+            ),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: state.waiting_for.clone(),
+            candidates: vec![candidate.clone()],
+        };
+        let config = create_config(AiDifficulty::Medium, Platform::Native);
+        let session = Arc::new(AiSession::from_game(&state));
+        let context = build_ai_context_with_session(&state, P0, &config, Arc::clone(&session));
+        let gate = |state: &GameState| {
+            assess_candidate(&PolicyContext {
+                state,
+                decision: &decision,
+                candidate: &candidate,
+                ai_player: P0,
+                config: &config,
+                context: &context,
+                cast_facts: None,
+                search_depth: crate::policies::context::SearchDepth::Root,
+            })
+        };
+        assert_ne!(gate(&state), GateDecision::Reject, "reach: the cast stands");
+
+        session.record_withdrawn_cast(
+            P0,
+            crate::session::WithdrawnCast {
+                object: bears,
+                resources: crate::session::cast_resources(&state, P0),
+            },
+        );
+        assert_eq!(gate(&state), GateDecision::Reject);
+
+        let mut drew = state.clone();
+        engine::game::zones::create_object(
+            &mut drew,
+            engine::types::identifiers::CardId(999),
+            P0,
+            "Forest".to_string(),
+            Zone::Hand,
+        );
+        assert_ne!(gate(&drew), GateDecision::Reject, "a new card may pay");
     }
 }

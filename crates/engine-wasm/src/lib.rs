@@ -10671,6 +10671,12 @@ pub fn get_ai_action_proposal_from_scores(
             .into_iter()
             .filter(|(action, _)| contract.contains_action(state, action))
             .collect();
+        let admissible_scores = phase_ai::search::scores_without_withdrawn_casts(
+            state,
+            semantic_owner,
+            &ai_session_for(state),
+            admissible_scores,
+        );
         let config =
             create_config_for_players(difficulty, Platform::Wasm, state.players.len() as u8);
         let mut rng = ChaCha20Rng::seed_from_u64(rng_seed);
@@ -10717,6 +10723,12 @@ pub fn get_ai_action_proposal_from_scores_with_diagnostics(
             .into_iter()
             .filter(|(action, _)| contract.contains_action(state, action))
             .collect();
+        let admissible_scores = phase_ai::search::scores_without_withdrawn_casts(
+            state,
+            semantic_owner,
+            &ai_session_for(state),
+            admissible_scores,
+        );
         let config =
             create_config_for_players(difficulty, Platform::Wasm, state.players.len() as u8);
         let mut rng = ChaCha20Rng::seed_from_u64(rng_seed);

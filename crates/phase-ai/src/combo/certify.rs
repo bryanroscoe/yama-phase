@@ -122,10 +122,12 @@ use engine::types::game_state::{
     CostResume, GameState, LoopDetectionMode, ManaChoice, PayCostKind, WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
-use engine::types::mana::{ManaColor, ManaCost, ManaType};
+use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::replacements::ReplacementEvent;
 use engine::types::resolution::ResolutionFrame;
+use engine::types::triggers::{trigger_mode_observes_mana_event, TriggerMode};
 use engine::types::zones::{ExileCostSourceZone, Zone};
 use engine::util::Deadline;
 
@@ -563,22 +565,32 @@ pub(crate) fn at_open_main(state: &GameState, ai_player: PlayerId) -> bool {
 }
 
 /// Whether `ai_player` has a card named `name` somewhere it can use it: on the
-/// battlefield while the seat controls it; anywhere else but the library and
-/// the stack, while the seat owns it. CR 406.3 + CR 708.5: only a card whose
-/// identity the seat sees (`sight`) counts; a card of its exiled face down by
-/// another player's effect is no card it knows it has.
+/// battlefield while the seat controls it; in exile while the seat may cast it
+/// from there; anywhere else but the library and the stack, while the seat owns
+/// it. CR 406.3 + CR 708.5: only a card whose identity the seat sees (`sight`)
+/// counts; a card of its exiled face down by another player's effect is no card
+/// it knows it has.
 pub(crate) fn usable(sight: &Sight<'_>, ai_player: PlayerId, name: &str) -> bool {
-    sight.state().objects.values().any(|object| {
-        object.name.eq_ignore_ascii_case(name) && mine(object, ai_player) && sight.sees(object)
+    let state = sight.state();
+    state.objects.values().any(|object| {
+        object.name.eq_ignore_ascii_case(name)
+            && mine(state, object, ai_player)
+            && sight.sees(object)
     })
 }
 
-/// On the battlefield a card is the seat's to use while the seat controls it;
-/// anywhere else but the library and the stack, while the seat owns it.
-fn mine(object: &GameObject, ai_player: PlayerId) -> bool {
+/// On the battlefield a card is the seat's to use while the seat controls it.
+/// CR 601.3 + CR 601.2a: an exiled card is one only while a permission lets the
+/// seat cast it from exile (an Adventure, a foretold or plotted card, impulse
+/// draw, a card that says "You may cast this card from exile"), by the casting
+/// authority's own admission; a card pitched to an alternative cost or exiled
+/// by removal is gone. Anywhere else but the library and the stack, a card is
+/// the seat's while the seat owns it.
+fn mine(state: &GameState, object: &GameObject, ai_player: PlayerId) -> bool {
     match object.zone {
         Zone::Library | Zone::Stack => false,
         Zone::Battlefield => object.controller == ai_player,
+        Zone::Exile => engine::ai_support::castable_from_its_zone(state, object.id, ai_player),
         _ => object.owner == ai_player,
     }
 }
@@ -631,7 +643,7 @@ fn live_pieces(
         .objects
         .values()
         .filter(|object| {
-            mine(object, ai_player)
+            mine(state, object, ai_player)
                 && pieces
                     .iter()
                     .any(|piece| piece.eq_ignore_ascii_case(&object.name))
@@ -2721,6 +2733,14 @@ impl Search<'_> {
         actions.retain(|action| {
             !matches!(action, GameAction::ChooseOption { choice } if named.contains(choice))
         });
+        // CR 601.2g + CR 605.3a + CR 106.4: a mana ability whose mana pays
+        // nothing the spell still owes can as well be activated once the spell
+        // is cast, while the seat holds priority in the same step: the line
+        // loses nothing by not trying it here, where every such tap opens
+        // another branch of the payment.
+        if let Some(owed) = spell_mana_still_owed(state, self.player) {
+            actions.retain(|action| !pays_none_of(state, &owed, action));
+        }
         if at_priority {
             // CR 605.3a: a mana ability may be activated whenever its controller
             // has priority. The candidate sample leaves a permanent's out; a mana
@@ -3253,6 +3273,119 @@ impl Search<'_> {
         }
         path.rewind(mark);
         false
+    }
+}
+
+/// The mana `player` still owes for the spell it is paying for at a mana
+/// payment prompt (CR 601.2g-h), while only mana of a type that cost names can
+/// pay it (CR 107.4a): no permission lets the seat spend mana as though it were
+/// any type (CR 609.4b), no convoke or similar tapping stands in for mana, and
+/// no replacement effect changes the mana a source produces (CR 614.1a). `None`
+/// anywhere else, and for an activated ability's cost.
+fn spell_mana_still_owed(state: &GameState, player: PlayerId) -> Option<ManaCost> {
+    let WaitingFor::ManaPayment { convoke_mode, .. } = &state.waiting_for else {
+        return None;
+    };
+    if convoke_mode.is_some() || state.waiting_for.acting_player() != Some(player) {
+        return None;
+    }
+    let pending = state.pending_cast.as_deref()?;
+    if pending.activation_ability_index.is_some() || pending.activation_cost.is_some() {
+        return None;
+    }
+    if engine::game::casting::cast_payment_mana_spend_permission(state, player, pending.object_id)
+        .is_some()
+    {
+        return None;
+    }
+    let mana_replaced = state
+        .objects
+        .values()
+        .filter(|object| object.zone == Zone::Battlefield)
+        .flat_map(|object| object.replacement_definitions.iter_unchecked())
+        .any(|replacement| replacement.event == ReplacementEvent::ProduceMana);
+    // CR 605.1b: a triggered mana ability riding on a tap adds mana the tapped
+    // source's own ability does not name.
+    let mana_triggered = engine::game::functioning_abilities::battlefield_active_triggers(state)
+        .any(|(_, active)| {
+            trigger_mode_observes_mana_event(&active.definition.mode)
+                || active.definition.mode == TriggerMode::Taps
+        });
+    if mana_replaced || mana_triggered {
+        return None;
+    }
+    engine::game::casting::pending_cast_remaining_mana_cost(state, player)
+}
+
+/// Whether `action` activates a mana ability that makes only mana `owed` has
+/// no use for (CR 106.6: mana a restriction keeps from this spell is of no use
+/// either). An action whose mana is not known before it is made (a colour
+/// chosen as it resolves, a mana ability with a trigger riding on it) may pay.
+fn pays_none_of(state: &GameState, owed: &ManaCost, action: &GameAction) -> bool {
+    let (GameAction::TapLandForMana { selection } | GameAction::ActivateManaSource { selection }) =
+        action
+    else {
+        return false;
+    };
+    if !selection.taps_for_mana.is_empty() {
+        return false;
+    }
+    let Some(units) = engine::game::mana_sources::produced_mana_for_action(state, action) else {
+        return false;
+    };
+    if units.is_empty() {
+        return false;
+    }
+    let source = selection.source.object_id;
+    let restricted = selection.ability_index.is_some_and(|index| {
+        state.objects.get(&source).is_some_and(|object| {
+            !engine::game::casting::mana_ability_can_pay_pending_cast(
+                state,
+                object.controller,
+                source,
+                index,
+            )
+        })
+    });
+    restricted || units.iter().all(|unit| !cost_takes(owed, unit.mana_type))
+}
+
+/// CR 107.4 + CR 601.2h: whether mana of `mana_type` can pay some part of
+/// `cost`: its generic mana, or a mana symbol that type pays. A symbol whose
+/// payment rests on more than the mana's type (snow, `{Z}`, `{X}`), and a
+/// two-generic hybrid symbol, which any mana pays, take every type.
+fn cost_takes(cost: &ManaCost, mana_type: ManaType) -> bool {
+    let ManaCost::Cost { shards, generic } = cost else {
+        return !matches!(cost, ManaCost::NoCost);
+    };
+    *generic > 0 || shards.iter().any(|shard| shard_takes(*shard, mana_type))
+}
+
+fn shard_takes(shard: ManaCostShard, mana_type: ManaType) -> bool {
+    use ManaCostShard as S;
+    match shard {
+        S::Snow
+        | S::X
+        | S::TwoOrMoreColorSource
+        | S::TwoWhite
+        | S::TwoBlue
+        | S::TwoBlack
+        | S::TwoRed
+        | S::TwoGreen => true,
+        S::Colorless => mana_type == ManaType::Colorless,
+        S::ColorlessWhite
+        | S::ColorlessBlue
+        | S::ColorlessBlack
+        | S::ColorlessRed
+        | S::ColorlessGreen
+            if mana_type == ManaType::Colorless =>
+        {
+            true
+        }
+        _ => ManaColor::ALL
+            .into_iter()
+            .find(|colour| ManaType::from(*colour) == mana_type)
+            .is_some_and(|colour| shard.contributes_to(colour)),
     }
 }
 
@@ -6400,5 +6533,121 @@ mod tests {
         assert_eq!(search.drive_aims(&state, &Path::default()), vec![Aim::Own]);
         let line = drive_search(&state, &BREACH_LED, FinishRule::Reserved(&finish));
         assert!(matches!(line.outcome, SearchOutcome::Found(_)));
+    }
+
+    /// CR 601.3 + CR 601.2a: an exiled card is the seat's to use only while a
+    /// permission lets it cast the card from exile. Brain Freeze pitched to an
+    /// alternative cost is gone; Misthollow Griffin ("You may cast this card
+    /// from exile") is not, and a graveyard card stays its owner's.
+    #[test]
+    fn an_exiled_card_is_the_seats_only_while_it_may_cast_it_from_there() {
+        let (state, ids) = table(
+            &[
+                ("Brain Freeze", Zone::Exile),
+                ("Misthollow Griffin", Zone::Exile),
+                ("Brain Freeze", Zone::Graveyard),
+            ],
+            [20; 4],
+        );
+        let object = |index: usize| &state.objects[&ids[index]];
+        assert!(!mine(&state, object(0), P0), "a pitched card is no piece");
+        assert!(mine(&state, object(1), P0), "a card castable from exile is");
+        assert!(
+            mine(&state, object(2), P0),
+            "a graveyard card is its owner's"
+        );
+        assert!(
+            !mine(&state, object(1), P1),
+            "another seat's exiled card is not"
+        );
+    }
+
+    /// CR 107.4 + CR 601.2h: mana pays a symbol only where its type does;
+    /// generic mana, a two-generic hybrid, `{X}` and snow take any type.
+    #[test]
+    fn mana_pays_a_cost_where_its_type_pays_a_symbol() {
+        let cost = |shards: Vec<ManaCostShard>, generic: u32| ManaCost::Cost { shards, generic };
+        let black = cost(vec![ManaCostShard::Black], 0);
+        assert!(cost_takes(&black, ManaType::Black));
+        assert!(!cost_takes(&black, ManaType::Red));
+        assert!(!cost_takes(&black, ManaType::Colorless));
+        assert!(cost_takes(
+            &cost(vec![ManaCostShard::Black], 1),
+            ManaType::Red
+        ));
+        let hybrid = cost(vec![ManaCostShard::BlackRed], 0);
+        assert!(cost_takes(&hybrid, ManaType::Red));
+        assert!(!cost_takes(&hybrid, ManaType::Green));
+        assert!(cost_takes(
+            &cost(vec![ManaCostShard::TwoBlack], 0),
+            ManaType::Green
+        ));
+        assert!(cost_takes(
+            &cost(vec![ManaCostShard::PhyrexianBlack], 0),
+            ManaType::Black
+        ));
+        assert!(!cost_takes(
+            &cost(vec![ManaCostShard::PhyrexianBlack], 0),
+            ManaType::Blue
+        ));
+        let colorless = cost(vec![ManaCostShard::Colorless], 0);
+        assert!(cost_takes(&colorless, ManaType::Colorless));
+        assert!(!cost_takes(&colorless, ManaType::Black));
+        assert!(!cost_takes(&ManaCost::NoCost, ManaType::Black));
+    }
+
+    /// Dark Ritual announced with a Mountain, a Swamp and Lotus Petal to pay
+    /// with: at its mana payment the Mountain's red pays none of `{B}`, and the
+    /// search does not try it; the Swamp, and Lotus Petal (whose colour is
+    /// chosen as it resolves), may pay.
+    #[test]
+    fn a_mana_ability_whose_mana_the_spell_cannot_use_is_not_tried() {
+        let (mut state, ids) = table(
+            &[
+                ("Dark Ritual", Zone::Hand),
+                ("Mountain", Zone::Battlefield),
+                ("Swamp", Zone::Battlefield),
+                ("Lotus Petal", Zone::Battlefield),
+            ],
+            [20; 4],
+        );
+        let ritual = ids[0];
+        let card_id = state.objects[&ritual].card_id;
+        act(
+            &mut state,
+            GameAction::CastSpell {
+                object_id: ritual,
+                card_id,
+                targets: Vec::new(),
+                payment_mode: engine::types::game_state::CastPaymentMode::Manual,
+            },
+        );
+        assert!(
+            matches!(state.waiting_for, WaitingFor::ManaPayment { .. }),
+            "reach: Dark Ritual's mana payment, not {:?}",
+            state.waiting_for
+        );
+        let owed = spell_mana_still_owed(&state, P0).expect("Dark Ritual owes {B}");
+        let source_of = |action: &GameAction| match action {
+            GameAction::TapLandForMana { selection }
+            | GameAction::ActivateManaSource { selection } => Some(selection.source.object_id),
+            GameAction::ActivateAbility { source_id, .. } => Some(*source_id),
+            _ => None,
+        };
+        let pruned = |source: ObjectId| {
+            engine::ai_support::candidate_actions(&state)
+                .into_iter()
+                .filter(|candidate| source_of(&candidate.action) == Some(source))
+                .map(|candidate| pays_none_of(&state, &owed, &candidate.action))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pruned(ids[1]), vec![true], "the Mountain's red is no use");
+        assert_eq!(pruned(ids[2]), vec![false], "the Swamp's black pays");
+        assert!(
+            pruned(ids[3]).iter().all(|pruned| !pruned),
+            "Lotus Petal's colour is open"
+        );
+        // Not at another seat's payment.
+        assert!(spell_mana_still_owed(&state, P1).is_none());
     }
 }
