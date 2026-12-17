@@ -3,14 +3,14 @@ use std::collections::{HashMap, HashSet};
 
 use engine::game::casting::{
     activation_cost_before_target_selection, can_activate_ability_now,
-    can_pay_ability_mana_cost_after_auto_tap, can_pay_cost_after_auto_tap,
+    can_pay_ability_mana_cost_after_auto_tap_excluding, can_pay_cost_after_auto_tap,
 };
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, CastingPermission, DamageKindFilter, DigSource, Effect,
-    LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation, ResolvedAbility,
+    AbilityDefinition, AbilityKind, CastingPermission, CostCategory, DamageKindFilter, DigSource,
+    Effect, LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation, ResolvedAbility,
     TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
 };
 use engine::types::actions::GameAction;
@@ -306,6 +306,10 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
 /// CR 602.2 + CR 118.3: whether the AI can activate `obj`'s ability `index`
 /// now (the engine's activation authority: timing, restrictions, life,
 /// taps), with any mana it costs paid together with the tutor's `tutor_cost`.
+///
+/// CR 602.2b + CR 601.2g: mana abilities are activated before costs are paid,
+/// so a permanent whose cost taps it cannot also tap for that cost's mana.
+/// One that only sacrifices itself can.
 fn activation_payable_beside(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -315,18 +319,26 @@ fn activation_payable_beside(
     if !can_activate_ability_now(ctx.state, ctx.ai_player, obj.id, index) {
         return false;
     }
-    let mana = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
+    let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index);
+    let Some(mana) = cost.as_ref().and_then(activation_mana_cost) else {
+        return true;
+    };
+    let taps_itself = cost
         .as_ref()
-        .and_then(activation_mana_cost);
-    mana.is_none_or(|mana| {
-        can_pay_ability_mana_cost_after_auto_tap(
-            ctx.state,
-            ctx.ai_player,
-            obj.id,
-            Some(index),
-            &sum_mana_costs([tutor_cost, &mana]),
-        )
-    })
+        .is_some_and(|cost| cost.categories().contains(&CostCategory::TapsSelf));
+    let excluded = if taps_itself {
+        HashSet::from([obj.id])
+    } else {
+        HashSet::new()
+    };
+    can_pay_ability_mana_cost_after_auto_tap_excluding(
+        ctx.state,
+        ctx.ai_player,
+        obj.id,
+        Some(index),
+        &sum_mana_costs([tutor_cost, &mana]),
+        &excluded,
+    )
 }
 
 /// Whether `ability`'s chain draws a card or reaches the top card of the
@@ -365,7 +377,7 @@ fn chain_reaches_top_card(effects: &[&Effect]) -> bool {
             kept_destination,
             ..
         } => own_library(player) && kept(kept_destination),
-        Effect::Discover { .. } => true,
+        Effect::Discover { player, .. } => own_library(player),
         _ => false,
     });
     let exiles_top = effects.iter().any(|effect| match effect {
@@ -1724,7 +1736,8 @@ mod tests {
     /// An impulse draw ("Exile the top card of your library. You may play that
     /// card this turn.") or a look that keeps a card in hand, castable beside
     /// the tutor, releases the hold. An exile that grants nothing keeps it,
-    /// and so does an impulse draw the lands cannot pay beside the tutor.
+    /// and so does an impulse draw or a look the lands cannot pay beside the
+    /// tutor.
     #[test]
     fn a_castable_impulse_draw_or_dig_releases_the_hold() {
         use engine::game::scenario::P0;
@@ -1756,6 +1769,73 @@ mod tests {
         assert_eq!(
             with_spell(ManaColor::Black, IMPULSE),
             "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_spell(ManaColor::Black, DIG),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 701.57a: discover exiles from the top of the discovering player's
+    /// own library, so a castable spell that has the AI discover releases the
+    /// hold, and one that has an opponent discover does not.
+    #[test]
+    fn only_the_ais_own_discover_releases_the_hold() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::QuantityExpr;
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let with_discover = |player: TargetFilter| {
+            top_access_verdict(
+                &[ManaColor::Black, ManaColor::Red],
+                |scenario| {
+                    scenario
+                        .add_spell_to_hand(P0, "Discoverer", true)
+                        .with_ability(Effect::Discover {
+                            mana_value_limit: QuantityExpr::Fixed { value: 3 },
+                            player,
+                        })
+                        .with_mana_cost(ManaCost::Cost {
+                            shards: vec![ManaCostShard::Red],
+                            generic: 0,
+                        });
+                },
+                20,
+            )
+        };
+        assert_eq!(with_discover(TargetFilter::Controller), "tutor_score");
+        assert_eq!(
+            with_discover(TargetFilter::Opponent),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 602.2b + CR 601.2g: a permanent whose draw ability taps it ("{1},
+    /// {T}, Sacrifice this artifact: Draw a card.") cannot tap for that
+    /// ability's own {1}. Beside a Swamp that pays the {B} tutor, the hold is
+    /// kept; with an Island for the {1} too, it is released.
+    #[test]
+    fn a_draw_that_taps_its_source_is_not_paid_by_that_source() {
+        use engine::game::scenario::P0;
+        use engine::types::mana::ManaColor;
+
+        let with_stone = |lands: &[ManaColor]| {
+            top_access_verdict(
+                lands,
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Stone",
+                        "{T}: Add {C}.\n{1}, {T}, Sacrifice this artifact: Draw a card.",
+                    );
+                },
+                20,
+            )
+        };
+        assert_eq!(with_stone(&[ManaColor::Black]), "tutor_hold_for_next_draw");
+        assert_eq!(
+            with_stone(&[ManaColor::Black, ManaColor::Blue]),
+            "tutor_score"
         );
     }
 

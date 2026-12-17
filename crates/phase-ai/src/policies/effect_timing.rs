@@ -815,8 +815,10 @@ enum PendingRemoval {
 
 impl PendingRemoval {
     /// More toughness survives each of these. More power answers a fight
-    /// only: the damage is dealt at the same time (CR 701.14a), so it does not
-    /// save the AI's creature, but lets it kill or trade with the other.
+    /// only: both creatures deal their damage, and damage destroys neither
+    /// until state-based actions are checked (CR 701.14a + CR 120.5), so more
+    /// power does not save the AI's creature, but lets it kill or trade with
+    /// the other.
     fn answered_by(self, side: PtSide) -> bool {
         match (self, side) {
             (_, PtSide::Toughness) | (Self::Fight, PtSide::Power) => true,

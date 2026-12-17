@@ -125,8 +125,9 @@
 //! `find_legal_targets`.
 
 use engine::game::casting::{
-    activation_cost_before_target_selection, can_pay_cost_after_auto_tap,
-    display_alternative_spell_casts, display_spell_cost, DisplayAlternativeSpellCast,
+    activation_cost_before_target_selection, can_pay_ability_mana_cost_after_auto_tap,
+    can_pay_cost_after_auto_tap, display_alternative_spell_casts, display_spell_cost,
+    DisplayAlternativeSpellCast,
 };
 use engine::game::combat::get_valid_attacker_ids;
 use engine::game::commander::commander_tax;
@@ -134,18 +135,21 @@ use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
+use engine::game::players;
 use engine::game::static_abilities::player_mana_spend_permission_for_spell_object;
+use engine::game::targeting::find_legal_targets;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
-    cost_has_component, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
-    AdditionalCost, ContinuousModification, Duration, Effect, ManaProduction, ManaSpendPermission,
-    PtValue, SacrificeCost, SacrificeRequirement, TargetFilter,
+    cost_has_component, extract_target_filter_from_effect, AbilityCost, AbilityDefinition,
+    AbilityKind, ActivationRestriction, AdditionalCost, ContinuousModification, Duration, Effect,
+    ManaProduction, ManaSpendPermission, PtValue, SacrificeCost, SacrificeRequirement,
+    TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
-use engine::types::keywords::Keyword;
+use engine::types::keywords::{Keyword, WardCost};
 use engine::types::mana::{ManaCost, ManaType, ManaTypeSet, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -488,7 +492,7 @@ fn assess_sinks(
             RitualAssessment::NoSink { reach }
         };
     }
-    if let Some(kind) = sink_needing_the_ritual(ctx, ritual, &sinks, available, reach) {
+    if let Some(kind) = sink_needing_the_ritual(ctx, ritual, &sinks, available, reach, colors) {
         return RitualAssessment::Needed(kind);
     }
     // A storm or prowess payoff makes the cast itself the value, whatever the
@@ -560,17 +564,24 @@ enum SinkDemand {
 /// than `reach`, or when the sources make enough by count but cannot pay it
 /// and the ritual's output can ([`some_set_only_the_ritual_pays`]).
 ///
+/// An offered sink that can target an opponent's permanent with mana ward is
+/// also priced with that ward paid ([`ward_prices`]): such a price the AI
+/// cannot pay now needs the ritual on its own, and one it can pay is one more
+/// price a set may take.
+///
 /// A sink is live unless it is a spell with nothing to answer now
 /// ([`reactive_spell_is_idle_in`], in the ritual's combat window), or a card
 /// the seat holds for a combo it is putting together
 /// ([`crate::combo::plan::PursuitView::holds`]): neither is cast for what the
-/// ritual makes now.
+/// ritual makes now. An idle own face with a live alternative face gives way
+/// to that face ([`spell_sink`]).
 fn sink_needing_the_ritual(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
     sinks: &[Sink],
     available: u32,
     reach: u32,
+    colors: Option<&ManaSupply>,
 ) -> Option<&'static str> {
     let live: Vec<&Sink> = sinks
         .iter()
@@ -591,22 +602,34 @@ fn sink_needing_the_ritual(
     if let Some(unoffered) = live.iter().find(|sink| !sink_offered_now(ctx, sink)) {
         return Some(unoffered.kind);
     }
+    let warded = warded_opposing_permanents(ctx);
+    let mut priced: Vec<PricedSink> = Vec::with_capacity(live.len());
+    for sink in &live {
+        let own = effective_sink_cost(ctx, sink);
+        let warded_prices = ward_prices(ctx, sink, &own, &warded, reach, colors);
+        if warded_prices
+            .iter()
+            .any(|price| !sink_price_payable_now(ctx, sink, price))
+        {
+            return Some(sink.kind);
+        }
+        let mut costs = vec![own];
+        costs.extend(sink.extra_prices.iter().cloned());
+        for price in warded_prices {
+            if !costs.contains(&price) {
+                costs.push(price);
+            }
+        }
+        priced.push(PricedSink {
+            object: sink.object,
+            costs,
+        });
+    }
     // One offered sink is castable as it is, at any of its prices; only a set
     // can need the ritual.
     if live.len() < 2 {
         return None;
     }
-    let priced: Vec<PricedSink> = live
-        .iter()
-        .map(|sink| {
-            let mut costs = vec![effective_sink_cost(ctx, sink)];
-            costs.extend(sink.extra_prices.iter().cloned());
-            PricedSink {
-                object: sink.object,
-                costs,
-            }
-        })
-        .collect();
     let totals = set_totals(&priced, reach);
     // `available_mana` counts sources; a source that makes more than one mana
     // can pay a set above that count, so a set costing more is taken as
@@ -627,6 +650,128 @@ fn sink_needing_the_ritual(
     (beyond_the_sources
         || some_set_only_the_ritual_pays(ctx, ritual, &priced, sources_make.min(reach)))
     .then_some(live[0].kind)
+}
+
+/// CR 702.21a: each opponent's permanent on the battlefield with ward that
+/// asks for mana, with that mana. Every ward instance triggers on its own, so
+/// a permanent's mana ward costs add up. Ward costs that are not mana (life,
+/// a discard) are left to the targeting gate.
+fn warded_opposing_permanents(ctx: &PolicyContext<'_>) -> Vec<(ObjectId, ManaCost)> {
+    ctx.state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| players::is_opponent(ctx.state, obj.controller, ctx.ai_player))
+        .filter_map(|obj| {
+            let parts: Vec<&ManaCost> = obj
+                .keywords
+                .iter()
+                .filter_map(|keyword| match keyword {
+                    Keyword::Ward(ward) => Some(ward),
+                    _ => None,
+                })
+                .flat_map(ward_mana_parts)
+                .collect();
+            let ward = sum_mana_costs(parts);
+            (ward.mana_value() > 0).then_some((obj.id, ward))
+        })
+        .collect()
+}
+
+/// The mana parts of a ward cost. Waterbend may also tap artifacts and
+/// creatures for its generic mana, so counting it as mana can over-state the
+/// payment: the stand-down direction.
+fn ward_mana_parts(ward: &WardCost) -> Vec<&ManaCost> {
+    match ward {
+        WardCost::Mana(mana) | WardCost::Waterbend(mana) => vec![mana],
+        WardCost::Compound(parts) => parts.iter().flat_map(ward_mana_parts).collect(),
+        WardCost::Blight(_)
+        | WardCost::PayLife(_)
+        | WardCost::PayLifeEqualToPower
+        | WardCost::Discard { .. }
+        | WardCost::Sacrifice { .. }
+        | WardCost::GetPlayerCounters { .. } => Vec::new(),
+    }
+}
+
+/// CR 702.21a: `base`, the sink's own price, with the mana ward of each
+/// permanent in `warded` the sink can target paid too, for the distinct
+/// totals that fit `reach` and `colors`. The targets come from the
+/// activation, or the card's spell abilities; an alternative cast reads both
+/// faces, since the engine does not say which one it casts, an over-statement
+/// that only keeps the ritual.
+fn ward_prices(
+    ctx: &PolicyContext<'_>,
+    sink: &Sink,
+    base: &ManaCost,
+    warded: &[(ObjectId, ManaCost)],
+    reach: u32,
+    colors: Option<&ManaSupply>,
+) -> Vec<ManaCost> {
+    if warded.is_empty() {
+        return Vec::new();
+    }
+    let Some(obj) = ctx.state.objects.get(&sink.object) else {
+        return Vec::new();
+    };
+    let abilities: Vec<&AbilityDefinition> = match &sink.source {
+        SinkSource::Activation { index, .. } => obj.abilities.get(*index).into_iter().collect(),
+        SinkSource::Spell { .. } | SinkSource::Kicked { .. } => obj.abilities.iter().collect(),
+        SinkSource::AlternativeCast { .. } => obj
+            .abilities
+            .iter()
+            .chain(obj.back_face.iter().flat_map(|face| face.abilities.iter()))
+            .collect(),
+    };
+    let mut targets: Vec<ObjectId> = Vec::new();
+    for ability in abilities {
+        if !matches!(sink.source, SinkSource::Activation { .. })
+            && ability.kind != AbilityKind::Spell
+        {
+            continue;
+        }
+        for effect in collect_chain_effects(ability) {
+            let Some(filter) = extract_target_filter_from_effect(effect) else {
+                continue;
+            };
+            for target in find_legal_targets(ctx.state, filter, ctx.ai_player, obj.id) {
+                if let TargetRef::Object(id) = target {
+                    if !targets.contains(&id) {
+                        targets.push(id);
+                    }
+                }
+            }
+        }
+    }
+    let mut prices: Vec<ManaCost> = Vec::new();
+    for (_, ward) in warded.iter().filter(|(id, _)| targets.contains(id)) {
+        let total = sum_mana_costs([base, ward]);
+        let fits = total.mana_value() <= reach
+            && colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &total));
+        if fits && !prices.contains(&total) {
+            prices.push(total);
+        }
+    }
+    prices
+}
+
+/// Whether the AI can pay `price` for `sink` now: an activation through the
+/// engine's activation-cost authority, a spell through its cast-cost one.
+fn sink_price_payable_now(ctx: &PolicyContext<'_>, sink: &Sink, price: &ManaCost) -> bool {
+    match &sink.source {
+        SinkSource::Activation { index, .. } => can_pay_ability_mana_cost_after_auto_tap(
+            ctx.state,
+            ctx.ai_player,
+            sink.object,
+            Some(*index),
+            price,
+        ),
+        SinkSource::Spell { .. }
+        | SinkSource::Kicked { .. }
+        | SinkSource::AlternativeCast { .. } => {
+            can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, sink.object, price)
+        }
+    }
 }
 
 /// A live sink the engine offers now, with the prices it can be had for now:
@@ -1234,7 +1379,11 @@ fn drop_idle_alternative_casts(
 
 /// The spell sink a hand or command-zone card offers: its normal cast when it
 /// is nonland, castable in this window, and fits ([`sink_spell_price`]), else
-/// its cheapest fitting alternative cast ([`alternative_casts`]).
+/// its live fitting alternative casts ([`alternative_face_sink`]). An own face
+/// with nothing to answer now ([`reactive_spell_is_idle_in`]) gives way to a
+/// live alternative face, taking its kicked casts with it: a split card whose
+/// idle counterspell half is offered beside a live back half is priced at the
+/// back half alone.
 ///
 /// CR 601.2b + CR 715.3: a card is cast one way at a time, so it is one sink.
 /// The engine offers one cast per card, so when the card has alternatives the
@@ -1262,6 +1411,17 @@ fn spell_sink(
     .map(|mana_value| (mana_value, obj.mana_cost.has_x()));
     let payable_now =
         |mana: &ManaCost| can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, obj.id, mana);
+    let live_alternatives = || {
+        let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
+        let fitting = alternative_casts(ctx, obj, alternatives, reach, colors, main_phase, combat);
+        alternative_face_sink(fitting, payable_now)
+    };
+    // An idle own face gives way to a live alternative face; with none, it
+    // stays a sink that is not live ([`sink_is_live`]).
+    let idle_face_alternatives = normal
+        .filter(|_| reactive_spell_is_idle_in(ctx.state, ctx.ai_player, obj, combat))
+        .and_then(|_| live_alternatives());
+    let normal = normal.filter(|_| idle_face_alternatives.is_none());
     let alternative_sink = |mana: ManaCost| {
         let (mana_value, open_ended) = (mana.mana_value(), mana.has_x());
         (SinkSource::AlternativeCast { mana }, mana_value, open_ended)
@@ -1269,10 +1429,11 @@ fn spell_sink(
     let mut extra_prices = Vec::new();
     let (source, mana_value, open_ended) = match normal {
         None => {
-            let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
-            let mana = alternative_casts(ctx, obj, alternatives, reach, colors, main_phase, combat)
-                .into_iter()
-                .next()?;
+            let (mana, others) = match idle_face_alternatives {
+                Some(found) => found,
+                None => live_alternatives()?,
+            };
+            extra_prices = others;
             alternative_sink(mana)
         }
         Some((mana_value, has_x)) if !cast_offered_now(ctx, obj.id) => {
@@ -1350,6 +1511,32 @@ fn spell_sink(
         demand,
         extra_prices,
     })
+}
+
+/// With the card's own cast out (idle, not castable now, or beyond reach),
+/// the alternative casts in `fitting` (live, cheapest first) are the sink: the
+/// cheapest one the AI cannot pay yet, or an `{X}` one, needs the ritual on
+/// its own; otherwise the cheapest is its price and the rest are its extra
+/// prices ([`Sink::extra_prices`]). `None` when nothing fits.
+fn alternative_face_sink(
+    mut fitting: Vec<ManaCost>,
+    payable_now: impl Fn(&ManaCost) -> bool,
+) -> Option<(ManaCost, Vec<ManaCost>)> {
+    if let Some(index) = fitting
+        .iter()
+        .position(|mana| mana.has_x() || !payable_now(mana))
+    {
+        return Some((fitting.swap_remove(index), Vec::new()));
+    }
+    let mut prices = fitting.into_iter();
+    let cheapest = prices.next()?;
+    let mut others: Vec<ManaCost> = Vec::new();
+    for price in prices {
+        if price != cheapest && !others.contains(&price) {
+            others.push(price);
+        }
+    }
+    Some((cheapest, others))
 }
 
 /// Optional mana a spell can take on top of its own cost.
@@ -4668,6 +4855,182 @@ You can spend mana of any type to cast creature spells.";
         assert_neutral(
             verdict_offering(&state, ritual, &offers),
             "ritual_sink_present",
+        );
+    }
+
+    /// CR 709.3b + CR 601.2b: a split card of two instants, whose `{1}{G/U}`
+    /// counterspell half has nothing to counter on an empty stack and whose
+    /// `{1}{G/U}{G/U}` half copies a creature, beside a `{2}` creature. On two Swamps, a
+    /// Forest and an Island the live half and the creature cost 5, more than
+    /// the lands make, so Dark Ritual is kept. Two more Swamps pay both, and a
+    /// card with two idle counterspell halves is no sink.
+    #[test]
+    fn a_live_split_half_keeps_the_ritual_beside_an_idle_one() {
+        use engine::game::game_object::BackFaceData;
+        use engine::types::card::LayoutKind;
+
+        let face_abilities = |text: &str| {
+            let mut scenario = GameScenario::new();
+            let id = scenario
+                .add_spell_to_hand_from_oracle(P0, "Face", false, text)
+                .id();
+            scenario.build().state().objects[&id].abilities.to_vec()
+        };
+        const COUNTER: &str = "Counter target spell.";
+        let board = |swamps: usize, back_text: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            scenario.add_basic_land(P0, ManaColor::Green);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            scenario.add_creature(P0, "Bear", 2, 2);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let split = scenario
+                .add_spell_to_hand_from_oracle(P0, "Split Card", true, COUNTER)
+                .with_mana_cost(cost(1, vec![ManaCostShard::GreenBlue]))
+                .id();
+            let two_drop = scenario
+                .add_creature_to_hand(P0, "Two Drop", 2, 2)
+                .with_mana_cost(cost(2, vec![]))
+                .id();
+            let mut state = scenario.build().state().clone();
+            let mut back = BackFaceData {
+                name: "Back Half".to_string(),
+                mana_cost: cost(1, vec![ManaCostShard::GreenBlue, ManaCostShard::GreenBlue]),
+                layout_kind: Some(LayoutKind::Split),
+                ..BackFaceData::default()
+            };
+            back.card_types.core_types.push(CoreType::Instant);
+            back.abilities = face_abilities(back_text);
+            state.objects.get_mut(&split).unwrap().back_face = Some(back);
+            let offers = [offer_cast(&state, split), offer_cast(&state, two_drop)];
+            (state, ritual, split, offers)
+        };
+        const COPY: &str = "Create a token that's a copy of target creature you control.";
+        let (state, ritual, split, offers) = board(2, COPY);
+        assert!(
+            !display_alternative_spell_casts(&state, P0, split).is_empty(),
+            "guard: the engine lists the back half"
+        );
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+        let (state, ritual, _, offers) = board(4, COPY);
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+        let (state, ritual, _, offers) = board(2, COUNTER);
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// Opposing permanents and an optional `{2}` creature beside Dark Ritual
+    /// and a `{1}{B}` "Destroy target creature." on `swamps` Swamps, with the
+    /// engine offering every card.
+    fn ward_board(
+        swamps: usize,
+        opposing: impl FnOnce(&mut GameScenario),
+        two_drop: bool,
+    ) -> (GameState, ObjectId, Vec<GameAction>) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..swamps {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let removal = scenario
+            .add_spell_to_hand_from_oracle(P0, "Removal", true, "Destroy target creature.")
+            .with_mana_cost(cost(1, vec![ManaCostShard::Black]))
+            .id();
+        let creature = two_drop.then(|| {
+            scenario
+                .add_creature_to_hand(P0, "Two Drop", 2, 2)
+                .with_mana_cost(cost(2, vec![]))
+                .id()
+        });
+        opposing(&mut scenario);
+        let state = scenario.build().state().clone();
+        let offers = std::iter::once(removal)
+            .chain(creature)
+            .map(|id| offer_cast(&state, id))
+            .collect();
+        (state, ritual, offers)
+    }
+
+    fn mana_ward(generic: u32) -> Keyword {
+        Keyword::Ward(WardCost::Mana(cost(generic, vec![])))
+    }
+
+    /// CR 702.21a: a `{1}{B}` removal spell aimed at an opponent's creature
+    /// with ward {2} costs `{3}{B}` in all. Two Swamps cast the spell but
+    /// cannot pay the ward, so Dark Ritual is kept; four Swamps pay both. With
+    /// no ward, ward on a permanent the spell cannot target, or ward {6} out
+    /// of the ritual's reach, it is rejected.
+    #[test]
+    fn a_mana_ward_on_a_target_keeps_the_ritual_that_pays_it() {
+        let warded_creature = |generic: u32| {
+            move |scenario: &mut GameScenario| {
+                scenario
+                    .add_creature(P1, "Warded", 2, 2)
+                    .with_keyword(mana_ward(generic));
+            }
+        };
+        let verdict_with = |swamps: usize, opposing: &dyn Fn(&mut GameScenario)| {
+            let (state, ritual, offers) = ward_board(swamps, opposing, false);
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict_with(2, &warded_creature(2)), "ritual_sink_present");
+        assert_rejected(verdict_with(4, &warded_creature(2)), "ritual_sink_unneeded");
+        assert_rejected(
+            verdict_with(2, &|scenario: &mut GameScenario| {
+                scenario.add_creature(P1, "Plain", 2, 2);
+            }),
+            "ritual_sink_unneeded",
+        );
+        assert_rejected(
+            verdict_with(2, &|scenario: &mut GameScenario| {
+                scenario.add_creature(P1, "Plain", 2, 2);
+                scenario
+                    .add_artifact_from_oracle(P1, "Warded Relic", "")
+                    .with_keyword(mana_ward(2));
+            }),
+            "ritual_sink_unneeded",
+        );
+        assert_rejected(verdict_with(2, &warded_creature(6)), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.21a: the warded price joins a set. Four Swamps pay the `{1}{B}`
+    /// removal spell with ward {2} on its own, but with a `{2}` creature it
+    /// costs 6, more than the lands make and within Dark Ritual's reach, so
+    /// the ritual is kept; six Swamps pay both.
+    #[test]
+    fn a_payable_ward_counts_toward_a_set_the_ritual_funds() {
+        let warded = |scenario: &mut GameScenario| {
+            scenario
+                .add_creature(P1, "Warded", 2, 2)
+                .with_keyword(mana_ward(2));
+        };
+        let (state, ritual, offers) = ward_board(4, warded, true);
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+        let (state, ritual, offers) = ward_board(6, warded, true);
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
         );
     }
 }
