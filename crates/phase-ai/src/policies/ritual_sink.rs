@@ -95,8 +95,9 @@
 //! `available_mana` (one battlefield count), then a hand scan, a command-zone
 //! scan (a handful of objects), and one battlefield walk for activation sinks;
 //! the cast-payoff walk runs only when no sink needs the ritual. The combined
-//! auto-pay probe runs only when two or more sinks are each castable now and
-//! fit together by count. No `find_legal_targets`, no
+//! auto-pay probe runs only when two or more sinks are each castable now: once
+//! when they fit together by count, and at most 16 times over the sets that
+//! fit by count when all of them do not. No `find_legal_targets`, no
 //! `feasible_mana_capacity` on ordinary single-method cards.
 
 use engine::game::casting::{
@@ -332,8 +333,8 @@ enum SinkDemand {
 /// engine could not pay for it without the ritual — the stand-down direction
 /// when it was withheld for another reason). Two or more live sinks need it
 /// when some of them together cost more than `available` but no more than
-/// `reach`, or when they fit by count but not together by colour (an
-/// auto-pay probe of their summed costs, CR 601.2h).
+/// `reach`, or when two or more fit `available` by count but not together by
+/// colour (an auto-pay probe of their summed costs, CR 601.2h).
 ///
 /// A sink is live unless it is a spell with nothing to answer now
 /// ([`reactive_spell_is_idle`]), or a card the seat holds for a combo it is
@@ -370,10 +371,51 @@ fn sink_needing_the_ritual(
         .fold(0u32, |sum, sink| sum.saturating_add(sink.mana_value));
     let unlocks_a_set = if total > available {
         some_subset_costs_between(&live, available, reach)
+            || some_affordable_subset_fails_on_colour(ctx, &live, available)
     } else {
         live.len() >= 2 && !sink_costs_payable_together(ctx, &live)
     };
     unlocks_a_set.then_some(first.kind)
+}
+
+/// How many live sinks [`some_affordable_subset_fails_on_colour`] combines,
+/// and how many auto-pay probes it may spend.
+const COLOUR_SUBSET_SINKS: usize = 8;
+const COLOUR_SUBSET_PROBES: usize = 16;
+
+/// Whether two or more of `live` that fit `available` by count cannot be paid
+/// together by colour (CR 601.2h): with three {R}{R} spells and two Mountains
+/// beside two Islands, any two of them need {R}{R}{R}{R}. Smallest sets first,
+/// so a failing pair is found before larger sets are tried; a set that
+/// contains a failing set fails too, so adding a sink never hides one. Bounded
+/// by [`COLOUR_SUBSET_SINKS`] and [`COLOUR_SUBSET_PROBES`].
+fn some_affordable_subset_fails_on_colour(
+    ctx: &PolicyContext<'_>,
+    live: &[&Sink],
+    available: u32,
+) -> bool {
+    let considered = &live[..live.len().min(COLOUR_SUBSET_SINKS)];
+    let mut subsets: Vec<u32> = (1u32..(1 << considered.len()))
+        .filter(|mask| mask.count_ones() >= 2)
+        .filter(|mask| {
+            let cost = considered
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .fold(0u32, |sum, (_, sink)| sum.saturating_add(sink.mana_value));
+            cost <= available
+        })
+        .collect();
+    subsets.sort_by_key(|mask| mask.count_ones());
+    subsets.into_iter().take(COLOUR_SUBSET_PROBES).any(|mask| {
+        let subset: Vec<&Sink> = considered
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| mask & (1 << index) != 0)
+            .map(|(_, sink)| *sink)
+            .collect();
+        !sink_costs_payable_together(ctx, &subset)
+    })
 }
 
 /// Whether some of `sinks` together cost more than `available` and no more
@@ -2947,6 +2989,46 @@ You can spend mana of any type to cast creature spells.";
         );
     }
 
+    /// CR 106.4 + CR 601.2h: two {R}{R} spells fit four lands by count, but
+    /// two Mountains and two Islands pay only one of them. Pyretic Ritual
+    /// turns a Mountain and an Island into {R}{R}{R} and pays both, so it is
+    /// kept although the three spells together cost more than it reaches.
+    /// Four Mountains pay both without it.
+    #[test]
+    fn ritual_that_fixes_colours_for_an_affordable_pair_is_kept() {
+        const PYRETIC_RITUAL_TEXT: &str = "Add {R}{R}{R}.";
+        let board = |second_colour: ManaColor| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for colour in [ManaColor::Red, ManaColor::Red, second_colour, second_colour] {
+                scenario.add_basic_land(P0, colour);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pyretic Ritual", true, PYRETIC_RITUAL_TEXT)
+                .with_mana_cost(cost(1, vec![ManaCostShard::Red]))
+                .id();
+            let spells = ["First Follow Up", "Second Follow Up", "Third Follow Up"].map(|name| {
+                scenario
+                    .add_creature_to_hand(P0, name, 2, 2)
+                    .with_mana_cost(cost(0, vec![ManaCostShard::Red, ManaCostShard::Red]))
+                    .id()
+            });
+            let state = scenario.build().state().clone();
+            let offers = spells.map(|spell| offer_cast(&state, spell));
+            (state, ritual, offers)
+        };
+        let (state, ritual, offers) = board(ManaColor::Blue);
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+        let (state, ritual, offers) = board(ManaColor::Red);
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+    }
+
     /// Two four-drops on four lands: either is castable now, and the ritual's
     /// net two mana does not reach both, so it buys nothing.
     #[test]
@@ -2997,7 +3079,7 @@ You can spend mana of any type to cast creature spells.";
     }
 
     /// Repeating an activation adds up for counters, damage, regeneration
-    /// shields and a removal outlet, not for an equip, a land becoming a
+    /// shields, discard and removal outlets, not for an equip, a land becoming a
     /// creature, or a permanent moving itself.
     #[test]
     fn only_activations_whose_effect_adds_up_are_open_ended() {
@@ -3059,6 +3141,12 @@ You can spend mana of any type to cast creature spells.";
                 "{2}: Return this creature to its owner's hand.",
             )
             .id();
+        let discarder = scenario
+            .add_creature_from_oracle(P0, "Discarder", 1, 1, "{2}: Target player discards a card.")
+            .id();
+        let destroyer = scenario
+            .add_creature_from_oracle(P0, "Destroyer", 1, 1, "{4}: Destroy target creature.")
+            .id();
         let state = scenario.build().state().clone();
         for id in [blade, land, self_bouncer] {
             assert!(
@@ -3067,7 +3155,7 @@ You can spend mana of any type to cast creature spells.";
                 state.objects[&id].name
             );
         }
-        for id in [grower, pinger, regenerator, bouncer] {
+        for id in [grower, pinger, regenerator, bouncer, discarder, destroyer] {
             assert!(
                 activation_scales_with_mana(&first_non_mana(&state, id)),
                 "{} adds up",

@@ -2370,10 +2370,8 @@ impl<'s> Reach<'s> {
             .cards()
             .filter(|card| present.is_none_or(|present| card.to_lowercase() != present))
             .filter(|card| {
-                !self
-                    .names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(card))
+                let card = card.to_lowercase();
+                !self.names.iter().any(|name| name.to_lowercase() == card)
             })
             .collect();
         if missing.is_empty() {

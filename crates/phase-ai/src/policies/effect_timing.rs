@@ -570,8 +570,9 @@ fn decides_the_game(object: &GameObject) -> bool {
 
 /// Whether `object` is a reactive-only spell with nothing to answer right now,
 /// so casting it is not a proactive play this window. It is when it is an
-/// instant (or flash card) every one of whose modes (CR 700.2) is a
-/// [`ReactiveMode`] whose answer is absent:
+/// instant (or flash card) every one of whose modes (CR 700.2) is idle
+/// ([`mode_is_idle`]): a [`ReactiveMode`] whose answer is absent, where the
+/// absent answer is one of:
 ///
 /// * a counter or redirect — targets only a spell or ability on the stack
 ///   (CR 601.2c + CR 701.6a) — with no opponent's entry on the stack;
@@ -581,8 +582,10 @@ fn decides_the_game(object: &GameObject) -> bool {
 ///   only if its target has a colour ("if it's blue") — with no opponent's
 ///   permanent or spell of that colour.
 ///
-/// A mode that answers something else — removal such as a -X/-X, or a
-/// condition on mana value — is not reactive, so the spell is a real play.
+/// A counter or colour-hate target with no answer idles the mode whatever
+/// riders follow it. A mode that answers something else — removal such as a
+/// -X/-X, or a condition on mana value — is not reactive, so the spell is a
+/// real play.
 pub(super) fn reactive_spell_is_idle(
     state: &GameState,
     player: PlayerId,
@@ -595,29 +598,34 @@ pub(super) fn reactive_spell_is_idle(
         .iter()
         .filter(|ability| ability.kind == AbilityKind::Spell)
         .peekable();
-    instant_speed
-        && modes.peek().is_some()
-        && modes.all(|mode| {
-            reactive_answers(mode).is_some_and(|answers| {
-                answers
-                    .iter()
-                    .all(|answer| !answer.has_answer(state, player))
-            })
-        })
+    instant_speed && modes.peek().is_some() && modes.all(|mode| mode_is_idle(state, player, mode))
 }
 
 /// What a reactive spell mode answers ([`reactive_spell_is_idle`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReactiveMode {
-    /// A spell or ability on the stack.
+    /// A spell or ability on the stack, as the target of a counter or redirect.
     StackObject,
     /// An attack in progress.
     CombatTrick,
-    /// An opposing permanent or spell of one of these colours.
-    ColourHate(Vec<ManaColor>),
+    /// An opposing permanent or spell of one of these colours, as the only
+    /// legal target ("target blue permanent").
+    ColourTarget(Vec<ManaColor>),
+    /// An opposing permanent or spell of one of these colours, as the
+    /// condition for the effect to happen ("if it's blue").
+    ColourCondition(Vec<ManaColor>),
 }
 
 impl ReactiveMode {
+    /// Whether the mode needs this answer as a target to be cast at all
+    /// (CR 601.2c): without it, riders on the same mode never happen either.
+    fn is_required_target(&self) -> bool {
+        match self {
+            Self::StackObject | Self::ColourTarget(_) => true,
+            Self::CombatTrick | Self::ColourCondition(_) => false,
+        }
+    }
+
     fn has_answer(&self, state: &GameState, player: PlayerId) -> bool {
         match self {
             Self::StackObject => state.stack.iter().any(|entry| entry.controller != player),
@@ -630,7 +638,7 @@ impl ReactiveMode {
                         Phase::DeclareAttackers | Phase::DeclareBlockers
                     ) || (state.phase == Phase::CombatDamage && !combat.regular_damage_done))
             }),
-            Self::ColourHate(colours) => {
+            Self::ColourTarget(colours) | Self::ColourCondition(colours) => {
                 let opposing_spells = state
                     .stack
                     .iter()
@@ -652,29 +660,46 @@ impl ReactiveMode {
     }
 }
 
-/// What each effect of a spell mode's chain answers, or `None` when any of
-/// them is not reactive — a pump that then deals damage, or a trick that also
-/// draws a card, acts on its own. A colour condition on the mode
-/// ("if it's blue") makes its first effect colour hate.
-/// See [`reactive_spell_is_idle`].
-fn reactive_answers(ability: &AbilityDefinition) -> Option<Vec<ReactiveMode>> {
+/// Whether a spell mode has nothing to do now ([`reactive_spell_is_idle`]).
+///
+/// When any effect of its chain needs a target that is absent — a spell to
+/// counter, a permanent of a colour — the mode cannot be cast (CR 601.2c), so
+/// it is idle whatever riders follow (a counter that also draws or gains
+/// life). Otherwise it is idle only when every effect of its chain is
+/// reactive and none has its answer: a pump that then deals damage, or a
+/// trick that also draws a card, acts on its own. A colour condition on the
+/// mode ("if it's blue") makes its first effect conditional colour hate.
+fn mode_is_idle(state: &GameState, player: PlayerId, ability: &AbilityDefinition) -> bool {
     let condition_colours = match &ability.condition {
         Some(AbilityCondition::TargetMatchesFilter { filter, .. }) => filter_colours(filter),
         _ => Vec::new(),
     };
-    collect_chain_effects(ability)
-        .into_iter()
-        .enumerate()
-        .map(|(index, effect)| {
-            if index == 0 && !condition_colours.is_empty() {
-                return Some(ReactiveMode::ColourHate(condition_colours.clone()));
-            }
-            reactive_effect(effect)
-        })
-        .collect()
+    let mut answers = Vec::new();
+    let mut every_effect_reactive = true;
+    for (index, effect) in collect_chain_effects(ability).into_iter().enumerate() {
+        let reactive = reactive_effect(effect);
+        if reactive
+            .as_ref()
+            .is_some_and(|answer| answer.is_required_target() && !answer.has_answer(state, player))
+        {
+            return true;
+        }
+        if index == 0 && !condition_colours.is_empty() {
+            answers.push(ReactiveMode::ColourCondition(condition_colours.clone()));
+        } else if let Some(answer) = reactive {
+            answers.push(answer);
+        } else {
+            every_effect_reactive = false;
+        }
+    }
+    every_effect_reactive
+        && !answers.is_empty()
+        && answers
+            .iter()
+            .all(|answer| !answer.has_answer(state, player))
 }
 
-/// See [`reactive_answers`].
+/// See [`mode_is_idle`].
 fn reactive_effect(effect: &Effect) -> Option<ReactiveMode> {
     if effect_is_positive_combat_trick(effect) {
         return Some(ReactiveMode::CombatTrick);
@@ -683,7 +708,7 @@ fn reactive_effect(effect: &Effect) -> Option<ReactiveMode> {
     if filter_targets_stack(filter) {
         return Some(ReactiveMode::StackObject);
     }
-    filter_requires_color(filter).then(|| ReactiveMode::ColourHate(filter_colours(filter)))
+    filter_requires_color(filter).then(|| ReactiveMode::ColourTarget(filter_colours(filter)))
 }
 
 /// A combat-trick payload ([`effect_is_combat_trick_payload`]) that helps the
@@ -5890,8 +5915,60 @@ mod cast_prohibition_tests {
         });
         state.phase = Phase::DeclareBlockers;
         assert!(!idle(&state, growth), "an attack under way");
+        state.phase = Phase::CombatDamage;
+        assert!(
+            !idle(&state, growth),
+            "first-strike damage is done, regular damage is not"
+        );
+        state.combat.as_mut().unwrap().regular_damage_done = true;
+        assert!(idle(&state, growth), "regular combat damage is done");
         state.phase = Phase::EndCombat;
         assert!(idle(&state, growth), "combat damage is over (CR 510.4)");
+    }
+
+    /// A counterspell with a rider still needs a spell to target (CR 601.2c):
+    /// the rider never makes it castable on an empty stack.
+    #[test]
+    fn a_counterspell_with_a_rider_is_idle_without_a_spell_to_counter() {
+        let mut scenario = GameScenario::new();
+        let riders = [
+            ("Counter Cantrip", "Counter target spell.\nDraw a card."),
+            ("Counter Draw", "Counter target spell. Draw a card."),
+            ("Counter Life", "Counter target spell. You gain 3 life."),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let mut state = scenario.build().state().clone();
+        for id in riders {
+            let card = &state.objects[&id];
+            let spell = card
+                .abilities
+                .iter()
+                .find(|ability| ability.kind == AbilityKind::Spell)
+                .expect("a spell mode");
+            assert!(
+                collect_chain_effects(spell).len() > 1,
+                "reach guard: {} chains a rider",
+                card.name
+            );
+            assert!(
+                reactive_spell_is_idle(&state, P0, card),
+                "{} has no spell to counter",
+                card.name
+            );
+        }
+        push_creature_spell(&mut state, P1, 1);
+        for id in riders {
+            let card = &state.objects[&id];
+            assert!(
+                !reactive_spell_is_idle(&state, P0, card),
+                "{} has an opposing spell to counter",
+                card.name
+            );
+        }
     }
 
     /// A mode is reactive only when every effect of its chain is: a pump that

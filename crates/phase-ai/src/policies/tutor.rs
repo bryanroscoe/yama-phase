@@ -5,7 +5,7 @@ use engine::game::keywords::has_flash;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     AbilityDefinition, AbilityKind, DamageKindFilter, Effect, LibraryPosition, PlayerFilter,
-    ResolvedAbility, TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
+    PlayerRelation, ResolvedAbility, TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -273,26 +273,81 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
 }
 
 /// Whether this node of a stack entry makes `player` draw: a `Draw` whose
-/// recipient is its controller (CR 109.5) or, under an "each player" scope,
-/// each player it covers (CR 608.2c), or a player it targets (CR 115.1).
+/// recipient is its controller (CR 109.5), each player an "each player" scope
+/// covers (CR 608.2c, [`scope_may_include`]), the player that scope is
+/// visiting, or a player it targets (CR 115.1). A recipient read from the
+/// triggering event or a parent target is not knowable here and counts, the
+/// stand-down direction.
 fn node_draws_for(node: &ResolvedAbility, player: PlayerId) -> bool {
     let Effect::Draw { target, .. } = &node.effect else {
         return false;
     };
     if let Some(scope) = &node.player_scope {
-        return match scope {
-            PlayerFilter::Controller => node.controller == player,
-            PlayerFilter::Opponent => node.controller != player,
-            // Every other scope can include `player`: the stand-down direction.
-            _ => true,
-        };
+        return scope_may_include(scope, node.controller, player);
     }
     match target {
-        TargetFilter::Controller | TargetFilter::SelfRef => node.controller == player,
+        TargetFilter::Controller | TargetFilter::SelfRef | TargetFilter::SourceController => {
+            node.controller == player
+        }
+        TargetFilter::ScopedPlayer => node.scoped_player.unwrap_or(node.controller) == player,
+        // CR 506.2: the defending player is an opponent of the attacker's
+        // controller.
+        TargetFilter::DefendingPlayer { .. } | TargetFilter::Opponent => node.controller != player,
+        TargetFilter::TriggeringPlayer
+        | TargetFilter::TriggeringSpellController
+        | TargetFilter::TriggeringSourceController
+        | TargetFilter::ParentTargetController
+        | TargetFilter::EventTargetController => true,
         _ => node
             .targets
             .iter()
             .any(|target| matches!(target, TargetRef::Player(id) if *id == player)),
+    }
+}
+
+/// Whether an "each player" scope on an ability `controller` controls may
+/// include `player`. Opponent-relative scopes never include the controller; a
+/// scope naming a player by the event, a vote, a choice or a target may be
+/// anyone and counts, the stand-down direction.
+fn scope_may_include(scope: &PlayerFilter, controller: PlayerId, player: PlayerId) -> bool {
+    match scope {
+        PlayerFilter::Controller => controller == player,
+        PlayerFilter::All => true,
+        PlayerFilter::HasLostTheGame => false,
+        PlayerFilter::Opponent
+        | PlayerFilter::OpponentLostLife
+        | PlayerFilter::OpponentGainedLife
+        | PlayerFilter::OpponentDealtDamage { .. }
+        | PlayerFilter::OpponentAttacked { .. }
+        | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::OpponentOtherThanTriggering
+        | PlayerFilter::DefendingPlayer => controller != player,
+        PlayerFilter::AllExcept { relation, .. }
+        | PlayerFilter::PerformedActionThisWay { relation, .. }
+        | PlayerFilter::ControlsCount { relation, .. }
+        | PlayerFilter::PlayerAttribute { relation, .. }
+        | PlayerFilter::TrackedSetPossessor { relation, .. } => match relation {
+            PlayerRelation::Controller => controller == player,
+            PlayerRelation::Opponent => controller != player,
+            PlayerRelation::All => true,
+        },
+        PlayerFilter::AnyOf { filters } => filters
+            .iter()
+            .any(|filter| scope_may_include(filter, controller, player)),
+        PlayerFilter::HighestSpeed
+        | PlayerFilter::ZoneChangedThisWay
+        | PlayerFilter::OwnersOfCardsExiledBySource
+        | PlayerFilter::TriggeringPlayer
+        | PlayerFilter::TriggeringSourceController
+        | PlayerFilter::OpponentOfTriggeringPlayer
+        | PlayerFilter::OpponentOfTriggeringPlayerNotAttacked
+        | PlayerFilter::VotedFor { .. }
+        | PlayerFilter::ParentObjectTargetController
+        | PlayerFilter::ChosenPlayer { .. }
+        | PlayerFilter::ParentObjectTargetOwner
+        | PlayerFilter::GrantingObjectCaster
+        | PlayerFilter::TargetPlayer
+        | PlayerFilter::DeclaredPlayers { .. } => true,
     }
 }
 
@@ -1420,6 +1475,83 @@ mod tests {
             ),
             "tutor_hold_for_next_draw",
             "the AI's draw aimed at an opponent"
+        );
+    }
+
+    /// A draw trigger on the stack reads its recipient from the scope it
+    /// resolves for: a "that player draws" trigger on the AI's draw step
+    /// (Howling Mine's shape) draws for the scoped player, and an
+    /// opponent-relative scope never includes the AI that controls it.
+    #[test]
+    fn a_draw_trigger_on_the_stack_reads_its_scoped_recipient() {
+        use engine::types::ability::{PlayerFilter, QuantityExpr, ResolvedAbility, TargetFilter};
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+        use engine::types::phase::Phase;
+
+        let (ai, opponent) = (PlayerId(0), PlayerId(1));
+        let with_trigger = |controller: PlayerId,
+                            target: TargetFilter,
+                            scoped_player: Option<PlayerId>,
+                            scope: Option<PlayerFilter>| {
+            let (mut state, tutor) = top_tutor_board(Phase::Draw, ai, false);
+            let source = create_object(
+                &mut state,
+                CardId(500),
+                controller,
+                "Draw Engine".to_string(),
+                Zone::Battlefield,
+            );
+            let mut ability = ResolvedAbility::new(
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target,
+                },
+                Vec::new(),
+                source,
+                controller,
+            );
+            ability.scoped_player = scoped_player;
+            ability.player_scope = scope;
+            let id = ObjectId(state.next_object_id);
+            state.next_object_id += 1;
+            state.stack.push_back(StackEntry {
+                id,
+                source_id: source,
+                controller,
+                kind: StackEntryKind::TriggeredAbility {
+                    source_id: source,
+                    ability: Box::new(ability),
+                    condition: None,
+                    trigger_event: None,
+                    description: None,
+                    source_name: "Draw Engine".to_string(),
+                    subject_match_count: None,
+                    damage_total: None,
+                    die_result: None,
+                    provenance: None,
+                },
+            });
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(
+            with_trigger(opponent, TargetFilter::ScopedPlayer, Some(ai), None),
+            "tutor_score",
+            "an opponent's trigger that draws for the AI on its draw step"
+        );
+        assert_eq!(
+            with_trigger(opponent, TargetFilter::ScopedPlayer, Some(opponent), None),
+            "tutor_hold_for_next_draw",
+            "an opponent's trigger that draws for its controller"
+        );
+        assert_eq!(
+            with_trigger(
+                ai,
+                TargetFilter::Controller,
+                None,
+                Some(PlayerFilter::OpponentLostLife)
+            ),
+            "tutor_hold_for_next_draw",
+            "the AI's trigger that draws for opponents"
         );
     }
 
