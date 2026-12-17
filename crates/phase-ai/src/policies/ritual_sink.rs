@@ -1672,7 +1672,7 @@ fn repeat_adds_to(effect: &Effect) -> bool {
 /// 601.2h: the total cost is paid as one), a `OneOf` cost takes its cheapest
 /// mana arm, legacy quantity-only mana is one generic. The single fold behind
 /// [`activation_mana_value`].
-fn activation_mana_cost(cost: &AbilityCost) -> Option<ManaCost> {
+pub(super) fn activation_mana_cost(cost: &AbilityCost) -> Option<ManaCost> {
     match cost {
         AbilityCost::Mana { cost } => Some(cost.clone()),
         AbilityCost::ManaDynamic { printed: None, .. } => Some(ManaCost::Cost {
@@ -4428,7 +4428,7 @@ You can spend mana of any type to cast creature spells.";
     /// adds only power, the pump answers nothing and the ritual is rejected.
     #[test]
     fn a_pump_that_saves_a_creature_from_damage_on_the_stack_keeps_the_ritual() {
-        use engine::types::ability::{ResolvedAbility, TargetRef};
+        use engine::types::ability::{ResolvedAbility, TargetRef, TypedFilter};
         use engine::types::game_state::{StackEntry, StackEntryKind};
 
         enum Pending {
@@ -4466,7 +4466,7 @@ You can spend mana of any type to cast creature spells.";
                 Pending::Sweep => (
                     Effect::DamageAll {
                         amount: three,
-                        target: TargetFilter::Typed(engine::types::ability::TypedFilter::creature()),
+                        target: TargetFilter::Typed(TypedFilter::creature()),
                         player_filter: None,
                         damage_source: None,
                     },

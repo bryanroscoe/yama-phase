@@ -1,19 +1,24 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-use engine::game::casting::can_pay_cost_after_auto_tap;
+use engine::game::casting::{
+    activation_cost_before_target_selection, can_activate_ability_now,
+    can_pay_ability_mana_cost_after_auto_tap, can_pay_cost_after_auto_tap,
+};
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, DamageKindFilter, Effect, LibraryPosition, PlayerFilter,
-    PlayerRelation, ResolvedAbility, TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
+    AbilityDefinition, AbilityKind, CastingPermission, DamageKindFilter, DigSource, Effect,
+    LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation, ResolvedAbility,
+    TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
+use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::statics::StaticMode;
@@ -28,7 +33,7 @@ use crate::features::DeckFeatures;
 use super::activation::turn_only;
 use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
-use super::ritual_sink::{spell_cost_now, sum_mana_costs};
+use super::ritual_sink::{activation_mana_cost, spell_cost_now, sum_mana_costs};
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
 
@@ -170,37 +175,38 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
         })
 }
 
-/// Whether the AI has a way to draw, or cast from the top of its library, this
-/// turn, so the card the tutor puts there is not stuck until the next draw
-/// step:
+/// Whether the AI has a way to get the top card of its library this turn, so
+/// the card the tutor puts there is not stuck until the next draw step. Each
+/// way draws it or reaches it otherwise ([`chain_reaches_top_card`]):
 ///
-/// * a spell or ability on the stack, anyone's, that draws the AI a card
-///   ([`node_draws_for`]);
-/// * another spell in hand that draws, castable in this window and payable
-///   together with the tutor;
-/// * an ability on a card in hand that draws (cycling, CR 702.29a, or another
-///   hand-activated draw);
-/// * an activated ability on its battlefield that draws, whatever it costs;
-/// * a triggered ability on its battlefield that draws and can still trigger
-///   later this turn ([`trigger_can_fire_later_this_turn`]);
+/// * a spell or ability on the stack that draws the AI a card, anyone's
+///   ([`node_draws_for`]), or that reaches the top card, the AI's own;
+/// * another spell in hand that does either, or has cascade (CR 702.85a),
+///   castable in this window and payable together with the tutor;
+/// * an ability on a card in hand that does either (cycling, CR 702.29a, or
+///   another hand-activated draw);
+/// * an activated ability on its battlefield that does either and can be
+///   activated now (CR 602.2 + CR 118.3), its mana paid together with the
+///   tutor's;
+/// * a triggered ability on its battlefield that does either and can still
+///   trigger later this turn ([`trigger_can_fire_later_this_turn`]);
 /// * a permission to cast the top card of its library (CR 601.2a: the card
 ///   moves from there to the stack).
 ///
 /// Every one is the stand-down direction: the tutor is cast as before.
 fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
-    let draws = |ability: &AbilityDefinition| {
-        collect_chain_effects(ability)
-            .into_iter()
-            .any(|effect| matches!(effect, Effect::Draw { .. }))
-    };
-    let stack_draw = ctx
-        .state
-        .stack
-        .iter()
-        .filter_map(|entry| entry.ability())
-        .flat_map(collect_resolved_abilities)
-        .any(|node| node_draws_for(node, ctx.ai_player));
-    if stack_draw {
+    let stack_access = ctx.state.stack.iter().any(|entry| {
+        let Some(ability) = entry.ability() else {
+            return false;
+        };
+        let nodes = collect_resolved_abilities(ability);
+        nodes.iter().any(|node| node_draws_for(node, ctx.ai_player))
+            || (entry.controller == ctx.ai_player
+                && chain_reaches_top_card(
+                    &nodes.iter().map(|node| &node.effect).collect::<Vec<_>>(),
+                ))
+    });
+    if stack_access {
         return true;
     }
     let main_phase = matches!(
@@ -244,11 +250,12 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                     let cast_draws = (main_phase
                         || card.card_types.core_types.contains(&CoreType::Instant)
                         || has_flash(card))
-                        && card
-                            .abilities
-                            .iter()
-                            .filter(|ability| ability.kind == AbilityKind::Spell)
-                            .any(draws)
+                        && (card.has_keyword(&Keyword::Cascade)
+                            || card
+                                .abilities
+                                .iter()
+                                .filter(|ability| ability.kind == AbilityKind::Spell)
+                                .any(ability_reaches_top_card))
                         && castable_beside_tutor(card);
                     let activation_draws = card
                         .keywords
@@ -261,7 +268,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                                 ability.kind == AbilityKind::Activated
                                     && ability.activation_zone == Some(Zone::Hand)
                             })
-                            .any(draws);
+                            .any(ability_reaches_top_card);
                     cast_draws || activation_draws
                 })
         });
@@ -274,18 +281,18 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|obj| obj.controller == ctx.ai_player)
         .any(|obj| {
-            let activated_draw = obj
-                .abilities
-                .iter()
-                .filter(|ability| ability.kind == AbilityKind::Activated)
-                .any(draws);
+            let activated_draw = obj.abilities.iter().enumerate().any(|(index, ability)| {
+                ability.kind == AbilityKind::Activated
+                    && ability_reaches_top_card(ability)
+                    && activation_payable_beside(ctx, obj, index, &tutor_cost)
+            });
             let triggered_draw = obj
                 .trigger_definitions
                 .iter_unchecked()
                 .map(|entry| &entry.definition)
                 .filter(|trigger| trigger_can_fire_later_this_turn(trigger, ctx.state.phase))
                 .filter_map(|trigger| trigger.execute.as_deref())
-                .any(draws);
+                .any(ability_reaches_top_card);
             let casts_from_top = obj.static_definitions.iter_unchecked().any(|definition| {
                 matches!(
                     definition.mode,
@@ -294,6 +301,134 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
             });
             activated_draw || triggered_draw || casts_from_top
         })
+}
+
+/// CR 602.2 + CR 118.3: whether the AI can activate `obj`'s ability `index`
+/// now (the engine's activation authority: timing, restrictions, life,
+/// taps), with any mana it costs paid together with the tutor's `tutor_cost`.
+fn activation_payable_beside(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    index: usize,
+    tutor_cost: &ManaCost,
+) -> bool {
+    if !can_activate_ability_now(ctx.state, ctx.ai_player, obj.id, index) {
+        return false;
+    }
+    let mana = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
+        .as_ref()
+        .and_then(activation_mana_cost);
+    mana.is_none_or(|mana| {
+        can_pay_ability_mana_cost_after_auto_tap(
+            ctx.state,
+            ctx.ai_player,
+            obj.id,
+            Some(index),
+            &sum_mana_costs([tutor_cost, &mana]),
+        )
+    })
+}
+
+/// Whether `ability`'s chain draws a card or reaches the top card of the
+/// library otherwise ([`chain_reaches_top_card`]).
+fn ability_reaches_top_card(ability: &AbilityDefinition) -> bool {
+    let effects = collect_chain_effects(ability);
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Draw { .. }))
+        || chain_reaches_top_card(&effects)
+}
+
+/// Whether a chain of the AI's own effects gets the top card of its own
+/// library into its hand or onto the battlefield, or lets it play the card,
+/// without drawing it:
+///
+/// * a look at the top cards that keeps some in hand or on the battlefield
+///   (`Dig`), or a reveal until a card that does (`RevealUntil`);
+/// * discover (CR 701.57a: the card is cast or put into hand);
+/// * an exile of the top card (`ExileTop`, `ExileFromTopUntil`) that the
+///   chain then gets back: moved from exile to hand or battlefield, by a later
+///   instruction or a delayed trigger (CR 603.7a), or made playable from
+///   exile by the AI (impulse draw). An exile that nothing returns, or of
+///   another player's library, is not.
+fn chain_reaches_top_card(effects: &[&Effect]) -> bool {
+    let kept = |zone: &Zone| matches!(zone, Zone::Hand | Zone::Battlefield);
+    let reaches_directly = effects.iter().any(|effect| match effect {
+        Effect::Dig {
+            player,
+            destination: Some(destination),
+            source: DigSource::Library,
+            ..
+        } => own_library(player) && kept(destination),
+        Effect::RevealUntil {
+            player,
+            kept_destination,
+            ..
+        } => own_library(player) && kept(kept_destination),
+        Effect::Discover { .. } => true,
+        _ => false,
+    });
+    let exiles_top = effects.iter().any(|effect| match effect {
+        Effect::ExileTop {
+            player,
+            position: LibraryPosition::Top,
+            ..
+        }
+        | Effect::ExileFromTopUntil { player, .. } => own_library(player),
+        _ => false,
+    });
+    reaches_directly || exiles_top && effects.iter().any(|effect| recovers_from_exile(effect))
+}
+
+/// Whether `player` names the library of the ability's controller.
+fn own_library(player: &TargetFilter) -> bool {
+    matches!(
+        player,
+        TargetFilter::Controller | TargetFilter::SourceController
+    )
+}
+
+/// Whether an effect gets a card the chain exiled back for the AI: a move
+/// from exile to hand or battlefield, directly or by a delayed trigger, or a
+/// permission for the AI to play it from exile.
+fn recovers_from_exile(effect: &Effect) -> bool {
+    match effect {
+        Effect::ChangeZone {
+            origin: Some(Zone::Exile),
+            destination: Zone::Hand | Zone::Battlefield,
+            ..
+        } => true,
+        Effect::CreateDelayedTrigger { effect, .. } => collect_chain_effects(effect)
+            .into_iter()
+            .any(recovers_from_exile),
+        Effect::GrantCastingPermission {
+            permission,
+            grantee,
+            ..
+        } => {
+            // Warp, plot and foretell cast on a later turn (CR 702.185a,
+            // CR 702.170d, CR 702.143d); an Adventure's permission is for the
+            // creature exiled from the stack.
+            let plays_from_exile = match permission {
+                CastingPermission::PlayFromExile { .. }
+                | CastingPermission::ExileWithAltCost { .. }
+                | CastingPermission::ExileWithAltAbilityCost { .. } => true,
+                CastingPermission::AdventureCreature
+                | CastingPermission::WarpExile { .. }
+                | CastingPermission::Plotted { .. }
+                | CastingPermission::Foretold { .. } => false,
+            };
+            let to_the_ai = match grantee {
+                PermissionGrantee::AbilityController
+                | PermissionGrantee::ObjectOwner
+                | PermissionGrantee::ObjectExiler => true,
+                PermissionGrantee::ParentTargetController
+                | PermissionGrantee::TriggeringSourceController => false,
+            };
+            plays_from_exile && to_the_ai
+        }
+        _ => false,
+    }
 }
 
 /// Whether this node of a stack entry makes `player` draw: a `Draw` whose
@@ -1518,6 +1653,108 @@ mod tests {
         );
         assert_eq!(
             verdict(ManaColor::Black, &["{T}: Add {C}{C}.", "{T}: Add {C}{C}."]),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// The AI's main phase with a Swamp, the top-of-library tutor, and
+    /// `extra` built onto the board. Returns the tutor's verdict.
+    fn top_access_verdict(
+        lands: &[engine::types::mana::ManaColor],
+        extra: impl FnOnce(&mut engine::game::scenario::GameScenario),
+        life: i32,
+    ) -> &'static str {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::ManaCostShard;
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for colour in lands {
+            scenario.add_basic_land(P0, *colour);
+        }
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        extra(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.players[0].life = life;
+        tutor_verdict_kind(&state, tutor)
+    }
+
+    /// CR 603.7a: a permanent with "Pay 1 life: Exile the top card of your
+    /// library face down. Put that card into your hand at the beginning of
+    /// your next end step." gets the tutored card this turn, so the hold is
+    /// released. It is kept when the exiled card never comes back, and when
+    /// the AI has no life to pay (CR 118.3).
+    #[test]
+    fn a_payable_exile_that_returns_the_top_card_releases_the_hold() {
+        use engine::game::scenario::P0;
+        use engine::types::mana::ManaColor;
+
+        const RETURNING: &str = "Pay 1 life: Exile the top card of your library face down. Put that card into your hand at the beginning of your next end step.";
+        let with_permanent = |text: &'static str, life: i32| {
+            top_access_verdict(
+                &[ManaColor::Black],
+                |scenario| {
+                    scenario.add_creature_from_oracle(P0, "Exiler", 1, 1, text);
+                },
+                life,
+            )
+        };
+        assert_eq!(with_permanent(RETURNING, 20), "tutor_score");
+        assert_eq!(
+            with_permanent("Pay 1 life: Exile the top card of your library.", 20),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(with_permanent(RETURNING, 0), "tutor_hold_for_next_draw");
+    }
+
+    /// An impulse draw ("Exile the top card of your library. You may play that
+    /// card this turn.") or a look that keeps a card in hand, castable beside
+    /// the tutor, releases the hold. An exile that grants nothing keeps it,
+    /// and so does an impulse draw the lands cannot pay beside the tutor.
+    #[test]
+    fn a_castable_impulse_draw_or_dig_releases_the_hold() {
+        use engine::game::scenario::P0;
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let with_spell = |second_land: ManaColor, text: &'static str| {
+            top_access_verdict(
+                &[ManaColor::Black, second_land],
+                |scenario| {
+                    scenario
+                        .add_spell_to_hand_from_oracle(P0, "Access", true, text)
+                        .with_mana_cost(ManaCost::Cost {
+                            shards: vec![ManaCostShard::Red],
+                            generic: 0,
+                        });
+                },
+                20,
+            )
+        };
+        const IMPULSE: &str =
+            "Exile the top card of your library. You may play that card this turn.";
+        const DIG: &str = "Look at the top two cards of your library. Put one of them into your hand and the other on the bottom of your library.";
+        assert_eq!(with_spell(ManaColor::Red, IMPULSE), "tutor_score");
+        assert_eq!(with_spell(ManaColor::Red, DIG), "tutor_score");
+        assert_eq!(
+            with_spell(ManaColor::Red, "Exile the top card of your library."),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_spell(ManaColor::Black, IMPULSE),
             "tutor_hold_for_next_draw"
         );
     }

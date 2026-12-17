@@ -809,13 +809,14 @@ enum PendingRemoval {
     /// A toughness reduction, lethal at 0 (CR 704.5f).
     ToughnessLoss,
     /// A fight (CR 701.14a): each creature deals damage equal to its power
-    /// to the other.
+    /// to the other, at the same time.
     Fight,
 }
 
 impl PendingRemoval {
-    /// More toughness survives each of these; more power answers a fight
-    /// only, by killing the other creature first.
+    /// More toughness survives each of these. More power answers a fight
+    /// only: the damage is dealt at the same time (CR 701.14a), so it does not
+    /// save the AI's creature, but lets it kill or trade with the other.
     fn answered_by(self, side: PtSide) -> bool {
         match (self, side) {
             (_, PtSide::Toughness) | (Self::Fight, PtSide::Power) => true,
@@ -828,6 +829,10 @@ impl PendingRemoval {
 /// opponent's spell or ability on the stack would damage, shrink, or fight a
 /// creature `player` controls that the trick can target, and the trick
 /// raises the side that answers it ([`PendingRemoval::answered_by`]).
+///
+/// A conservative liveness check, not a survival solve: it compares no
+/// damage or toughness amounts and ignores deathtouch (CR 704.5h), so a pump
+/// too small to save the creature still counts, the stand-down direction.
 fn trick_meets_pending_removal(
     state: &GameState,
     player: PlayerId,
@@ -910,12 +915,14 @@ fn trick_raises(trick: &Effect, side: PtSide) -> bool {
             PtSide::Power => raises(power),
             PtSide::Toughness => raises(toughness),
         },
-        Effect::DoublePT { mode, .. } => matches!(
-            (mode, side),
+        Effect::DoublePT { mode, .. } => match (mode, side) {
             (DoublePTMode::PowerAndToughness, _)
-                | (DoublePTMode::Power, PtSide::Power)
-                | (DoublePTMode::Toughness, PtSide::Toughness)
-        ),
+            | (DoublePTMode::Power, PtSide::Power)
+            | (DoublePTMode::Toughness, PtSide::Toughness) => true,
+            (DoublePTMode::Power, PtSide::Toughness) | (DoublePTMode::Toughness, PtSide::Power) => {
+                false
+            }
+        },
         Effect::GenericEffect {
             static_abilities, ..
         } => static_abilities
@@ -6076,6 +6083,162 @@ mod cast_prohibition_tests {
     const DEATH_WIND_ORACLE: &str = "Target creature gets -X/-X until end of turn.";
     const FATAL_PUSH_ORACLE: &str = "Destroy target creature if it has mana value 2 or less.";
     const PURGE_ORACLE: &str = "Exile target black or red permanent.";
+
+    /// An opponent's spell on the stack running `effect` (then `sub`, when
+    /// given) aimed at `targets`.
+    fn push_opposing_entry(
+        state: &mut GameState,
+        effect: Effect,
+        targets: Vec<TargetRef>,
+        sub: Option<Effect>,
+    ) {
+        use engine::types::game_state::StackEntry;
+
+        let spell = engine::game::zones::create_object(
+            state,
+            engine::types::identifiers::CardId(900),
+            P1,
+            "Their Spell".to_string(),
+            Zone::Stack,
+        );
+        let mut ability = ResolvedAbility::new(effect, targets.clone(), spell, P1);
+        ability.sub_ability =
+            sub.map(|sub| Box::new(ResolvedAbility::new(sub, targets, spell, P1)));
+        state.stack.push_back(StackEntry {
+            id: spell,
+            source_id: spell,
+            controller: P1,
+            kind: StackEntryKind::Spell {
+                ability: Some(Box::new(ability)),
+                card_id: engine::types::identifiers::CardId(900),
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+    }
+
+    /// The building block behind a pump's liveness outside combat: which
+    /// removal on the stack each side of a pump answers, against a creature
+    /// it can target.
+    #[test]
+    fn a_pump_meets_pending_removal_only_on_the_side_that_answers_it() {
+        use engine::types::ability::{
+            ControllerRef, DoublePTMode, QuantityExpr, StaticDefinition, TypedFilter,
+        };
+
+        let mut scenario = GameScenario::new();
+        let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
+        let foe = scenario.add_creature(P1, "Their Bear", 3, 3).id();
+        let trick_card = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Trick",
+                true,
+                "Target creature gets +1/+1 until end of turn.",
+            )
+            .id();
+        let base = scenario.build().state().clone();
+        let creature = TargetFilter::Typed(TypedFilter::creature());
+        let pump = |power: i32, toughness: i32| Effect::Pump {
+            power: PtValue::Fixed(power),
+            toughness: PtValue::Fixed(toughness),
+            target: creature.clone(),
+        };
+        let double = |mode: DoublePTMode| Effect::DoublePT {
+            mode,
+            target: creature.clone(),
+            factor: 2,
+        };
+        let grant = |modification: ContinuousModification| Effect::GenericEffect {
+            static_abilities: vec![StaticDefinition::continuous()
+                .affected(TargetFilter::ParentTarget)
+                .modifications(vec![modification])],
+            duration: Some(Duration::UntilEndOfTurn),
+            target: Some(creature.clone()),
+            end_cost: None,
+        };
+        let damage = Effect::DealDamage {
+            amount: QuantityExpr::Fixed { value: 3 },
+            target: TargetFilter::Any,
+            damage_source: None,
+            excess: None,
+        };
+        let fight = Effect::Fight {
+            target: creature.clone(),
+            subject: TargetFilter::SelfRef,
+        };
+        let shrink = pump(-2, -2);
+        let shrink_all = Effect::PumpAll {
+            power: PtValue::Fixed(-2),
+            toughness: PtValue::Fixed(-2),
+            target: creature.clone(),
+        };
+        let draw = Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        };
+        let meets = |trick: &Effect,
+                     removal: &Effect,
+                     targets: Vec<TargetRef>,
+                     sub: Option<Effect>| {
+            let mut state = base.clone();
+            push_opposing_entry(&mut state, removal.clone(), targets, sub);
+            trick_meets_pending_removal(&state, P0, trick_card, trick, extract_target_filter(trick))
+        };
+        let at_ally = || vec![TargetRef::Object(ally)];
+        let both = || vec![TargetRef::Object(foe), TargetRef::Object(ally)];
+
+        // CR 701.14a: a fight is answered by either side.
+        assert!(meets(&pump(0, 3), &fight, both(), None));
+        assert!(meets(&pump(3, 0), &fight, both(), None));
+        // CR 704.5f: a toughness loss, targeted or to every creature, only by toughness.
+        for (removal, targets) in [(&shrink, at_ally()), (&shrink_all, Vec::new())] {
+            assert!(meets(&pump(0, 3), removal, targets.clone(), None));
+            assert!(!meets(&pump(3, 0), removal, targets, None));
+        }
+        // CR 704.5g: damage only by toughness, whatever pumps it.
+        for (trick, answers) in [
+            (double(DoublePTMode::PowerAndToughness), true),
+            (double(DoublePTMode::Toughness), true),
+            (double(DoublePTMode::Power), false),
+            (
+                grant(ContinuousModification::AddToughness { value: 2 }),
+                true,
+            ),
+            (grant(ContinuousModification::AddPower { value: 2 }), false),
+        ] {
+            assert_eq!(
+                meets(&trick, &damage, at_ally(), None),
+                answers,
+                "{trick:?}"
+            );
+        }
+        assert!(meets(&double(DoublePTMode::Power), &fight, both(), None));
+        assert!(meets(
+            &grant(ContinuousModification::AddPower { value: 2 }),
+            &fight,
+            both(),
+            None
+        ));
+        // Removal nested only on a sub-ability still counts.
+        assert!(meets(&pump(0, 3), &draw, at_ally(), Some(damage.clone())));
+        // Nothing threatening, or a threatened creature the trick cannot target.
+        assert!(!meets(&pump(0, 3), &draw, at_ally(), None));
+        let foes_only = Effect::Pump {
+            power: PtValue::Fixed(0),
+            toughness: PtValue::Fixed(3),
+            target: TargetFilter::Typed(
+                TypedFilter::creature().controller(ControllerRef::Opponent),
+            ),
+        };
+        assert!(!meets(&foes_only, &damage, at_ally(), None));
+        assert!(!meets(
+            &foes_only,
+            &damage,
+            vec![TargetRef::Object(foe)],
+            None
+        ));
+    }
 
     /// Reactive spells, read from parsed text, are idle only while what they
     /// answer is absent: a counter with no opposing spell, colour hate with no
