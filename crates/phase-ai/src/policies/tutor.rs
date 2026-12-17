@@ -162,7 +162,7 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
 }
 
 /// Whether the spell's search ends with the found card on top of the library
-/// rather than in hand or on the battlefield (Vampiric Tutor's shape).
+/// rather than in hand or on the battlefield (a top-of-library search).
 fn search_puts_card_on_top(spell: &GameObject) -> bool {
     let effects: Vec<&Effect> = spell
         .abilities

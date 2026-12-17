@@ -74,11 +74,11 @@ impl TacticalPolicy for RampTimingPolicy {
         let shape = ramp_shape_of_action(ctx);
         let turn = ctx.state.turn_number;
 
-        // CR 106.4: one-shot burst mana (a ritual, a Lotus Petal sacrifice, a
-        // card exiled from hand) empties at the end of the step or phase, so it
-        // develops nothing for later turns. It earns a bonus only when this
-        // window's mana actually needs it ([`assess_ritual_cast`]); whether it
-        // has anywhere to go at all is `RitualSink`'s veto.
+        // CR 106.4: one-shot burst mana (a ritual, a self-sacrificing mana
+        // artifact, a card exiled from hand) empties at the end of the step or
+        // phase, so it develops nothing for later turns. It earns a bonus only
+        // when this window's mana actually needs it ([`assess_ritual_cast`]);
+        // whether it has anywhere to go at all is `RitualSink`'s veto.
         if shape == RampShape::OneShot {
             if matches!(assess_ritual_cast(ctx), RitualAssessment::Needed(_)) {
                 return PolicyVerdict::preference(
@@ -149,9 +149,9 @@ enum RampShape {
 /// across feature detection and runtime policy scoring.
 ///
 /// A mana ability is one-shot when it does not renew
-/// (`is_renewable_mana_ability`: a Treasure or Lotus Petal sacrifices itself,
-/// CR 701.21) or is activated from the hand by exiling the card
-/// ([`is_hand_exile_mana_ability`], CR 113.6m).
+/// (`is_renewable_mana_ability`: a Treasure or another self-sacrificing mana
+/// artifact sacrifices itself, CR 701.21) or is activated from the hand by
+/// exiling the card ([`is_hand_exile_mana_ability`], CR 113.6m).
 ///
 /// Note: `GameAction::TapLandForMana` is deliberately NOT handled here. It
 /// routes to `DecisionKind::ManaPayment` (see `decision_kind.rs`) and

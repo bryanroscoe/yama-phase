@@ -116,7 +116,10 @@
 //! for — for a sink not offered now, for a set of sinks that costs more
 //! than the AI has but no more than the ritual brings it to, and for two or
 //! more sinks the sources cannot pay together but the ritual's output can
-//! (by colour, or beyond what the sources make). A spell
+//! (by colour, or beyond what the sources make). Sinks in a set share the
+//! AI's graveyard: delve cards' generic mana is paid from one count of its
+//! cards (CR 702.66a), and a set where one sink exiles cards from there
+//! beside another that exiles or counts them keeps the ritual. A spell
 //! with nothing to answer now (a counter with no opposing spell, a combat trick
 //! outside an attack, colour hate with no target of that colour) and a card
 //! held for a combo line are not sinks that make a multi-spell turn. A combat
@@ -836,17 +839,26 @@ fn assess_sinks(
 /// an escape card there that needs one more other card to exile. Looked for
 /// on the state after the ritual ([`RitualCast::after_ritual`]) only while a
 /// card in the AI's graveyard that is not in `castable` has escape. `None`
-/// when that state is needed and not known.
+/// when that state is needed and not known, or time runs out while the
+/// graveyard is looked through.
 fn castable_once_the_ritual_resolves(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
     castable: &HashSet<ObjectId>,
 ) -> Option<Vec<ObjectId>> {
-    let escape_waits = ctx.state.graveyard_of(ctx.ai_player).iter().any(|&id| {
-        id != ritual.id
+    let mut escape_waits = false;
+    for &id in ctx.state.graveyard_of(ctx.ai_player) {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        if id != ritual.id
             && !castable.contains(&id)
             && object_has_effective_keyword_kind(ctx.state, id, KeywordKind::Escape)
-    });
+        {
+            escape_waits = true;
+            break;
+        }
+    }
     if !escape_waits {
         return Some(Vec::new());
     }
@@ -878,6 +890,38 @@ struct Sink {
     /// A spell's own price before and after the ritual resolves, when either
     /// differs from its cost now ([`ritual_resolution`]); `None` otherwise.
     own_prices: Option<SinkPrice>,
+    /// How it uses the AI's graveyard ([`GraveyardUse`]).
+    graveyard: GraveyardUse,
+}
+
+/// How a sink uses the AI's graveyard, which a set of sinks shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraveyardUse {
+    Untouched,
+    /// Its cost may change with what is there; any cost that varies is taken
+    /// to ([`SurchargePricing::reduced`]).
+    Counted,
+    /// Delve and nothing else (CR 702.66a): its graveyard cards pay generic
+    /// mana, which a set's delve prices share exactly ([`set_price`]).
+    Delve,
+    /// It exiles cards from there some other way: escape (CR 702.138a), a
+    /// flashback or activation cost, or delve beside a cost that varies.
+    Exiles,
+}
+
+impl GraveyardUse {
+    /// One card's use, from its spell and activation sinks.
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Untouched, use_) | (use_, Self::Untouched) => use_,
+            (left, right) if left == right => left,
+            _ => Self::Exiles,
+        }
+    }
+
+    fn exiles(self) -> bool {
+        matches!(self, Self::Delve | Self::Exiles)
+    }
 }
 
 /// A price a set may take a sink at: what it costs without the ritual, and
@@ -888,6 +932,10 @@ struct Sink {
 struct SinkPrice {
     before: ManaCost,
     after: ManaCost,
+    /// For a delve price, both costs before any graveyard card pays for them
+    /// ([`set_price`]); `before` and `after` are the card's own, with every
+    /// card there it may exile.
+    undelved: Option<Box<SinkPrice>>,
 }
 
 impl SinkPrice {
@@ -896,8 +944,17 @@ impl SinkPrice {
         Self {
             before: price.clone(),
             after: price,
+            undelved: None,
         }
     }
+}
+
+/// CR 608.2n: how many cards in the AI's graveyard a delve price may exile,
+/// before the ritual and once it has joined them.
+#[derive(Debug, Clone, Copy)]
+struct GraveyardFuel {
+    before: u32,
+    after: u32,
 }
 
 /// Where a sink's cost comes from.
@@ -948,7 +1005,10 @@ enum SinkDemand {
 /// more than once ([`repeated_activation_prices`]). A set
 /// needs the ritual when it costs more than the AI's sources make and no more
 /// than `reach`, or when the sources make enough by count but cannot pay it
-/// and the ritual's output can ([`some_set_only_the_ritual_pays`]).
+/// and the ritual's output can ([`some_set_only_the_ritual_pays`]). Delve
+/// prices in a set share the graveyard ([`set_price`]); a sink that exiles
+/// cards from it beside another that exiles or counts them, other than two
+/// delve cards, keeps the ritual ([`GraveyardUse`]).
 ///
 /// An offered sink that can target an opponent's permanent with mana ward is
 /// also priced with that ward paid ([`ward_prices`]): such a price the AI
@@ -1050,6 +1110,7 @@ fn sink_needing_the_ritual(
         });
         match same_card {
             Some(other) => {
+                other.graveyard = other.graveyard.merge(sink.graveyard);
                 for price in costs {
                     if !other.costs.contains(&price) {
                         other.costs.push(price);
@@ -1059,6 +1120,7 @@ fn sink_needing_the_ritual(
             None => priced.push(PricedSink {
                 object: sink.object,
                 costs,
+                graveyard: sink.graveyard,
             }),
         }
     }
@@ -1066,6 +1128,28 @@ fn sink_needing_the_ritual(
     // can need the ritual.
     if priced.len() < 2 {
         return None;
+    }
+    // CR 702.66a + CR 702.138a: sinks share the AI's graveyard. Delve prices
+    // alone share it exactly ([`set_price`]); another sink that exiles from
+    // it, or whose cost may change with what is there, beside one that
+    // exiles, may not have the cards it is priced with, so the ritual is
+    // kept.
+    let users: Vec<&PricedSink> = priced
+        .iter()
+        .filter(|priced| priced.graveyard != GraveyardUse::Untouched)
+        .collect();
+    if users.len() >= 2
+        && users.iter().any(|priced| priced.graveyard.exiles())
+        && users
+            .iter()
+            .any(|priced| priced.graveyard != GraveyardUse::Delve)
+    {
+        let competing = live
+            .iter()
+            .copied()
+            .find(|sink| sink.graveyard != GraveyardUse::Untouched)
+            .unwrap_or(live[0]);
+        return needed(competing);
     }
     let most = max_set_total(&priced, reach);
     // `available_mana` counts sources; a source that makes more than one mana
@@ -1077,9 +1161,8 @@ fn sink_needing_the_ritual(
         available
     };
     let beyond_the_sources = most > sources_make;
-    (beyond_the_sources
-        || some_set_only_the_ritual_pays(ctx, ritual, &priced, sources_make.min(reach), reach))
-    .then(|| RitualAssessment::Needed(live[0].kind))
+    (beyond_the_sources || some_set_only_the_ritual_pays(ctx, ritual, &priced, sources_make, reach))
+        .then(|| RitualAssessment::Needed(live[0].kind))
 }
 
 /// Whether a repeatable activation ([`SinkDemand::Repeatable`]) can be had
@@ -1351,6 +1434,7 @@ pub(super) fn activation_mana_payable_now(
 struct PricedSink {
     object: ObjectId,
     costs: Vec<SinkPrice>,
+    graveyard: GraveyardUse,
 }
 
 /// CR 601.2f: what a sink costs now, after cost increases and reductions: an
@@ -1379,10 +1463,10 @@ const SUBSET_PROBE_PRICES: usize = 8;
 const SUBSET_PROBE_LIMIT: usize = 16;
 
 /// Whether some set of two or more of `live`, each at one of its prices,
-/// costs no more than `sources_make` by mana value without the ritual and no
-/// more than `reach` once it has resolved ([`SinkPrice`]), is not payable
-/// now, and is payable at its price after the ritual once the ritual has
-/// been cast and its output added (CR 601.2h).
+/// costs no more than `reach` by mana value once the ritual has resolved
+/// ([`set_price`]), is not payable now (it costs more than `sources_make`,
+/// or the sources cannot pay it), and is payable at its price after the
+/// ritual once the ritual has been cast and its output added (CR 601.2h).
 /// Two cases. By colour: with three {R}{R} spells on two Mountains and two
 /// Islands, any two of them need {R}{R}{R}{R}, which a ritual adding
 /// {R}{R}{R} pays and the lands do not, while one adding {B}{B}{B} pays
@@ -1405,6 +1489,7 @@ fn some_set_only_the_ritual_pays(
     sources_make: u32,
     reach: u32,
 ) -> bool {
+    let fuel = graveyard_fuel(ctx, ritual);
     let mut prices: Vec<(usize, usize, &SinkPrice)> = live
         .iter()
         .enumerate()
@@ -1432,40 +1517,39 @@ fn some_set_only_the_ritual_pays(
             .filter(move |(index, _)| mask & (1 << index) != 0)
             .map(|(_, price)| *price)
     };
-    let mut sets: Vec<u32> = (1u32..(1 << prices.len()))
-        .filter(|mask| {
-            let sinks: Vec<usize> = chosen(*mask).map(|(sink, _)| sink).collect();
+    let mut sets: Vec<(u32, SinkPrice)> = (1u32..(1 << prices.len()))
+        .filter_map(|mask| {
+            let sinks: Vec<usize> = chosen(mask).map(|(sink, _)| sink).collect();
             let distinct = sinks
                 .iter()
                 .enumerate()
                 .all(|(index, sink)| !sinks[..index].contains(sink));
-            let total = |side: fn(&SinkPrice) -> &ManaCost| {
-                chosen(*mask).fold(0u32, |sum, (_, price)| {
-                    sum.saturating_add(side(price).mana_value())
-                })
-            };
-            sinks.len() >= 2
-                && distinct
-                && total(|price| &price.before) <= sources_make
-                && total(|price| &price.after) <= reach
+            if sinks.len() < 2 || !distinct {
+                return None;
+            }
+            let set: Vec<(&PricedSink, &SinkPrice)> = chosen(mask)
+                .map(|(sink, price)| (&live[sink], price))
+                .collect();
+            let price = set_price(ctx, &set, fuel);
+            (price.after.mana_value() <= reach).then_some((mask, price))
         })
         .collect();
-    sets.sort_by_key(|mask| mask.count_ones());
+    sets.sort_by_key(|(mask, _)| mask.count_ones());
     let mut probes = SUBSET_PROBE_LIMIT;
-    for mask in sets {
+    for (mask, SinkPrice { before, after, .. }) in sets {
         let (first, _) = chosen(mask).next().expect("a set of two or more");
         let source = live[first].object;
-        let before = sum_mana_costs(chosen(mask).map(|(_, price)| &price.before));
-        let after = sum_mana_costs(chosen(mask).map(|(_, price)| &price.after));
-        let Some(left) = probes.checked_sub(1) else {
-            return true;
-        };
-        probes = left;
-        if !ritual.probes.take(ctx) {
-            return true;
-        }
-        if can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, source, &before) {
-            continue;
+        if before.mana_value() <= sources_make {
+            let Some(left) = probes.checked_sub(1) else {
+                return true;
+            };
+            probes = left;
+            if !ritual.probes.take(ctx) {
+                return true;
+            }
+            if can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, source, &before) {
+                continue;
+            }
         }
         let Some(left) = probes.checked_sub(1) else {
             return true;
@@ -1476,6 +1560,77 @@ fn some_set_only_the_ritual_pays(
         }
     }
     false
+}
+
+/// What a set of prices costs before and after the ritual. CR 702.66a: its
+/// delve prices share one graveyard, so with two or more of them their
+/// cards pay at most the delve prices' generic mana together, and at most
+/// as many as are there: `fuel`, less the set's delve cards there
+/// themselves. Before the ritual that is what is there now; after it, the
+/// ritual is one more (CR 608.2n).
+fn set_price(
+    ctx: &PolicyContext<'_>,
+    set: &[(&PricedSink, &SinkPrice)],
+    fuel: GraveyardFuel,
+) -> SinkPrice {
+    let delving: Vec<(&PricedSink, &SinkPrice)> = set
+        .iter()
+        .filter_map(|(sink, price)| price.undelved.as_deref().map(|undelved| (*sink, undelved)))
+        .collect();
+    if delving.len() < 2 {
+        return SinkPrice {
+            before: sum_mana_costs(set.iter().map(|(_, price)| &price.before)),
+            after: sum_mana_costs(set.iter().map(|(_, price)| &price.after)),
+            undelved: None,
+        };
+    }
+    let in_graveyard = delving
+        .iter()
+        .filter(|(sink, _)| {
+            ctx.state
+                .objects
+                .get(&sink.object)
+                .is_some_and(|card| card.zone == Zone::Graveyard)
+        })
+        .count();
+    let in_graveyard = u32::try_from(in_graveyard).unwrap_or(u32::MAX);
+    let side = |pick: fn(&SinkPrice) -> &ManaCost, cards: u32| {
+        let total = sum_mana_costs(
+            set.iter()
+                .filter(|(_, price)| price.undelved.is_none())
+                .map(|(_, price)| pick(price))
+                .chain(delving.iter().map(|(_, undelved)| pick(undelved))),
+        );
+        let delvable = delving
+            .iter()
+            .map(|(_, undelved)| generic_mana(pick(undelved)))
+            .fold(0u32, u32::saturating_add);
+        less_generic(&total, delvable.min(cards.saturating_sub(in_graveyard)))
+    };
+    SinkPrice {
+        before: side(|price| &price.before, fuel.before),
+        after: side(|price| &price.after, fuel.after),
+        undelved: None,
+    }
+}
+
+/// The cards in the AI's graveyard now, and once the ritual has joined them
+/// when it is the AI's card going there (CR 608.2n).
+fn graveyard_fuel(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> GraveyardFuel {
+    let before = u32::try_from(ctx.state.graveyard_of(ctx.ai_player).len()).unwrap_or(u32::MAX);
+    GraveyardFuel {
+        before,
+        after: before.saturating_add(u32::from(ritual_joins_the_graveyard(ctx, ritual))),
+    }
+}
+
+/// Whether the ritual, resolving, is one more card in the AI's graveyard
+/// (CR 608.2n): it is the AI's, and not there already.
+fn ritual_joins_the_graveyard(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> bool {
+    ctx.state
+        .objects
+        .get(&ritual.id)
+        .is_some_and(|card| card.owner == ctx.ai_player && card.zone != Zone::Graveyard)
 }
 
 /// CR 106.4 + CR 601.2h: whether `cost` and the ritual's own cost are payable
@@ -1523,7 +1678,8 @@ const SUBSET_TOTAL_LIMIT: usize = 4096;
 /// When every sink's dearest price that fits adds up within `reach`, that
 /// sum is it. Otherwise the totals after the ritual are tracked, each with
 /// the largest total before it; past [`SUBSET_TOTAL_LIMIT`] of them the
-/// answer is taken as `reach`, which can only keep the ritual.
+/// answer is taken as `u32::MAX`, beyond any sources, which keeps the
+/// ritual.
 fn max_set_total(sinks: &[PricedSink], reach: u32) -> u32 {
     let value = |cost: &ManaCost| cost.mana_value();
     let dearest_fitting = |priced: &PricedSink| {
@@ -1570,7 +1726,7 @@ fn max_set_total(sinks: &[PricedSink], reach: u32) -> u32 {
             larger
         });
         if next.len() > SUBSET_TOTAL_LIMIT {
-            return reach;
+            return u32::MAX;
         }
         totals = next;
     }
@@ -2362,7 +2518,22 @@ fn spell_sink(
     // has resolved fits, or is not known.
     let plain_way = ways.iter().position(|way| *way == NO_SURCHARGE);
     let normal = normal.or_else(|| {
-        let index = plain_way.filter(|_| own_window)?;
+        if !own_window {
+            return None;
+        }
+        let Some(index) = plain_way else {
+            // CR 601.2f: every cast adds a surcharge (each mode of a spree
+            // card costs mana). Its price after the ritual is known for the
+            // card's own cost only, so when that cost with the cheapest
+            // surcharge fits, or is not known, the cheapest cast takes any
+            // amount of mana.
+            let cheapest = ways.first()?;
+            let fits = unknown.get()
+                || own_prices
+                    .as_ref()
+                    .is_some_and(|own| add_surcharge(&own.after, cheapest).mana_value() <= reach);
+            return fits.then_some((printed_total_mv, true, 0));
+        };
         if unknown.get() {
             return Some((printed_total_mv, false, index));
         }
@@ -2541,6 +2712,7 @@ fn spell_sink(
     } else {
         (kind, SinkDemand::Fixed)
     };
+    let graveyard = spell_graveyard_use(ctx, obj, &pricing);
     Some(Sink {
         kind,
         object: obj.id,
@@ -2549,7 +2721,34 @@ fn spell_sink(
         demand,
         extra_prices,
         own_prices,
+        graveyard,
     })
+}
+
+/// How a castable card uses the AI's graveyard ([`GraveyardUse`]): delve
+/// (CR 702.66a), escape (CR 702.138a) or a flashback cost that exiles cards
+/// from there (CR 702.34a), and a cost that may vary.
+fn spell_graveyard_use(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    pricing: &SurchargePricing<'_>,
+) -> GraveyardUse {
+    let delve = object_has_effective_keyword_kind(ctx.state, obj.id, KeywordKind::Delve);
+    let exiles = object_has_effective_keyword_kind(ctx.state, obj.id, KeywordKind::Escape)
+        || matches!(
+            effective_flashback_cost(ctx.state, obj.id),
+            Some(FlashbackCost::NonMana(cost)) if cost_exiles_from_graveyard(&cost)
+        );
+    let varies = pricing.reduced(ctx);
+    if exiles || (delve && varies) {
+        GraveyardUse::Exiles
+    } else if delve {
+        GraveyardUse::Delve
+    } else if varies {
+        GraveyardUse::Counted
+    } else {
+        GraveyardUse::Untouched
+    }
 }
 
 /// What resolving the ritual changes about casting a card
@@ -2610,6 +2809,7 @@ fn ritual_resolution(
             })
             .collect();
     }
+    let mut undelved = None;
     if delve {
         let graveyard = ctx
             .state
@@ -2617,30 +2817,47 @@ fn ritual_resolution(
             .iter()
             .filter(|&&id| id != obj.id)
             .count();
-        let ritual_joins = ctx
-            .state
-            .objects
-            .get(&ritual.id)
-            .is_some_and(|card| card.owner == ctx.ai_player && card.zone != Zone::Graveyard);
-        before = delved(&before, graveyard);
-        after = delved(&after, graveyard + usize::from(ritual_joins));
+        let graveyard = u32::try_from(graveyard).unwrap_or(u32::MAX);
+        let joined = graveyard.saturating_add(u32::from(ritual_joins_the_graveyard(ctx, ritual)));
+        undelved = Some(Box::new(SinkPrice {
+            before: before.clone(),
+            after: after.clone(),
+            undelved: None,
+        }));
+        before = less_generic(&before, graveyard);
+        after = less_generic(&after, joined);
     }
-    let own = (before != now || after != now).then_some(SinkPrice { before, after });
+    let own = (before != now || after != now).then_some(SinkPrice {
+        before,
+        after,
+        undelved,
+    });
     Some(RitualResolution { own, unlocked })
 }
 
-/// CR 702.66a: `cost` with as much of its generic mana as `cards` exiled
-/// from the graveyard pay.
-fn delved(cost: &ManaCost, cards: usize) -> ManaCost {
+/// `cost` with up to `mana` less of its generic mana: CR 702.66a, as much as
+/// that many cards exiled from the graveyard pay.
+fn less_generic(cost: &ManaCost, mana: u32) -> ManaCost {
     match cost {
         ManaCost::Cost { shards, generic } => ManaCost::Cost {
             shards: shards.clone(),
-            generic: generic.saturating_sub(u32::try_from(cards).unwrap_or(u32::MAX)),
+            generic: generic.saturating_sub(mana),
         },
         ManaCost::NoCost
         | ManaCost::SelfManaCost
         | ManaCost::SelfManaValue
         | ManaCost::SelfManaCostReduced { .. } => cost.clone(),
+    }
+}
+
+/// The generic mana in `cost`, which delve may pay (CR 702.66a).
+fn generic_mana(cost: &ManaCost) -> u32 {
+    match cost {
+        ManaCost::Cost { generic, .. } => *generic,
+        ManaCost::NoCost
+        | ManaCost::SelfManaCost
+        | ManaCost::SelfManaValue
+        | ManaCost::SelfManaCostReduced { .. } => 0,
     }
 }
 
@@ -3336,7 +3553,7 @@ fn move_scratch_card(
     }
     match to {
         Zone::Hand => copy.players[seat].hand.push_back(id),
-        Zone::Library => copy.players[seat].library.push_back(id),
+        Zone::Library => copy.players[seat].library.push_front(id),
         Zone::Graveyard => copy.graveyard_of_mut(owner).push_back(id),
         Zone::Exile => copy.exile.push_back(id),
         Zone::Command => copy.command_zone.push_back(id),
@@ -3848,6 +4065,11 @@ fn activation_sink(
         mana_value,
         extra_prices: Vec::new(),
         own_prices: None,
+        graveyard: if cost_exiles_from_graveyard(&cost) {
+            GraveyardUse::Exiles
+        } else {
+            GraveyardUse::Untouched
+        },
     })
 }
 
@@ -4367,6 +4589,50 @@ fn cost_spends_source(cost: &AbilityCost) -> bool {
         | AbilityCost::ExileMaterials { .. }
         | AbilityCost::CollectEvidence { .. }
         | AbilityCost::ExileWithAggregate { .. }
+        | AbilityCost::TapCreatures { .. }
+        | AbilityCost::RemoveCounter { .. }
+        | AbilityCost::PayEnergy { .. }
+        | AbilityCost::PaySpeed { .. }
+        | AbilityCost::UnattachFrom { .. }
+        | AbilityCost::Mill { .. }
+        | AbilityCost::Exert
+        | AbilityCost::Blight { .. }
+        | AbilityCost::Reveal { .. }
+        | AbilityCost::Behold { .. }
+        | AbilityCost::Waterbend { .. }
+        | AbilityCost::EffectCost { .. }
+        | AbilityCost::KeywordCostOfCastSpell { .. }
+        | AbilityCost::GetPlayerCounters { .. }
+        | AbilityCost::Unimplemented { .. } => false,
+    }
+}
+
+/// Whether paying `cost` exiles cards from a graveyard other than its source:
+/// a number of cards there, collected evidence (CR 701.59a), or craft
+/// materials, which may come from there (CR 702.167a).
+fn cost_exiles_from_graveyard(cost: &AbilityCost) -> bool {
+    match cost {
+        AbilityCost::Exile { zone, filter, .. } => {
+            *zone == Some(Zone::Graveyard) && !matches!(filter, Some(TargetFilter::SelfRef))
+        }
+        AbilityCost::ExileWithAggregate { zone, .. } => *zone == Zone::Graveyard,
+        AbilityCost::ExileMaterials { .. } | AbilityCost::CollectEvidence { .. } => true,
+        AbilityCost::Composite { costs } | AbilityCost::OneOf { costs } => {
+            costs.iter().any(cost_exiles_from_graveyard)
+        }
+        AbilityCost::PerCounter { base, .. } => cost_exiles_from_graveyard(base),
+        AbilityCost::Mana { .. }
+        | AbilityCost::ManaDynamic { .. }
+        | AbilityCost::Tap
+        | AbilityCost::Untap
+        | AbilityCost::Loyalty { .. }
+        | AbilityCost::SayPhrase { .. }
+        | AbilityCost::Sacrifice(_)
+        | AbilityCost::PayLife { .. }
+        | AbilityCost::Discard { .. }
+        | AbilityCost::ReturnToHand { .. }
+        | AbilityCost::Unattach
+        | AbilityCost::NinjutsuFamily { .. }
         | AbilityCost::TapCreatures { .. }
         | AbilityCost::RemoveCounter { .. }
         | AbilityCost::PayEnergy { .. }
@@ -8984,6 +9250,7 @@ You can spend mana of any type to cast creature spells.";
                 .iter()
                 .map(|&mana| SinkPrice::unchanged(ManaCost::generic(mana)))
                 .collect(),
+            graveyard: GraveyardUse::Untouched,
         }
     }
 
@@ -9004,13 +9271,13 @@ You can spend mana of any type to cast creature spells.";
         );
     }
 
-    /// Past [`SUBSET_TOTAL_LIMIT`] distinct totals, reach stands in for the
-    /// largest: fourteen sinks costing 2, 4, …, 16384 make every even total
-    /// up to 16000, more than the limit, so 16001 is returned for 16000.
+    /// Past [`SUBSET_TOTAL_LIMIT`] distinct totals, `u32::MAX` stands in
+    /// for the largest: fourteen sinks costing 2, 4, …, 16384 make every
+    /// even total up to 16000, more than the limit.
     #[test]
     fn max_set_total_stops_at_the_total_limit() {
         let sinks: Vec<PricedSink> = (1..=14).map(|power| priced(&[1 << power])).collect();
-        assert_eq!(max_set_total(&sinks, 16_001), 16_001);
+        assert_eq!(max_set_total(&sinks, 16_001), u32::MAX);
         assert_eq!(max_set_total(&sinks[..11], 4_001), 4_000);
     }
 
@@ -9080,6 +9347,7 @@ You can spend mana of any type to cast creature spells.";
             demand: SinkDemand::Repeatable { limit: u32::MAX },
             extra_prices: Vec::new(),
             own_prices: None,
+            graveyard: GraveyardUse::Untouched,
         }
     }
 
@@ -10378,9 +10646,11 @@ You can spend mana of any type to cast creature spells.";
     }
 
     /// CR 601.2f + CR 715.3d: a pending `{2}` reduction for the AI's next
-    /// creature spell is not used up by a `{2}{B}` Adventure, a sorcery, so
-    /// the `{2}{B}` creature cast from exile after it costs `{B}`. Three
-    /// Swamps pay the Adventure and not both, so Dark Ritual is kept.
+    /// creature spell names some spells, and whether a cast matches it is
+    /// the engine's test, which pricing cannot reach. So the `{2}{B}`
+    /// creature cast from exile after its `{2}{B}` Adventure is not priced,
+    /// and Dark Ritual is kept on three Swamps rather than rejected for the
+    /// reduction used up on the Adventure.
     #[test]
     fn a_filtered_one_shot_reduction_is_not_used_up_by_a_spell_it_skips() {
         let mut scenario = GameScenario::new();
@@ -10475,5 +10745,230 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(walks, 0, "no board walk past the stack bound");
         let (verdict, _) = board(MAX_STACK_SCAN);
         assert_rejected(verdict, "ritual_sink_unneeded");
+    }
+
+    /// Dark Ritual and two `{6}{B}` delve creatures, both offered, on
+    /// `swamps` Swamps with `spent` cards in the graveyard.
+    fn delve_pair_board(swamps: usize, spent: usize) -> PolicyVerdict {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..swamps {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        for _ in 0..spent {
+            scenario.add_spell_to_graveyard(P0, "Spent", false);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let delvers: Vec<ObjectId> = (0..2)
+            .map(|index| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, &format!("Delver {index}"), 5, 5, "Delve")
+                    .with_mana_cost(cost(6, vec![ManaCostShard::Black]))
+                    .id()
+            })
+            .collect();
+        let state = scenario.build().state().clone();
+        assert!(
+            object_has_effective_keyword_kind(&state, delvers[0], KeywordKind::Delve),
+            "reach guard: delve parses"
+        );
+        let offers: Vec<GameAction> = delvers.iter().map(|id| offer_cast(&state, *id)).collect();
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// CR 702.66a: two delve cards share the graveyard's cards. Two `{6}{B}`
+    /// creatures with delve cost fourteen together, and six cards in the
+    /// graveyard pay six of it: five Swamps make eight with the graveyard and
+    /// not fourteen, while Dark Ritual with the ritual card in the graveyard
+    /// pays it, so it is kept. Eight Swamps pay both with the graveyard, and
+    /// with two cards there both cost twelve even after Dark Ritual, beyond
+    /// its reach: each is rejected.
+    #[test]
+    fn delve_cards_in_a_set_share_the_graveyard() {
+        assert_neutral(delve_pair_board(5, 6), "ritual_sink_present");
+        assert_rejected(delve_pair_board(8, 6), "ritual_sink_unneeded");
+        assert_rejected(delve_pair_board(5, 2), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.66a + CR 601.2f: a delve card exiles the graveyard's cards
+    /// that a creature costing `{1}` less for each instant and sorcery card
+    /// there counts. With six instants there and eight Swamps and an Island,
+    /// each is priced as if it had all six, `{B}` and `{U}`, so the two can't
+    /// both be had at those prices: Dark Ritual is kept.
+    #[test]
+    fn a_delve_card_beside_one_counting_the_graveyard_keeps_the_ritual() {
+        let verdict = graveyard_reduced_board(8, 1, 6, true, |scenario| {
+            vec![scenario
+                .add_creature_to_hand_from_oracle(P0, "Delver", 5, 5, "Delve")
+                .with_mana_cost(cost(6, vec![ManaCostShard::Black]))
+                .id()]
+        });
+        assert_neutral(verdict, "ritual_sink_present");
+    }
+
+    /// Dark Ritual on a Swamp and three lands that each tap for `{C}{C}`,
+    /// with an instant in the graveyard, beside `other` and a `{6}{B}`
+    /// creature costing `{1}` less for each instant and sorcery card there:
+    /// `{5}{B}` now, `{4}{B}` after the ritual. Both are offered.
+    fn colourless_lands_board(other: ManaCost) -> PolicyVerdict {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        for index in 0..3 {
+            scenario.add_land_from_oracle(P0, &format!("Pair Land {index}"), "{T}: Add {C}{C}.");
+        }
+        scenario.add_spell_to_graveyard(P0, "Lightning Bolt", true);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let reduced = scenario
+            .add_creature_to_hand_from_oracle(P0, "Reduced", 5, 5, GRAVEYARD_REDUCED_TEXT)
+            .with_mana_cost(cost(6, vec![ManaCostShard::Black]))
+            .id();
+        let other = scenario
+            .add_spell_to_hand_from_oracle(P0, "Other", false, "Target player loses 1 life.")
+            .with_mana_cost(other)
+            .id();
+        let state = scenario.build().state().clone();
+        assert_eq!(
+            display_spell_cost(&state, P0, reduced),
+            Some(cost(5, vec![ManaCostShard::Black])),
+            "reach guard: the graveyard reduces the creature"
+        );
+        let offers = [offer_cast(&state, reduced), offer_cast(&state, other)];
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// The sources make seven, and the ritual's reach by count is six. With
+    /// a `{1}` sorcery the two cost seven now, more than that reach, and six
+    /// after Dark Ritual; the lands pay the seven, so it is rejected. With a
+    /// `{B}` sorcery instead the lands make only one `{B}`, so only Dark
+    /// Ritual pays the two, and it is kept.
+    #[test]
+    fn a_set_costing_more_than_reach_before_the_ritual_is_probed_against_the_sources() {
+        assert_rejected(
+            colourless_lands_board(ManaCost::generic(1)),
+            "ritual_sink_unneeded",
+        );
+        assert_neutral(
+            colourless_lands_board(cost(0, vec![ManaCostShard::Black])),
+            "ritual_sink_present",
+        );
+    }
+
+    /// CR 702.172a + CR 702.66a: every cast of a spree sorcery adds a mode's
+    /// cost. A `{5}{B}` spree sorcery with delve and modes costing `{1}` and
+    /// `{2}`, with four cards in the graveyard, costs `{B}` and a mode after
+    /// Dark Ritual, which one Swamp reaches only with the ritual, so it is
+    /// kept; with an empty graveyard it is out of reach, so it is rejected.
+    #[test]
+    fn a_spree_card_s_cost_after_the_ritual_keeps_it() {
+        let board = |spent: usize| {
+            let text = "Delve\nSpree\n+ {1} — Target player loses 1 life.\n+ {2} — Target player loses 2 life.";
+            let (state, ritual, spell) = black_sorcery_board(
+                1,
+                cost(5, vec![ManaCostShard::Black]),
+                text,
+                false,
+                |scenario| {
+                    for _ in 0..spent {
+                        scenario.add_spell_to_graveyard(P0, "Spent", false);
+                    }
+                },
+            );
+            assert!(
+                object_has_effective_keyword_kind(&state, spell, KeywordKind::Delve)
+                    && state.objects[&spell].has_keyword(&Keyword::Spree),
+                "reach guard: delve and spree parse"
+            );
+            verdict_offering(&state, ritual, &[])
+        };
+        assert_neutral(board(4), "ritual_sink_present");
+        assert_rejected(board(0), "ritual_no_sink");
+    }
+
+    /// CR 601.2f: a reduction an opponent has pending for their next
+    /// creature spell is theirs, so it neither prices the AI's casts nor
+    /// stands the pricing down; the AI's own `{2}` reduction for its next
+    /// spell is used up by its first cast. A `{2}{W}` sorcery with
+    /// flashback `{1}{B}` costs `{W}` and then `{1}{B}`: a Plains and a
+    /// Swamp need Dark Ritual for both, and a Plains and two Swamps don't.
+    #[test]
+    fn an_opponent_s_filtered_reduction_does_not_stand_the_pricing_down() {
+        let board = |swamps: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let souls = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Lingering Souls",
+                    false,
+                    "Create two 1/1 white Spirit creature tokens with flying.\nFlashback {1}{B}",
+                )
+                .with_mana_cost(cost(2, vec![ManaCostShard::White]))
+                .id();
+            let mut state = scenario.build().state().clone();
+            state.pending_spell_cost_reductions.extend([
+                PendingSpellCostReduction {
+                    player: OPPONENT,
+                    amount: 2,
+                    spell_filter: Some(TargetFilter::Typed(
+                        engine::types::ability::TypedFilter::creature(),
+                    )),
+                },
+                PendingSpellCostReduction {
+                    player: P0,
+                    amount: 2,
+                    spell_filter: None,
+                },
+            ]);
+            let pending = state.pending_spell_cost_reductions.clone();
+            let verdict = verdict_offering(&state, ritual, &[offer_cast(&state, souls)]);
+            assert_eq!(state.pending_spell_cost_reductions, pending);
+            verdict
+        };
+        assert_neutral(board(1), "ritual_sink_present");
+        assert_rejected(board(2), "ritual_sink_unneeded");
+    }
+
+    /// CR 601.2f: pricing a follow-up cast uses up the AI's one-shot
+    /// reduction on the copy it reads, and puts it back after. With spells
+    /// costing `{1}` less and `{1}` off the AI's next spell, a `{1}{B}`
+    /// sorcery with kicker `{2}` and flashback `{1}{B}` costs `{B}`, kicked
+    /// `{1}{B}`, and `{B}` then `{B}` cast again from the graveyard: two
+    /// Swamps pay each, so Dark Ritual is rejected.
+    #[test]
+    fn a_one_shot_reduction_a_follow_up_uses_up_still_prices_the_card_s_other_casts() {
+        let text = "Kicker {2}\nTarget player loses 1 life.\nFlashback {1}{B}";
+        let (mut state, ritual, spell) =
+            black_sorcery_board(2, cost(1, vec![ManaCostShard::Black]), text, true, |_| {});
+        state
+            .pending_spell_cost_reductions
+            .push(PendingSpellCostReduction {
+                player: P0,
+                amount: 1,
+                spell_filter: None,
+            });
+        assert_eq!(
+            display_spell_cost(&state, P0, spell),
+            Some(cost(0, vec![ManaCostShard::Black])),
+            "reach guard: both reductions price the cast"
+        );
+        assert_rejected(
+            verdict_offering(&state, ritual, &[offer_cast(&state, spell)]),
+            "ritual_sink_unneeded",
+        );
     }
 }
