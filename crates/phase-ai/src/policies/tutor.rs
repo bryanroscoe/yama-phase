@@ -213,7 +213,9 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 /// * a triggered ability on its battlefield that does either and can still
 ///   trigger later this turn ([`trigger_can_fire_later_this_turn`]);
 /// * a permission to cast the top card of its library (CR 601.2a: the card
-///   moves from there to the stack).
+///   moves from there to the stack), or, on the AI's own turn before its end
+///   step, to plot it from there (CR 702.170a + CR 702.170f: a main-phase
+///   special action that exiles it).
 ///
 /// Every one is the stand-down direction: the tutor is cast as before. So is
 /// running out of time, a state too large to scan ([`too_large_to_scan`]),

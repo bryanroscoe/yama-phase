@@ -98,15 +98,19 @@
 //!   in our own main phase, mirroring the spell scan.
 //! * A special action that costs mana is a sink too (CR 116.2): turning a
 //!   face-down permanent face up for its morph, megamorph or disguise cost or
-//!   a manifested creature card's mana cost, foretelling a card from hand for
-//!   {2} in our own turn, and ninjutsu while an unblocked attacker can be
-//!   returned. The engine offers one only when it is payable. One whose cost
-//!   the engine reads only as it is taken (unlocking a Room's door, putting
-//!   a companion into hand, rolling the planar die again, plotting from the
-//!   top of the library, casting a prepared card's copy, paying to end an
-//!   effect) keeps the ritual unassessed rather than vetoed, and so does a
-//!   disguise cost that varies or a static that changes what turning face up
-//!   or foretelling costs.
+//!   a manifested creature card's mana cost, and foretelling a card from hand
+//!   for {2} in our own turn. So is ninjutsu, an activated ability of a card
+//!   in hand (CR 702.49a) that the engine offers as an action of its own,
+//!   while an unblocked attacker can be returned. The engine offers each only
+//!   when it is payable. Where the engine alone reads what an action costs or
+//!   whether it is legal, the ritual is kept unassessed rather than vetoed:
+//!   unlocking a Room's door and rolling the planar die again, priced only as
+//!   they are taken; putting a companion into hand, a fixed {3} (CR 116.2g)
+//!   whose legality the engine keeps to itself; plotting from the top of the
+//!   library; paying to end an effect (CR 116.2c); and casting the copy of a
+//!   prepared permanent's prepare spell (CR 722.3c), a cast at that spell's
+//!   own timing. So does a disguise cost that varies, or a static that
+//!   changes what turning face up or foretelling costs.
 //! * An alternative casting method or alternate spell face on a castable card
 //!   (Morph/Disguise `{3}`, Prototype, Evoke, Adventure, Split)
 //!   that spends positive mana, fits reach and colours, and is legal in the
@@ -127,7 +131,15 @@
 //!   CR 715.3d). Each such total is one more price of the card.
 //! * Storm/prowess payoffs on our own board (a trigger on each spell cast,
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
-//!   the mana buys. That is the last stand-down.
+//!   the mana buys. That is the last stand-down. One the AI controls off the
+//!   battlefield, an emblem (CR 114.4) or a delayed trigger left by a spell
+//!   (CR 603.7a) that casting the ritual triggers, keeps it at once. A
+//!   delayed trigger that copies the spell cast (CR 707.10) copies the ritual
+//!   too, whoever controls it, so its mana is not known: no veto stands
+//!   while something else the AI may cast or activate is live. A ritual with
+//!   storm cast after another spell this turn is copied for it (CR 702.40a),
+//!   so its output is not known either, and one with cascade casts another
+//!   card (CR 702.85a), so it is no pure ritual.
 //!
 //! A sink must also *need* the ritual. When every sink in the window is one the
 //! engine already offers as a legal action — castable with the mana the AI has
@@ -166,8 +178,10 @@
 //! stack, or more than 256 offers) follows at once and leaves the ritual kept, before
 //! `granted_mana_output`, `available_mana`, `display_spell_cost`,
 //! `combat_trick_window`, `mana_capacity` and `assess_sinks` read anything.
-//! Past it, a ritual pays for `available_mana` (one battlefield count), then
-//! the engine's list of cards the AI may cast
+//! Past it, the command zone and the delayed triggers, at most 128 each or
+//! the ritual is kept, are read once for cast payoffs, each delayed trigger's
+//! instructions at most 64 deep. Then a ritual pays for `available_mana`
+//! (one battlefield count), then the engine's list of cards the AI may cast
 //! (`spell_objects_available_to_cast`: hand, graveyard, exile, library top),
 //! a command-zone scan (a handful of objects), one battlefield walk for
 //! activation sinks, and a look at no more than 256 cards off the
@@ -215,10 +229,12 @@
 //! the cards castable once the ritual resolves and the same 256 cards off
 //! the battlefield again, so one assessment runs those scans at most about
 //! twelve times; each pass also walks the AI's permanents and hand for
-//! special actions, and a chain that spends the last source by count walks
-//! the AI's permanents, at most 128, for their colours. The live-sink check
-//! behind an unknown burst reads the castable list, the AI's permanents, the
-//! same 256 cards off the battlefield and the special actions. A veto then
+//! special actions, whose cost changes are read from the battlefield's
+//! statics once per assessment, and a chain that spends the last source by
+//! count walks the AI's permanents, at most 128, for their colours. The
+//! live-sink check behind an unknown burst reads the castable list, the AI's
+//! permanents, the same 256 cards off the battlefield and the special
+//! actions, and so does a delayed copy of the ritual before a veto. A veto then
 //! reads the AI's permanents and at most 256 continuous effects for a special
 //! action it can't price, and then the stack, at most 256 entries and 64
 //! instructions an entry.
@@ -257,17 +273,17 @@ use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     cost_has_component, extract_target_filter_from_effect, is_variable_remove_counter_cost_count,
     AbilityCost, AbilityDefinition, AbilityKind, AbilityTag, ActivationRestriction, AdditionalCost,
-    CastingPermission, ContinuousModification, CostCategory, DoorLockOp, Duration, Effect,
-    ManaProduction, ManaSpendPermission, ModalChoice, PreventionAmount, PtValue, QuantityExpr,
-    ResolvedAbility, SacrificeCost, SacrificeRequirement, SpellContext, StaticDefinition,
-    TapCreaturesRequirement, TargetFilter, TargetRef, TriggerDefinition, EXILE_COST_ANY_NUMBER,
-    EXILE_COST_X,
+    CastingPermission, ContinuousModification, CostCategory, DelayedTriggerCondition, DoorLockOp,
+    Duration, Effect, ManaProduction, ManaSpendPermission, ModalChoice, PreventionAmount, PtValue,
+    QuantityExpr, ResolvedAbility, SacrificeCost, SacrificeRequirement, SpellContext,
+    StaticDefinition, TapCreaturesRequirement, TargetFilter, TargetRef, TriggerDefinition,
+    EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
 use engine::types::card_type::{CardType, CoreType};
 use engine::types::counter::CounterMatch;
-use engine::types::game_state::{GameState, SpellCastRecord};
+use engine::types::game_state::{DelayedTrigger, GameState, SpellCastRecord};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{
     BuybackCost, DisguiseCost, FlashbackCost, Keyword, KeywordKind, MorphCost, ReplicateCost,
@@ -396,11 +412,32 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     } else {
         return RitualAssessment::NotRitual;
     };
+    // CR 702.85a: cascade casts another card for the ritual's cast.
+    if object_has_effective_keyword_kind(ctx.state, ritual.id, KeywordKind::Cascade) {
+        return RitualAssessment::NotRitual;
+    }
+    // CR 702.40a: storm copies it once for each spell cast before it this
+    // turn, each copy adding its mana too.
+    if ctx.state.spells_cast_this_turn > 0
+        && effective_keyword_instances(ctx.state, ritual.id, KeywordKind::Unknown)
+            .iter()
+            .any(|keyword| matches!(keyword, Keyword::Storm))
+    {
+        return RitualAssessment::OutputUnknown;
+    }
     // Out of time, a state too large to scan, or more cast and activation
     // offers than one assessment weighs: the ritual is kept before anything
     // reads the board.
     if too_large_to_scan_per_offer(ctx) {
         return RitualAssessment::Unassessed;
+    }
+    // CR 114.4 + CR 603.7a: a cast payoff of the AI's off the battlefield
+    // pays off the ritual's cast itself.
+    let Some(off_board_payoffs) = off_battlefield_cast_payoffs(ctx, ritual) else {
+        return RitualAssessment::Unassessed;
+    };
+    if off_board_payoffs.pays_off {
+        return RitualAssessment::Needed("ritual_sink_cast_payoff");
     }
     let output = match class {
         Class::Fixed(colors) => colors,
@@ -468,8 +505,12 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
         return assessed;
     }
     // 9. CR 116.2: a special action whose mana cost the engine reads only as
-    //    it is paid may spend the ritual's mana.
-    if unpriced_special_action_may_be_taken(ctx) {
+    //    it is paid may spend the ritual's mana. CR 707.10: a delayed trigger
+    //    that copies the ritual adds mana no pass counted, which may buy
+    //    whatever else is live.
+    if unpriced_special_action_may_be_taken(ctx)
+        || (off_board_payoffs.copies && live_non_producer(ctx, &ritual))
+    {
         return RitualAssessment::Unassessed;
     }
     // 10. CR 117.1a + CR 608.2g + CR 118.12a: a payment the stack may still
@@ -731,7 +772,7 @@ fn assess_chained_bursts(
     let unknown_fits = bursts
         .iter()
         .any(|burst| burst.output.is_none() && burst.cost.mana_value() <= chain.reach);
-    if unknown_fits && live_non_producer(ctx, ritual.id) {
+    if unknown_fits && live_non_producer(ctx, ritual) {
         return RitualAssessment::Unassessed;
     }
     assessed
@@ -762,10 +803,10 @@ struct BurstChain {
 /// spends exactly the last of them, colour is checked against the bursts'
 /// mana and the colours those sources may make
 /// ([`untapped_source_colors`]), since the floating mana may pay for it
-/// instead. A payment that could come from one of
-/// several colours, or partly from the board and partly from the bursts,
-/// leaves colour unchecked from then on, the stand-down direction, and so
-/// do sources that make more than the count. One that the colours left
+/// instead. A payment that could come from one of several colours, or
+/// partly from the board and partly from the bursts, leaves colour
+/// unchecked from then on, the stand-down direction, and so do sources that
+/// make more than the count. One that the colours left
 /// can't pay may be paid once a later one adds its colour, so the walk
 /// repeats until no more is chained, at most once per burst.
 fn chain_bursts(
@@ -964,14 +1005,14 @@ fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<OtherBurst
 /// [`unpriced_special_action_may_be_taken`]). Too many cards off the
 /// battlefield to look at, a special-action cost that varies, or no time
 /// left, counts as live.
-fn live_non_producer(ctx: &PolicyContext<'_>, ritual: ObjectId) -> bool {
+fn live_non_producer(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> bool {
     let main_phase = own_main_phase(ctx);
     let activates = |ability: &AbilityDefinition| {
         ability.kind == AbilityKind::Activated && !is_mana_ability(ability)
     };
     let castable = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
         .into_iter()
-        .filter(|&id| id != ritual)
+        .filter(|&id| id != ritual.id)
         .filter_map(|id| ctx.state.objects.get(&id))
         .any(|obj| {
             !is_mana_producer_spell(obj)
@@ -986,23 +1027,22 @@ fn live_non_producer(ctx: &PolicyContext<'_>, ritual: ObjectId) -> bool {
             .filter(|obj| obj.controller == ctx.ai_player)
             .any(|obj| obj.abilities.iter().any(activates))
     };
-    // A card the seat holds for a combo is not spent from off the
-    // battlefield, as with its activation sinks ([`sink_is_live`]).
+    // An activation that spends a card the seat holds for a combo from off
+    // the battlefield is not live, as with its activation sinks
+    // ([`sink_is_live`]).
     let off_board = || {
-        off_battlefield_activation_sources(ctx, ritual).is_none_or(|sources| {
+        off_battlefield_activation_sources(ctx, ritual.id).is_none_or(|sources| {
             sources.iter().any(|(obj, abilities)| {
-                !ctx.context
-                    .pursuit
-                    .holds(ctx.state, ctx.ai_player, &obj.name)
-                    && abilities.iter().any(|(_, ability)| {
-                        activates(ability)
-                            && activation_source_and_activator_are_structurally_eligible(
-                                ctx.state,
-                                ctx.ai_player,
-                                obj.id,
-                                ability,
-                            )
-                    })
+                abilities.iter().any(|(index, ability)| {
+                    activates(ability)
+                        && activation_source_and_activator_are_structurally_eligible(
+                            ctx.state,
+                            ctx.ai_player,
+                            obj.id,
+                            ability,
+                        )
+                        && !activation_spends_a_held_card(ctx, obj, *index)
+                })
             })
         })
     };
@@ -1050,6 +1090,9 @@ struct RitualCast {
     /// The AI's cards the ritual's costs may put into its graveyard
     /// ([`RitualCast::cost_cards_into_graveyard`]).
     cost_cards: OnceCell<u32>,
+    /// Which special actions' costs a static of the AI's changes
+    /// ([`RitualCast::action_cost_changes`]).
+    action_costs: OnceCell<ActionCostChanges>,
 }
 
 /// What statics on the board, or effects granting them, may let a permanent's
@@ -1133,7 +1176,16 @@ impl RitualCast {
             after_ritual: OnceCell::new(),
             activation_board: OnceCell::new(),
             cost_cards: OnceCell::new(),
+            action_costs: OnceCell::new(),
         }
+    }
+
+    /// Which special actions' costs a static of the AI's changes, read once
+    /// per assessment ([`ActionCostChanges::read`]).
+    fn action_cost_changes(&self, ctx: &PolicyContext<'_>) -> ActionCostChanges {
+        *self
+            .action_costs
+            .get_or_init(|| ActionCostChanges::read(ctx))
     }
 
     /// The window a combat trick bought with the ritual's mana answers in
@@ -1710,7 +1762,7 @@ fn assess_sinks_in(
     collect_castable_spell_sinks(ctx, ritual, &castable, reach, colors, &mut sinks);
     collect_commander_sinks(ctx, ritual, reach, colors, &mut sinks);
     collect_activation_sinks(ctx, ritual.id, reach, &activation_sources, &mut sinks);
-    if collect_special_action_sinks(ctx, ritual.id, reach, colors, excluded, &mut sinks).is_none() {
+    if collect_special_action_sinks(ctx, ritual, reach, colors, excluded, &mut sinks).is_none() {
         return RitualAssessment::Unassessed;
     }
 
@@ -2802,6 +2854,19 @@ fn max_set_total(sinks: &[PricedSink], reach: u32) -> u32 {
     totals.iter().map(|&(_, before)| before).max().unwrap_or(0)
 }
 
+/// Whether activating `obj`'s ability `index` spends the card from off the
+/// battlefield (cycling it, discarding or exiling it) while the seat holds
+/// it for a combo, so it is not activated for what the ritual makes.
+fn activation_spends_a_held_card(ctx: &PolicyContext<'_>, obj: &GameObject, index: usize) -> bool {
+    obj.zone != Zone::Battlefield
+        && activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
+            .is_some_and(|cost| cost_spends_source(&cost))
+        && ctx
+            .context
+            .pursuit
+            .holds(ctx.state, ctx.ai_player, &obj.name)
+}
+
 /// See [`sink_needing_the_ritual`]: a spell is live unless it is reactive
 /// with nothing to answer in `combat`, or held for a combo. An activation is
 /// live unless it spends a card held for a combo from off the battlefield
@@ -2812,14 +2877,7 @@ fn sink_is_live(ctx: &PolicyContext<'_>, ritual: &RitualCast, sink: &Sink) -> bo
         return false;
     };
     if let SinkSource::Activation { index, .. } = &sink.source {
-        let spends_the_card = obj.zone != Zone::Battlefield
-            && activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, *index)
-                .is_some_and(|cost| cost_spends_source(&cost));
-        return !spends_the_card
-            || !ctx
-                .context
-                .pursuit
-                .holds(ctx.state, ctx.ai_player, &obj.name);
+        return !activation_spends_a_held_card(ctx, obj, *index);
     }
     // An alternative cast was judged on the face it casts
     // ([`drop_idle_alternative_casts`]). Out of time, the spell is taken to
@@ -5510,7 +5568,7 @@ fn collect_activation_sinks(
 /// [`off_battlefield_activation_sources`] has already looked through.
 fn collect_special_action_sinks(
     ctx: &PolicyContext<'_>,
-    ritual: ObjectId,
+    ritual: &RitualCast,
     reach: u32,
     colors: Option<&ManaSupply>,
     excluded: &[ObjectId],
@@ -5538,7 +5596,7 @@ fn collect_special_action_sinks(
             .into_iter()
             .flat_map(|player| player.hand.iter());
         for &id in hand {
-            if id != ritual && effective_foretell_cost(ctx.state, id).is_some() {
+            if id != ritual.id && effective_foretell_cost(ctx.state, id).is_some() {
                 found.push((
                     id,
                     SpecialActionSink::Foretell,
@@ -5555,15 +5613,16 @@ fn collect_special_action_sinks(
         }
     }
     for (object, action, mana) in found {
-        if object == ritual || excluded.contains(&object) {
+        if object == ritual.id || excluded.contains(&object) {
             continue;
         }
-        let reduced_by = match action {
-            SpecialActionSink::TurnFaceUp => Some(SpecialAction::TurnFaceUp),
-            SpecialActionSink::Foretell => Some(SpecialAction::Foretell),
-            SpecialActionSink::Ninjutsu => None,
+        let changes = ritual.action_cost_changes(ctx);
+        let cost_may_change = match action {
+            SpecialActionSink::TurnFaceUp => changes.turn_face_up,
+            SpecialActionSink::Foretell => changes.foretell,
+            SpecialActionSink::Ninjutsu => false,
         };
-        if reduced_by.is_some_and(|action| special_action_cost_may_change(ctx, action)) {
+        if cost_may_change {
             return None;
         }
         let mana_value = mana.mana_value();
@@ -5589,6 +5648,128 @@ fn collect_special_action_sinks(
         });
     }
     Some(())
+}
+
+/// What casting the ritual triggers off the battlefield
+/// ([`off_battlefield_cast_payoffs`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct OffBoardCastPayoffs {
+    /// A cast payoff of the AI's: an emblem's (CR 114.4) or a delayed
+    /// trigger's (CR 603.7a) that does something other than copy the spell.
+    pays_off: bool,
+    /// A delayed trigger, anyone's, that copies the spell (CR 707.10).
+    copies: bool,
+}
+
+/// CR 114.4 + CR 603.7a: the cast payoffs off the battlefield that casting
+/// `ritual` triggers: an emblem the AI controls in the command zone that
+/// pays off casts ([`object_pays_off_casts`]), and each delayed trigger, of
+/// any player's, waiting for a spell cast that the ritual's cast matches
+/// ([`delayed_cast_trigger_matches`]). One that copies the spell copies the
+/// ritual; one of the AI's that does anything else pays off the cast.
+/// `None`, the ritual unassessed, past [`MAX_SINK_SCAN_OBJECTS`] objects in
+/// the command zone or delayed triggers.
+fn off_battlefield_cast_payoffs(
+    ctx: &PolicyContext<'_>,
+    ritual: &GameObject,
+) -> Option<OffBoardCastPayoffs> {
+    if ctx.state.command_zone.len() > MAX_SINK_SCAN_OBJECTS
+        || ctx.state.delayed_triggers.len() > MAX_SINK_SCAN_OBJECTS
+    {
+        return None;
+    }
+    let mut payoffs = OffBoardCastPayoffs {
+        pays_off: ctx
+            .state
+            .command_zone
+            .iter()
+            .filter_map(|id| ctx.state.objects.get(id))
+            .any(|obj| obj.controller == ctx.ai_player && object_pays_off_casts(obj)),
+        copies: false,
+    };
+    for delayed in &ctx.state.delayed_triggers {
+        let triggers = match &delayed.condition {
+            DelayedTriggerCondition::WheneverEvent { trigger, .. } => [Some(trigger), None],
+            DelayedTriggerCondition::WhenNextEvent {
+                trigger,
+                or_trigger,
+                ..
+            } => [Some(trigger), or_trigger.as_ref()],
+            _ => continue,
+        };
+        let matches = triggers
+            .into_iter()
+            .flatten()
+            .any(|trigger| delayed_cast_trigger_matches(ctx, delayed, trigger, ritual));
+        if !matches {
+            continue;
+        }
+        if resolution_may_copy_a_spell(&delayed.ability) {
+            payoffs.copies = true;
+        } else if delayed.controller == ctx.ai_player {
+            payoffs.pays_off = true;
+        }
+    }
+    Some(payoffs)
+}
+
+/// CR 601.2i + CR 603.2: whether the AI casting `ritual` sets off
+/// `trigger`, a spell-cast trigger of `delayed`: the caster is one it
+/// names, read against the trigger's controller (any player when it names
+/// none), and `ritual` matches its card filter, as the engine evaluates it.
+/// A caster named any other way counts, the stand-down direction.
+fn delayed_cast_trigger_matches(
+    ctx: &PolicyContext<'_>,
+    delayed: &DelayedTrigger,
+    trigger: &TriggerDefinition,
+    ritual: &GameObject,
+) -> bool {
+    let casts = matches!(
+        trigger.mode,
+        TriggerMode::SpellCast
+            | TriggerMode::SpellCastOrCopy
+            | TriggerMode::SpellAbilityCast
+            | TriggerMode::SpellAbilityCopy
+    );
+    let ai = ctx.ai_player;
+    let caster_named = match &trigger.valid_target {
+        None => true,
+        Some(TargetFilter::Controller) => delayed.controller == ai,
+        Some(TargetFilter::Opponent) => delayed.controller != ai,
+        Some(TargetFilter::SpecificPlayer { id }) => *id == ai,
+        Some(_) => true,
+    };
+    casts
+        && caster_named
+        && trigger.valid_card.as_ref().is_none_or(|filter| {
+            matches_target_filter(
+                ctx.state,
+                ritual.id,
+                filter,
+                &FilterContext::from_source_with_controller(delayed.source_id, delayed.controller),
+            )
+        })
+}
+
+/// CR 707.10: whether resolving `root` or an instruction after it may copy
+/// a spell. An ability with more than [`MAX_STACK_ENTRY_NODES`]
+/// instructions is taken to.
+fn resolution_may_copy_a_spell(root: &ResolvedAbility) -> bool {
+    let mut pending = vec![root];
+    let mut read = 0;
+    while let Some(node) = pending.pop() {
+        read += 1;
+        if read > MAX_STACK_ENTRY_NODES || matches!(node.effect, Effect::CopySpell { .. }) {
+            return true;
+        }
+        pending.extend(
+            [&node.sub_ability, &node.else_ability]
+                .into_iter()
+                .flatten()
+                .map(|next| &**next),
+        );
+    }
+    false
 }
 
 /// The most continuous effects [`unpriced_special_action_may_be_taken`] reads.
@@ -5634,29 +5815,52 @@ fn turn_face_up_price(obj: &GameObject) -> ActionPrice {
     })
 }
 
-/// CR 118.7a: whether a static the AI controls changes what it pays for
-/// `action`.
-fn special_action_cost_may_change(ctx: &PolicyContext<'_>, action: SpecialAction) -> bool {
-    battlefield_active_statics(ctx.state).any(|(obj, definition)| {
-        obj.controller == ctx.ai_player
-            && matches!(
-                definition.mode,
-                StaticMode::ReduceActionCost { action: changed, amount, .. }
-                    if changed == action && amount > 0
-            )
-    })
+/// CR 118.7a: which special actions a static the AI controls changes what
+/// it pays for.
+#[derive(Debug, Clone, Copy, Default)]
+struct ActionCostChanges {
+    turn_face_up: bool,
+    foretell: bool,
 }
 
-/// CR 116.2: whether the AI may take a special action in this window whose
-/// mana cost the engine reads only as it takes it, so no veto stands: in its
-/// own main phase, unlocking a door of a Room it controls (CR 116.2m +
-/// CR 709.5e), putting its companion into its hand (CR 116.2g), rolling the
-/// planar die once more (CR 116.2i + CR 901.9), or plotting from the top of
-/// its library (CR 702.170f); and at any time, casting a copy of a permanent
-/// it controls that is prepared, or paying to end an effect it controls
-/// (CR 116.2c). Reads the AI's permanents, which [`too_large_to_scan`]
-/// bounds, and the game's continuous effects; more than
-/// [`MAX_CONTINUOUS_EFFECT_SCAN`] of those counts as one it may end.
+impl ActionCostChanges {
+    /// One walk of the battlefield's functioning statics.
+    fn read(ctx: &PolicyContext<'_>) -> Self {
+        let mut changes = Self::default();
+        for (obj, definition) in battlefield_active_statics(ctx.state) {
+            let StaticMode::ReduceActionCost { action, amount, .. } = definition.mode else {
+                continue;
+            };
+            if obj.controller != ctx.ai_player || amount == 0 {
+                continue;
+            }
+            match action {
+                SpecialAction::TurnFaceUp => changes.turn_face_up = true,
+                SpecialAction::Foretell => changes.foretell = true,
+                SpecialAction::CompanionToHand
+                | SpecialAction::UnlockDoor
+                | SpecialAction::Plot
+                | SpecialAction::RollPlanarDie
+                | SpecialAction::EndContinuousEffect
+                | SpecialAction::Suspend => {}
+            }
+        }
+        changes
+    }
+}
+
+/// Whether the AI may spend mana in this window on an action whose cost or
+/// legality only the engine reads, so no veto stands. In its own main
+/// phase: unlocking a door of a Room it controls (CR 116.2m + CR 709.5e) or
+/// rolling the planar die once more (CR 116.2i + CR 901.9), each priced
+/// only as it is taken; putting its companion into its hand, a fixed {3}
+/// (CR 116.2g) whose legality the engine keeps to itself; or plotting from
+/// the top of its library (CR 702.170f). In any window: paying to end an
+/// effect it controls (CR 116.2c), or casting the copy of the prepare spell
+/// of a permanent it controls that is prepared (CR 722.3c), a cast whose
+/// timing is that spell's own. Reads the AI's permanents, which
+/// [`too_large_to_scan`] bounds, and the game's continuous effects; more
+/// than [`MAX_CONTINUOUS_EFFECT_SCAN`] of those counts as one it may end.
 fn unpriced_special_action_may_be_taken(ctx: &PolicyContext<'_>) -> bool {
     let main_phase = own_main_phase(ctx);
     let effects = &ctx.state.transient_continuous_effects;
@@ -11096,6 +11300,7 @@ You can spend mana of any type to cast creature spells.";
                 after_ritual: OnceCell::new(),
                 activation_board: OnceCell::new(),
                 cost_cards: OnceCell::new(),
+                action_costs: OnceCell::new(),
             };
             let started = std::time::Instant::now();
             let assessment = assess_sinks(&ctx, &cast, huge, None);
@@ -11203,6 +11408,7 @@ You can spend mana of any type to cast creature spells.";
             after_ritual: OnceCell::new(),
             activation_board: OnceCell::new(),
             cost_cards: OnceCell::new(),
+            action_costs: OnceCell::new(),
         };
         probe(&ctx, &cast)
     }
@@ -15291,5 +15497,611 @@ You can spend mana of any type to cast creature spells.";
         assert!(!either.spend_exact(&generic_cost(1)));
         assert_eq!(either, supply(&[(ManaType::Black, 2), (ManaType::Red, 1)]));
         assert!(!black.spend_exact(&cost(0, vec![ManaCostShard::Red])));
+    }
+
+    const BONUS_ROUND_TEXT: &str = "Until end of turn, whenever a player casts an instant or sorcery spell, that player copies it and may choose new targets for the copy.";
+
+    /// Installs, as `controller`'s, the delayed trigger that resolving
+    /// `source`'s spell instruction creates.
+    fn install_delayed_trigger(state: &mut GameState, source: ObjectId, controller: PlayerId) {
+        let (condition, effect) = state.objects[&source]
+            .abilities
+            .iter()
+            .find_map(|ability| match ability.effect.as_ref() {
+                Effect::CreateDelayedTrigger {
+                    condition, effect, ..
+                } => Some((condition.clone(), effect.clone())),
+                _ => None,
+            })
+            .expect("reach guard: the spell creates a delayed trigger");
+        let resolved =
+            engine::game::ability_utils::build_resolved_from_def(&effect, source, controller);
+        state.delayed_triggers.push(DelayedTrigger::new(
+            condition,
+            Box::new(resolved),
+            controller,
+            source,
+            false,
+        ));
+    }
+
+    /// Dark Ritual on `lands` beside a resolved `text` spell's delayed
+    /// trigger of each of `controllers`, and the cards `stage` adds.
+    fn delayed_trigger_board(
+        lands: &[(ManaColor, usize)],
+        text: &str,
+        controllers: &[PlayerId],
+        stage: impl FnOnce(&mut GameScenario) -> Vec<ObjectId>,
+    ) -> (GameState, ObjectId, Vec<GameAction>) {
+        let mut sources = Vec::new();
+        let (mut state, ritual, offers) = land_board(lands, |scenario| {
+            for &controller in controllers {
+                sources.push((
+                    scenario
+                        .add_spell_to_graveyard(controller, "Bonus Round", false)
+                        .from_oracle_text(text)
+                        .id(),
+                    controller,
+                ));
+            }
+            stage(scenario)
+        });
+        for (source, controller) in sources {
+            install_delayed_trigger(&mut state, source, controller);
+        }
+        (state, ritual, offers)
+    }
+
+    /// CR 603.7a + CR 707.10: a delayed trigger of either player's copying
+    /// each instant cast copies Dark Ritual, whose copy may buy Grave Titan
+    /// beyond the Swamp and Mountain's reach with Duress, so the ritual is
+    /// left unassessed; without one, Duress is all the lands buy and it is
+    /// rejected. With nothing else to cast, a copy has no sink.
+    #[test]
+    fn a_delayed_copy_of_the_ritual_leaves_it_unassessed() {
+        let verdict = |controllers: &[PlayerId]| {
+            let (state, ritual, offers) = delayed_trigger_board(
+                &[(ManaColor::Black, 1), (ManaColor::Red, 1)],
+                BONUS_ROUND_TEXT,
+                controllers,
+                |scenario| {
+                    add_six_drop(scenario, ManaCostShard::Black);
+                    vec![add_duress(scenario)]
+                },
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(&[AI]), "ritual_sink_unassessed");
+        assert_neutral(verdict(&[OPPONENT]), "ritual_sink_unassessed");
+        assert_rejected(verdict(&[]), "ritual_sink_unneeded");
+        let (state, ritual, offers) = delayed_trigger_board(
+            &[(ManaColor::Black, 1)],
+            BONUS_ROUND_TEXT,
+            &[AI, OPPONENT],
+            |_| Vec::new(),
+        );
+        assert_rejected_at(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_no_sink",
+            3,
+        );
+    }
+
+    /// The verdict on Dark Ritual beside Duress and Grave Titan, on a Swamp
+    /// and a Mountain, with Bonus Round's delayed trigger, of `controller`'s,
+    /// after `change`.
+    fn changed_copy_trigger_verdict(
+        controller: PlayerId,
+        change: impl FnOnce(&mut DelayedTrigger),
+    ) -> PolicyVerdict {
+        let (mut state, ritual, offers) = delayed_trigger_board(
+            &[(ManaColor::Black, 1), (ManaColor::Red, 1)],
+            BONUS_ROUND_TEXT,
+            &[controller],
+            |scenario| {
+                add_six_drop(scenario, ManaCostShard::Black);
+                vec![add_duress(scenario)]
+            },
+        );
+        change(&mut state.delayed_triggers[0]);
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// Bonus Round's spell-cast trigger, changed by `change`.
+    fn change_cast_trigger(
+        delayed: &mut DelayedTrigger,
+        change: impl FnOnce(&mut TriggerDefinition),
+    ) {
+        let DelayedTriggerCondition::WheneverEvent { trigger, .. } = &mut delayed.condition else {
+            panic!("reach guard: a whenever delayed trigger");
+        };
+        change(trigger);
+    }
+
+    /// CR 601.2i + CR 603.2: a delayed copy trigger that Dark Ritual's cast
+    /// doesn't set off, one waiting for creature spells, for an attack, or
+    /// for its controller's casts when that is an opponent, is ignored, so
+    /// Duress, which the lands pay, leaves the ritual rejected. Waiting for
+    /// the AI's own casts, or with the cast as the second of two events it
+    /// waits for, it copies the ritual, which is left unassessed.
+    #[test]
+    fn a_delayed_trigger_the_ritual_does_not_set_off_is_ignored() {
+        let unneeded = [
+            changed_copy_trigger_verdict(AI, |delayed| {
+                change_cast_trigger(delayed, |trigger| {
+                    trigger.valid_card = Some(TargetFilter::Typed(
+                        engine::types::ability::TypedFilter::creature(),
+                    ));
+                });
+            }),
+            changed_copy_trigger_verdict(AI, |delayed| {
+                change_cast_trigger(delayed, |trigger| trigger.mode = TriggerMode::Attacks);
+            }),
+            changed_copy_trigger_verdict(OPPONENT, |delayed| {
+                change_cast_trigger(delayed, |trigger| {
+                    trigger.valid_target = Some(TargetFilter::Controller);
+                });
+            }),
+        ];
+        for verdict in unneeded {
+            assert_rejected(verdict, "ritual_sink_unneeded");
+        }
+        assert_neutral(
+            changed_copy_trigger_verdict(AI, |delayed| {
+                change_cast_trigger(delayed, |trigger| {
+                    trigger.valid_target = Some(TargetFilter::Controller);
+                });
+            }),
+            "ritual_sink_unassessed",
+        );
+        assert_neutral(
+            changed_copy_trigger_verdict(AI, |delayed| {
+                let DelayedTriggerCondition::WheneverEvent { trigger, .. } = &delayed.condition
+                else {
+                    panic!("reach guard: a whenever delayed trigger");
+                };
+                let mut attack = trigger.clone();
+                attack.mode = TriggerMode::Attacks;
+                delayed.condition = DelayedTriggerCondition::WhenNextEvent {
+                    trigger: attack,
+                    or_trigger: Some(trigger.clone()),
+                    lifetime: Default::default(),
+                };
+            }),
+            "ritual_sink_unassessed",
+        );
+    }
+
+    /// Past [`MAX_SINK_SCAN_OBJECTS`] delayed triggers, none read, Dark
+    /// Ritual is left unassessed.
+    #[test]
+    fn too_many_delayed_triggers_leave_the_ritual_unassessed() {
+        let verdict = |count: usize| {
+            let (mut state, ritual, offers) = delayed_trigger_board(
+                &[(ManaColor::Black, 1), (ManaColor::Red, 1)],
+                BONUS_ROUND_TEXT,
+                &[AI],
+                |scenario| vec![add_duress(scenario)],
+            );
+            change_cast_trigger(&mut state.delayed_triggers[0], |trigger| {
+                trigger.mode = TriggerMode::Attacks;
+            });
+            let delayed = state.delayed_triggers[0].clone();
+            state.delayed_triggers = vec![delayed; count];
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_rejected(verdict(MAX_SINK_SCAN_OBJECTS), "ritual_sink_unneeded");
+        assert_neutral(verdict(MAX_SINK_SCAN_OBJECTS + 1), "ritual_sink_unassessed");
+    }
+
+    const YOU_CAST_DRAW: &str =
+        "Until end of turn, whenever you cast an instant or sorcery spell, draw a card.";
+
+    /// CR 603.7a: the AI's delayed trigger drawing a card for each instant
+    /// it casts pays off Dark Ritual's cast with nothing else to buy, so it
+    /// is kept. An opponent's, which watches that player's casts or draws
+    /// the opponent a card for the AI's, doesn't.
+    #[test]
+    fn the_ais_delayed_cast_payoff_keeps_the_ritual() {
+        let verdict = |controller: PlayerId, text: &str| {
+            let (state, ritual, offers) =
+                delayed_trigger_board(&[(ManaColor::Black, 1)], text, &[controller], |_| {
+                    Vec::new()
+                });
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(AI, YOU_CAST_DRAW), "ritual_sink_cast_payoff");
+        assert_rejected_at(verdict(OPPONENT, YOU_CAST_DRAW), "ritual_no_sink", 3);
+        assert_rejected_at(
+            verdict(
+                OPPONENT,
+                "Until end of turn, whenever a player casts an instant or sorcery spell, you draw a card.",
+            ),
+            "ritual_no_sink",
+            3,
+        );
+    }
+
+    /// CR 114.4: an emblem of the AI's that draws a card for each instant it
+    /// casts pays off Dark Ritual's cast, so it is kept; an opponent's
+    /// doesn't.
+    #[test]
+    fn the_ais_cast_payoff_emblem_keeps_the_ritual() {
+        let verdict = |controller: PlayerId| {
+            let mut emblem = None;
+            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                emblem = Some(
+                    scenario
+                        .add_enchantment_from_oracle(
+                            controller,
+                            "Emblem",
+                            "Whenever you cast an instant or sorcery spell, draw a card.",
+                        )
+                        .id(),
+                );
+                Vec::new()
+            });
+            let emblem = emblem.unwrap();
+            state.battlefield.retain(|id| *id != emblem);
+            state.command_zone.push_back(emblem);
+            let obj = state.objects.get_mut(&emblem).unwrap();
+            obj.zone = Zone::Command;
+            obj.is_emblem = true;
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(AI), "ritual_sink_cast_payoff");
+        assert_rejected_at(verdict(OPPONENT), "ritual_no_sink", 3);
+    }
+
+    /// CR 702.40a: a storm ritual cast after another spell this turn is
+    /// copied for each, so what it makes is unknown; cast first, it is
+    /// weighed as usual. CR 702.85a: a cascade ritual casts another card, so
+    /// it is not weighed.
+    #[test]
+    fn storm_after_a_spell_and_cascade_are_not_weighed() {
+        let verdict = |keyword: Keyword, spells_cast: u8| {
+            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |_| Vec::new());
+            let obj = state.objects.get_mut(&ritual).unwrap();
+            obj.base_keywords.push(keyword.clone());
+            obj.keywords.push(keyword);
+            state.spells_cast_this_turn = spells_cast;
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(Keyword::Storm, 1), "ritual_sink_output_unknown");
+        assert_rejected_at(verdict(Keyword::Storm, 0), "ritual_no_sink", 3);
+        assert_neutral(verdict(Keyword::Cascade, 0), "ritual_sink_na");
+    }
+
+    /// A card the seat holds for a combo whose activation off the
+    /// battlefield only spends mana stays where it is, so that activation
+    /// is still live for an unknown-output ritual chained on Dark Ritual,
+    /// and the ritual is left unassessed.
+    #[test]
+    fn a_held_card_whose_activation_keeps_it_is_live_for_an_unknown_burst() {
+        use crate::combo::plan::PursuitView;
+        use crate::combo::{CatalogCombo, Rehearsal};
+        use crate::session::AiSession;
+
+        let (mut state, ritual, offers) = unknown_burst_board(|scenario| {
+            scenario
+                .add_creature_to_graveyard(P0, "Reassembling Skeleton", 1, 1)
+                .from_oracle_text(
+                    "{4}{B}{B}: Return Reassembling Skeleton from your graveyard to the battlefield tapped.",
+                );
+        });
+        for (card, name) in [(900, "Other Piece"), (901, "Reassembling Skeleton")] {
+            create_object(
+                &mut state,
+                CardId(card),
+                P0,
+                name.to_string(),
+                Zone::Library,
+            );
+        }
+        crate::test_support::register_deck_lists(&mut state, None);
+        let session = AiSession::from_game(&state)
+            .with_combos(
+                P0,
+                vec![CatalogCombo {
+                    id: "loop".to_string(),
+                    cards: vec![
+                        "Reassembling Skeleton".to_string(),
+                        "Other Piece".to_string(),
+                    ],
+                }],
+            )
+            .with_rehearsals(
+                P0,
+                [(
+                    "loop".to_string(),
+                    Rehearsal::Wins {
+                        with: Vec::new(),
+                        cast: vec!["Reassembling Skeleton".to_string()],
+                        setup: Vec::new(),
+                        makes: Vec::new(),
+                        finish: Vec::new(),
+                    },
+                )],
+            );
+        let config = AiConfig::default();
+        let mut context = AiContext::empty(&config.weights);
+        context.pursuit = Arc::new(PursuitView::of(&session, P0));
+        assert!(
+            context.pursuit.holds(&state, P0, "Reassembling Skeleton"),
+            "reach guard"
+        );
+        assert_neutral(
+            verdict_offering_in(&state, ritual, &offers, &context),
+            "ritual_sink_unassessed",
+        );
+    }
+
+    /// CR 702.49a: ninjutsu, returning an unblocked attacker for `{1}{B}`,
+    /// is a sink in the declare blockers step: on a Swamp it needs Dark
+    /// Ritual's mana, so the ritual is kept; on three Swamps, with the
+    /// engine offering it, the lands pay it and the ritual is rejected.
+    /// Without an unblocked attacker there is no sink.
+    #[test]
+    fn ninjutsu_is_a_sink_offered_as_its_own_action() {
+        use engine::game::combat::{AttackerInfo, CombatState};
+
+        let verdict = |swamps: usize, attacking: bool, offered: bool| {
+            let mut ninja = None;
+            let mut attacker = None;
+            let (mut state, ritual, mut offers) =
+                land_board(&[(ManaColor::Black, swamps)], |scenario| {
+                    ninja = Some(
+                        scenario
+                            .add_creature_to_hand_from_oracle(
+                                P0,
+                                "Shinobi",
+                                2,
+                                2,
+                                "Ninjutsu {1}{B}",
+                            )
+                            .with_mana_cost(cost(
+                                5,
+                                vec![ManaCostShard::Black, ManaCostShard::Black],
+                            ))
+                            .id(),
+                    );
+                    attacker = Some(scenario.add_creature(P0, "Bear", 2, 2).id());
+                    Vec::new()
+                });
+            let (ninja, attacker) = (ninja.unwrap(), attacker.unwrap());
+            state.phase = Phase::DeclareBlockers;
+            if attacking {
+                state.combat = Some(CombatState {
+                    attackers: vec![AttackerInfo::attacking_player(attacker, OPPONENT)],
+                    ..Default::default()
+                });
+            }
+            if offered {
+                offers.push(GameAction::ActivateNinjutsu {
+                    ninjutsu_object_id: ninja,
+                    creature_to_return: attacker,
+                });
+            }
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(1, true, false), "ritual_sink_special_action");
+        assert_rejected(verdict(3, true, true), "ritual_sink_unneeded");
+        assert_rejected_at(verdict(1, false, false), "ritual_no_sink", 3);
+    }
+
+    /// CR 116.2h + CR 702.143a: on two Swamps, with the engine offering it,
+    /// the lands pay foretell's `{2}`, so Dark Ritual is rejected.
+    #[test]
+    fn an_offered_foretell_the_lands_pay_leaves_the_ritual_unneeded() {
+        let mut card = None;
+        let (state, ritual, mut offers) = land_board(&[(ManaColor::Black, 2)], |scenario| {
+            card = Some(
+                scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Saw It Coming",
+                        true,
+                        "Foretell {1}{U}\nDraw three cards.",
+                    )
+                    .with_mana_cost(cost(5, vec![ManaCostShard::Blue]))
+                    .id(),
+            );
+            Vec::new()
+        });
+        let card = card.unwrap();
+        offers.push(GameAction::Foretell {
+            object_id: card,
+            card_id: state.objects[&card].card_id,
+        });
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// Den Protector, `{1}{G}` megamorph, face down beside Dark Ritual and
+    /// Duress on a Swamp and a Forest, with the cards `stage` adds, and
+    /// then `change` made to it.
+    fn face_down_board_verdict(
+        stage: impl FnOnce(&mut GameScenario),
+        change: impl FnOnce(&mut GameObject),
+    ) -> PolicyVerdict {
+        let mut protector = None;
+        let (mut state, ritual, offers) = land_board(
+            &[(ManaColor::Black, 1), (ManaColor::Green, 1)],
+            |scenario| {
+                protector = Some(
+                    scenario
+                        .add_creature_to_hand_from_oracle(
+                            P0,
+                            "Den Protector",
+                            2,
+                            1,
+                            "Megamorph {1}{G}",
+                        )
+                        .with_mana_cost(cost(1, vec![ManaCostShard::Green]))
+                        .id(),
+                );
+                stage(scenario);
+                vec![add_duress(scenario)]
+            },
+        );
+        let protector = protector.unwrap();
+        engine::game::morph::play_face_down(&mut state, AI, protector, &mut Vec::new())
+            .expect("reach guard: it is played face down");
+        change(state.objects.get_mut(&protector).unwrap());
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// CR 118.7a: a disguise cost that varies with the game, or a static
+    /// of the AI's that changes what turning a permanent face up costs,
+    /// leaves Dark Ritual unassessed; Den Protector's fixed `{1}{G}`, which
+    /// the lands can't pay beside Duress, keeps it.
+    #[test]
+    fn a_turn_face_up_cost_that_may_change_leaves_the_ritual_unassessed() {
+        use engine::types::ability::CostReduction;
+
+        assert_neutral(
+            face_down_board_verdict(|_| {}, |_| {}),
+            "ritual_sink_special_action",
+        );
+        assert_neutral(
+            face_down_board_verdict(
+                |_| {},
+                |obj| {
+                    obj.back_face.as_mut().unwrap().keywords =
+                        vec![Keyword::Disguise(DisguiseCost::Reduced {
+                            cost: cost(1, vec![ManaCostShard::Green]),
+                            reduction: Box::new(CostReduction {
+                                mode: CostModifyMode::Reduce,
+                                amount_per: 1,
+                                count: QuantityExpr::Fixed { value: 1 },
+                                condition: None,
+                            }),
+                        })];
+                },
+            ),
+            "ritual_sink_unassessed",
+        );
+        assert_neutral(
+            face_down_board_verdict(
+                |scenario| {
+                    scenario
+                        .add_enchantment_from_oracle(P0, "Dream Chisel", "")
+                        .with_static(StaticMode::ReduceActionCost {
+                            action: SpecialAction::TurnFaceUp,
+                            mode: CostModifyMode::Reduce,
+                            amount: 1,
+                        });
+                },
+                |_| {},
+            ),
+            "ritual_sink_unassessed",
+        );
+    }
+
+    /// Dark Ritual on a Swamp, with nothing else in hand, after `change`.
+    fn lone_ritual_verdict(change: impl FnOnce(&mut GameState)) -> PolicyVerdict {
+        let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |_| Vec::new());
+        change(&mut state);
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// CR 722.3c: a prepared permanent of the AI's may cast its prepare
+    /// spell's copy at that spell's own timing, at a cost only the engine
+    /// reads, so Dark Ritual is left unassessed; an opponent's doesn't.
+    #[test]
+    fn a_prepared_permanent_leaves_the_ritual_unassessed() {
+        let verdict = |controller: PlayerId| {
+            let mut creature = None;
+            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                creature = Some(scenario.add_creature(controller, "Prepared", 2, 2).id());
+                Vec::new()
+            });
+            state.objects.get_mut(&creature.unwrap()).unwrap().prepared =
+                Some(engine::game::game_object::PreparedState);
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(AI), "ritual_sink_unassessed");
+        assert_rejected_at(verdict(OPPONENT), "ritual_no_sink", 3);
+    }
+
+    /// CR 116.2i + CR 901.9: once the AI has rolled the planar die this
+    /// turn, rolling again costs mana in its main phase, so Dark Ritual is
+    /// left unassessed; the first roll is free, and on an opponent's turn
+    /// it can't roll.
+    #[test]
+    fn a_planar_die_roll_that_costs_mana_leaves_the_ritual_unassessed() {
+        let verdict = |rolls: u32, own_turn: bool| {
+            lone_ritual_verdict(|state| {
+                state.format_config.format = engine::types::format::GameFormat::Planechase;
+                state.planar_controller = Some(AI);
+                state.planar_die_actions_this_turn.insert(AI, rolls);
+                if !own_turn {
+                    state.active_player = OPPONENT;
+                }
+            })
+        };
+        assert_neutral(verdict(1, true), "ritual_sink_unassessed");
+        assert_rejected_at(verdict(0, true), "ritual_no_sink", 3);
+        assert_rejected_at(verdict(1, false), "ritual_no_sink", 3);
+    }
+
+    /// CR 116.2c: an effect of the AI's that it may pay to end may take
+    /// Dark Ritual's mana in any window, so the ritual is left unassessed;
+    /// an opponent's effect doesn't.
+    #[test]
+    fn an_effect_the_ai_may_pay_to_end_leaves_the_ritual_unassessed() {
+        use engine::types::game_state::{EndEffectGroupId, EndEffectPermission};
+
+        let verdict = |controller: PlayerId| {
+            let mut creature = None;
+            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                creature = Some(scenario.add_creature(P1, "Bear", 2, 2).id());
+                Vec::new()
+            });
+            let creature = creature.unwrap();
+            // CR 116.2c: the group a resolution mints before installing.
+            state.next_end_effect_group_id = 2;
+            state
+                .add_transient_continuous_effect_with_end_permission(
+                    creature,
+                    controller,
+                    Duration::UntilEndOfTurn,
+                    TargetFilter::SpecificObject { id: creature },
+                    vec![ContinuousModification::AddPower { value: -1 }],
+                    None,
+                    EndEffectPermission {
+                        group: EndEffectGroupId(1),
+                        cost: generic_cost(2),
+                    },
+                )
+                .expect("reach guard: the effect begins");
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(AI), "ritual_sink_unassessed");
+        assert_rejected_at(verdict(OPPONENT), "ritual_no_sink", 3);
+    }
+
+    /// CR 702.170f: a permanent of the AI's that lets it plot cards from
+    /// the top of its library may take Dark Ritual's mana in its main
+    /// phase, so the ritual is left unassessed; on an opponent's turn it
+    /// can't plot.
+    #[test]
+    fn a_top_of_library_plot_permission_leaves_the_ritual_unassessed() {
+        let verdict = |own_turn: bool| {
+            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                scenario
+                    .add_creature(P0, "Plotter", 2, 2)
+                    .with_static(StaticMode::TopOfLibraryPlotPermission);
+                Vec::new()
+            });
+            if !own_turn {
+                state.active_player = OPPONENT;
+            }
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(true), "ritual_sink_unassessed");
+        assert_rejected_at(verdict(false), "ritual_no_sink", 3);
     }
 }
