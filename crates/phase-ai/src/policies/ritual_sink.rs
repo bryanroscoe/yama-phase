@@ -61,7 +61,12 @@
 //!   counts those permanents, and then faces the same sink question.
 //! * Another ritual or grant the AI may cast, from any zone, is not counted as
 //!   a sink: chaining rituals only defers the same question, so it must not be
-//!   the thing that answers it.
+//!   the thing that answers it. Its mana may still add to what this ritual
+//!   reaches: once the sinks alone veto the ritual, the other fixed-output
+//!   rituals and cards exiled from hand for mana are chained beside it, the
+//!   board's own mana unchanged (`assess_chained_bursts`), and one whose
+//!   output the card doesn't fix keeps the ritual unassessed while something
+//!   else is live.
 //! * Spell sinks are every card the engine says the AI may cast (CR 601.3,
 //!   `spell_objects_available_to_cast`): its hand, its graveyard (flashback,
 //!   escape, a cast permission), exile (an impulse draw, a plotted or foretold
@@ -238,7 +243,7 @@ use crate::ability_chain::{
     collect_chain_effects, collect_scoped_effects, collect_scoped_nodes, AbilityScope,
 };
 use crate::cast_facts::is_cast_family_action;
-use crate::features::mana_ramp::is_ritual_parts;
+use crate::features::mana_ramp::{is_hand_exile_mana_ability, is_ritual_parts};
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
 use crate::zone_eval::available_mana;
@@ -360,20 +365,7 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     //    than solving payment, so it can read below the ritual's cost when
     //    the cast is nonetheless legal.
     let available = available_mana(ctx.state, ctx.ai_player);
-    let ritual = RitualCast {
-        id: ritual.id,
-        cost: display_spell_cost(ctx.state, ctx.ai_player, ritual.id)
-            .unwrap_or_else(|| ritual.mana_cost.clone()),
-        output,
-        combat: OnceCell::new(),
-        capacity: OnceCell::new(),
-        clones: CloneBudget::new(MAX_STATE_CLONES),
-        probes: ProbeBudget::new(MAX_AUTO_PAY_PROBES),
-        board_reductions: OnceCell::new(),
-        after_ritual: OnceCell::new(),
-        activation_board: OnceCell::new(),
-        cost_cards: OnceCell::new(),
-    };
+    let ritual = RitualCast::new(ritual.id, spell_cost_now(ctx, ritual), output);
 
     // 3b. Colour. When paying for the ritual can use up every mana source
     //     the AI counts, the only mana left afterwards is what the ritual
@@ -386,17 +378,9 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     //     for {U}{B} pays the ritual's {B} and still leaves {U}. That sweep runs here
     //     only once the count alone leaves nothing spare, and its answer is
     //     kept (`RitualCast::capacity`) for the set check and step 7.
-    let colors =
-        (available <= ritual.cost.mana_value() && ritual.capacity(ctx) <= available).then(|| {
-            let mut supply = output;
-            supply.add_pool(ctx.state, ctx.ai_player);
-            supply
-        });
+    let colors = only_bursts_left(ctx, &ritual, available);
     let by_count = assess_sinks(ctx, &ritual, available, colors.as_ref());
-    if !matches!(
-        by_count,
-        RitualAssessment::NoSink { .. } | RitualAssessment::Unneeded { .. }
-    ) {
+    if !by_count.vetoes() {
         return by_count;
     }
     // 7. A source that makes more than one mana (a land that taps for
@@ -410,10 +394,185 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     //    spare beyond the count also leaves mana after the ritual's own
     //    cost, so colour stays count-only (step 3b).
     let capacity = ritual.capacity(ctx);
-    if capacity <= available {
-        return by_count;
+    let vetoed = if capacity <= available {
+        by_count
+    } else {
+        let by_capacity = assess_sinks(ctx, &ritual, capacity, None);
+        if !by_capacity.vetoes() {
+            return by_capacity;
+        }
+        by_capacity
+    };
+    // 8. Another ritual, or a card exiled from hand for mana, may be cast
+    //    beside this one and buy what neither buys alone.
+    assess_chained_bursts(ctx, &ritual, available, vetoed)
+}
+
+impl RitualAssessment {
+    /// Whether this assessment rejects the ritual.
+    fn vetoes(&self) -> bool {
+        matches!(self, Self::NoSink { .. } | Self::Unneeded { .. })
     }
-    assess_sinks(ctx, &ritual, capacity, None)
+}
+
+/// Step 3b of [`assess_ritual_cast`]: when paying for `ritual` can use up
+/// every mana source the AI counts in `available`, the mana left is only
+/// what it adds plus what was already floating (CR 106.4 + CR 601.2h).
+fn only_bursts_left(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    available: u32,
+) -> Option<ManaSupply> {
+    (available <= ritual.cost.mana_value() && ritual.capacity(ctx) <= available).then(|| {
+        let mut supply = ritual.output;
+        supply.add_pool(ctx.state, ctx.ai_player);
+        supply
+    })
+}
+
+/// Burst mana the AI may make in this window besides the ritual: what it
+/// costs, and what it adds when that is known card-locally.
+struct OtherBurst {
+    cost: ManaCost,
+    output: Option<ManaSupply>,
+}
+
+/// Step 8 of [`assess_ritual_cast`], after `vetoed`. CR 106.4: mana the
+/// ritual adds stays in the pool for the rest of the step, so another
+/// ritual cast with it, or a card exiled from hand for mana (CR 605.3a),
+/// adds to what the AI can reach. The other fixed bursts
+/// ([`other_burst_mana`]) are taken cheapest first while each fits what
+/// the bursts before it reach and adds more than it costs; one pass in that
+/// order is a fixed point, since reach only grows. The sinks are then
+/// weighed again with their costs and outputs joined to the ritual's,
+/// `available` still the board's own mana. A burst whose output is not
+/// known card-locally and fits that reach keeps the ritual unassessed when
+/// something the AI may cast or activate is live, since it may buy that.
+fn assess_chained_bursts(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    available: u32,
+    vetoed: RitualAssessment,
+) -> RitualAssessment {
+    let mut bursts = other_burst_mana(ctx, ritual.id);
+    if bursts.is_empty() {
+        return vetoed;
+    }
+    bursts.sort_by_key(|burst| burst.cost.mana_value());
+    let mut reach = available
+        .saturating_sub(ritual.cost.mana_value())
+        .saturating_add(ritual.output.total());
+    let mut cost = ritual.cost.clone();
+    let mut output = ritual.output;
+    let mut chained = false;
+    for burst in &bursts {
+        let Some(adds) = burst.output else {
+            continue;
+        };
+        let price = burst.cost.mana_value();
+        if price <= reach && adds.total() > price {
+            reach = reach.saturating_add(adds.total() - price);
+            cost = add_surcharge(&cost, &burst.cost);
+            output.add_supply(&adds);
+            chained = true;
+        }
+    }
+    let assessed = if chained {
+        let joined = RitualCast::new(ritual.id, cost, output);
+        let colors = only_bursts_left(ctx, &joined, available);
+        let assessed = assess_sinks(ctx, &joined, available, colors.as_ref());
+        if !assessed.vetoes() {
+            return assessed;
+        }
+        assessed
+    } else {
+        vetoed
+    };
+    let unknown_fits = bursts
+        .iter()
+        .any(|burst| burst.output.is_none() && burst.cost.mana_value() <= reach);
+    if unknown_fits && live_non_producer(ctx, ritual.id) {
+        return RitualAssessment::Unassessed;
+    }
+    assessed
+}
+
+/// The burst mana besides `ritual` the AI may make in this window: every
+/// other ritual-class spell it may cast now (CR 601.3), at the cost the
+/// engine charges, in its timing window (CR 307.1), and every card in its
+/// hand with a mana ability whose cost exiles it from there (CR 113.6m),
+/// once per card. A temporary mana-ability grant, an additional cost or an
+/// `{X}` may share or vary what the ritual's costs use, so its output is
+/// not taken as known.
+fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<OtherBurst> {
+    let main_phase = own_main_phase(ctx);
+    let mut bursts = Vec::new();
+    for id in spell_objects_available_to_cast(ctx.state, ctx.ai_player) {
+        let Some(obj) = ctx.state.objects.get(&id).filter(|_| id != ritual) else {
+            continue;
+        };
+        if !is_mana_producer_spell(obj) || !castable_in_window(obj, main_phase) {
+            continue;
+        }
+        let cost = spell_cost_now(ctx, obj);
+        let output = (is_ritual_parts(&obj.card_types.core_types, &obj.abilities)
+            && obj.additional_cost.is_none()
+            && !cost.has_x())
+        .then(|| fixed_mana_output(&obj.abilities))
+        .flatten()
+        .filter(|supply| supply.total() > 0);
+        bursts.push(OtherBurst { cost, output });
+    }
+    let hand = ctx
+        .state
+        .players
+        .get(ctx.ai_player.0 as usize)
+        .into_iter()
+        .flat_map(|player| player.hand.iter());
+    for obj in hand
+        .filter(|&&id| id != ritual)
+        .filter_map(|id| ctx.state.objects.get(id))
+    {
+        if let Some(ability) = obj.abilities.iter().find(|a| is_hand_exile_mana_ability(a)) {
+            bursts.push(OtherBurst {
+                cost: ability
+                    .cost
+                    .as_ref()
+                    .and_then(activation_mana_cost)
+                    .unwrap_or(NO_SURCHARGE),
+                output: fixed_mana_output_of_chain(ability).filter(|supply| supply.total() > 0),
+            });
+        }
+    }
+    bursts
+}
+
+/// Whether the AI may now cast something other than `ritual` that makes no
+/// mana of its own, in this window, or controls a permanent with an
+/// activated ability that is not a mana ability (CR 605.1a).
+fn live_non_producer(ctx: &PolicyContext<'_>, ritual: ObjectId) -> bool {
+    let main_phase = own_main_phase(ctx);
+    let castable = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+        .into_iter()
+        .filter(|&id| id != ritual)
+        .filter_map(|id| ctx.state.objects.get(&id))
+        .any(|obj| {
+            !is_mana_producer_spell(obj)
+                && !obj.card_types.core_types.contains(&CoreType::Land)
+                && castable_in_window(obj, main_phase)
+        });
+    castable
+        || ctx
+            .state
+            .battlefield
+            .iter()
+            .filter_map(|id| ctx.state.objects.get(id))
+            .filter(|obj| obj.controller == ctx.ai_player)
+            .any(|obj| {
+                obj.abilities.iter().any(|ability| {
+                    ability.kind == AbilityKind::Activated && !is_mana_ability(ability)
+                })
+            })
 }
 
 /// The most offers in a decision [`assess_ritual_cast`] weighs.
@@ -521,6 +680,22 @@ fn modifies_ability_costs(definition: &StaticDefinition) -> bool {
 }
 
 impl RitualCast {
+    fn new(id: ObjectId, cost: ManaCost, output: ManaSupply) -> Self {
+        Self {
+            id,
+            cost,
+            output,
+            combat: OnceCell::new(),
+            capacity: OnceCell::new(),
+            clones: CloneBudget::new(MAX_STATE_CLONES),
+            probes: ProbeBudget::new(MAX_AUTO_PAY_PROBES),
+            board_reductions: OnceCell::new(),
+            after_ritual: OnceCell::new(),
+            activation_board: OnceCell::new(),
+            cost_cards: OnceCell::new(),
+        }
+    }
+
     /// The window a combat trick bought with the ritual's mana answers in
     /// ([`combat_trick_window`]), worked out once, when first asked for;
     /// `None` when the verdict is out of time, and an assessment out of
@@ -2180,6 +2355,12 @@ impl ManaSupply {
     fn add(&mut self, mana_type: ManaType, count: u32) {
         let slot = &mut self.0[mana_type as usize];
         *slot = slot.saturating_add(count);
+    }
+
+    fn add_supply(&mut self, other: &ManaSupply) {
+        for mana_type in ManaType::ALL {
+            self.add(mana_type, other.0[mana_type as usize]);
+        }
     }
 
     fn total(&self) -> u32 {
@@ -4537,7 +4718,8 @@ fn modal_surcharges(
 /// the stack is still there for a main-phase cast once the stack clears.
 ///
 /// Another ritual is not a sink: chaining rituals defers the question this
-/// policy is asking rather than answering it.
+/// policy is asking rather than answering it. Its mana may add to the
+/// ritual's reach instead ([`assess_chained_bursts`]).
 ///
 /// `colors` is `Some` when the ritual's own output (plus floating mana) is all
 /// the mana left (see step 3b of [`assess_ritual_cast`]); a sink must then also
@@ -5387,14 +5569,27 @@ fn cost_exiles_from_graveyard(cost: &AbilityCost) -> bool {
 /// delayed triggers, emblems, replacements and pending cost, ability or
 /// counter grants for the next spell or permanent; votes, clashes, coin
 /// flips, die rolls, learning, foraging, drafting, heists, wishes,
-/// stickers, attractions and contraptions, piles, and choices. Moving
-/// counters off another object takes more each time (CR 122.5).
+/// stickers, attractions and contraptions, piles, and choices.
 ///
 /// Others are had once whatever they name: an equip or other attach
 /// (CR 301.5c: an Equipment equips one creature), mana, shuffles and reveals,
 /// the monarchy, the day or night, winning or losing the game, ending the
 /// turn or combat, solving a case, a class level, and monstrosity, adapt,
 /// renown, harness and specialize on the permanent itself.
+///
+/// The arms that read what an effect names ([`names_a_target`]), where a
+/// context reference is the source, its controller or the like:
+///
+/// | effect | adds up when it names |
+/// |---|---|
+/// | anything, on cards exiled with the source (CR 607.2a) | always |
+/// | `RemoveCounter` | other than a context reference |
+/// | `MoveCounters` (CR 122.5) | another source, or a target from any |
+/// | `ExchangeControl` | other than a context reference on either side |
+/// | `TurnFaceUp` | other than a context reference |
+/// | `PreventDamage` | a target, or it prevents the next N (CR 615.7) |
+/// | `Pump`, `GenericEffect` | a target, or it changes power or toughness |
+/// | any other effect not listed above | a target |
 fn repeat_adds_to(effect: &Effect) -> bool {
     match effect {
         Effect::Attach { .. }
@@ -5562,22 +5757,27 @@ fn repeat_adds_to(effect: &Effect) -> bool {
                 || matches!(amount, PreventionAmount::Next(_))
                 || names_a_target(effect)
         }
-        Effect::RemoveCounter { target, .. } => !target.is_context_ref(),
-        Effect::MoveCounters { source, .. } => !source.is_context_ref() || names_a_target(effect),
+        Effect::RemoveCounter { target, .. } => names_another(target),
+        Effect::MoveCounters { source, .. } => names_another(source) || names_a_target(effect),
         Effect::ExchangeControl { target_a, target_b } => {
-            !target_a.is_context_ref() || !target_b.is_context_ref()
+            names_another(target_a) || names_another(target_b)
         }
-        Effect::TurnFaceUp { target } => !target.is_context_ref(),
+        Effect::TurnFaceUp { target } => names_another(target),
         _ => names_a_target(effect),
     }
 }
 
-/// CR 115.1c: whether `effect` names an object or player chosen for it,
-/// rather than its source, its controller or another context reference.
+/// CR 115.1c: whether the filter `effect` acts on ([`Effect::target_filter`])
+/// names another object or player each time ([`names_another`]).
 fn names_a_target(effect: &Effect) -> bool {
-    effect
-        .target_filter()
-        .is_some_and(|filter| !filter.is_context_ref())
+    effect.target_filter().is_some_and(names_another)
+}
+
+/// CR 115.1c + CR 607.2a: whether `filter` names an object or player chosen
+/// for it, or a card exiled with its source, which is another card each time,
+/// rather than its source, its controller or another context reference.
+fn names_another(filter: &TargetFilter) -> bool {
+    !filter.is_context_ref() || filter.references_exiled_by_source()
 }
 
 /// The mana part of an activation cost as one cost, coloured pips kept, or
@@ -13117,7 +13317,9 @@ You can spend mana of any type to cast creature spells.";
     /// second activation buys one more. Facing two creatures on four Swamps
     /// and two Islands, the lands pay one activation and Dark Ritual two, so
     /// it is kept; on six Swamps and two Islands the lands pay two, and a
-    /// third is beyond the ritual's reach of ten, so it is rejected.
+    /// third costs twelve, beyond the ritual's reach of ten, and needs a
+    /// third blue mana the two Islands and the ritual's black don't make, so
+    /// it is rejected.
     #[test]
     fn a_tap_ability_on_another_target_keeps_the_ritual_for_one_more_use() {
         let verdict = |swamps: usize| {
@@ -13202,5 +13404,253 @@ You can spend mana of any type to cast creature spells.";
         for (text, expected) in cases {
             assert_eq!(adds_up(text), expected, "{text}");
         }
+    }
+
+    const DURESS_TEXT: &str = "Target opponent reveals their hand. You choose a noncreature, nonland card from it. That player discards that card.";
+
+    /// Dark Ritual on `swamps` Swamps beside a second Dark Ritual and the
+    /// cards `stage` adds, the second ritual and the cards `stage` returns
+    /// offered as casts.
+    fn two_ritual_verdict(
+        swamps: usize,
+        stage: impl FnOnce(&mut GameScenario) -> Vec<ObjectId>,
+    ) -> PolicyVerdict {
+        let (state, ritual, offers) = land_board(&[(ManaColor::Black, swamps)], |scenario| {
+            let second = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let mut cards = vec![second];
+            cards.extend(stage(scenario));
+            cards
+        });
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    fn add_duress(scenario: &mut GameScenario) -> ObjectId {
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Duress", false, DURESS_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id()
+    }
+
+    /// A six-mana creature, which the engine doesn't offer on the lands.
+    fn add_six_drop(scenario: &mut GameScenario, pips: ManaCostShard) -> ObjectId {
+        scenario
+            .add_creature_to_hand(P0, "Grave Titan", 6, 6)
+            .with_mana_cost(cost(4, vec![pips, pips]))
+            .id()
+    }
+
+    /// CR 106.4: the first Dark Ritual's mana pays for the second, and both
+    /// together make six on two Swamps, which Grave Titan (`{4}{B}{B}`)
+    /// costs: the first is kept beside Duress, and beside Grave Titan alone.
+    /// With only Duress, which the Swamps pay, it is rejected; on a Swamp
+    /// with nothing else in hand there is no sink.
+    #[test]
+    fn a_second_ritual_chains_into_a_sink_beyond_one() {
+        assert_neutral(
+            two_ritual_verdict(2, |scenario| {
+                add_six_drop(scenario, ManaCostShard::Black);
+                vec![add_duress(scenario)]
+            }),
+            "ritual_sink_present",
+        );
+        assert_neutral(
+            two_ritual_verdict(2, |scenario| {
+                add_six_drop(scenario, ManaCostShard::Black);
+                Vec::new()
+            }),
+            "ritual_sink_present",
+        );
+        assert_rejected(
+            two_ritual_verdict(2, |scenario| vec![add_duress(scenario)]),
+            "ritual_sink_unneeded",
+        );
+        assert_rejected(two_ritual_verdict(1, |_| Vec::new()), "ritual_no_sink");
+    }
+
+    /// CR 106.4 + CR 601.2h: two Dark Rituals paid with both Swamps leave
+    /// only black mana, so a `{4}{U}{U}` creature is no sink for them.
+    #[test]
+    fn chained_rituals_pay_only_their_own_colours() {
+        assert_rejected(
+            two_ritual_verdict(2, |scenario| {
+                add_six_drop(scenario, ManaCostShard::Blue);
+                Vec::new()
+            }),
+            "ritual_no_sink",
+        );
+    }
+
+    /// CR 605.3a + CR 113.6m: a card exiled from hand for `{B}` adds to Dark
+    /// Ritual's mana. On two Swamps the pair reaches five, which a
+    /// `{3}{B}{B}` creature costs, so the ritual is kept; beside Duress
+    /// alone, which the Swamps pay, it is rejected.
+    #[test]
+    fn mana_from_a_card_exiled_from_hand_chains_with_the_ritual() {
+        let verdict = |big: bool| {
+            let mut guide = None;
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 2)], |scenario| {
+                let id = scenario
+                    .add_creature_to_hand_from_oracle(
+                        P0,
+                        "Guide",
+                        2,
+                        2,
+                        "Exile this card from your hand: Add {B}.",
+                    )
+                    .with_mana_cost(cost(5, vec![ManaCostShard::Black, ManaCostShard::Black]))
+                    .id();
+                guide = Some(id);
+                // The engine offers Duress, not the five-mana creature.
+                if big {
+                    scenario
+                        .add_creature_to_hand(P0, "Horror", 5, 5)
+                        .with_mana_cost(cost(3, vec![ManaCostShard::Black, ManaCostShard::Black]));
+                    Vec::new()
+                } else {
+                    vec![add_duress(scenario)]
+                }
+            });
+            assert!(
+                state.objects[&guide.unwrap()]
+                    .abilities
+                    .iter()
+                    .any(is_hand_exile_mana_ability),
+                "reach guard: the exile ability parses"
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(true), "ritual_sink_present");
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
+    }
+
+    /// A ritual whose output the card doesn't fix, castable with Dark
+    /// Ritual's mana, may buy a `{4}{B}{B}` creature on a Swamp, so Dark
+    /// Ritual is left unassessed; with nothing else to cast or activate
+    /// there is no sink.
+    #[test]
+    fn a_chained_ritual_of_unknown_output_stands_the_veto_down() {
+        let verdict = |creature: bool| {
+            let mut other = None;
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                let id = scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Swell",
+                        true,
+                        "Add {B} for each Swamp you control.",
+                    )
+                    .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                    .id();
+                other = Some(id);
+                if creature {
+                    add_six_drop(scenario, ManaCostShard::Black);
+                }
+                vec![id]
+            });
+            let other = &state.objects[&other.unwrap()];
+            assert!(
+                is_mana_producer_spell(other) && fixed_mana_output(&other.abilities).is_none(),
+                "reach guard: the other ritual's output is not fixed"
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(true), "ritual_sink_unassessed");
+        assert_rejected(verdict(false), "ritual_no_sink");
+    }
+
+    /// CR 607.2a: an effect on a card exiled with its source names another
+    /// card each time, so moving, casting, removing or moving counters from,
+    /// exchanging control of or turning face up one adds up, alone or with a
+    /// type beside it.
+    #[test]
+    fn an_effect_on_cards_exiled_with_the_source_adds_up() {
+        use engine::types::ability::TypedFilter;
+
+        let effect = |json: serde_json::Value| -> Effect {
+            serde_json::from_value(json).expect("the effect deserializes")
+        };
+        let exiled = TargetFilter::ExiledBySource;
+        let typed_exiled = TargetFilter::And {
+            filters: vec![
+                TargetFilter::Typed(TypedFilter::card()),
+                TargetFilter::ExiledBySource,
+            ],
+        };
+        for target in [exiled, typed_exiled] {
+            assert!(target.is_context_ref() && target.references_exiled_by_source());
+            let target = serde_json::to_value(&target).unwrap();
+            let zone = serde_json::to_value(Zone::Hand).unwrap();
+            let moved = effect(serde_json::json!({
+                "type": "ChangeZone",
+                "destination": zone,
+                "target": target.clone(),
+            }));
+            let cast = effect(serde_json::json!({
+                "type": "CastFromZone",
+                "target": target.clone(),
+            }));
+            assert!(
+                repeat_adds_to(&moved),
+                "a card exiled with the source moved"
+            );
+            assert!(repeat_adds_to(&cast), "a card exiled with the source cast");
+            let self_ref = serde_json::to_value(TargetFilter::SelfRef).unwrap();
+            let removed = effect(serde_json::json!({
+                "type": "RemoveCounter",
+                "target": target.clone(),
+            }));
+            let exchanged = effect(serde_json::json!({
+                "type": "ExchangeControl",
+                "target_a": self_ref.clone(),
+                "target_b": target.clone(),
+            }));
+            assert!(
+                repeat_adds_to(&removed),
+                "counters removed from a card exiled with the source"
+            );
+            assert!(
+                repeat_adds_to(&exchanged),
+                "control exchanged for a card exiled with the source"
+            );
+            let moved_off = effect(serde_json::json!({
+                "type": "MoveCounters",
+                "source": target.clone(),
+                "target": self_ref.clone(),
+            }));
+            assert!(
+                repeat_adds_to(&moved_off),
+                "counters moved off a card exiled with the source"
+            );
+            let turned = effect(serde_json::json!({
+                "type": "TurnFaceUp",
+                "target": target,
+            }));
+            assert!(
+                repeat_adds_to(&turned),
+                "a card exiled with the source turned face up"
+            );
+        }
+    }
+
+    /// CR 601.2h: a ritual is chained only when the mana before it pays for
+    /// it. On a Swamp, Dark Ritual reaches three, short of a `{3}{B}` ritual
+    /// that adds six black, so a `{4}{B}` creature is beyond reach and
+    /// there is no sink.
+    #[test]
+    fn a_ritual_beyond_what_the_mana_before_it_reaches_is_not_chained() {
+        let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            scenario
+                .add_creature_to_hand(P0, "Horror", 5, 5)
+                .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+            let big = scenario
+                .add_spell_to_hand_from_oracle(P0, "Big Ritual", true, "Add {B}{B}{B}{B}{B}{B}.")
+                .with_mana_cost(cost(3, vec![ManaCostShard::Black]))
+                .id();
+            vec![big]
+        });
+        assert_rejected(verdict_offering(&state, ritual, &offers), "ritual_no_sink");
     }
 }
