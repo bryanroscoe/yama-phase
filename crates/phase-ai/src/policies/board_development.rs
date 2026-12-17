@@ -7,6 +7,7 @@ use engine::types::player::PlayerId;
 use super::activation::arch_times_turn;
 use super::context::PolicyContext;
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
+use super::ritual_sink::{too_large_to_scan_per_offer, ProbeBudget, MAX_SINK_SCAN_OBJECTS};
 use super::strategy_helpers::{best_proactive_cast_score, board_presence_score, is_own_main_phase};
 use crate::deck_profile::DeckArchetype;
 use crate::features::mana_ramp::is_vanilla_hand_exile_burst_mana;
@@ -122,22 +123,34 @@ fn score_cast(ctx: &PolicyContext<'_>) -> f64 {
 /// is putting together, or another nonland spell in hand. CR 113.6m: that mana
 /// ability works only while the card is in hand, so hard-casting the card
 /// trades an instant-speed mana for a body that costs more than it is worth.
+/// A state or decision too large to scan ([`too_large_to_scan_per_offer`]),
+/// or a use not found within [`MAX_SINK_SCAN_OBJECTS`] hand cards or the
+/// verdict's time, leaves the cast unpenalised.
 fn hand_has_burst_mana_use(ctx: &PolicyContext<'_>, burst_card: ObjectId) -> bool {
     if !ctx.context.pursuit.is_empty() {
         return true;
     }
-    ctx.state
-        .players
-        .get(ctx.ai_player.0 as usize)
-        .is_some_and(|player| {
-            player.hand.iter().any(|id| {
-                *id != burst_card
-                    && ctx.state.objects.get(id).is_some_and(|card| {
-                        !card.card_types.core_types.contains(&CoreType::Land)
-                            && !is_vanilla_hand_exile_burst_mana(card)
-                    })
-            })
-        })
+    if too_large_to_scan_per_offer(ctx) {
+        return false;
+    }
+    let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
+        return false;
+    };
+    let scans = ProbeBudget::new(MAX_SINK_SCAN_OBJECTS as u32);
+    for id in player.hand.iter() {
+        if !scans.take(ctx) {
+            return false;
+        }
+        let is_use = *id != burst_card
+            && ctx.state.objects.get(id).is_some_and(|card| {
+                !card.card_types.core_types.contains(&CoreType::Land)
+                    && !is_vanilla_hand_exile_burst_mana(card)
+            });
+        if is_use {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -156,6 +169,15 @@ mod tests {
     /// The AI's precombat main with three Mountains and a spirit-guide-shaped
     /// 2/2 for {2}{R} in hand, plus optionally another spell.
     fn guide_board(other_spell: bool) -> (engine::types::game_state::GameState, ObjectId) {
+        guide_board_after(0, other_spell)
+    }
+
+    /// [`guide_board`] with `lands_in_hand` lands in hand between the guide
+    /// and the other spell.
+    fn guide_board_after(
+        lands_in_hand: usize,
+        other_spell: bool,
+    ) -> (engine::types::game_state::GameState, ObjectId) {
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
         for _ in 0..3 {
@@ -168,6 +190,9 @@ mod tests {
                 generic: 2,
             })
             .id();
+        for _ in 0..lands_in_hand {
+            scenario.add_land_to_hand(P0, "Mountain");
+        }
         if other_spell {
             scenario
                 .add_spell_to_hand_from_oracle(
@@ -185,6 +210,18 @@ mod tests {
     }
 
     fn cast_score(state: &engine::types::game_state::GameState, spell: ObjectId) -> f64 {
+        let config = AiConfig::default();
+        cast_score_in(state, spell, 0, &AiContext::empty(&config.weights))
+    }
+
+    /// [`cast_score`] in a decision of `offers` copies of the cast, with
+    /// `context`.
+    fn cast_score_in(
+        state: &engine::types::game_state::GameState,
+        spell: ObjectId,
+        offers: usize,
+        context: &AiContext,
+    ) -> f64 {
         let candidate = CandidateAction {
             action: GameAction::CastSpell {
                 object_id: spell,
@@ -196,17 +233,16 @@ mod tests {
         };
         let decision = AiDecisionContext {
             waiting_for: WaitingFor::Priority { player: P0 },
-            candidates: Vec::new(),
+            candidates: vec![candidate.clone(); offers],
         };
         let config = AiConfig::default();
-        let context = AiContext::empty(&config.weights);
         BoardDevelopmentPolicy.score(&PolicyContext {
             state,
             decision: &decision,
             candidate: &candidate,
             ai_player: P0,
             config: &config,
-            context: &context,
+            context,
             cast_facts: None,
             search_depth: crate::policies::context::SearchDepth::Root,
         })
@@ -225,6 +261,31 @@ mod tests {
         let (state, guide) = guide_board(true);
         assert_eq!(cast_score(&state, guide), -HARDCAST_BURST_MANA_PENALTY);
         let (state, guide) = guide_board(false);
+        assert!(cast_score(&state, guide) > 0.0);
+    }
+
+    /// The hand scan is bounded: a decision with more offers than a per-offer
+    /// scan weighs, a verdict out of time, or a use past the hand-scan cap
+    /// stands the penalty down instead of scanning on.
+    #[test]
+    fn a_crowded_or_late_hand_scan_stands_the_burst_mana_penalty_down() {
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        let (state, guide) = guide_board(true);
+        assert_eq!(
+            cast_score_in(&state, guide, 256, &context),
+            -HARDCAST_BURST_MANA_PENALTY
+        );
+        assert!(cast_score_in(&state, guide, 257, &context) > 0.0);
+        let mut late = AiContext::empty(&config.weights);
+        late.deadline = engine::util::Deadline::after(0);
+        assert!(cast_score_in(&state, guide, 0, &late) > 0.0);
+
+        // The guide plus 126 lands leaves the spell the 128th hand card; one
+        // more land puts it past the cap.
+        let (state, guide) = guide_board_after(126, true);
+        assert_eq!(cast_score(&state, guide), -HARDCAST_BURST_MANA_PENALTY);
+        let (state, guide) = guide_board_after(127, true);
         assert!(cast_score(&state, guide) > 0.0);
     }
 }

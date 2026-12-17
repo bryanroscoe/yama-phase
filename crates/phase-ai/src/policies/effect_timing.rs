@@ -46,7 +46,9 @@ use super::effect_classify::{
 use super::registry::{
     DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy, STRONG_MAX,
 };
-use super::ritual_sink::activation_mana_value;
+use super::ritual_sink::{
+    activation_mana_value, too_large_to_scan_per_offer, ProbeBudget, MAX_SINK_SCAN_OBJECTS,
+};
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
     COUNTER_IMPACT_THRESHOLD,
@@ -254,7 +256,10 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 /// Card-local class check first; then reads `mana_capacity`,
 /// `display_spell_cost`, and `display_alternative_spell_casts`, checks hand,
 /// command-zone, and castable other-zone follow-ups, and walks the AI's
-/// battlefield once (no target sweep).
+/// battlefield once (no target sweep). A state or decision too large to scan
+/// ([`too_large_to_scan_per_offer`]), or more than [`MAX_SINK_SCAN_OBJECTS`]
+/// objects across those scans, or running out of time, leaves the spell
+/// unassessed.
 fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<PolicyVerdict> {
     let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
         return None;
@@ -264,6 +269,10 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         return None;
     }
     let neutral = |kind: &'static str| Some(PolicyVerdict::neutral(PolicyReason::new(kind)));
+    if too_large_to_scan_per_offer(ctx) {
+        return neutral("cast_prohibition_unassessed");
+    }
+    let scans = ProbeBudget::new(MAX_SINK_SCAN_OBJECTS as u32);
     if turn_control::turn_decision_maker(ctx.state) != ctx.ai_player
         || ctx
             .state
@@ -317,58 +326,71 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
             };
         normal_fits || alternative_follow_up_fits(card)
     };
-    let hand_follow_up = player.hand.iter().any(|&id| {
+    let Some(hand_follow_up) = any_within(ctx, &scans, player.hand.iter().copied(), |id| {
         id != *object_id
             && ctx
                 .state
                 .objects
                 .get(&id)
                 .is_some_and(|card| follow_up_fits(card, card.mana_cost.mana_value()))
-    });
+    }) else {
+        return neutral("cast_prohibition_unassessed");
+    };
+    if hand_follow_up {
+        return neutral("cast_prohibition_follow_up");
+    }
     // CR 903.8: a commander in the command zone is cast from there for its
     // mana cost plus {2} per earlier cast from there, and is not in the hand.
-    let commander_follow_up = ctx.state.command_zone.iter().any(|&id| {
-        ctx.state.objects.get(&id).is_some_and(|card| {
-            card.owner == ctx.ai_player
-                && card.is_commander
-                && follow_up_fits(
-                    card,
-                    card.mana_cost
-                        .mana_value()
-                        .saturating_add(commander_tax(ctx.state, id)),
-                )
+    let Some(commander_follow_up) =
+        any_within(ctx, &scans, ctx.state.command_zone.iter().copied(), |id| {
+            ctx.state.objects.get(&id).is_some_and(|card| {
+                card.owner == ctx.ai_player
+                    && card.is_commander
+                    && follow_up_fits(
+                        card,
+                        card.mana_cost
+                            .mana_value()
+                            .saturating_add(commander_tax(ctx.state, id)),
+                    )
+            })
         })
-    });
-    if hand_follow_up || commander_follow_up {
+    else {
+        return neutral("cast_prohibition_unassessed");
+    };
+    if commander_follow_up {
         return neutral("cast_prohibition_follow_up");
     }
     // CR 601.2a: spells castable from graveyard (Escape, Flashback,
     // Yawgmoth's Will), exile (PlayFromExile, Foretell, Plot), or top of
     // library via active engine permissions are follow-ups too.
-    let other_zone_follow_up = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+    let castable = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
         .into_iter()
-        .any(|id| {
-            if id == *object_id {
-                return false;
-            }
-            let Some(card) = ctx.state.objects.get(&id) else {
-                return false;
-            };
-            if matches!(card.zone, Zone::Hand | Zone::Command) {
-                return false;
-            }
-            let normal_fits = follow_up_card(card)
-                && display_spell_cost(ctx.state, ctx.ai_player, id)
-                    .as_ref()
-                    .filter(|cost| matches!(cost, ManaCost::Cost { .. }))
-                    .or_else(|| {
-                        matches!(card.mana_cost, ManaCost::Cost { .. }).then_some(&card.mana_cost)
-                    })
-                    .is_some_and(|cost| cost.mana_value() <= reach);
-            normal_fits || alternative_follow_up_fits(card)
+        .filter(|id| {
+            id != object_id
+                && ctx
+                    .state
+                    .objects
+                    .get(id)
+                    .is_some_and(|card| !matches!(card.zone, Zone::Hand | Zone::Command))
         });
-    if other_zone_follow_up {
-        return neutral("cast_prohibition_follow_up");
+    let other_zone_follow_up = any_within(ctx, &scans, castable, |id| {
+        let Some(card) = ctx.state.objects.get(&id) else {
+            return false;
+        };
+        let normal_fits = follow_up_card(card)
+            && display_spell_cost(ctx.state, ctx.ai_player, id)
+                .as_ref()
+                .filter(|cost| matches!(cost, ManaCost::Cost { .. }))
+                .or_else(|| {
+                    matches!(card.mana_cost, ManaCost::Cost { .. }).then_some(&card.mana_cost)
+                })
+                .is_some_and(|cost| cost.mana_value() <= reach);
+        normal_fits || alternative_follow_up_fits(card)
+    });
+    match other_zone_follow_up {
+        None => return neutral("cast_prohibition_unassessed"),
+        Some(true) => return neutral("cast_prohibition_follow_up"),
+        Some(false) => {}
     }
     // CR 508 / CR 509 / CR 510.4: Protect ongoing attacks in DeclareAttackers,
     // DeclareBlockers, and the first-strike priority window of CombatDamage
@@ -417,6 +439,9 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|object| object.controller == ctx.ai_player)
     {
+        if !scans.take(ctx) {
+            return neutral("cast_prohibition_unassessed");
+        }
         if object.abilities.iter().enumerate().any(|(index, ability)| {
             activation_fits(ctx, object.id, index, ability, reach, main_phase)
         }) {
@@ -429,6 +454,25 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     Some(PolicyVerdict::reject(PolicyReason::new(
         "cast_prohibition_empty_turn",
     )))
+}
+
+/// Whether any of `ids` passes `fits`, spending one of `scans` per object:
+/// `None` once the budget or the verdict's time runs out first.
+fn any_within(
+    ctx: &PolicyContext<'_>,
+    scans: &ProbeBudget,
+    ids: impl IntoIterator<Item = ObjectId>,
+    mut fits: impl FnMut(ObjectId) -> bool,
+) -> Option<bool> {
+    for id in ids {
+        if !scans.take(ctx) {
+            return None;
+        }
+        if fits(id) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Total combat damage at which an attack is worth shielding even from a
@@ -5152,6 +5196,17 @@ mod cast_prohibition_tests {
         context: &AiContext,
         player: engine::types::player::PlayerId,
     ) -> PolicyVerdict {
+        verdict_among(state, spell, context, player, 0)
+    }
+
+    /// [`verdict_for`] in a decision of `offers` copies of the cast.
+    fn verdict_among(
+        state: &GameState,
+        spell: ObjectId,
+        context: &AiContext,
+        player: engine::types::player::PlayerId,
+        offers: usize,
+    ) -> PolicyVerdict {
         let candidate = CandidateAction {
             action: GameAction::CastSpell {
                 object_id: spell,
@@ -5163,7 +5218,7 @@ mod cast_prohibition_tests {
         };
         let decision = AiDecisionContext {
             waiting_for: WaitingFor::Priority { player },
-            candidates: Vec::new(),
+            candidates: vec![candidate.clone(); offers],
         };
         let config = AiConfig::default();
         EffectTimingPolicy.verdict(&PolicyContext {
@@ -5182,6 +5237,50 @@ mod cast_prohibition_tests {
         match verdict {
             PolicyVerdict::Reject { reason } | PolicyVerdict::Score { reason, .. } => reason.kind,
         }
+    }
+
+    /// The follow-up scans are bounded: a decision with more offers than a
+    /// per-offer scan weighs, a verdict out of time, or more hand, castable
+    /// and battlefield objects than the scan cap leaves the prohibition
+    /// unassessed instead of scanning on.
+    #[test]
+    fn a_crowded_or_late_prohibition_is_left_unassessed() {
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        assert_eq!(
+            kind(&verdict_among(&state, silence, &context, P0, 256)),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            kind(&verdict_among(&state, silence, &context, P0, 257)),
+            "cast_prohibition_unassessed"
+        );
+        let mut late = AiContext::empty(&config.weights);
+        late.deadline = engine::util::Deadline::after(0);
+        assert_eq!(
+            kind(&verdict_in(&state, silence, &late)),
+            "cast_prohibition_unassessed"
+        );
+
+        // Silence, `lands` lands in hand, and one Plains: 126 lands fill the
+        // 128-object scan; one more runs past it.
+        let crowded_hand = |lands: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            for _ in 0..lands {
+                scenario.add_land_to_hand(P0, "Plains");
+            }
+            let state = scenario.build().state().clone();
+            kind(&verdict(&state, silence))
+        };
+        assert_eq!(crowded_hand(126), "cast_prohibition_empty_turn");
+        assert_eq!(crowded_hand(127), "cast_prohibition_unassessed");
     }
 
     /// Reach guard: the parsed cards fall in or out of the class card-locally.

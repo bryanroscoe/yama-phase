@@ -2847,7 +2847,9 @@ mod tests {
     /// lets the creature attack after the first combat, so the hold is
     /// released in the postcombat main phase. "Whenever this creature
     /// attacks" reads the creature itself: tapped, it keeps the hold beside
-    /// another creature of the AI's that could attack.
+    /// another creature of the AI's that could attack. "Whenever a creature
+    /// you control attacks" reads that other creature, so the same board
+    /// releases the hold.
     #[test]
     fn an_attack_trigger_reads_extra_combats_and_its_own_creature() {
         use engine::types::game_state::ExtraPhase;
@@ -2855,6 +2857,20 @@ mod tests {
         use engine::types::phase::{Phase, PhaseGroup, TurnSegment};
 
         const EACH_PLAYER: &str = "Whenever this creature attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        const ANY_ATTACKER: &str = "Whenever a creature you control attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        let tapped_beside_a_ready_creature = |state: &mut GameState, raider: ObjectId| {
+            state.objects.get_mut(&raider).unwrap().tapped = true;
+            let other = create_object(
+                state,
+                CardId(900),
+                PlayerId(0),
+                "Other".to_string(),
+                Zone::Battlefield,
+            );
+            let other = state.objects.get_mut(&other).unwrap();
+            other.card_types.core_types.push(CoreType::Creature);
+            other.summoning_sick = false;
+        };
         assert_eq!(
             creature_board_verdict(Phase::PostCombatMain, EACH_PLAYER, |state, _| {
                 state.extra_phases.push(ExtraPhase {
@@ -2868,21 +2884,22 @@ mod tests {
             "tutor_score"
         );
         assert_eq!(
-            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |state, raider| {
-                state.objects.get_mut(&raider).unwrap().tapped = true;
-                let other = create_object(
-                    state,
-                    CardId(900),
-                    PlayerId(0),
-                    "Other".to_string(),
-                    Zone::Battlefield,
-                );
-                let other = state.objects.get_mut(&other).unwrap();
-                other.card_types.core_types.push(CoreType::Creature);
-                other.summoning_sick = false;
-            }),
+            creature_board_verdict(
+                Phase::PreCombatMain,
+                EACH_PLAYER,
+                tapped_beside_a_ready_creature
+            ),
             "tutor_hold_for_next_draw",
             "the attacking creature is tapped"
+        );
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PreCombatMain,
+                ANY_ATTACKER,
+                tapped_beside_a_ready_creature
+            ),
+            "tutor_score",
+            "another creature of the AI's can attack"
         );
     }
 
