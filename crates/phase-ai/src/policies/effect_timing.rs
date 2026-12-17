@@ -48,6 +48,7 @@ use super::registry::{
 };
 use super::ritual_sink::{
     activation_mana_value, too_large_to_scan_per_offer, ProbeBudget, MAX_SINK_SCAN_OBJECTS,
+    MAX_STACK_SCAN,
 };
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
@@ -879,6 +880,8 @@ impl PendingRemoval {
 /// A conservative liveness check, not a survival solve: it compares no
 /// damage or toughness amounts and ignores deathtouch (CR 704.5h), so a pump
 /// too small to save the creature still counts, the stand-down direction.
+/// A stack of more than [`MAX_STACK_SCAN`] objects is not walked, and the
+/// trick is taken to answer something on it.
 fn trick_meets_pending_removal(
     state: &GameState,
     player: PlayerId,
@@ -888,6 +891,9 @@ fn trick_meets_pending_removal(
 ) -> bool {
     if state.stack.is_empty() {
         return false;
+    }
+    if state.stack.len() > MAX_STACK_SCAN {
+        return true;
     }
     let sides: Vec<PtSide> = [PtSide::Power, PtSide::Toughness]
         .into_iter()
@@ -910,12 +916,11 @@ fn trick_meets_pending_removal(
                 return false;
             }
             let threatened = |id: ObjectId| {
-                state.battlefield.contains(&id)
-                    && state.objects.get(&id).is_some_and(|object| {
-                        object.controller == player
-                            && object.card_types.core_types.contains(&CoreType::Creature)
-                    })
-                    && trick_can_target(state, player, source, target, id)
+                state.objects.get(&id).is_some_and(|object| {
+                    object.zone == Zone::Battlefield
+                        && object.controller == player
+                        && object.card_types.core_types.contains(&CoreType::Creature)
+                }) && trick_can_target(state, player, source, target, id)
             };
             match matching {
                 None => node.targets.iter().any(
@@ -6339,6 +6344,104 @@ mod cast_prohibition_tests {
             vec![TargetRef::Object(foe)],
             None
         ));
+    }
+
+    /// Puts `count` triggered abilities of the opponent's that do `effect` on
+    /// the stack, all from one source on the battlefield.
+    fn push_opposing_triggers(state: &mut GameState, effect: Effect, count: usize) {
+        use engine::types::game_state::StackEntry;
+
+        let source = engine::game::zones::create_object(
+            state,
+            engine::types::identifiers::CardId(901),
+            P1,
+            "Their Source".to_string(),
+            Zone::Battlefield,
+        );
+        for _ in 0..count {
+            let id = ObjectId(state.next_object_id);
+            state.next_object_id += 1;
+            state.stack.push_back(StackEntry {
+                id,
+                source_id: source,
+                controller: P1,
+                kind: StackEntryKind::TriggeredAbility {
+                    source_id: source,
+                    ability: Box::new(ResolvedAbility::new(effect.clone(), Vec::new(), source, P1)),
+                    condition: None,
+                    trigger_event: None,
+                    description: None,
+                    source_name: "Their Source".to_string(),
+                    subject_match_count: None,
+                    damage_total: None,
+                    die_result: None,
+                    provenance: None,
+                },
+            });
+        }
+    }
+
+    /// CR 704.5g: an opposing trigger that deals damage to each creature
+    /// threatens the AI's creature on the battlefield, so a toughness pump
+    /// answers it; the same creature in the graveyard is not threatened. A
+    /// stack of more than [`MAX_STACK_SCAN`] objects is not walked, and the
+    /// pump is taken to answer something on it.
+    #[test]
+    fn a_pump_meets_a_damage_trigger_only_against_a_creature_on_the_battlefield() {
+        use engine::types::ability::{QuantityExpr, TypedFilter};
+
+        let mut scenario = GameScenario::new();
+        let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
+        let trick_card = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Trick",
+                true,
+                "Target creature gets +0/+3 until end of turn.",
+            )
+            .id();
+        let base = scenario.build().state().clone();
+        let creature = TargetFilter::Typed(TypedFilter::creature());
+        let trick = Effect::Pump {
+            power: PtValue::Fixed(0),
+            toughness: PtValue::Fixed(3),
+            target: creature.clone(),
+        };
+        let sweep = Effect::DamageAll {
+            amount: QuantityExpr::Fixed { value: 3 },
+            target: creature,
+            player_filter: None,
+            damage_source: None,
+        };
+        let draw = Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        };
+        let meets = |state: &GameState| {
+            trick_meets_pending_removal(
+                state,
+                P0,
+                trick_card,
+                &trick,
+                extract_target_filter(&trick),
+            )
+        };
+
+        let mut swept = base.clone();
+        push_opposing_triggers(&mut swept, sweep, 1);
+        assert!(meets(&swept));
+
+        let mut gone = swept.clone();
+        engine::game::zones::remove_from_zone(&mut gone, ally, Zone::Battlefield, P0);
+        engine::game::zones::add_to_zone(&mut gone, ally, Zone::Graveyard, P0);
+        gone.objects.get_mut(&ally).unwrap().zone = Zone::Graveyard;
+        assert!(!meets(&gone));
+
+        let mut crowded = base.clone();
+        push_opposing_triggers(&mut crowded, draw.clone(), MAX_STACK_SCAN);
+        assert!(!meets(&crowded), "a full stack of draws is still walked");
+        push_opposing_triggers(&mut crowded, draw, 1);
+        assert!(meets(&crowded));
     }
 
     /// Reactive spells, read from parsed text, are idle only while what they
