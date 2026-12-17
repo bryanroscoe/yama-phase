@@ -22159,16 +22159,17 @@ enum AutoTapFunding {
 
 /// Engine heuristic (no CR): how Phase 2 ranks a color-locked generic source
 /// whose activation harms its controller (Ancient Tomb's `{C}{C}`, Hall of the
-/// Bandit Lord's `{C}`, an Eldrazi Spawn's sacrifice). Auto-pay prefers
-/// painless sources and spends such a row only when it has to.
+/// Bandit Lord's `{C}`, an Eldrazi Spawn's sacrifice), and when sacrifice rows
+/// (Treasure, Lotus Petal) may pay. Auto-pay spends such a row only when it
+/// has to.
 #[derive(Clone, Copy)]
 enum PenalizedColorLockedOrder<'a> {
     /// Rank every penalized color-locked row in class 2, behind painless lands.
     DemoteAll,
-    /// Skip every penalized color-locked row.
+    /// Skip every penalized color-locked row and every sacrifice row.
     SkipAll,
     /// Rank these sources in class 0 and skip every other penalized
-    /// color-locked row.
+    /// color-locked row and every sacrifice row.
     PromoteSet(&'a HashSet<ObjectId>),
     /// Rank every penalized color-locked row in class 0 with the free ones.
     PromoteAll,
@@ -22504,9 +22505,10 @@ fn plan_auto_tap_rows_in_order(
     //             colorless row of a multicolor nonbasic land is excluded: it
     //             stays flexible at the object level and must not leapfrog a
     //             basic land. A penalized color-locked row (Ancient Tomb, Hall
-    //             of the Bandit Lord, an Eldrazi Spawn) ranks in class 2
-    //             instead, unless it is a multi-mana row promoted because its
-    //             penalty is unavoidable (see below).
+    //             of the Bandit Lord, an Eldrazi Spawn) is skipped unless a
+    //             multi-mana one is promoted to class 0 because its penalty is
+    //             unavoidable, and ranks in class 2 in the last-resort pass
+    //             (see below).
     //   class 1 — basic lands.
     //   class 2 — other flexible single-mana sources, including colorless rows
     //             of multicolor nonbasic lands.
@@ -22546,6 +22548,16 @@ fn plan_auto_tap_rows_in_order(
     // `None` skips the row.
     let generic_priority =
         |option: &ManaSourceOption, order: PenalizedColorLockedOrder<'_>| -> Option<u8> {
+            // A sacrificed source never comes back, so sacrifice rows wait for
+            // the last-resort pass.
+            if option.penalty == mana_sources::ManaSourcePenalty::Sacrifices
+                && matches!(
+                    order,
+                    PenalizedColorLockedOrder::SkipAll | PenalizedColorLockedOrder::PromoteSet(_)
+                )
+            {
+                return None;
+            }
             if penalized_color_locked(option) {
                 return match order {
                     PenalizedColorLockedOrder::DemoteAll => Some(2),
@@ -22638,14 +22650,15 @@ fn plan_auto_tap_rows_in_order(
         credited_surplus,
     };
     if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
-        // At most three linear passes. First pay with painless sources only. If
-        // they fall short, promote multi-mana penalized rows (Ancient Tomb's
-        // `{C}{C}`) in source order until their extra mana covers the shortfall,
-        // and pay with those spent first and every other penalized row unused:
-        // one penalty then pays two or more generic. A single-mana penalized
-        // row (Hall of the Bandit Lord, an Eldrazi Spawn) gains nothing from
-        // going first and is never promoted. If that still falls short, rank
-        // every penalized row behind painless lands.
+        // At most three linear passes. First pay without penalized color-locked
+        // rows or sacrifice rows. If that falls short, promote multi-mana
+        // penalized color-locked rows (Ancient Tomb's `{C}{C}`) in source order
+        // until their extra mana covers the shortfall, and pay with those spent
+        // first and the other skipped rows still unused: one penalty then pays
+        // two or more generic. A single-mana penalized row (Hall of the Bandit
+        // Lord) or a sacrifice row (Crystal Vein's `{C}{C}` included) is never
+        // promoted. If that still falls short, rank every penalized
+        // color-locked row in class 2 and let sacrifice rows pay.
         let first_new_row = plan.to_tap.len();
         let plan_with = |order: PenalizedColorLockedOrder<'_>| {
             let mut candidate = plan.clone();
@@ -22667,7 +22680,9 @@ fn plan_auto_tap_rows_in_order(
                 if gained >= shortfall {
                     break;
                 }
-                if plan.used_sources.contains(&option.object_id) || !penalized_color_locked(option)
+                if plan.used_sources.contains(&option.object_id)
+                    || !penalized_color_locked(option)
+                    || option.penalty == mana_sources::ManaSourcePenalty::Sacrifices
                 {
                     continue;
                 }

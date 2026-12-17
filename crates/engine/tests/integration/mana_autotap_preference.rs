@@ -1,3 +1,4 @@
+use engine::game::effects::token::predefined_token_abilities;
 use engine::game::scenario::{GameScenario, P0};
 use engine::types::events::GameEvent;
 use engine::types::identifiers::ObjectId;
@@ -408,6 +409,38 @@ fn autotap_taps_a_forest_before_sacrificing_a_second_eldrazi_spawn() {
         .filter(|spawn| outcome.state().battlefield.contains(spawn))
         .count();
     assert_eq!(surviving_spawns, 1);
+    assert_eq!(outcome.state().players[0].mana_pool.total(), 0);
+}
+
+/// A Treasure (`{T}, Sacrifice this token: Add one mana of any color.`) never
+/// comes back once sacrificed. Elixir of Immortality's `{2}` is paid by
+/// Ancient Tomb alone rather than by the Forest and the Treasure.
+#[test]
+fn autotap_spends_ancient_tomb_before_sacrificing_a_treasure() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let forest = scenario.add_basic_land(P0, ManaColor::Green);
+    let treasure = {
+        let mut builder = scenario.add_artifact_from_oracle(P0, "Treasure", "");
+        builder.with_subtypes(vec!["Treasure"]);
+        for ability in predefined_token_abilities("Treasure") {
+            builder.with_ability_definition(ability);
+        }
+        builder.id()
+    };
+    let tomb = add_ancient_tomb(&mut scenario);
+    let elixir = scenario
+        .add_artifact_from_oracle(P0, "Elixir of Immortality", ELIXIR_OF_IMMORTALITY_ORACLE)
+        .id();
+    let mut runner = scenario.build();
+
+    let outcome = runner.activate(elixir, 0).resolve();
+
+    // Elixir gains 5 life; the Tomb deals 2.
+    outcome.assert_life_delta(P0, 3);
+    assert!(outcome.state().objects[&tomb].tapped);
+    assert!(!outcome.state().objects[&forest].tapped);
+    outcome.assert_zone(&[treasure], Zone::Battlefield);
     assert_eq!(outcome.state().players[0].mana_pool.total(), 0);
 }
 
