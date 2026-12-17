@@ -21,13 +21,13 @@
 //!   exile, bounce, damage or take all of a kind (CR 701.8a, CR 406.1,
 //!   CR 120.3), or the seat sacrificing one of a kind, alone or as one of each
 //!   player or each opponent (CR 701.21a); or
-//! - the seat loses without it: the opponents' spells and abilities on the
-//!   stack deal the seat damage or make it lose life (CR 120.3a, CR 119.3) at
-//!   least its life total (CR 104.3b), with an amount only resolution decides
-//!   (an X not yet chosen) taken as lethal; or one makes the seat lose the game
-//!   (CR 104.3e) or an opponent win it (CR 104.2b, CR 104.1); or the creatures
-//!   attacking the seat would deal it its life in combat damage (CR 510.1a),
-//!   with the stack empty or not.
+//! - the seat loses without it ([`combat_or_stack_threatens_loss`]): the
+//!   opponents' spells and abilities on the stack and the creatures attacking
+//!   the seat, together, would cost it its life (CR 120.3a, CR 119.3,
+//!   CR 510.1a, CR 104.3b), with an amount only resolution decides (an X not
+//!   yet chosen) taken as lethal; poison it out (CR 702.90b, CR 104.3d) or deal
+//!   it lethal commander damage (CR 903.10a); or one makes the seat lose the
+//!   game (CR 104.3e) or an opponent win it (CR 104.2b, CR 104.1).
 //!
 //! A rejection, not a score: at an ordinary root decision the search weighs a
 //! policy score at a tenth of the position it leads to, at a stack response at
@@ -38,10 +38,12 @@
 //! A seat with no complete combo, and every seat without a catalog, decides as
 //! it did without this policy.
 
+use engine::game::commander::commander_lethal_headroom;
 use engine::game::effects::stack_reach::stack_entry_node_reach;
 use engine::game::effects::{matches_player_scope, resolve_player_for_context_ref};
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
+use engine::game::players::poison_loss_measure;
 use engine::game::quantity::resolve_quantity_with_targets;
 use engine::types::ability::{
     AbilityKind, ContinuousModification, ControllerRef, Effect, PreventionScope, QuantityExpr,
@@ -52,7 +54,7 @@ use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
-use engine::types::player::PlayerId;
+use engine::types::player::{Player, PlayerId};
 use engine::types::zones::Zone;
 
 use crate::ability_chain::collect_chain_effects;
@@ -111,9 +113,7 @@ impl TacticalPolicy for ComboProtectionReservePolicy {
         if combo_card_threatened(ctx.state, ctx.ai_player, &complete) {
             return PolicyVerdict::neutral(PolicyReason::new("combo_protection_answers_threat"));
         }
-        if stack_threatens_loss(ctx.state, ctx.ai_player)
-            || combat_threatens_loss(ctx.state, ctx.ai_player)
-        {
+        if combat_or_stack_threatens_loss(ctx.state, ctx.ai_player) {
             return PolicyVerdict::neutral(PolicyReason::new("combo_protection_survival"));
         }
         PolicyVerdict::reject(
@@ -369,13 +369,43 @@ fn sacrifices(node: &ResolvedAbility, filter: &TargetFilter, player: PlayerId) -
     }
 }
 
-/// Whether the opponents' spells and abilities on the stack would make `player`
-/// lose the game as they resolve: damage and life loss to it (CR 120.3a,
-/// CR 119.3) adding up to at least its life total (CR 104.3b), an amount only
-/// resolution decides (an X not yet chosen, CR 107.3a) counting as lethal; an
-/// instruction that it loses the game (CR 104.3e); or one that an opponent wins
-/// it (CR 104.2b), which ends the game (CR 104.1).
-fn stack_threatens_loss(state: &GameState, player: PlayerId) -> bool {
+/// Whether `player` loses the game to what is already under way against it: the
+/// opponents' spells and abilities on the stack (`stack_loss`) and the
+/// creatures attacking it (`combat_loss`), taken together, so a 2-power
+/// attacker and Lightning Bolt are lethal at 5 life. Life lost to both adding
+/// up to at least its life total loses (CR 104.3b), as do poison counters
+/// reaching the poison-loss threshold (CR 104.3d), combat damage from a
+/// commander reaching its threshold (CR 903.10a), and an instruction that it
+/// loses or an opponent wins (CR 104.3e, CR 104.2b).
+///
+/// The single reading of these threats: this policy releases protection on
+/// it, and the tactical gate (`tactical_gate::under_lethal_threat`) lets a seat
+/// spend its combo cards on it.
+pub(crate) fn combat_or_stack_threatens_loss(state: &GameState, player: PlayerId) -> bool {
+    let Some(seat) = state.players.iter().find(|seat| seat.id == player) else {
+        return false;
+    };
+    let Some(stack_life) = stack_loss(state, player) else {
+        return true;
+    };
+    let Some(combat) = combat_loss(state, seat) else {
+        return true;
+    };
+    let life_lost = stack_life + combat.life;
+    let poisoned_out = combat.poison > 0
+        && poison_loss_measure(state, seat).is_some_and(|measure| {
+            measure.count.saturating_add(combat.poison) >= measure.threshold
+        });
+    poisoned_out || (life_lost > 0 && life_lost >= i64::from(seat.life.max(0)))
+}
+
+/// The life the opponents' spells and abilities on the stack would cost
+/// `player` as they resolve: damage and life loss to it (CR 120.3a, CR 119.3).
+/// `None` when they end the game for it outright: an amount only resolution
+/// decides (an X not yet chosen, CR 107.3a), taken as lethal; an instruction
+/// that it loses the game (CR 104.3e); or one that an opponent wins it
+/// (CR 104.2b), which ends the game (CR 104.1).
+fn stack_loss(state: &GameState, player: PlayerId) -> Option<i64> {
     let mut lost = 0i64;
     for entry in state
         .stack
@@ -430,53 +460,76 @@ fn stack_threatens_loss(state: &GameState, player: PlayerId) -> bool {
                 Effect::LoseTheGame { target }
                     if losers(state, node, target.as_ref()).contains(&player) =>
                 {
-                    return true
+                    return None
                 }
                 Effect::WinTheGame { target }
                     if winner(state, node, target.as_ref())
                         .is_some_and(|winner| winner != player) =>
                 {
-                    return true
+                    return None
                 }
                 _ => continue,
             };
-            match life_lost(state, amount, node, announced_x) {
-                Some(amount) => lost += amount,
-                None => return true,
-            }
+            lost += life_lost(state, amount, node, announced_x)?;
         }
     }
-    lost >= i64::from(state.players[player.0 as usize].life.max(0))
+    Some(lost)
 }
 
-/// Whether the creatures attacking `player` would deal it at least its life in
-/// combat damage (CR 510.1a): before blockers are declared, every creature
-/// attacking it; after, the unblocked ones (CR 509.1h) and the blocked ones
-/// with trample (CR 702.19b). One with double strike deals its damage twice
-/// (CR 702.4b). A blocked trampler is counted at its whole power, not only the
-/// excess over its blockers' toughness: the estimate errs toward releasing
-/// protection to survive, never toward holding it.
-fn combat_threatens_loss(state: &GameState, player: PlayerId) -> bool {
+/// What the creatures attacking a seat would cost it in combat damage.
+#[derive(Debug, Default, Clone, Copy)]
+struct CombatLoss {
+    life: i64,
+    poison: u32,
+}
+
+/// What the creatures attacking `seat` would cost it in combat damage
+/// (CR 510.1a): before blockers are declared every creature attacking it,
+/// tapped or not (CR 508.1k); after, the unblocked ones (CR 509.1h) and the
+/// blocked ones with trample (CR 702.19b). One with double strike deals its
+/// damage twice (CR 702.4b). Damage from a source with infect gives poison
+/// counters instead of costing life (CR 702.90b). `None` when a commander's
+/// damage reaches the commander damage the seat loses to (CR 903.10a). A
+/// blocked trampler is counted at its whole power, not only the excess over
+/// its blockers' toughness: the estimate errs toward releasing protection to
+/// survive, never toward holding it.
+fn combat_loss(state: &GameState, seat: &Player) -> Option<CombatLoss> {
+    let mut loss = CombatLoss::default();
     let Some(combat) = state.combat.as_ref() else {
-        return false;
+        return Some(loss);
     };
-    let damage: i64 = combat
+    for attacker in combat
         .attackers
         .iter()
-        .filter(|attacker| attacker.attack_target == AttackTarget::Player(player))
-        .filter_map(|attacker| {
-            let creature = state.objects.get(&attacker.object_id)?;
-            (!attacker.blocked || creature.has_keyword(&Keyword::Trample)).then(|| {
-                let strikes = if creature.has_keyword(&Keyword::DoubleStrike) {
-                    2
-                } else {
-                    1
-                };
-                strikes * i64::from(creature.power.unwrap_or(0).max(0))
-            })
-        })
-        .sum();
-    damage > 0 && damage >= i64::from(state.players[player.0 as usize].life.max(0))
+        .filter(|attacker| attacker.attack_target == AttackTarget::Player(seat.id))
+    {
+        let Some(creature) = state.objects.get(&attacker.object_id) else {
+            continue;
+        };
+        if attacker.blocked && !creature.has_keyword(&Keyword::Trample) {
+            continue;
+        }
+        let strikes = if creature.has_keyword(&Keyword::DoubleStrike) {
+            2
+        } else {
+            1
+        };
+        let damage = u32::try_from(strikes * creature.power.unwrap_or(0).max(0)).unwrap_or(0);
+        if damage == 0 {
+            continue;
+        }
+        if commander_lethal_headroom(state, seat.id, creature.id)
+            .is_some_and(|headroom| damage >= headroom)
+        {
+            return None;
+        }
+        if creature.has_keyword(&Keyword::Infect) {
+            loss.poison = loss.poison.saturating_add(damage);
+        } else {
+            loss.life += i64::from(damage);
+        }
+    }
+    Some(loss)
 }
 
 /// The players `node`, a "loses the game" instruction, makes lose, as its
@@ -1269,6 +1322,98 @@ mod tests {
         assert_eq!(
             reason_after(teferi(2, true), with(Keyword::Trample)),
             (false, "combo_protection_survival")
+        );
+    }
+
+    /// CR 702.90b + CR 104.3d: a Hill Giant with infect attacking P0 at 20
+    /// life gives it poison counters, not life loss: lethal with seven
+    /// counters already, not with six. CR 903.10a: as P0's opponent's
+    /// commander it is lethal once it has dealt P0 18 of the 21 commander
+    /// damage P0 loses to, not 17.
+    #[test]
+    fn infect_and_commander_damage_count_toward_lethal_combat() {
+        let teferi = Fixture {
+            protection: "Teferi's Protection",
+            attackers: 1,
+            p0_life: 20,
+            ..Fixture::new(P1Casts::Nothing)
+        };
+        let giant = |state: &GameState| {
+            state
+                .objects
+                .values()
+                .find(|object| object.name == "Hill Giant")
+                .map(|object| object.id)
+                .expect("fixture premise: a Hill Giant attacks")
+        };
+        let infect_with = |poison: u32| {
+            move |state: &mut GameState| {
+                let id = giant(state);
+                state
+                    .objects
+                    .get_mut(&id)
+                    .unwrap()
+                    .keywords
+                    .push(Keyword::Infect);
+                state.format_config.poison_counter_threshold = Some(10);
+                state.players[0].poison_counters = poison;
+            }
+        };
+        assert_eq!(
+            reason_after(teferi, infect_with(7)),
+            (false, "combo_protection_survival")
+        );
+        assert_eq!(
+            reason_after(teferi, infect_with(6)),
+            (true, "combo_protection_reserved")
+        );
+        let commander_with = |dealt: u32| {
+            move |state: &mut GameState| {
+                let id = giant(state);
+                state.objects.get_mut(&id).unwrap().is_commander = true;
+                state.format_config.commander_damage_threshold = Some(21);
+                state
+                    .commander_damage
+                    .push(engine::types::game_state::CommanderDamageEntry {
+                        player: P0,
+                        commander: id,
+                        damage: dealt,
+                    });
+            }
+        };
+        assert_eq!(
+            reason_after(teferi, commander_with(18)),
+            (false, "combo_protection_survival")
+        );
+        assert_eq!(
+            reason_after(teferi, commander_with(17)),
+            (true, "combo_protection_reserved")
+        );
+    }
+
+    /// CR 104.3b: Lightning Bolt at P0 and a Hill Giant attacking it each deal
+    /// 3. Neither alone is lethal at 6 life; together they are, so
+    /// Counterspell is released. At 7 life they are not.
+    #[test]
+    fn combat_and_stack_damage_are_lethal_together() {
+        let counter = |attackers, p0_life| {
+            reason(Fixture {
+                attackers,
+                p0_life,
+                ..Fixture::new(P1Casts::BoltAtP0)
+            })
+        };
+        assert_eq!(counter(1, 6), (false, "combo_protection_survival"));
+        assert_eq!(counter(1, 7), (true, "combo_protection_reserved"));
+        assert_eq!(counter(0, 6), (true, "combo_protection_reserved"));
+        assert_eq!(
+            reason(Fixture {
+                protection: "Teferi's Protection",
+                attackers: 1,
+                p0_life: 6,
+                ..Fixture::new(P1Casts::Nothing)
+            }),
+            (true, "combo_protection_reserved")
         );
     }
 

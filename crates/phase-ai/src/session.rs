@@ -79,10 +79,12 @@ pub(crate) struct WithdrawnCast {
 }
 
 /// A digest of the position `player` decided a cast in: the turn and step;
-/// the seat's life, hand, mana pool and graveyard, and the exiled cards it may
-/// cast (`ai_support::castable_from_its_zone`); every spell and ability on the
-/// stack, by whom it is controlled; and every permanent on the battlefield, with
-/// whether it is tapped, its power and toughness, and its counters. What the
+/// the seat's life, poison, energy and other player counters, hand, mana pool
+/// and graveyard, and the exiled cards it may cast
+/// (`ai_support::castable_from_its_zone`); every spell and ability on the
+/// stack, by whom it is controlled; the creatures attacking and whom; and every
+/// permanent on the battlefield, with its controller, whether it is tapped, its
+/// power and toughness, and its counters. What the
 /// seat pays with and what it is under threat from are both in it, so a spell
 /// the seat withdrew is not announced again until the position it withdrew in
 /// has changed: more mana or cards to pay with, or an attacker grown lethal, an
@@ -93,6 +95,11 @@ pub(crate) fn cast_resources(state: &GameState, player: PlayerId) -> u64 {
     state.phase.hash(&mut hasher);
     if let Some(seat) = state.players.iter().find(|seat| seat.id == player) {
         seat.life.hash(&mut hasher);
+        seat.poison_counters.hash(&mut hasher);
+        seat.energy.hash(&mut hasher);
+        let mut counters: Vec<_> = seat.player_counters.iter().collect();
+        counters.sort_unstable();
+        counters.hash(&mut hasher);
         for zone in [&seat.hand, &seat.graveyard] {
             let mut cards: Vec<ObjectId> = zone.iter().copied().collect();
             cards.sort_unstable();
@@ -113,6 +120,11 @@ pub(crate) fn cast_resources(state: &GameState, player: PlayerId) -> u64 {
     for entry in &state.stack {
         (entry.id, entry.controller).hash(&mut hasher);
     }
+    if let Some(combat) = &state.combat {
+        for attacker in &combat.attackers {
+            (attacker.object_id, attacker.attack_target, attacker.blocked).hash(&mut hasher);
+        }
+    }
     let mut permanents: Vec<_> = state
         .battlefield
         .iter()
@@ -122,6 +134,7 @@ pub(crate) fn cast_resources(state: &GameState, player: PlayerId) -> u64 {
             counters.sort_unstable();
             (
                 object.id,
+                object.controller,
                 object.tapped,
                 object.power,
                 object.toughness,
@@ -1534,9 +1547,9 @@ mod tests {
         assert!(session.withdrew_cast(p0, card, || 2));
     }
 
-    /// The digest changes with the step, the seat's hand and mana pool, and any
-    /// permanent's tapped state, power, counters or presence on the
-    /// battlefield.
+    /// The digest changes with the step, the seat's hand, mana pool and poison
+    /// counters, an attack, and any permanent's controller, tapped state, power,
+    /// counters or presence on the battlefield.
     #[test]
     fn cast_resources_follow_the_position_the_seat_casts_in() {
         let mut state = GameState::new_two_player(42);
@@ -1589,6 +1602,23 @@ mod tests {
                 Vec::new(),
             ));
         assert_ne!(cast_resources(&floating, p0), before);
+
+        let mut poisoned = state.clone();
+        poisoned.players[0].poison_counters = 1;
+        assert_ne!(cast_resources(&poisoned, p0), before);
+
+        let mut stolen = state.clone();
+        stolen.objects.get_mut(&rival).unwrap().controller = p0;
+        assert_ne!(cast_resources(&stolen, p0), before);
+
+        let mut attacked = state.clone();
+        attacked.combat = Some(engine::game::combat::CombatState {
+            attackers: vec![engine::game::combat::AttackerInfo::attacking_player(
+                rival, p0,
+            )],
+            ..Default::default()
+        });
+        assert_ne!(cast_resources(&attacked, p0), before);
 
         let mut tapped = state.clone();
         tapped.objects.get_mut(&land).unwrap().tapped = true;

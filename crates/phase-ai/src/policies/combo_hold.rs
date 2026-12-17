@@ -16,7 +16,7 @@
 //! and finishing a payment the engine would make with it, unless the spell
 //! being paid for is itself one of the combo's cards or the seat is under
 //! lethal threat. With every way to finish a payment rejected, the seat
-//! withdraws the spell (`search::withdrawal_from_rejected_payment`).
+//! withdraws the spell (`search::every_payment_rejected`).
 //!
 //! A rejection, not a score: at an ordinary root decision the search weighs a
 //! policy score at a tenth of the position it leads to, and a small creature

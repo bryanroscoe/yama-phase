@@ -740,10 +740,8 @@ fn decide_action(
                 .filter(in_contract),
         );
     };
-    if let Some(withdrawal) = withdrawal_from_rejected_payment(state, ai_player, &scored, || {
-        in_contract(&GameAction::CancelCast)
-    }) {
-        return direct(Some(withdrawal));
+    if every_payment_rejected(state, ai_player, &scored) && in_contract(&GameAction::CancelCast) {
+        return direct(Some(GameAction::CancelCast));
     }
     let chosen = scored[index].0.clone();
     arm_certified_fetch_prompt(&chosen, ai_player, session);
@@ -776,22 +774,20 @@ fn decide_action(
 /// (a combo card the payment would spend is `ComboHoldPolicy`'s). The seat
 /// withdraws the spell through the engine's cancel-cast affordance rather than
 /// take a rejected answer; the session then keeps it from announcing the spell
-/// again while nothing it pays with changes. Native and browser selection both
-/// read it (`decide_action`, `select_safe_action_from_scores`).
-fn withdrawal_from_rejected_payment(
+/// again while nothing it pays with changes. Every mana payment is decided
+/// here: the browser asks its score workers only at priority.
+fn every_payment_rejected(
     state: &GameState,
     ai_player: PlayerId,
     scored: &[(GameAction, f64)],
-    may_withdraw: impl FnOnce() -> bool,
-) -> Option<GameAction> {
-    let every_payment_rejected = matches!(state.waiting_for, WaitingFor::ManaPayment { .. })
+) -> bool {
+    matches!(state.waiting_for, WaitingFor::ManaPayment { .. })
         && state.waiting_for.acting_player() == Some(ai_player)
         && state.pending_cast.as_deref().is_some_and(|pending| {
             pending.activation_ability_index.is_none() && pending.activation_cost.is_none()
         })
         && !scored.is_empty()
-        && scored.iter().all(|(_, score)| *score == f64::NEG_INFINITY);
-    (every_payment_rejected && may_withdraw()).then_some(GameAction::CancelCast)
+        && scored.iter().all(|(_, score)| *score == f64::NEG_INFINITY)
 }
 
 /// One selection of the chooser's scored path: the scored candidates in the
@@ -6485,49 +6481,45 @@ fn issued_selections(actions: &[GameAction]) -> impl Iterator<Item = &Vec<Object
 /// Select a non-Pact action from scored `(GameAction, f64)` pairs using
 /// softmax. A score vector cannot carry the opaque receipt required to arm a
 /// certified Pact cast, so score-only callers must fall back to the canonical
-/// durable session chooser when softmax lands on one. At a mana payment whose
-/// every continuation the policies rejected, the acting seat withdraws the
-/// spell where the engine issues the withdrawal, as the native chooser does.
+/// durable session chooser when softmax lands on one.
 pub fn select_safe_action_from_scores(
     state: &GameState,
     scored: &[(GameAction, f64)],
     temperature: f64,
     rng: &mut impl Rng,
 ) -> Option<GameAction> {
-    if let Some(withdrawal) = score_only_withdrawal(state, scored) {
-        return Some(withdrawal);
-    }
     select_safe_action_index_from_scores(state, scored, temperature, rng)
         .map(|index| scored[index].0.clone())
 }
 
 /// Canonical score-worker selection index, retained so diagnostics can mark an
-/// exact duplicate row without a second selector pass. `None` where the seat
-/// withdraws the spell instead (`select_safe_action_from_scores`): the
-/// withdrawal is no row of `scored`, so the caller falls back to the
-/// authoritative chooser.
+/// exact duplicate row without a second selector pass.
 pub fn select_safe_action_index_from_scores(
     state: &GameState,
     scored: &[(GameAction, f64)],
     temperature: f64,
     rng: &mut impl Rng,
 ) -> Option<usize> {
-    if score_only_withdrawal(state, scored).is_some() {
-        return None;
-    }
     softmax_select_index(scored, temperature, rng)
         .filter(|index| !is_pact_payment_cast(state, &scored[*index].0))
 }
 
-/// `withdrawal_from_rejected_payment` for a score-only caller: the seat is the
-/// one acting, and it may withdraw when the engine issues the withdrawal.
-fn score_only_withdrawal(state: &GameState, scored: &[(GameAction, f64)]) -> Option<GameAction> {
-    let acting = state.waiting_for.acting_player()?;
-    withdrawal_from_rejected_payment(state, acting, scored, || {
-        engine::ai_support::candidate_actions(state)
-            .iter()
-            .any(|candidate| candidate.action == GameAction::CancelCast)
-    })
+/// Score-worker rows for `player`'s decision at `state`, without the casts its
+/// main `session` remembers withdrawing in this same position. The workers
+/// score with sessions of their own, which do not hold the withdrawals, so the
+/// tactical gate's withdrawn-cast check is applied here before selection.
+pub fn scores_without_withdrawn_casts(
+    state: &GameState,
+    player: PlayerId,
+    session: &AiSession,
+    scored: Vec<(GameAction, f64)>,
+) -> Vec<(GameAction, f64)> {
+    scored
+        .into_iter()
+        .filter(|(action, _)| {
+            !crate::tactical_gate::cast_withdrawn_in_this_position(state, player, session, action)
+        })
+        .collect()
 }
 
 /// Test-only softmax wrapper that returns the selected action rather than its
@@ -6712,64 +6704,48 @@ mod tests {
         (runner, ritual, drone, first_swamp, second_swamp)
     }
 
-    /// At the mana payment for P0's Grizzly Bears, with every way to go on paying rejected, the
-    /// score-worker selection withdraws the spell as the native chooser does; its index form has
-    /// no row to name and leaves the decision to the authoritative chooser. A standing payment is
-    /// selected as before.
+    /// The score workers' sessions do not hold the main session's withdrawn casts, so a
+    /// worker-scored cast of Grizzly Bears P0 withdrew in this same position is dropped before
+    /// selection; with the position changed (a Forest tapped) it stands again.
     #[test]
-    fn score_worker_selection_withdraws_when_every_payment_is_rejected() {
+    fn score_worker_rows_drop_a_cast_withdrawn_in_this_position() {
         let db = crate::test_support::shared_integration_card_db();
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
         let bears = scenario.add_real_card(P0, "Grizzly Bears", Zone::Hand, db);
-        for _ in 0..2 {
-            scenario.add_real_card(P0, "Forest", Zone::Battlefield, db);
-        }
-        let mut state = scenario.build().state().clone();
-        let card_id = state.objects[&bears].card_id;
-        engine::game::engine::apply_as_current_for_simulation(
-            &mut state,
-            GameAction::CastSpell {
-                object_id: bears,
-                card_id,
-                targets: Vec::new(),
-                payment_mode: CastPaymentMode::Manual,
+        let forest = scenario.add_real_card(P0, "Forest", Zone::Battlefield, db);
+        let state = scenario.build().state().clone();
+        let cast = GameAction::CastSpell {
+            object_id: bears,
+            card_id: state.objects[&bears].card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Auto,
+        };
+        let scored = vec![(GameAction::PassPriority, 0.0), (cast.clone(), 1.0)];
+        let session = AiSession::from_game(&state);
+        assert_eq!(
+            scores_without_withdrawn_casts(&state, P0, &session, scored.clone()),
+            scored,
+            "control: nothing withdrawn"
+        );
+
+        session.record_withdrawn_cast(
+            P0,
+            crate::session::WithdrawnCast {
+                object: bears,
+                resources: crate::session::cast_resources(&state, P0),
             },
-        )
-        .expect("Grizzly Bears is announced");
-        assert!(
-            matches!(state.waiting_for, WaitingFor::ManaPayment { .. }),
-            "reach: a mana payment, not {:?}",
-            state.waiting_for
-        );
-        let issued: Vec<GameAction> = engine::ai_support::candidate_actions(&state)
-            .into_iter()
-            .map(|candidate| candidate.action)
-            .collect();
-        assert!(
-            issued.contains(&GameAction::CancelCast),
-            "reach: the engine issues the withdrawal"
-        );
-        let rejected: Vec<(GameAction, f64)> = issued
-            .into_iter()
-            .filter(|action| *action != GameAction::CancelCast)
-            .map(|action| (action, f64::NEG_INFINITY))
-            .collect();
-        assert!(!rejected.is_empty(), "reach: a payment is issued");
-        let mut rng = SmallRng::seed_from_u64(7);
-        assert_eq!(
-            select_safe_action_from_scores(&state, &rejected, 1.0, &mut rng),
-            Some(GameAction::CancelCast)
         );
         assert_eq!(
-            select_safe_action_index_from_scores(&state, &rejected, 1.0, &mut rng),
-            None
+            scores_without_withdrawn_casts(&state, P0, &session, scored.clone()),
+            vec![(GameAction::PassPriority, 0.0)]
         );
-        let mut standing = rejected.clone();
-        standing[0].1 = 0.0;
+
+        let mut tapped = state.clone();
+        tapped.objects.get_mut(&forest).unwrap().tapped = true;
         assert_eq!(
-            select_safe_action_from_scores(&state, &standing, 1.0, &mut rng),
-            Some(standing[0].0.clone())
+            scores_without_withdrawn_casts(&tapped, P0, &session, scored.clone()),
+            scored
         );
     }
     #[test]

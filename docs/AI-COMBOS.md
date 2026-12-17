@@ -954,19 +954,25 @@ Failures from the bench games of the last two waves, each fixed for its class.
 - **Pitch costs keep combo cards.** At a cost choice (CR 118.9 + CR 601.2b: Force of Will,
   Snapback) the seat takes the first payable branch whose card selection can give up no card
   with a combo role (`search::choose_cost_keeping_combo_cards`). A spell whose every payable
-  branch gives one up is not announced at all unless the seat is under lethal threat: the
-  tactical gate casts the spell in simulation, reads the cost choice it reaches, and rejects
-  the cast (`search::only_combo_cards_pay_cost_choice`), so the gate's rule that announcing
-  commits the caster still holds. What changes after the announcement is the chooser's to
-  catch: it pays such a branch only under threat, and otherwise withdraws the spell through
-  the engine's cancel-cast affordance. Lethal threat (`tactical_gate::under_lethal_threat`)
-  is any of: the opponents' untapped creatures could attack for the seat's life; the creatures
-  attacking it, tapped or not (CR 508.1k), would deal its life in combat damage, poison it
-  out (CR 702.90b) or deal it lethal commander damage (CR 903.10a); or the opponents' spells
-  and abilities on the stack would deal it its life or more (an unannounced X counts as
-  lethal), make it lose (CR 104.3e) or make an opponent win (CR 104.2b). The combat and stack
-  readings mirror `ComboProtectionReservePolicy`'s. g11 T19 pitched Brain Freeze to Snapback
-  with lands that could pay {1}{U}.
+  branch gives one up is not announced at all unless the seat is under lethal threat: for a
+  spell that prints an alternative cost or a branching additional cost, the tactical gate
+  casts it in simulation, reads the cost choice it reaches, and rejects the cast
+  (`search::only_combo_cards_pay_cost_choice`), so the gate's rule that announcing commits
+  the caster still holds. The combo roles and the threat are read once per gate pass. What
+  changes after the announcement is the chooser's to catch: it pays such a branch only under
+  threat, and otherwise withdraws the spell through the engine's cancel-cast affordance.
+  Lethal threat (`tactical_gate::under_lethal_threat`) is the opponents' untapped creatures
+  able to attack for the seat's life, or what is already under way against it
+  (`combo_protection::combat_or_stack_threatens_loss`, the reading
+  `ComboProtectionReservePolicy` releases protection on too): the creatures attacking it,
+  tapped or not (CR 508.1k), and the opponents' spells and abilities on the stack, together,
+  would cost it its life (a 2-power attacker and Lightning Bolt at 5 life; an unannounced X
+  counts as lethal), poison it out (CR 702.90b) or deal it lethal commander damage
+  (CR 903.10a); or a spell would make it lose (CR 104.3e) or an opponent win (CR 104.2b).
+  g11 T19 pitched Brain Freeze to Snapback with lands that could pay {1}{U}.
+  A limit: a pitch spell whose mana branch can be paid only with a self-sacrificing combo
+  permanent the seat keeps (Lotus Petal) passes the gate, since a mana branch counts as
+  payable, and `ComboHoldPolicy` then withdraws it at the payment, once a step.
 - **Self-sacrificing combo permanents are kept.** `ComboHoldPolicy` now also answers
   `ManaPayment`, `ActivateAbility` and `ActivateManaAbility`: it rejects an ability whose cost
   sacrifices or exiles its own source (CR 701.21a, CR 406.2) when that source is a card of a
@@ -974,18 +980,21 @@ Failures from the bench games of the last two waves, each fixed for its class.
   a card. It does not while the spell being paid for is itself a card of that combo, nor under
   lethal threat; the certified line plays its cards before any policy is asked. When every way
   to go on paying is rejected, for this reason or any other, the seat withdraws the spell
-  (`search::withdrawal_from_rejected_payment`), in the native chooser and in the browser's
-  score-worker selection (`select_safe_action_from_scores`) alike.
-  g13 T1 sacrificed Lotus Petal for Faerie Mastermind.
+  (`search::every_payment_rejected`). Every mana payment is decided by the session chooser;
+  the browser asks its score workers only at priority. g13 T1 sacrificed Lotus Petal for
+  Faerie Mastermind.
 - **A withdrawn cast is not announced again.** The engine forgets a withdrawn cast once
   priority passes (`cancelled_casts`), so a seat that could not finish paying announced and
   withdrew the same spell at every priority (g9 T25 to T29: Culling the Weak, 28 times). The
   session now keeps each cast the seat withdraws (`AiSession::withdrawn_casts`, the last 16 a
   seat) with a digest of the position it withdrew in (`session::cast_resources`: the turn and
-  step; the seat's life, hand, mana pool, graveyard and the exiled cards it may cast; the
-  stack's entries and their controllers; and every permanent's tapped state, power,
-  toughness and counters), and the tactical gate rejects announcing that card again while the
-  digest is unchanged. What the seat pays with and what threatens it are both in it, so a
+  step; the seat's life, player counters, hand, mana pool, graveyard and the exiled cards it
+  may cast; the stack's entries and their controllers; the attackers; and every permanent's
+  controller, tapped state, power, toughness and counters), and the tactical gate rejects
+  announcing that card again while the digest is unchanged. The browser's score workers keep
+  sessions of their own, so the main session drops their rows for such a cast before selecting
+  (`search::scores_without_withdrawn_casts`). What the seat pays with and what threatens it
+  are both in it, so a
   spell withheld at 3 life against a 2/2 is castable again once the 2/2 grows lethal. On the
   repro board (Magus of the Moon against six nonbasic lands, Llanowar Elves and Lotus Petal)
   the seat withdraws at most once a step.
@@ -1010,7 +1019,9 @@ Gates: `an_exiled_card_is_the_seats_only_while_it_may_cast_it_from_there`,
 `a_withdrawn_cast_is_remembered_for_the_resources_it_was_withdrawn_with`,
 `cast_resources_follow_the_position_the_seat_casts_in`,
 `a_withdrawn_cast_is_not_announced_again_with_the_same_resources`,
-`score_worker_selection_withdraws_when_every_payment_is_rejected`,
+`score_worker_rows_drop_a_cast_withdrawn_in_this_position`,
+`infect_and_commander_damage_count_toward_lethal_combat`,
+`combat_and_stack_damage_are_lethal_together`,
 `a_combo_card_that_sacrifices_itself_is_kept_for_the_combo`,
 `a_self_sacrificing_source_is_free_without_a_combo_or_under_lethal_threat`, and in
 `combo_execution`: `a_pitch_spell_keeps_a_combo_card_when_another_payment_exists` (control: a
