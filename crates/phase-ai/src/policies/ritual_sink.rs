@@ -32,12 +32,17 @@
 //!   that makes more (a land that taps for {C}{C}) leaves that count short,
 //!   so before a veto stands the assessment is asked again with
 //!   `reach::mana_capacity`, the engine's affordability sweep of what every
-//!   source really makes. Only a veto is re-asked, so the sweep runs only on
-//!   that path, and a capacity that over-states (a sacrifice source, mana
-//!   that can be spent only on some things) can only stand the veto down.
-//!   A ritual whose `Effect::Mana` carries non-empty `restrictions` (Cabal
-//!   Coffers-style "spend this only on…") is likewise counted toward reach as
-//!   though it were free. Both over-counts are the safe direction.
+//!   source really makes. Only a veto is re-asked: that pass can turn a veto
+//!   into a keep, never a keep into a veto, and a `Needed` from it both lifts
+//!   this veto and lets `RampTimingPolicy` award its burst-mana bonus, which
+//!   reads the same assessment. A capacity that over-states (a sacrifice
+//!   source, mana that can be spent only on some things) can only stand the
+//!   veto down. The first pass consults the same capacity before a set
+//!   costing more than the count keeps the ritual: a set the sources may
+//!   make is auto-pay probed rather than taken as beyond them. A ritual
+//!   whose `Effect::Mana` carries non-empty `restrictions` (Cabal
+//!   Coffers-style "spend this only on…") is counted toward reach as though
+//!   it were free. Each over-count is the safe direction.
 //! * A ritual whose output is not a fixed colour list — `Rite of Flame`'s
 //!   graveyard-scaled second half, any `AnyOneColor`/`Colorless` quantity
 //!   expression — is never vetoed at all, because its output is not knowable
@@ -72,7 +77,9 @@
 //!   that spends positive mana, fits reach and colours, and is legal in the
 //!   current timing window is a sink too (CR 601.2b, CR 708.4, CR 715.3a).
 //!   A card is one sink however it is cast: an alternative the AI cannot pay
-//!   yet stands for the card even when its normal cast is offered.
+//!   yet stands for the card even when its normal cast is offered, and
+//!   alternatives and kicked casts it can pay are extra prices a set may take
+//!   the card at.
 //! * Storm/prowess payoffs on our own board (Aetherflux Reservoir, Guttersnipe,
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
 //!   the mana buys. That is the last stand-down.
@@ -87,10 +94,15 @@
 //! counters, damage, cards, tokens, power and toughness — not an equip, an
 //! animation, or a keyword grant), for a sink not offered now, for a set of
 //! sinks that costs more than the AI has but no more than the ritual brings it
-//! to, and for two or more sinks that fit by count but not by colour. A spell
+//! to, and for two or more sinks the sources cannot pay together but the
+//! ritual's output can (by colour, or beyond what the sources make). A spell
 //! with nothing to answer now (a counter with no opposing spell, a combat trick
 //! outside an attack, colour hate with no target of that colour) and a card
-//! held for a combo line are not sinks that make a multi-spell turn.
+//! held for a combo line are not sinks that make a multi-spell turn. A combat
+//! trick does have an attack to answer when a sorcery-speed ritual is cast in
+//! the AI's own precombat main phase and a creature that can attack survives
+//! its sacrifice costs: that mana empties before combat (CR 106.4), so the
+//! trick is cast with it then.
 //!
 //! Perf: the card-local `is_ritual_parts` check and the output fold run first
 //! and exit every non-ritual `CastSpell` candidate before any state read beyond
@@ -98,19 +110,24 @@
 //! `available_mana` (one battlefield count), then a hand scan, a command-zone
 //! scan (a handful of objects), and one battlefield walk for activation sinks;
 //! the cast-payoff walk runs only when no sink needs the ritual. The
-//! `mana_capacity` sweep runs when the colour check needs it or before a veto,
-//! at most once per assessment, and a second sink pass follows only when it
-//! finds more mana than the count. Auto-pay probes run for a card's own cost
-//! only when the engine lists an alternative for it, for kicked costs only on
-//! cards with optional mana, and for sets only when two or more sinks are each
-//! castable now: once when they fit together by count, and at most 16 times
-//! over the sets that fit by count when all of them do not. No
+//! `mana_capacity` sweep runs when the colour check needs it, when a set costs
+//! more than the count, or before a veto, at most once per assessment, and a
+//! second sink pass follows only when it finds more mana than the count. The
+//! combat-window walk (`get_valid_attacker_ids`) runs only for a sorcery-speed
+//! ritual in the AI's own precombat main phase. Auto-pay probes run in
+//! `spell_sink` for a card's own cost only when the engine lists an
+//! alternative for it, and once per fitting alternative and kicked cost; in
+//! `sink_offered_now` once for an alternative or kicked sink; and for sets
+//! only when two or more sinks are each offered, at most 16 over at most 8
+//! prices (`COLOUR_SUBSET_PRICES`), a set's second probe (with the ritual's
+//! output, on a state clone) only when the sources cannot pay it. No
 //! `find_legal_targets`.
 
 use engine::game::casting::{
     activation_cost_before_target_selection, can_pay_cost_after_auto_tap,
     display_alternative_spell_casts, display_spell_cost, DisplayAlternativeSpellCast,
 };
+use engine::game::combat::get_valid_attacker_ids;
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
@@ -121,19 +138,20 @@ use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     cost_has_component, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
     AdditionalCost, ContinuousModification, Duration, Effect, ManaProduction, ManaSpendPermission,
-    PtValue, TargetFilter,
+    PtValue, SacrificeCost, SacrificeRequirement, TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
-use engine::types::mana::{ManaCost, ManaType, ManaTypeSet};
+use engine::types::mana::{ManaCost, ManaType, ManaTypeSet, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use std::cell::OnceCell;
 
 use super::context::PolicyContext;
-use super::effect_timing::{reactive_face_is_idle, reactive_spell_is_idle};
+use super::effect_timing::{reactive_face_is_idle, reactive_spell_is_idle_in, CombatTrickWindow};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use crate::ability_chain::collect_chain_effects;
 use crate::cast_facts::is_cast_family_action;
@@ -229,8 +247,7 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     } else {
         return RitualAssessment::NotRitual;
     };
-    let produced = output.total();
-    if produced == 0 {
+    if output.total() == 0 {
         return RitualAssessment::OutputUnknown;
     }
 
@@ -239,11 +256,17 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     //    (`display_spell_cost`, CR 601.2f) so cost reductions set both
     //    remaining reach and whether payment exhausts every counted source.
     //    `saturating_sub` handles `available_mana` counting sources rather
-    //    than solving payment, so it can read below `ritual_cost` when the
-    //    cast is nonetheless legal.
+    //    than solving payment, so it can read below the ritual's cost when
+    //    the cast is nonetheless legal.
     let available = available_mana(ctx.state, ctx.ai_player);
-    let ritual_cost = display_spell_cost(ctx.state, ctx.ai_player, ritual.id)
-        .map_or_else(|| ritual.mana_cost.mana_value(), |cost| cost.mana_value());
+    let ritual = RitualCast {
+        id: ritual.id,
+        cost: display_spell_cost(ctx.state, ctx.ai_player, ritual.id)
+            .unwrap_or_else(|| ritual.mana_cost.clone()),
+        output,
+        combat: combat_trick_window(ctx, ritual),
+        capacity: OnceCell::new(),
+    };
 
     // 3b. Colour. When paying for the ritual can use up every mana source
     //     the AI counts, the only mana left afterwards is what the ritual
@@ -253,24 +276,16 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     //     check stays count-only, the stand-down direction. So does it when
     //     a source yields more than `available_mana`'s one per source
     //     (`mana_capacity` reads every source's real yield): Dimir Aqueduct
-    //     pays the ritual's {B} and still leaves {U}. That sweep runs only
-    //     once the count alone leaves nothing spare.
-    let mut capacity = None;
-    let mut capacity_of =
-        || *capacity.get_or_insert_with(|| crate::reach::mana_capacity(ctx.state, ctx.ai_player));
-    let colors = (available <= ritual_cost && capacity_of() <= available).then(|| {
-        let mut supply = output;
-        supply.add_pool(ctx.state, ctx.ai_player);
-        supply
-    });
-    let by_count = assess_sinks(
-        ctx,
-        ritual.id,
-        available,
-        ritual_cost,
-        produced,
-        colors.as_ref(),
-    );
+    //     pays the ritual's {B} and still leaves {U}. That sweep runs here
+    //     only once the count alone leaves nothing spare, and its answer is
+    //     kept (`RitualCast::capacity`) for the set check and step 7.
+    let colors =
+        (available <= ritual.cost.mana_value() && ritual.capacity(ctx) <= available).then(|| {
+            let mut supply = output;
+            supply.add_pool(ctx.state, ctx.ai_player);
+            supply
+        });
+    let by_count = assess_sinks(ctx, &ritual, available, colors.as_ref());
     if !matches!(
         by_count,
         RitualAssessment::NoSink { .. } | RitualAssessment::Unneeded { .. }
@@ -280,36 +295,147 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     // 7. A source that makes more than one mana (CR 106.1) leaves the count
     //    short. Before vetoing, ask again with what the sources really make
     //    (`mana_capacity`, the engine's affordability sweep). Only a veto
-    //    is re-asked, so a capacity that over-states can only stand the veto
-    //    down. A source to spare beyond the count also leaves mana after the
-    //    ritual's own cost, so colour stays count-only (step 3b).
-    let capacity = capacity_of();
+    //    is re-asked, so this pass can turn a veto into a keep and never a
+    //    keep into a veto; a capacity that over-states can only stand the
+    //    veto down. A `Needed` from this pass both lifts this policy's veto
+    //    and lets `RampTimingPolicy` award its burst-mana bonus, which reads
+    //    the same assessment. A source to spare beyond the count also leaves
+    //    mana after the ritual's own cost, so colour stays count-only (step
+    //    3b).
+    let capacity = ritual.capacity(ctx);
     if capacity <= available {
         return by_count;
     }
-    assess_sinks(ctx, ritual.id, capacity, ritual_cost, produced, None)
+    assess_sinks(ctx, &ritual, capacity, None)
+}
+
+/// The ritual being assessed: what it costs and adds, the window a combat
+/// trick bought with its mana answers in, and, once asked for, what the AI's
+/// sources really make.
+struct RitualCast {
+    id: ObjectId,
+    /// CR 601.2f: its effective cost, else its printed cost.
+    cost: ManaCost,
+    output: ManaSupply,
+    combat: CombatTrickWindow,
+    capacity: OnceCell<u32>,
+}
+
+impl RitualCast {
+    /// What the AI's sources make (`reach::mana_capacity`, the engine's
+    /// affordability sweep of every source's real yield), swept at most once
+    /// per assessment.
+    fn capacity(&self, ctx: &PolicyContext<'_>) -> u32 {
+        *self
+            .capacity
+            .get_or_init(|| crate::reach::mana_capacity(ctx.state, ctx.ai_player))
+    }
+}
+
+/// CR 106.4 + CR 307.1 + CR 508.1a: the window a combat trick bought with the
+/// ritual's mana answers in. A ritual cast at sorcery speed in the AI's own
+/// precombat main phase makes mana that empties when that phase ends, so a
+/// trick it buys is cast before combat: it has an attack to come when a
+/// creature the AI controls can attack and survives paying the ritual's
+/// sacrifice costs (CR 601.2h). Any other ritual can wait for the attack
+/// itself, so a trick needs one under way.
+fn combat_trick_window(ctx: &PolicyContext<'_>, ritual: &GameObject) -> CombatTrickWindow {
+    let sorcery_speed =
+        !ritual.card_types.core_types.contains(&CoreType::Instant) && !has_flash(ritual);
+    if !sorcery_speed
+        || ctx.state.phase != Phase::PreCombatMain
+        || turn_decision_maker(ctx.state) != ctx.ai_player
+    {
+        return CombatTrickWindow::AttackUnderWay;
+    }
+    let mut sacrifices = Vec::new();
+    if let Some(AdditionalCost::Required(cost)) = &ritual.additional_cost {
+        collect_sacrifice_costs(cost, &mut sacrifices);
+    }
+    let attack_survives = get_valid_attacker_ids(ctx.state)
+        .into_iter()
+        .any(|attacker| {
+            ctx.state
+                .objects
+                .get(&attacker)
+                .is_some_and(|obj| obj.controller == ctx.ai_player)
+                && sacrifices
+                    .iter()
+                    .all(|sacrifice| sacrifice_spares(ctx, ritual.id, sacrifice, attacker))
+        });
+    if attack_survives {
+        CombatTrickWindow::AttackToCome
+    } else {
+        CombatTrickWindow::AttackUnderWay
+    }
+}
+
+/// Every sacrifice among `cost`'s parts.
+fn collect_sacrifice_costs<'a>(cost: &'a AbilityCost, sacrifices: &mut Vec<&'a SacrificeCost>) {
+    match cost {
+        AbilityCost::Sacrifice(sacrifice) => sacrifices.push(sacrifice),
+        AbilityCost::Composite { costs } => {
+            for part in costs {
+                collect_sacrifice_costs(part, sacrifices);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// CR 701.21a: whether `sacrifice` can be paid without `kept`: "sacrifice all"
+/// takes it only when it matches, and a counted sacrifice needs enough other
+/// matching permanents the AI controls. A sacrifice bounded by a total
+/// (power, mana value) is taken as one permanent.
+fn sacrifice_spares(
+    ctx: &PolicyContext<'_>,
+    ritual: ObjectId,
+    sacrifice: &SacrificeCost,
+    kept: ObjectId,
+) -> bool {
+    let filter_context = FilterContext::from_source(ctx.state, ritual);
+    let matches =
+        |id: ObjectId| matches_target_filter(ctx.state, id, &sacrifice.target, &filter_context);
+    let needed = match &sacrifice.requirement {
+        SacrificeRequirement::All => return !matches(kept),
+        SacrificeRequirement::ObjectCount { bounds } => bounds.min_count(),
+        SacrificeRequirement::Variable => 0,
+        SacrificeRequirement::Aggregate { .. } => 1,
+    };
+    ctx.state
+        .battlefield
+        .iter()
+        .filter(|&&id| id != kept)
+        .filter(|&&id| {
+            ctx.state
+                .objects
+                .get(&id)
+                .is_some_and(|obj| obj.controller == ctx.ai_player)
+                && matches(id)
+        })
+        .take(needed)
+        .count()
+        >= needed
 }
 
 /// Steps 4–6 of [`assess_ritual_cast`] with `available` mana before the ritual:
 /// whether something in this window needs what the ritual adds.
 fn assess_sinks(
     ctx: &PolicyContext<'_>,
-    ritual_id: ObjectId,
+    ritual: &RitualCast,
     available: u32,
-    ritual_cost: u32,
-    produced: u32,
     colors: Option<&ManaSupply>,
 ) -> RitualAssessment {
     let reach = available
-        .saturating_sub(ritual_cost)
-        .saturating_add(produced);
+        .saturating_sub(ritual.cost.mana_value())
+        .saturating_add(ritual.output.total());
 
     // 4–6. Everything the mana could buy in this window: hand cards, a
     //      commander in the command zone (CR 903.8), and mana-costed
     //      activations on our own battlefield.
     let mut sinks = Vec::new();
-    collect_hand_sinks(ctx, ritual_id, reach, colors, &mut sinks);
-    collect_commander_sinks(ctx, reach, colors, &mut sinks);
+    collect_hand_sinks(ctx, ritual, reach, colors, &mut sinks);
+    collect_commander_sinks(ctx, ritual.combat, reach, colors, &mut sinks);
     collect_activation_sinks(ctx, reach, &mut sinks);
 
     let pays_off_casts = || {
@@ -326,7 +452,7 @@ fn assess_sinks(
             RitualAssessment::NoSink { reach }
         };
     }
-    if let Some(kind) = sink_needing_the_ritual(ctx, &sinks, available, reach) {
+    if let Some(kind) = sink_needing_the_ritual(ctx, ritual, &sinks, available, reach) {
         return RitualAssessment::Needed(kind);
     }
     // A storm or prowess payoff makes the cast itself the value, whatever the
@@ -346,10 +472,12 @@ struct Sink {
     /// What it costs, by mana value (CR 202.3), after cost modification.
     mana_value: u32,
     demand: SinkDemand,
-    /// Costs of the same cast with optional mana paid too (kicker, CR
-    /// 702.33a), each within reach and payable now on its own: more prices a
-    /// set may take this sink at. Empty for anything without optional mana.
-    kicked: Vec<ManaCost>,
+    /// Other prices an offered spell can be had for: its alternative casts
+    /// (CR 601.2b) and its own face with optional mana paid too (kicker, CR
+    /// 702.33a), each fitting reach and colours and payable now on its own,
+    /// none equal to its own cost or to another, cheapest first. A set may
+    /// take this sink at any one of them. Empty for anything else.
+    extra_prices: Vec<ManaCost>,
 }
 
 /// Where a sink's cost comes from.
@@ -389,24 +517,28 @@ enum SinkDemand {
 /// open-ended, or when it is not offered as a legal action right now (the
 /// engine could not pay for it without the ritual — the stand-down direction
 /// when it was withheld for another reason). Two or more live sinks need it
-/// when some of them together cost more than `available` but no more than
-/// `reach`, at their effective costs ([`effective_sink_cost`]), or when two
-/// or more fit `available` by count but not together by colour (an auto-pay
-/// probe of their summed costs, CR 601.2h).
+/// as a set, each taken at one of its prices: its effective cost
+/// ([`effective_sink_cost`]) or one of its extra prices ([`Sink::extra_prices`]:
+/// an alternative cast or a kicked cast, each payable now on its own). A set
+/// needs the ritual when it costs more than the AI's sources make and no more
+/// than `reach`, or when the sources make enough by count but cannot pay it
+/// and the ritual's output can ([`some_set_only_the_ritual_pays`]).
 ///
 /// A sink is live unless it is a spell with nothing to answer now
-/// ([`reactive_spell_is_idle`]), or a card the seat holds for a combo it is
-/// putting together ([`crate::combo::plan::PursuitView::holds`]): neither is
-/// cast for what the ritual makes now.
+/// ([`reactive_spell_is_idle_in`], in the ritual's combat window), or a card
+/// the seat holds for a combo it is putting together
+/// ([`crate::combo::plan::PursuitView::holds`]): neither is cast for what the
+/// ritual makes now.
 fn sink_needing_the_ritual(
     ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
     sinks: &[Sink],
     available: u32,
     reach: u32,
 ) -> Option<&'static str> {
     let live: Vec<&Sink> = sinks
         .iter()
-        .filter(|sink| sink_is_live(ctx, sink))
+        .filter(|sink| sink_is_live(ctx, ritual.combat, sink))
         .collect();
     if let Some(storm) = live
         .iter()
@@ -423,7 +555,8 @@ fn sink_needing_the_ritual(
     if let Some(unoffered) = live.iter().find(|sink| !sink_offered_now(ctx, sink)) {
         return Some(unoffered.kind);
     }
-    // One offered sink is castable as it is; only a set can need the ritual.
+    // One offered sink is castable as it is, at any of its prices; only a set
+    // can need the ritual.
     if live.len() < 2 {
         return None;
     }
@@ -431,33 +564,38 @@ fn sink_needing_the_ritual(
         .iter()
         .map(|sink| {
             let mut costs = vec![effective_sink_cost(ctx, sink)];
-            costs.extend(sink.kicked.iter().cloned());
+            costs.extend(sink.extra_prices.iter().cloned());
             PricedSink {
                 object: sink.object,
                 costs,
             }
         })
         .collect();
-    let fullest = |priced: &PricedSink| priced.costs.last().map_or(0, ManaCost::mana_value);
-    let total = priced
+    let totals = set_totals(&priced, reach);
+    // `available_mana` counts sources; a source that makes more than one mana
+    // (CR 106.1) can pay a set above that count, so a set costing more is
+    // taken as beyond the sources only above what they really make.
+    let sources_make = if totals
         .iter()
-        .fold(0u32, |sum, priced| sum.saturating_add(fullest(priced)));
-    let unlocks_a_set = if total > available {
-        some_subset_costs_between(&priced, available, reach)
-            || some_affordable_subset_fails_on_colour(ctx, &priced, available)
+        .skip(available as usize + 1)
+        .any(|&reached| reached)
+    {
+        ritual.capacity(ctx).max(available)
     } else {
-        !costs_payable_together(
-            ctx,
-            live[0].object,
-            priced.iter().filter_map(|priced| priced.costs.last()),
-        )
+        available
     };
-    unlocks_a_set.then_some(live[0].kind)
+    let beyond_the_sources = totals
+        .iter()
+        .skip(sources_make as usize + 1)
+        .any(|&reached| reached);
+    (beyond_the_sources
+        || some_set_only_the_ritual_pays(ctx, ritual, &priced, sources_make.min(reach)))
+    .then_some(live[0].kind)
 }
 
-/// A live sink the engine offers now, with the prices it can be had for now,
-/// cheapest first: its effective cost, then any kicked costs the lands pay
-/// on their own ([`Sink::kicked`]). A set takes at most one price per sink.
+/// A live sink the engine offers now, with the prices it can be had for now:
+/// its effective cost, then its extra prices ([`Sink::extra_prices`]). A set
+/// takes at most one price per sink.
 struct PricedSink {
     object: ObjectId,
     costs: Vec<ManaCost>,
@@ -483,21 +621,31 @@ fn effective_sink_cost(ctx: &PolicyContext<'_>, sink: &Sink) -> ManaCost {
     }
 }
 
-/// How many prices [`some_affordable_subset_fails_on_colour`] combines, and
-/// how many auto-pay probes it may spend.
+/// How many prices [`some_set_only_the_ritual_pays`] combines, and how many
+/// auto-pay probes it may spend.
 const COLOUR_SUBSET_PRICES: usize = 8;
 const COLOUR_SUBSET_PROBES: usize = 16;
 
-/// Whether two or more of `live` that fit `available` by count cannot be paid
-/// together by colour (CR 601.2h): with three {R}{R} spells and two Mountains
-/// beside two Islands, any two of them need {R}{R}{R}{R}. Each sink takes one
-/// of its prices; every sink's own cost is considered before any kicked cost.
-/// Checks smallest sets first, within the probe budget
-/// ([`COLOUR_SUBSET_PRICES`] prices, [`COLOUR_SUBSET_PROBES`] probes).
-fn some_affordable_subset_fails_on_colour(
+/// Whether some set of two or more of `live`, each at one of its prices,
+/// costs no more than `sources_make` by mana value, is not payable now, and
+/// is payable once the ritual has been cast and its output added (CR 601.2h).
+/// Two cases. By colour: with three {R}{R} spells on two Mountains and two
+/// Islands, any two of them need {R}{R}{R}{R}, which Pyretic Ritual pays and
+/// the lands do not, while Dark Ritual's {B}{B}{B} pays neither. By count:
+/// `sources_make` can be [`RitualCast::capacity`], which over-states what a
+/// sacrifice source or restricted mana pays, so a set it covers is probed
+/// rather than taken as payable.
+///
+/// The probe with the ritual adds its output to the pool and pays its cost
+/// beside the set, so the output may pay the ritual's own cost: an
+/// over-statement of what it unlocks, the stand-down direction. Checks every
+/// sink's own cost before any extra price ([`COLOUR_SUBSET_PRICES`] prices)
+/// and smallest sets first, within [`COLOUR_SUBSET_PROBES`] probes.
+fn some_set_only_the_ritual_pays(
     ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
     live: &[PricedSink],
-    available: u32,
+    sources_make: u32,
 ) -> bool {
     let mut prices: Vec<(usize, usize, &ManaCost)> = live
         .iter()
@@ -510,7 +658,7 @@ fn some_affordable_subset_fails_on_colour(
                 .map(move |(option, cost)| (sink, option, cost))
         })
         .collect();
-    // Stable: every sink's own cost (option 0) ahead of its kicked ones.
+    // Stable: every sink's own cost (option 0) ahead of its extra prices.
     prices.sort_by_key(|(_, option, _)| *option);
     prices.truncate(COLOUR_SUBSET_PRICES);
     let prices: Vec<(usize, &ManaCost)> = prices
@@ -524,7 +672,7 @@ fn some_affordable_subset_fails_on_colour(
             .filter(move |(index, _)| mask & (1 << index) != 0)
             .map(|(_, price)| *price)
     };
-    let mut subsets: Vec<u32> = (1u32..(1 << prices.len()))
+    let mut sets: Vec<u32> = (1u32..(1 << prices.len()))
         .filter(|mask| {
             let sinks: Vec<usize> = chosen(*mask).map(|(sink, _)| sink).collect();
             let distinct = sinks
@@ -533,40 +681,77 @@ fn some_affordable_subset_fails_on_colour(
                 .all(|(index, sink)| !sinks[..index].contains(sink));
             let cost =
                 chosen(*mask).fold(0u32, |sum, (_, cost)| sum.saturating_add(cost.mana_value()));
-            sinks.len() >= 2 && distinct && cost <= available
+            sinks.len() >= 2 && distinct && cost <= sources_make
         })
         .collect();
-    subsets.sort_by_key(|mask| mask.count_ones());
-    subsets.into_iter().take(COLOUR_SUBSET_PROBES).any(|mask| {
+    sets.sort_by_key(|mask| mask.count_ones());
+    let mut probes = COLOUR_SUBSET_PROBES;
+    for mask in sets {
         let (first, _) = chosen(mask).next().expect("a set of two or more");
-        !costs_payable_together(ctx, live[first].object, chosen(mask).map(|(_, cost)| cost))
-    })
+        let source = live[first].object;
+        let combined = sum_mana_costs(chosen(mask).map(|(_, cost)| cost));
+        let Some(left) = probes.checked_sub(1) else {
+            return false;
+        };
+        probes = left;
+        if can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, source, &combined) {
+            continue;
+        }
+        let Some(left) = probes.checked_sub(1) else {
+            return false;
+        };
+        probes = left;
+        if payable_with_the_ritual(ctx, ritual, source, &combined) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Whether some of `sinks` together cost more than `available` and no more
-/// than `reach`, each at one of its prices: a set of casts the ritual makes
-/// affordable. A subset-sum over mana values no larger than `reach`.
-fn some_subset_costs_between(sinks: &[PricedSink], available: u32, reach: u32) -> bool {
-    let mut affordable = vec![false; reach as usize + 1];
-    affordable[0] = true;
+/// CR 106.4 + CR 601.2h: whether `cost` and the ritual's own cost are payable
+/// together once the ritual's output is in the AI's pool.
+fn payable_with_the_ritual(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    source: ObjectId,
+    cost: &ManaCost,
+) -> bool {
+    let mut with_output = ctx.state.clone();
+    let Some(player) = with_output.players.get_mut(ctx.ai_player.0 as usize) else {
+        return false;
+    };
+    for mana_type in ManaType::ALL {
+        for _ in 0..ritual.output.0[mana_type as usize] {
+            player
+                .mana_pool
+                .add(ManaUnit::new(mana_type, ritual.id, false, Vec::new()));
+        }
+    }
+    let both = sum_mana_costs([cost, &ritual.cost]);
+    can_pay_cost_after_auto_tap(&with_output, ctx.ai_player, source, &both)
+}
+
+/// Which totals up to `reach` some set of `sinks` costs by mana value, each
+/// at one of its prices: a subset-sum, indexed by total.
+fn set_totals(sinks: &[PricedSink], reach: u32) -> Vec<bool> {
+    let mut reached = vec![false; reach as usize + 1];
+    reached[0] = true;
     for priced in sinks {
-        let before = affordable.clone();
+        let before = reached.clone();
         for cost in &priced.costs {
             let cost = cost.mana_value() as usize;
-            for total in cost..affordable.len() {
-                affordable[total] = affordable[total] || before[total - cost];
+            for total in cost..reached.len() {
+                reached[total] = reached[total] || before[total - cost];
             }
         }
     }
-    affordable
-        .iter()
-        .enumerate()
-        .any(|(total, reached)| *reached && total > available as usize)
+    reached
 }
 
 /// See [`sink_needing_the_ritual`]: activations are always live; a spell is
-/// live unless it is reactive with nothing to answer, or held for a combo.
-fn sink_is_live(ctx: &PolicyContext<'_>, sink: &Sink) -> bool {
+/// live unless it is reactive with nothing to answer in `combat`, or held
+/// for a combo.
+fn sink_is_live(ctx: &PolicyContext<'_>, combat: CombatTrickWindow, sink: &Sink) -> bool {
     if matches!(sink.source, SinkSource::Activation { .. }) {
         return true;
     }
@@ -578,7 +763,7 @@ fn sink_is_live(ctx: &PolicyContext<'_>, sink: &Sink) -> bool {
     if matches!(
         sink.source,
         SinkSource::Spell { .. } | SinkSource::Kicked { .. }
-    ) && reactive_spell_is_idle(ctx.state, ctx.ai_player, obj)
+    ) && reactive_spell_is_idle_in(ctx.state, ctx.ai_player, obj, combat)
     {
         return false;
     }
@@ -614,18 +799,6 @@ fn cast_offered_now(ctx: &PolicyContext<'_>, object: ObjectId) -> bool {
     ctx.decision.candidates.iter().any(|candidate| {
         is_cast_family_action(&candidate.action) && candidate.action.source_object() == Some(object)
     })
-}
-
-/// CR 601.2f + CR 601.2h: whether the AI's current mana pays every live sink at
-/// once — their costs, coloured pips included, summed into one cost and probed
-/// with the engine's auto-payer.
-fn costs_payable_together<'a>(
-    ctx: &PolicyContext<'_>,
-    source: ObjectId,
-    costs: impl IntoIterator<Item = &'a ManaCost>,
-) -> bool {
-    let combined = sum_mana_costs(costs);
-    can_pay_cost_after_auto_tap(ctx.state, ctx.ai_player, source, &combined)
 }
 
 /// The costs paid together as one: their coloured pips and generic summed.
@@ -956,8 +1129,9 @@ fn alternative_casts(
     reach: u32,
     colors: Option<&ManaSupply>,
     main_phase: bool,
+    combat: CombatTrickWindow,
 ) -> Vec<ManaCost> {
-    drop_idle_alternative_casts(ctx, obj, &mut alternatives);
+    drop_idle_alternative_casts(ctx, obj, combat, &mut alternatives);
     let mut costs: Vec<ManaCost> = alternatives
         .into_iter()
         .filter(|alt| {
@@ -978,8 +1152,8 @@ fn alternative_casts(
     costs
 }
 
-/// Drops the alternative casts with nothing to answer now
-/// ([`reactive_face_is_idle`]). CR 709.3b + CR 712.8f + CR 715.3b + CR
+/// Drops the alternative casts with nothing to answer now in the ritual's
+/// combat window ([`reactive_face_is_idle`]). CR 709.3b + CR 712.8f + CR 715.3b + CR
 /// 720.3b: an Adventure, an Omen, or the back face of a split or modal
 /// double-faced card is cast with that face's characteristics alone, so it is
 /// judged on that face; any other alternative casts the card's own face and
@@ -987,9 +1161,10 @@ fn alternative_casts(
 fn drop_idle_alternative_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
+    combat: CombatTrickWindow,
     alternatives: &mut Vec<DisplayAlternativeSpellCast>,
 ) {
-    let front_idle = reactive_spell_is_idle(ctx.state, ctx.ai_player, obj);
+    let front_idle = reactive_spell_is_idle_in(ctx.state, ctx.ai_player, obj, combat);
     let Some(face) = &obj.back_face else {
         if front_idle {
             alternatives.clear();
@@ -1002,6 +1177,7 @@ fn drop_idle_alternative_casts(
         &face.card_types,
         face.keywords.contains(&Keyword::Flash),
         &face.abilities,
+        combat,
     );
     if front_idle == face_idle {
         if front_idle {
@@ -1028,13 +1204,17 @@ fn drop_idle_alternative_casts(
 /// normal cast counts as offered only when its own cost is payable now. When
 /// it is, a fitting alternative the AI cannot pay yet stands for the card
 /// instead, then a kicked cast it cannot pay yet ([`optional_additional_mana`]):
-/// that cast is the one the ritual buys.
+/// that cast is the one the ritual buys. When every fitting alternative and
+/// kicked cast is payable on its own, they are the sink's extra prices
+/// ([`Sink::extra_prices`]), since two of them may still not be payable
+/// together. Each fitting alternative and kicked cost is probed once.
 fn spell_sink(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     printed_total_mv: u32,
     reach: u32,
     colors: Option<&ManaSupply>,
+    combat: CombatTrickWindow,
     kind: &'static str,
 ) -> Option<Sink> {
     let main_phase = own_main_phase(ctx);
@@ -1049,11 +1229,11 @@ fn spell_sink(
         let (mana_value, open_ended) = (mana.mana_value(), mana.has_x());
         (SinkSource::AlternativeCast { mana }, mana_value, open_ended)
     };
-    let mut kicked_options = Vec::new();
+    let mut extra_prices = Vec::new();
     let (source, mana_value, open_ended) = match normal {
         None => {
             let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
-            let mana = alternative_casts(ctx, obj, alternatives, reach, colors, main_phase)
+            let mana = alternative_casts(ctx, obj, alternatives, reach, colors, main_phase, combat)
                 .into_iter()
                 .next()?;
             alternative_sink(mana)
@@ -1069,21 +1249,20 @@ fn spell_sink(
             // the offer is for the card's own cost.
             if !alternatives.is_empty() && !payable_now(&cost) {
                 (SinkSource::Spell { offered: false }, mana_value, has_x)
-            } else if let Some(mana) =
-                alternative_casts(ctx, obj, alternatives, reach, colors, main_phase)
-                    .into_iter()
-                    // An {X} alternative takes whatever the ritual adds,
-                    // however little X the AI could pay now.
-                    .find(|mana| mana.has_x() || !payable_now(mana))
-            {
-                alternative_sink(mana)
             } else {
-                match optional_additional_mana(obj) {
-                    OptionalMana::Repeatable => {
-                        (SinkSource::Spell { offered: true }, mana_value, true)
-                    }
-                    OptionalMana::Once(ways) => {
-                        let mut fitting: Vec<ManaCost> = ways
+                let mut fitting =
+                    alternative_casts(ctx, obj, alternatives, reach, colors, main_phase, combat);
+                // An {X} alternative takes whatever the ritual adds, however
+                // little X the AI could pay now.
+                if let Some(index) = fitting
+                    .iter()
+                    .position(|mana| mana.has_x() || !payable_now(mana))
+                {
+                    alternative_sink(fitting.swap_remove(index))
+                } else {
+                    let optional = optional_additional_mana(obj);
+                    let mut kicked: Vec<ManaCost> = match &optional {
+                        OptionalMana::Once(ways) => ways
                             .iter()
                             .map(|extra| sum_mana_costs([&cost, extra]))
                             .filter(|kicked| {
@@ -1092,23 +1271,27 @@ fn spell_sink(
                                         supply_covers_cost(ctx, supply, obj.id, kicked)
                                     })
                             })
-                            .collect();
-                        match fitting.iter().position(|kicked| !payable_now(kicked)) {
-                            Some(index) => {
-                                let kicked = fitting.swap_remove(index);
-                                let kicked_value = kicked.mana_value();
-                                (SinkSource::Kicked { mana: kicked }, kicked_value, false)
-                            }
-                            // Each kicked cast is payable on its own, but
-                            // maybe not beside another sink: a set may
-                            // price this one at any of them.
-                            None => {
-                                kicked_options = fitting;
-                                (SinkSource::Spell { offered: true }, mana_value, has_x)
+                            .collect(),
+                        OptionalMana::None | OptionalMana::Repeatable => Vec::new(),
+                    };
+                    if let Some(index) = kicked.iter().position(|kicked| !payable_now(kicked)) {
+                        let mana = kicked.swap_remove(index);
+                        let kicked_value = mana.mana_value();
+                        (SinkSource::Kicked { mana }, kicked_value, false)
+                    } else {
+                        // Each fitting alternative and kicked cast is payable
+                        // on its own, but maybe not beside another sink: a
+                        // set may price this one at any of them.
+                        fitting.extend(kicked);
+                        for price in fitting {
+                            if price != cost && !extra_prices.contains(&price) {
+                                extra_prices.push(price);
                             }
                         }
+                        extra_prices.sort_by_key(ManaCost::mana_value);
+                        let open_ended = has_x || matches!(optional, OptionalMana::Repeatable);
+                        (SinkSource::Spell { offered: true }, mana_value, open_ended)
                     }
-                    OptionalMana::None => (SinkSource::Spell { offered: true }, mana_value, has_x),
                 }
             }
         }
@@ -1128,7 +1311,7 @@ fn spell_sink(
         source,
         mana_value,
         demand,
-        kicked: kicked_options,
+        extra_prices,
     })
 }
 
@@ -1193,7 +1376,7 @@ fn optional_additional_mana(obj: &GameObject) -> OptionalMana {
 }
 
 /// Every nonland card in hand (or a card castable through an alternative
-/// method, such as a Morph land) other than `ritual_id` that costs at most
+/// method, such as a Morph land) other than the ritual that costs at most
 /// `reach` AND can legally be cast in this window.
 ///
 /// CR 304.1 + CR 702.8a: an instant, or a card with flash, is castable whenever
@@ -1211,7 +1394,7 @@ fn optional_additional_mana(obj: &GameObject) -> OptionalMana {
 /// have its coloured pips covered by it.
 fn collect_hand_sinks(
     ctx: &PolicyContext<'_>,
-    ritual_id: ObjectId,
+    ritual: &RitualCast,
     reach: u32,
     colors: Option<&ManaSupply>,
     sinks: &mut Vec<Sink>,
@@ -1223,7 +1406,7 @@ fn collect_hand_sinks(
         player
             .hand
             .iter()
-            .filter(|&&oid| oid != ritual_id)
+            .filter(|&&oid| oid != ritual.id)
             .filter_map(|oid| ctx.state.objects.get(oid))
             .filter(|obj| !is_mana_producer_spell(obj))
             .filter_map(|obj| {
@@ -1233,6 +1416,7 @@ fn collect_hand_sinks(
                     obj.mana_cost.mana_value(),
                     reach,
                     colors,
+                    ritual.combat,
                     "ritual_sink_present",
                 )
             }),
@@ -1262,6 +1446,7 @@ fn castable_in_window(obj: &GameObject, main_phase: bool) -> bool {
 /// is part of the price the ritual has to cover.
 fn collect_commander_sinks(
     ctx: &PolicyContext<'_>,
+    combat: CombatTrickWindow,
     reach: u32,
     colors: Option<&ManaSupply>,
     sinks: &mut Vec<Sink>,
@@ -1285,6 +1470,7 @@ fn collect_commander_sinks(
                     printed_with_tax,
                     reach,
                     colors,
+                    combat,
                     "ritual_sink_commander",
                 )
             }),
@@ -1343,7 +1529,7 @@ fn collect_activation_sinks(ctx: &PolicyContext<'_>, reach: u32, sinks: &mut Vec
                 source: SinkSource::Activation { index, mana },
                 mana_value,
                 demand,
-                kicked: Vec::new(),
+                extra_prices: Vec::new(),
             });
         }
     }
@@ -4079,5 +4265,229 @@ You can spend mana of any type to cast creature spells.";
             cost(2, vec![ManaCostShard::Black; 2]),
         );
         assert!(casts(&state, ritual), "the ritual into a four-drop is kept");
+    }
+
+    /// CR 601.2b + CR 715.3: two {W} creatures with {2}{W} Adventures on two
+    /// Swamps and two Plains. Each card is payable now at either price, but
+    /// both Adventures together cost six, which only Dark Ritual makes, so it
+    /// is kept. Four Swamps and two Plains pay both without it.
+    #[test]
+    fn payable_alternative_casts_count_toward_a_set_the_ritual_funds() {
+        let board = |swamps: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            for _ in 0..2 {
+                scenario.add_basic_land(P0, ManaColor::White);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let adventurers = ["First Adventurer", "Second Adventurer"].map(|name| {
+                scenario
+                    .add_creature_to_hand(P0, name, 1, 1)
+                    .with_mana_cost(cost(0, vec![ManaCostShard::White]))
+                    .id()
+            });
+            let mut state = scenario.build().state().clone();
+            for adventurer in adventurers {
+                give_adventure(
+                    &mut state,
+                    adventurer,
+                    cost(2, vec![ManaCostShard::White]),
+                    CoreType::Sorcery,
+                );
+            }
+            let offers = adventurers.map(|adventurer| offer_cast(&state, adventurer));
+            (state, ritual, offers)
+        };
+        let (state, ritual, offers) = board(2);
+        assert!(
+            can_pay_cost_after_auto_tap(
+                &state,
+                P0,
+                offers_object(&offers),
+                &cost(2, vec![ManaCostShard::White])
+            ),
+            "reach guard: each Adventure is payable now"
+        );
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+        let (state, ritual, offers) = board(4);
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 106.4: a sorcery ritual that sacrifices a creature for {R}{R}{R},
+    /// cast on one Mountain in the AI's precombat main phase, makes mana that
+    /// empties before combat, so a {2}{R} pump bought with it is cast now. It
+    /// is kept while a creature that can attack survives the sacrifice. It is
+    /// rejected when the only attacker would be sacrificed, when no creature
+    /// can attack, and when the ritual is an instant that could wait for the
+    /// attack.
+    #[test]
+    fn sorcery_ritual_keeps_a_combat_trick_for_an_attack_to_come() {
+        const OFFERING_TEXT: &str =
+            "As an additional cost to cast this spell, sacrifice a creature.\nAdd {R}{R}{R}.";
+        let board = |instant: bool, attacker_ready: bool, fodder: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Red);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Offering", instant, OFFERING_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Red]))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Pump",
+                    true,
+                    "Target creature gets +3/+0 until end of turn.",
+                )
+                .with_mana_cost(cost(2, vec![ManaCostShard::Red]));
+            let attacker = scenario.add_creature(P0, "Attacker", 2, 2).id();
+            let fodder = fodder.then(|| scenario.add_creature(P0, "Fodder", 1, 1).id());
+            let mut state = scenario.build().state().clone();
+            state.objects.get_mut(&attacker).unwrap().summoning_sick = !attacker_ready;
+            // The fodder came under the AI's control this turn: it cannot attack.
+            if let Some(fodder) = fodder {
+                state.objects.get_mut(&fodder).unwrap().summoning_sick = true;
+            }
+            (state, ritual)
+        };
+        let (state, ritual) = board(false, true, true);
+        assert!(
+            matches!(
+                &state.objects[&ritual].additional_cost,
+                Some(AdditionalCost::Required(AbilityCost::Sacrifice(_)))
+            ),
+            "reach guard: the sacrifice parses as an additional cost"
+        );
+        assert_neutral(verdict_offering(&state, ritual, &[]), "ritual_sink_present");
+        for (instant, attacker_ready, fodder) in [
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let (state, ritual) = board(instant, attacker_ready, fodder);
+            assert_rejected(
+                verdict_offering(&state, ritual, &[]),
+                "ritual_sink_unneeded",
+            );
+        }
+    }
+
+    /// Two lands that each tap for {C}{C} beside two Swamps make six mana from
+    /// four sources. Two {2}{B} creatures cost six together: more than the
+    /// four sources by count, but the lands pay both, so Dark Ritual is
+    /// rejected. Four lands that tap for one make four, and the pair needs
+    /// the ritual.
+    #[test]
+    fn a_set_the_sources_already_pay_does_not_keep_the_ritual() {
+        let board = |land_text: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            for name in ["First Waste", "Second Waste"] {
+                scenario.add_land_from_oracle(P0, name, land_text);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let creatures = ["First Follow Up", "Second Follow Up"].map(|name| {
+                scenario
+                    .add_creature_to_hand(P0, name, 2, 2)
+                    .with_mana_cost(cost(2, vec![ManaCostShard::Black]))
+                    .id()
+            });
+            let state = scenario.build().state().clone();
+            let offers = creatures.map(|creature| offer_cast(&state, creature));
+            (state, ritual, offers)
+        };
+        let (state, ritual, offers) = board("{T}: Add {C}{C}.");
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+        let (state, ritual, offers) = board("{T}: Add {C}.");
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+    }
+
+    /// CR 601.2h: an {R} instant with kicker {G} beside a {G} instant on three
+    /// Mountains, a Forest, and a Swamp. Kicked beside the other they need
+    /// {G}{G}, which the one Forest does not make and Dark Ritual's {B}{B}{B}
+    /// does not add, so the ritual is rejected; so it is without the Swamp
+    /// that pays for it. A ritual that adds {G} pays the pair, and is kept.
+    #[test]
+    fn a_colour_failure_keeps_only_a_ritual_whose_output_pays_it() {
+        let board = |swamp: bool, ritual_text: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for colour in [
+                ManaColor::Red,
+                ManaColor::Red,
+                ManaColor::Red,
+                ManaColor::Green,
+            ] {
+                scenario.add_basic_land(P0, colour);
+            }
+            if swamp {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Ritual", true, ritual_text)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let burst = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Burst",
+                    true,
+                    "Kicker {G}\nBurst deals 2 damage to any target.",
+                )
+                .with_mana_cost(cost(0, vec![ManaCostShard::Red]))
+                .id();
+            let zap = scenario
+                .add_spell_to_hand_from_oracle(P0, "Zap", true, "Zap deals 2 damage to any target.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Green]))
+                .id();
+            let state = scenario.build().state().clone();
+            let offers = [offer_cast(&state, burst), offer_cast(&state, zap)];
+            (state, ritual, offers)
+        };
+        let (state, ritual, offers) = board(true, DARK_RITUAL_TEXT);
+        assert!(
+            matches!(
+                state.objects[&offers_object(&offers)].additional_cost,
+                Some(AdditionalCost::Kicker { .. })
+            ),
+            "reach guard: the kicker parses"
+        );
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+        let (state, ritual, offers) = board(false, DARK_RITUAL_TEXT);
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+        let (state, ritual, offers) = board(true, "Add {G}.");
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
     }
 }

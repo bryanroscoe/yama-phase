@@ -591,16 +591,41 @@ pub(super) fn reactive_spell_is_idle(
     player: PlayerId,
     object: &GameObject,
 ) -> bool {
+    reactive_spell_is_idle_in(state, player, object, CombatTrickWindow::AttackUnderWay)
+}
+
+/// When a combat trick has its answer ([`ReactiveMode::CombatTrick`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CombatTrickWindow {
+    /// An attack under way, from declare attackers until regular combat
+    /// damage is dealt.
+    AttackUnderWay,
+    /// An attack still to come this turn: the trick is cast in the main phase
+    /// before combat with mana that empties when that phase ends (CR 106.4),
+    /// so it cannot wait for the attack, and a creature that can attack is
+    /// there to take it. Ritual-funded casts only; the timing policy's own
+    /// judgement keeps [`CombatTrickWindow::AttackUnderWay`].
+    AttackToCome,
+}
+
+/// [`reactive_spell_is_idle`] with combat tricks answered in `window`.
+pub(super) fn reactive_spell_is_idle_in(
+    state: &GameState,
+    player: PlayerId,
+    object: &GameObject,
+    window: CombatTrickWindow,
+) -> bool {
     reactive_face_is_idle(
         state,
         player,
         &object.card_types,
         has_flash(object),
         &object.abilities,
+        window,
     )
 }
 
-/// [`reactive_spell_is_idle`] for one face's characteristics, such as an
+/// [`reactive_spell_is_idle_in`] for one face's characteristics, such as an
 /// Adventure or the back face of a split card, which is cast with its own
 /// characteristics (CR 709.3b + CR 715.3b).
 pub(super) fn reactive_face_is_idle(
@@ -609,13 +634,16 @@ pub(super) fn reactive_face_is_idle(
     card_types: &CardType,
     flash: bool,
     abilities: &[AbilityDefinition],
+    window: CombatTrickWindow,
 ) -> bool {
     let instant_speed = card_types.core_types.contains(&CoreType::Instant) || flash;
     let mut modes = abilities
         .iter()
         .filter(|ability| ability.kind == AbilityKind::Spell)
         .peekable();
-    instant_speed && modes.peek().is_some() && modes.all(|mode| mode_is_idle(state, player, mode))
+    instant_speed
+        && modes.peek().is_some()
+        && modes.all(|mode| mode_is_idle(state, player, mode, window))
 }
 
 /// What a reactive spell mode answers ([`reactive_spell_is_idle`]).
@@ -643,9 +671,10 @@ impl ReactiveMode {
         }
     }
 
-    fn has_answer(&self, state: &GameState, player: PlayerId) -> bool {
+    fn has_answer(&self, state: &GameState, player: PlayerId, window: CombatTrickWindow) -> bool {
         match self {
             Self::StackObject => state.stack.iter().any(|entry| entry.controller != player),
+            Self::CombatTrick if window == CombatTrickWindow::AttackToCome => true,
             // CR 508 / CR 509 / CR 510.4: an attack is under way from declare
             // attackers until regular combat damage is dealt.
             Self::CombatTrick => state.combat.as_ref().is_some_and(|combat| {
@@ -686,7 +715,12 @@ impl ReactiveMode {
 /// reactive and none has its answer: a pump that then deals damage, or a
 /// trick that also draws a card, acts on its own. A colour condition on the
 /// mode ("if it's blue") makes its first effect conditional colour hate.
-fn mode_is_idle(state: &GameState, player: PlayerId, ability: &AbilityDefinition) -> bool {
+fn mode_is_idle(
+    state: &GameState,
+    player: PlayerId,
+    ability: &AbilityDefinition,
+    window: CombatTrickWindow,
+) -> bool {
     let condition_colours = match &ability.condition {
         Some(AbilityCondition::TargetMatchesFilter { filter, .. }) => filter_colours(filter),
         _ => Vec::new(),
@@ -695,10 +729,9 @@ fn mode_is_idle(state: &GameState, player: PlayerId, ability: &AbilityDefinition
     let mut every_effect_reactive = true;
     for (index, effect) in collect_chain_effects(ability).into_iter().enumerate() {
         let reactive = reactive_effect(effect);
-        if reactive
-            .as_ref()
-            .is_some_and(|answer| answer.is_required_target() && !answer.has_answer(state, player))
-        {
+        if reactive.as_ref().is_some_and(|answer| {
+            answer.is_required_target() && !answer.has_answer(state, player, window)
+        }) {
             return true;
         }
         if index == 0 && !condition_colours.is_empty() {
@@ -713,7 +746,7 @@ fn mode_is_idle(state: &GameState, player: PlayerId, ability: &AbilityDefinition
         && !answers.is_empty()
         && answers
             .iter()
-            .all(|answer| !answer.has_answer(state, player))
+            .all(|answer| !answer.has_answer(state, player, window))
 }
 
 /// See [`mode_is_idle`].
