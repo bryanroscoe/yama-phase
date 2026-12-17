@@ -226,13 +226,15 @@ pub(crate) fn one_land_fast_mana_rocks(hand: &[ObjectId], state: &GameState) -> 
 /// The fast mana of `player`'s opening `hand`, for the cards it puts on the
 /// bottom (CR 103.5): each nonland card cast for a fixed cost (CR 118.6 +
 /// CR 202.1b, no {X}: CR 107.3) of at most two mana (CR 202.3) with a mana
-/// ability (CR 605.1a) whose cost spends nothing but the card itself: a Mox,
-/// Sol Ring, Arcane Signet, a Talisman, a mana creature. A mana creature
-/// counts though it cannot tap the turn it enters (CR 302.6): it makes mana
-/// from the next. A mana ability that also discards the hand or spends
-/// anything else does not count, nor does a restriction on when it may be
-/// activated (CR 602.1b) rule a card out: an opening hand plays over several
-/// turns. What the card needs from the rest of the hand, the hand must hold:
+/// ability (CR 605.1a) whose cost spends nothing but the card itself and
+/// whose mana may be spent on anything (CR 106.6): a Mox, Sol Ring, Arcane
+/// Signet, a Talisman, a mana creature. A mana creature counts though it
+/// cannot tap the turn it enters (CR 302.6): it makes mana from the next. A
+/// mana ability that also discards the hand or spends anything else does not
+/// count, nor mana spent only on some spells (Jeweled Lotus), nor does a
+/// restriction on when it may be activated (CR 602.1b) rule a card out: an
+/// opening hand plays over several turns. What the card needs from the rest
+/// of the hand, the hand must hold:
 ///
 /// - a condition on activating the ability (CR 602.1b: Mox Opal's metalcraft)
 ///   holds with every permanent card of the hand and the player's commanders
@@ -250,9 +252,11 @@ pub(crate) fn one_land_fast_mana_rocks(hand: &[ObjectId], state: &GameState) -> 
 /// - mana counted from permanents (Rofellos, Llanowar Emissary's Forests)
 ///   needs a count above zero on that battlefield.
 ///
-/// CR 704.5j: of two legendary cards of one name only one stays on the
-/// battlefield, so only the first is fast mana, and only the first is on the
-/// board.
+/// A card spent as a source enters (discarded or exiled) is spent once: two
+/// Chrome Moxes need two colored cards to exile, and an exile takes a card
+/// that is no fast mana itself first. CR 704.5j: of two legendary cards of
+/// one name only one stays on the battlefield, so only the first is fast
+/// mana, and only the first is on the board.
 pub(crate) fn cheap_mana_sources(
     hand: &[ObjectId],
     state: &GameState,
@@ -261,33 +265,87 @@ pub(crate) fn cheap_mana_sources(
     let cards: Vec<&GameObject> = hand.iter().filter_map(|id| state.objects.get(id)).collect();
     let built = std::cell::OnceCell::new();
     let board = || built.get_or_init(|| opening_hand_board(state, player, &cards));
-    let kept_land: Vec<ObjectId> = cards
+    let candidates: Vec<ObjectId> = cards
+        .iter()
+        .filter(|card| {
+            !is_land_source(card)
+                && has_payable_cost(card)
+                && card.mana_cost.mana_value() <= 2
+                && card.abilities.iter().any(is_fast_mana_ability)
+        })
+        .map(|card| card.id)
+        .collect();
+    // The cards spoken for: the land the hand plays, each source counted, and
+    // the card each spends as it enters.
+    let mut claimed: Vec<ObjectId> = cards
         .iter()
         .find(|card| is_land_source(card))
         .map(|card| card.id)
         .into_iter()
         .collect();
-    let sources = cards.iter().copied().filter(|card| {
-        !is_land_source(card)
-            && has_payable_cost(card)
-            && card.mana_cost.mana_value() <= 2
-            && entry_fodder(card, &cards, &kept_land, state).is_some()
-            && card.abilities.iter().enumerate().any(|(index, ability)| {
-                ability.kind == AbilityKind::Activated
-                    && is_mana_ability(ability)
-                    && ability
-                        .cost
-                        .as_ref()
-                        .is_some_and(|cost| costs_only_itself(cost, false))
-                    && activation_conditions_hold(card, index, ability, player, board)
-                    && hand_supplies_its_colors(card, ability, &cards, state, player, board)
-                    && hand_supplies_its_count(card, ability, state, player, board)
-            })
-    });
-    one_of_each_legend(sources)
-        .into_iter()
-        .map(|card| card.id)
-        .collect()
+    let mut sources: Vec<&GameObject> = Vec::new();
+    for card in cards.iter().copied() {
+        if !candidates.contains(&card.id)
+            || claimed.contains(&card.id)
+            || conflicts_with_legend_rule(card, sources.iter().copied())
+        {
+            continue;
+        }
+        let Some(discarded) = entry_fodder(card, &cards, &claimed, state) else {
+            continue;
+        };
+        let exiled = exiled_on_entry(card, &cards, &claimed, &candidates, state);
+        let makes_mana = card.abilities.iter().enumerate().any(|(index, ability)| {
+            is_fast_mana_ability(ability)
+                && activation_conditions_hold(card, index, ability, player, board)
+                && hand_supplies_its_colors(card, ability, exiled, state, player, board)
+                && hand_supplies_its_count(card, ability, state, player, board)
+        });
+        if makes_mana {
+            claimed.push(card.id);
+            claimed.extend(discarded);
+            claimed.extend(exiled);
+            sources.push(card);
+        }
+    }
+    sources.into_iter().map(|card| card.id).collect()
+}
+
+/// Whether `ability` is a mana ability (CR 605.1a) whose cost spends nothing
+/// but its source and whose mana may be spent on anything (CR 106.6).
+fn is_fast_mana_ability(ability: &AbilityDefinition) -> bool {
+    ability.kind == AbilityKind::Activated
+        && is_mana_ability(ability)
+        && ability
+            .cost
+            .as_ref()
+            .is_some_and(|cost| costs_only_itself(cost, false))
+        && matches!(&*ability.effect, Effect::Mana { restrictions, .. } if restrictions.is_empty())
+}
+
+/// The card of the opening hand (`cards`) that `card` exiles as it enters
+/// ([`exiles_from_hand_on_entry`]): a colored (CR 105.2) card of its filter
+/// not `claimed`, one that is no fast mana itself (`candidates`) first. None
+/// when it exiles nothing or finds no such card.
+fn exiled_on_entry(
+    card: &GameObject,
+    cards: &[&GameObject],
+    claimed: &[ObjectId],
+    candidates: &[ObjectId],
+    state: &GameState,
+) -> Option<ObjectId> {
+    let filter = exiles_from_hand_on_entry(card)?;
+    let context = FilterContext::from_source(state, card.id);
+    cards
+        .iter()
+        .filter(|other| {
+            other.id != card.id
+                && !claimed.contains(&other.id)
+                && !other.color.is_empty()
+                && matches_target_filter(state, other.id, &filter, &context)
+        })
+        .min_by_key(|other| candidates.contains(&other.id))
+        .map(|other| other.id)
 }
 
 /// CR 602.1b: whether the conditions on activating `card`'s ability at `index`
@@ -312,16 +370,16 @@ fn activation_conditions_hold<'a>(
         || check_activation_restrictions(board(), player, card.id, index, &conditions).is_ok()
 }
 
-/// Whether the opening hand (`cards`) supplies the colors `card`'s mana
-/// `ability` reads from other cards: a colored (CR 105.2) permanent of the
-/// filter on the `board` the hand builds, a colored card of the hand the card
-/// exiles as it enters ([`exiles_from_hand_on_entry`]), or a commander
-/// (CR 903.4f) with a color in its color identity (CR 903.4). An ability that
-/// reads no other card needs nothing.
+/// Whether the opening hand supplies the colors `card`'s mana `ability` reads
+/// from other cards: a colored (CR 105.2) permanent of the filter on the
+/// `board` the hand builds, the card it `exiled` as it enters
+/// ([`exiled_on_entry`]), or a commander (CR 903.4f) with a color in its
+/// color identity (CR 903.4). An ability that reads no other card needs
+/// nothing.
 fn hand_supplies_its_colors<'a>(
     card: &GameObject,
     ability: &AbilityDefinition,
-    cards: &[&GameObject],
+    exiled: Option<ObjectId>,
     state: &GameState,
     player: PlayerId,
     board: impl Fn() -> &'a GameState,
@@ -342,15 +400,7 @@ fn hand_supplies_its_colors<'a>(
                 })
             })
         }
-        ManaProduction::ChoiceAmongExiledColors { .. } => exiles_from_hand_on_entry(card)
-            .is_some_and(|filter| {
-                let context = FilterContext::from_source(state, card.id);
-                cards.iter().any(|other| {
-                    other.id != card.id
-                        && !other.color.is_empty()
-                        && matches_target_filter(state, other.id, &filter, &context)
-                })
-            }),
+        ManaProduction::ChoiceAmongExiledColors { .. } => exiled.is_some(),
         ManaProduction::AnyInCommandersColorIdentity { .. } => {
             !engine::game::commander::commander_color_identity(state, player).is_empty()
         }
@@ -1958,6 +2008,58 @@ mod tests {
         assert_eq!(
             fast_mana(&["Forest", "Rofellos, Llanowar Emissary"], None),
             ["Rofellos, Llanowar Emissary"]
+        );
+    }
+
+    #[test]
+    fn fast_mana_makes_mana_spent_on_anything() {
+        // CR 106.6: Jeweled Lotus's mana is spent only on a commander.
+        assert!(fast_mana(&["Island", "Jeweled Lotus"], None).is_empty());
+    }
+
+    #[test]
+    fn a_card_spent_as_fast_mana_enters_is_spent_once() {
+        // Two Chrome Moxes need two colored cards to exile.
+        assert_eq!(
+            fast_mana(
+                &["Island", "Chrome Mox", "Chrome Mox", "Grizzly Bears"],
+                None
+            ),
+            ["Chrome Mox"]
+        );
+        assert_eq!(
+            fast_mana(
+                &[
+                    "Island",
+                    "Chrome Mox",
+                    "Chrome Mox",
+                    "Grizzly Bears",
+                    "Hill Giant"
+                ],
+                None
+            ),
+            ["Chrome Mox", "Chrome Mox"]
+        );
+        // An exile takes a card that is no fast mana itself first.
+        assert_eq!(
+            fast_mana(
+                &["Island", "Chrome Mox", "Llanowar Elves", "Grizzly Bears"],
+                None
+            ),
+            ["Chrome Mox", "Llanowar Elves"]
+        );
+        // CR 614.1a: two Mox Diamonds need two lands to discard besides the
+        // one the hand plays.
+        assert_eq!(
+            fast_mana(&["Island", "Swamp", "Mox Diamond", "Mox Diamond"], None),
+            ["Mox Diamond"]
+        );
+        assert_eq!(
+            fast_mana(
+                &["Island", "Swamp", "Forest", "Mox Diamond", "Mox Diamond"],
+                None
+            ),
+            ["Mox Diamond", "Mox Diamond"]
         );
     }
 }

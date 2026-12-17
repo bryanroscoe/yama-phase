@@ -817,11 +817,11 @@ as `NoWin` for the rest of the game.
   shared clock left; a rehearsal the shared clock cuts short has spent it, so none follows.
   Each combo is tried before the first turn once a game (`DeckPlan::pregame_tried`), so a
   slow machine does not spend the clock on the same searches again at each keep decision
-  after a mulligan. A rehearsal the clock cut short is not kept and does
-  not count against `MAX_REHEARSALS`, so the seat's first main phases still try that combo
-  (`next_to_rehearse` reads only what is kept and counted), however many mulligans or however
-  short a `time_budget_ms` came first. A rehearsal before the first turn names no turn, so
-  the first turn may still rehearse.
+  after a mulligan. A rehearsal the clock cut short is not kept and does not count against
+  `MAX_REHEARSALS`, so the seat's first main phases still try that combo (`next_to_rehearse`
+  reads only what is kept and counted), however many mulligans or however short a
+  `time_budget_ms` came first. A rehearsal before the first turn names no turn, so the first
+  turn may still rehearse.
 - **More work.** `REHEARSAL_WORK` is 3,500 (was 2,500), still under `MAX_WORK` 4,000, so a
   rehearsal the game itself runs on a crowded board has room for a Tainted Pact walk.
 
@@ -834,28 +834,32 @@ one-land hand kept for its fast mana bottomed that mana.
 The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < NeededMana`.
 
 - **Fast mana** (`BottomTier::FastMana`, above every ranked card): a nonland card cast for a
-  fixed cost of at most two (CR 202.3) with a mana ability (CR 605.1a) that costs only tapping
-  or sacrificing itself (`mulligan::cheap_mana_sources`): Moxen, Sol Ring, Mana Vault, Arcane
-  Signet, Talismans, mana creatures. A `{1}, {T}` guild Signet spends mana to tap, so it is
-  not fast mana; nor is Lion's Eye Diamond, whose ability discards the hand: it is kept only
-  as a card of a live combo. What the card's mana reads from the rest of the hand, the hand
-  must hold, read on a board with every permanent card of the hand and the player's
-  commanders in play, one of each legendary name (CR 704.5j): a condition on activating it
-  holds there (CR 602.1b: Mox Opal's metalcraft needs three artifacts, the Mox among them,
-  and a second Mox Opal is not one); a color among permanents comes from a colored
-  (CR 105.2) permanent of its filter there (Mox Amber needs a legendary creature or
-  planeswalker, in hand or the commander); Chrome Mox needs a colored card to exile; Mox
-  Diamond needs a land card to discard besides one land the hand keeps to play (CR 614.1a:
-  beside the hand's only land it nets no mana); Arcane Signet needs a commander with a color
-  (CR 903.4f); a mana ability whose amount counts permanents makes some on that board
-  (Rofellos, Llanowar Emissary needs a Forest in hand). Of two legendary cards of one name
+  fixed cost of at most two (CR 202.3) with a mana ability (CR 605.1a) that costs only
+  tapping or sacrificing itself and makes mana spent on anything (CR 106.6: an empty
+  `restrictions`; Jeweled Lotus's mana, spent only on a commander, is not)
+  (`mulligan::cheap_mana_sources`): Moxen, Sol Ring, Mana Vault, Arcane Signet, Talismans,
+  mana creatures. A `{1}, {T}` guild Signet spends mana to tap, so it is not fast mana; nor
+  is Lion's Eye Diamond, whose ability discards the hand: it is kept only as a card of a
+  live combo. What the card's mana reads from the rest of the hand, the hand must hold, read
+  on a board with every permanent card of the hand and the player's commanders in play, one
+  of each legendary name (CR 704.5j): a condition on activating it holds there (CR 602.1b:
+  Mox Opal's metalcraft needs three artifacts, the Mox among them, and a second Mox Opal is
+  not one); a color among permanents comes from a colored (CR 105.2) permanent of its filter
+  there (Mox Amber needs a legendary creature or planeswalker, in hand or the commander);
+  Chrome Mox needs a colored card to exile; Mox Diamond needs a land card to discard besides
+  one land the hand keeps to play (CR 614.1a: beside the hand's only land it nets no mana);
+  Arcane Signet needs a commander (CR 903.4f) whose color identity has a color (CR 903.4); a
+  mana ability whose amount counts permanents makes some on that board (Rofellos, Llanowar
+  Emissary needs a Forest in hand). A card spent as a source enters is spent once: two
+  Chrome Moxes need two colored cards to exile, two Mox Diamonds two spare lands, and an
+  exile takes a card that is no fast mana itself first. Of two legendary cards of one name
   only the first is fast mana (CR 704.5j).
 - **Judged by the hand kept.** Once the cards to bottom are chosen, the fast mana and the
   one-land hand's rocks kept are read again against the cards kept. One that no longer makes
-  mana there (bottoming Ornithopter leaves Mox Opal two artifacts; bottoming the only colored
-  card leaves Chrome Mox nothing to exile, as fast mana or as a one-land hand's rock) is
-  ranked as surplus mana and the bottoming is chosen again, until every card kept as mana
-  still is. Each pass rules out at least one more card, so it ends.
+  mana there (bottoming Ornithopter leaves Mox Opal two artifacts; bottoming the only
+  colored card leaves Chrome Mox nothing to exile, as fast mana or as a one-land hand's
+  rock) is ranked as surplus mana and the bottoming is chosen again, until every card kept
+  as mana still makes it. Each pass rules out at least one more card, so it ends.
 - **Only the fast mana the hand needs.** With `kept = min(lands, land target) + one-land
   rocks`, at most `min(land target + 2 − kept, final hand size − kept − 1)` cards of fast mana
   are promoted, the cheapest first (ties to the higher `intrinsic_value`). The rest is surplus
@@ -866,10 +870,11 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
 - **A one-land hand's rocks** (`mulligan::one_land_fast_mana_rocks`, the rocks
   `one_land_fast_mana` counts) are kept with the lands the hand needs
   (`BottomTier::NeededMana`, formerly `NeededLand`), even when the rock is a combo card
-  (Lotus Petal with Underworld Breach). A needed land is tiered whenever a combo role, a plan payoff, promoted fast mana or
-  such a rock is, so it stays above them. A modal DFC with a land back face counts toward the
-  land target (CR 712.12); surplus lands are cut from land-only cards first, and a modal DFC
-  the target does not need is ranked as the spell it also is.
+  (Lotus Petal with Underworld Breach). A needed land is tiered whenever a combo role, a
+  plan payoff, promoted fast mana or such a rock is, so it stays above them. A modal DFC
+  with a land back face counts toward the land target (CR 712.12); surplus lands are cut
+  from land-only cards first, and a modal DFC the target does not need is ranked as the
+  spell it also is.
 - **Ranked cards** use `opening_hand_keep_value`, read only here (`intrinsic_value`, which
   scry, dig and discard read, is unchanged): five points for a card of fixed mana value 0 to
   2, falling by one a mana to one at six and up, and one for a card whose cost holds {X}
@@ -879,11 +884,11 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
   delivers its card, cheap land-search ramp included, or a reveal until a named card) adds
   10; an {X} search is read at X 0 (Green Sun's Zenith, Finale of Devastation: its base cost
   is low, so it is cast for a small X in the early turns), while an {X} spell that is no
-  search (Exsanguinate, which needs a large X to matter) is left at 1. A permanent of fixed mana value 3 or less that draws from a triggered ability
-  that can fire again and again adds 6 (Rhystic Study, Mystic Remora, Esper Sentinel; not a
-  trigger on the card's own zone change, such as Wall of Omens entering). Cards it cannot
-  tell apart go in `intrinsic_value`'s order. Surplus lands (−5) and the combo tiers are as
-  they were.
+  search (Exsanguinate, which needs a large X to matter) is left at 1. A permanent of fixed
+  mana value 3 or less that draws from a triggered ability that can fire again and again
+  adds 6 (Rhystic Study, Mystic Remora, Esper Sentinel; not a trigger on the card's own zone
+  change, such as Wall of Omens entering). Cards it cannot tell apart go in
+  `intrinsic_value`'s order. Surplus lands (−5) and the combo tiers are as they were.
 
 Measured on an x86-64 Linux machine. The keep-decision gate, which rehearses all four combos
 and makes a second keep decision without them, takes 0.65 s in the `tool` profile. The Breach
@@ -917,6 +922,8 @@ first main phase still rehearses Thassa's Oracle + Demonic Consultation to `Wins
 `lions_eye_diamond_is_kept_only_for_its_combo`, and the unit tests
 `fast_mana_needs_what_its_mana_ability_reads_from_the_rest_of_the_hand`,
 `fast_mana_that_counts_permanents_needs_them_in_the_hand`,
+`fast_mana_makes_mana_spent_on_anything`,
+`a_card_spent_as_fast_mana_enters_is_spent_once`,
 `no_pregame_rehearsal_starts_on_less_than_the_least_slice`,
 `a_pregame_rehearsal_that_spends_the_shared_clock_leaves_no_slice_for_the_next` and
 `a_cut_short_pregame_combo_waits_for_the_game_and_is_rehearsed_there`.
