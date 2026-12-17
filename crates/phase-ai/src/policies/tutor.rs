@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use engine::game::casting::{
     activation_cost_before_target_selection, can_activate_ability_now, can_cast_object_now,
-    can_pay_cost_after_auto_tap, display_spell_cost, spell_objects_available_to_cast,
+    can_pay_cost_after_auto_tap, display_alternative_spell_casts, display_spell_cost,
+    spell_objects_available_to_cast,
 };
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
@@ -34,7 +35,8 @@ use super::activation::turn_only;
 use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::ritual_sink::{
-    activation_mana_cost, activation_mana_payable_now, spell_cost_now, sum_mana_costs,
+    activation_mana_cost, activation_mana_payable_now, own_face_alternative_casts, spell_cost_now,
+    sum_mana_costs,
 };
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
@@ -184,8 +186,11 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 /// * a spell or ability on the stack that draws the AI a card, anyone's
 ///   ([`node_draws_for`]), or that reaches the top card, the AI's own;
 /// * another spell the AI may cast, from its hand or another zone (CR 601.3:
-///   flashback, escape, a permission), that does either or has cascade (CR
-///   702.85a), castable in this window and payable together with the tutor;
+///   flashback, escape, a permission), by its own face or an alternative
+///   cast (a split or modal double-faced back face, an Adventure or Omen, an
+///   alternative cost), whose cast face does either, has cascade (CR
+///   702.85a), or is a permanent that does either as it enters (CR 603.6a),
+///   castable in this window and payable together with the tutor;
 /// * an ability on a card in hand that does either (cycling, CR 702.29a, or
 ///   another hand-activated draw);
 /// * an activated ability on its battlefield that does either and can be
@@ -244,31 +249,68 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     // (`display_spell_cost`), and its non-mana costs must be payable too (CR
     // 118.3 + CR 119.4: flashback that pays 3 life needs 3 life), which the
     // engine's castability authority settles.
+    let own_face_draws = |card: &GameObject| {
+        (main_phase || card.card_types.core_types.contains(&CoreType::Instant) || has_flash(card))
+            && face_reaches_top_card(
+                &card.card_types.core_types,
+                card.has_keyword(&Keyword::Cascade),
+                &card.abilities,
+                card.trigger_definitions
+                    .iter_unchecked()
+                    .map(|entry| &entry.definition),
+            )
+            && if card.zone == Zone::Hand {
+                castable_beside_tutor(card, &spell_cost_now(ctx, card))
+            } else {
+                display_spell_cost(ctx.state, ctx.ai_player, card.id).is_some_and(|card_cost| {
+                    can_cast_object_now(ctx.state, ctx.ai_player, card.id)
+                        && castable_beside_tutor(card, &card_cost)
+                })
+            }
+    };
+    // CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b: an alternative cast of
+    // an Adventure, an Omen, or the back face of a split or modal
+    // double-faced card has that face's characteristics alone; any other
+    // alternative (an alternative cost, Prototype) casts the card's own
+    // face. The engine lists the casts whose non-mana costs the AI can pay,
+    // at what each costs now, and whether each can be cast at instant speed.
+    let alternative_draws = |card: &GameObject| {
+        let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, card.id);
+        if alternatives.is_empty() {
+            return false;
+        }
+        let own_face = card
+            .back_face
+            .as_ref()
+            .map(|_| own_face_alternative_casts(ctx.state, ctx.ai_player, card.id));
+        alternatives.iter().any(|alt| {
+            let reaches = match (&card.back_face, &own_face) {
+                (Some(face), Some(own_face)) if !own_face.contains(alt) => face_reaches_top_card(
+                    &face.card_types.core_types,
+                    face.keywords.contains(&Keyword::Cascade),
+                    &face.abilities,
+                    face.trigger_definitions.iter_unchecked(),
+                ),
+                _ => face_reaches_top_card(
+                    &card.card_types.core_types,
+                    card.has_keyword(&Keyword::Cascade),
+                    &card.abilities,
+                    card.trigger_definitions
+                        .iter_unchecked()
+                        .map(|entry| &entry.definition),
+                ),
+            };
+            (alt.instant_speed || main_phase)
+                && reaches
+                && castable_beside_tutor(card, &alt.mana_cost)
+        })
+    };
     let mut seen = HashSet::new();
     let cast_draw = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
         .into_iter()
         .filter(|&id| id != tutor.id && seen.insert(id))
         .filter_map(|id| ctx.state.objects.get(&id))
-        .filter(|card| {
-            (main_phase
-                || card.card_types.core_types.contains(&CoreType::Instant)
-                || has_flash(card))
-                && (card.has_keyword(&Keyword::Cascade)
-                    || card
-                        .abilities
-                        .iter()
-                        .filter(|ability| ability.kind == AbilityKind::Spell)
-                        .any(ability_reaches_top_card))
-        })
-        .any(|card| {
-            if card.zone == Zone::Hand {
-                return castable_beside_tutor(card, &spell_cost_now(ctx, card));
-            }
-            display_spell_cost(ctx.state, ctx.ai_player, card.id).is_some_and(|card_cost| {
-                can_cast_object_now(ctx.state, ctx.ai_player, card.id)
-                    && castable_beside_tutor(card, &card_cost)
-            })
-        });
+        .any(|card| own_face_draws(card) || alternative_draws(card));
     if cast_draw {
         return true;
     }
@@ -353,6 +395,38 @@ fn activation_payable_beside(
             &sum_mana_costs([tutor_cost, &mana]),
         )
     })
+}
+
+/// Whether casting a face with these characteristics gets the AI the top
+/// card of its library: cascade (CR 702.85a), a spell ability that draws or
+/// reaches it ([`ability_reaches_top_card`]), or, for a permanent spell, an
+/// enters-the-battlefield trigger of its own that does (CR 603.6a). A land is
+/// played, not cast, so its triggers are not counted.
+fn face_reaches_top_card<'a>(
+    core_types: &[CoreType],
+    cascade: bool,
+    abilities: &[AbilityDefinition],
+    triggers: impl IntoIterator<Item = &'a TriggerDefinition>,
+) -> bool {
+    let permanent = !core_types.contains(&CoreType::Land)
+        && core_types
+            .iter()
+            .any(|core_type| core_type.is_permanent_type());
+    cascade
+        || abilities
+            .iter()
+            .filter(|ability| ability.kind == AbilityKind::Spell)
+            .any(ability_reaches_top_card)
+        || permanent
+            && triggers.into_iter().any(|trigger| {
+                trigger.mode == TriggerMode::ChangesZone
+                    && trigger.destination == Some(Zone::Battlefield)
+                    && matches!(trigger.valid_card, Some(TargetFilter::SelfRef))
+                    && trigger
+                        .execute
+                        .as_deref()
+                        .is_some_and(ability_reaches_top_card)
+            })
 }
 
 /// Whether `ability`'s chain draws a card or reaches the top card of the
@@ -1788,6 +1862,163 @@ mod tests {
             with_spell(ManaColor::Black, DIG),
             "tutor_hold_for_next_draw"
         );
+    }
+
+    /// Vampiric Tutor's shape beside a split card whose `{1}{R}` front deals
+    /// damage and whose `{1}{U}` back half, of `back_type`, has
+    /// `back_effect`, on `lands`, at `phase` of the AI's turn.
+    fn split_card_verdict(
+        lands: &[engine::types::mana::ManaColor],
+        phase: engine::types::phase::Phase,
+        back_type: CoreType,
+        back_effect: Effect,
+    ) -> &'static str {
+        use engine::game::game_object::BackFaceData;
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::card::LayoutKind;
+        use engine::types::mana::ManaCostShard;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        for &color in lands {
+            scenario.add_basic_land(P0, color);
+        }
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        let split = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Front Half",
+                true,
+                "~ deals 2 damage to any target.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 1,
+            })
+            .id();
+        let mut state = scenario.build().state().clone();
+        let mut back = BackFaceData {
+            name: "Back Half".to_string(),
+            mana_cost: ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 1,
+            },
+            layout_kind: Some(LayoutKind::Split),
+            abilities: vec![AbilityDefinition::new(AbilityKind::Spell, back_effect)],
+            ..BackFaceData::default()
+        };
+        back.card_types.core_types.push(back_type);
+        state.objects.get_mut(&split).unwrap().back_face = Some(back);
+        state.active_player = P0;
+        state.priority_player = P0;
+        tutor_verdict_kind(&state, tutor)
+    }
+
+    /// CR 709.3b: a split card is cast as either half, with that half's
+    /// characteristics alone. With a `{1}{U}` instant draw half on a Swamp,
+    /// an Island and a Mountain, the tutor and the draw are paid together,
+    /// so the hold is released. Without the Island the draw half can't be
+    /// paid; a sorcery draw half can't be cast in the AI's end step; and a
+    /// back half that gains life reaches nothing; each keeps the hold.
+    #[test]
+    fn a_split_card_draw_half_releases_the_hold() {
+        use engine::types::mana::ManaColor::{Black, Blue, Red};
+        use engine::types::phase::Phase;
+
+        let draw = || Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        };
+        let main = Phase::PreCombatMain;
+        assert_eq!(
+            split_card_verdict(&[Black, Blue, Red], main, CoreType::Instant, draw()),
+            "tutor_score"
+        );
+        assert_eq!(
+            split_card_verdict(&[Black, Red, Red], main, CoreType::Instant, draw()),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            split_card_verdict(&[Black, Blue, Red], main, CoreType::Sorcery, draw()),
+            "tutor_score"
+        );
+        assert_eq!(
+            split_card_verdict(&[Black, Blue, Red], Phase::End, CoreType::Sorcery, draw()),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            split_card_verdict(
+                &[Black, Blue, Red],
+                main,
+                CoreType::Instant,
+                Effect::GainLife {
+                    amount: QuantityExpr::Fixed { value: 3 },
+                    player: TargetFilter::Controller,
+                },
+            ),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 603.6a: a `{1}{U}` creature with "When this creature enters, draw a
+    /// card." gets the top card when it resolves. On a Swamp, an Island and
+    /// a Mountain it is paid beside the tutor, so the hold is released; on a
+    /// Swamp and an Island it isn't, so the tutor waits.
+    #[test]
+    fn a_castable_creature_that_draws_on_entering_releases_the_hold() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::ManaColor::{self, Black, Blue, Red};
+        use engine::types::mana::ManaCostShard;
+        use engine::types::phase::Phase;
+
+        let verdict = |lands: &[ManaColor]| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for &color in lands {
+                scenario.add_basic_land(P0, color);
+            }
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Top Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Black],
+                    generic: 0,
+                })
+                .id();
+            scenario
+                .add_creature_to_hand_from_oracle(
+                    P0,
+                    "Entering Drawer",
+                    1,
+                    1,
+                    "When this creature enters, draw a card.",
+                )
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 1,
+                });
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(verdict(&[Black, Blue, Red]), "tutor_score");
+        assert_eq!(verdict(&[Black, Blue]), "tutor_hold_for_next_draw");
     }
 
     /// CR 701.57a: discover exiles from the top of the discovering player's

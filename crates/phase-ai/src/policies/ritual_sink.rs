@@ -160,12 +160,11 @@ use engine::game::static_abilities::player_mana_spend_permission_for_spell_objec
 use engine::game::targeting::find_legal_targets;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
-    cost_has_component, extract_target_filter_from_effect, AbilityCost, AbilityDefinition,
-    AbilityKind, ActivationRestriction, AdditionalCost, ContinuousModification, CostCategory,
-    Duration, Effect, ManaProduction, ManaSpendPermission, PtValue, QuantityExpr, SacrificeCost,
-    SacrificeRequirement, TapCreaturesRequirement, TargetFilter, TargetRef, TriggerDefinition,
-    EXILE_COST_ANY_NUMBER, EXILE_COST_X, REMOVE_COUNTER_COST_ALL, REMOVE_COUNTER_COST_ANY_NUMBER,
-    REMOVE_COUNTER_COST_X,
+    cost_has_component, extract_target_filter_from_effect, is_variable_remove_counter_cost_count,
+    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, AdditionalCost,
+    ContinuousModification, CostCategory, Duration, Effect, ManaProduction, ManaSpendPermission,
+    PtValue, QuantityExpr, SacrificeCost, SacrificeRequirement, TapCreaturesRequirement,
+    TargetFilter, TargetRef, TriggerDefinition, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -1548,14 +1547,24 @@ fn drop_idle_alternative_casts(
         }
         return;
     }
-    // The engine does not say which face an alternative casts. Those it
-    // still offers once the other face is gone cast the card's own face.
-    let mut own_face_only = ctx.state.clone();
-    if let Some(card) = own_face_only.objects.get_mut(&obj.id) {
+    let own_face = own_face_alternative_casts(ctx.state, ctx.ai_player, obj.id);
+    alternatives.retain(|alt| own_face.contains(alt) == face_idle);
+}
+
+/// The engine's alternative casts of `object_id` for `player` that cast the
+/// card's own face. The engine does not say which face an alternative casts;
+/// those it still offers once the back face is gone cast the own face, the
+/// rest the back face (CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b).
+pub(super) fn own_face_alternative_casts(
+    state: &GameState,
+    player: PlayerId,
+    object_id: ObjectId,
+) -> Vec<DisplayAlternativeSpellCast> {
+    let mut own_face_only = state.clone();
+    if let Some(card) = own_face_only.objects.get_mut(&object_id) {
         card.back_face = None;
     }
-    let own_face = display_alternative_spell_casts(&own_face_only, ctx.ai_player, obj.id);
-    alternatives.retain(|alt| own_face.contains(alt) == face_idle);
+    display_alternative_spell_casts(&own_face_only, player, object_id)
 }
 
 /// The spell sink a castable card offers, wherever it is: its normal cast when it
@@ -2100,8 +2109,9 @@ fn repeat_limit(
 /// paid as often as the resource covers it: life, energy, the library, the
 /// source's counters, cards in hand, permanents to sacrifice, return or tap,
 /// cards to exile. A resource the activation gets back is no limit once
-/// paid ([`replenished_payments`]). A cost of any other kind, or of an amount
-/// only known on payment, is not counted against: it is taken as payable each
+/// paid ([`replenished_payments`]). A cost of any other kind, or whose amount
+/// is not a fixed number (any non-`Fixed` quantity, an X or other count
+/// chosen on payment), is not counted against: it is taken as payable each
 /// time, which can only keep the ritual.
 fn cost_payments(
     ctx: &PolicyContext<'_>,
@@ -2187,13 +2197,7 @@ fn cost_payments(
             target: None,
             ..
         } => {
-            if [
-                REMOVE_COUNTER_COST_X,
-                REMOVE_COUNTER_COST_ALL,
-                REMOVE_COUNTER_COST_ANY_NUMBER,
-            ]
-            .contains(count)
-            {
+            if is_variable_remove_counter_cost_count(*count) {
                 return u32::MAX;
             }
             let on_source: u32 = match counter_type {
@@ -2351,10 +2355,11 @@ enum SpentResource<'a> {
 
 /// How often a cost the AI can pay `base` times from `resource` can be paid
 /// when the activation gives the resource back: without limit when the
-/// ability's effects ([`effect_refills`]) or a trigger of a permanent the AI
-/// controls ([`trigger_refills`]) put more of it back, as often as the hand
-/// and library allow when the ability draws cards for discarded ones, else
-/// `base`. A cost not payable once stays unpayable.
+/// ability's effects, or the effects of a trigger of a permanent the AI
+/// controls that answers the payment ([`trigger_answers_payment`]), put more
+/// of it back ([`effect_refills`]); as often as the hand and library allow
+/// when either draws cards for discarded ones; else `base`. A cost not
+/// payable once stays unpayable.
 fn replenished_payments(
     ctx: &PolicyContext<'_>,
     ability: &AbilityDefinition,
@@ -2364,23 +2369,22 @@ fn replenished_payments(
     if base == 0 {
         return 0;
     }
-    let effects = collect_scoped_effects(ability, AbilityScope::Potential);
-    let ai_trigger_refills = ctx
-        .state
-        .battlefield
-        .iter()
-        .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|permanent| permanent.controller == ctx.ai_player)
-        .any(|permanent| {
-            permanent
-                .trigger_definitions
-                .iter_unchecked()
-                .any(|entry| trigger_refills(&entry.definition, resource))
-        });
-    if ai_trigger_refills
-        || effects
+    let mut effects = collect_scoped_effects(ability, AbilityScope::Potential);
+    effects.extend(
+        ctx.state
+            .battlefield
             .iter()
-            .any(|effect| effect_refills(effect, resource))
+            .filter_map(|id| ctx.state.objects.get(id))
+            .filter(|permanent| permanent.controller == ctx.ai_player)
+            .flat_map(|permanent| permanent.trigger_definitions.iter_unchecked())
+            .map(|entry| &entry.definition)
+            .filter(|trigger| trigger_answers_payment(trigger, resource))
+            .filter_map(|trigger| trigger.execute.as_deref())
+            .flat_map(|execute| collect_scoped_effects(execute, AbilityScope::Potential)),
+    );
+    if effects
+        .iter()
+        .any(|effect| effect_refills(effect, resource))
     {
         return u32::MAX;
     }
@@ -2400,7 +2404,9 @@ fn replenished_payments(
 /// a draw has: a card to hand from elsewhere, a permanent onto the
 /// battlefield (CR 111.1 for tokens), life (CR 119.4), energy (CR 107.14),
 /// a counter of the spent kind on the source (CR 701.34a for proliferate),
-/// or a card into the graveyard (CR 701.17a, CR 701.9a).
+/// or a card into the graveyard (CR 701.17a / CR 701.9a). Only the effect's
+/// presence is read, not its amount or who it is for: an over-count that can
+/// only keep the ritual.
 fn effect_refills(effect: &Effect, resource: SpentResource<'_>) -> bool {
     match resource {
         SpentResource::HandCards { .. } => matches!(
@@ -2459,10 +2465,10 @@ fn effect_refills(effect: &Effect, resource: SpentResource<'_>) -> bool {
     }
 }
 
-/// Whether `trigger` reacts to paying the cost (CR 603.2), which is taken as
-/// putting back what it spent: a discard, a sacrifice or other death, or a
-/// loss of life (paying life is losing it, CR 119.4).
-fn trigger_refills(trigger: &TriggerDefinition, resource: SpentResource<'_>) -> bool {
+/// Whether `trigger` triggers on paying the cost (CR 603.2): a discard, a
+/// sacrifice or other death, or a loss of life (paying life is losing it,
+/// CR 119.4). Whether it puts the resource back is its effects' question.
+fn trigger_answers_payment(trigger: &TriggerDefinition, resource: SpentResource<'_>) -> bool {
     match resource {
         SpentResource::HandCards { .. } => {
             matches!(
@@ -6432,28 +6438,35 @@ You can spend mana of any type to cast creature spells.";
     /// dying with a token gives back what "{2}{B}, Sacrifice a creature"
     /// spends, so with one creature the outlet is activated once on four
     /// Swamps without Dark Ritual and twice with it, and the ritual is kept.
+    /// A death trigger that gains life gives no creature back: the outlet is
+    /// activated once either way, so the ritual is rejected.
     #[test]
     fn a_sacrifice_cost_refilled_by_a_death_trigger_is_paid_again() {
-        let verdict = outlet_board(
-            4,
-            "{2}{B}, Sacrifice a creature: Draw a card.",
-            |scenario| {
-                scenario.add_creature(P0, "Bear", 2, 2);
-                scenario.add_artifact_from_oracle(
-                    P0,
-                    "Nest",
-                    "Whenever a creature you control dies, create a 1/1 black Rat creature token.",
-                );
-            },
+        let verdict = |trigger: &str| {
+            outlet_board(
+                4,
+                "{2}{B}, Sacrifice a creature: Draw a card.",
+                |scenario| {
+                    scenario.add_creature(P0, "Bear", 2, 2);
+                    scenario.add_artifact_from_oracle(P0, "Nest", trigger);
+                },
+            )
+        };
+        assert_neutral(
+            verdict("Whenever a creature you control dies, create a 1/1 black Rat creature token."),
+            "ritual_sink_activation",
         );
-        assert_neutral(verdict, "ritual_sink_activation");
+        assert_rejected(
+            verdict("Whenever a creature you control dies, you gain 1 life."),
+            "ritual_sink_unneeded",
+        );
     }
 
-    /// CR 122.1 + CR 601.2b: removing X, all, or any number of counters is
-    /// a count chosen on payment, so it is no limit. "{B}, Remove ... charge
-    /// counters from this artifact: Draw a card." with two charge counters
-    /// on one Swamp is activated once without Dark Ritual and three times
-    /// with it, so each keeps the ritual.
+    /// CR 122.1 + CR 601.2b + CR 602.2b: removing X, all, or any number of
+    /// counters is a count chosen on payment, so it is no limit. "{B},
+    /// Remove ... charge counters from this artifact: Draw a card." with two
+    /// charge counters on one Swamp is activated once without Dark Ritual and
+    /// three times with it, so each keeps the ritual.
     #[test]
     fn a_counter_count_chosen_on_payment_is_no_limit() {
         for count in ["X", "all", "any number of"] {
