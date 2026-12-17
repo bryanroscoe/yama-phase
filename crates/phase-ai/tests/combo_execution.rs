@@ -5220,6 +5220,50 @@ fn a_one_land_hand_keeps_the_rock_that_makes_its_mana() {
     );
 }
 
+/// CR 103.5: a one-land hand's rock is judged by the hand kept too. With an Island, Chrome Mox
+/// casts on the first turn by exiling Counterspell, the hand's one colored card; bottoming the
+/// Counterspell, the hand's least spell, would leave the Mox nothing to exile and no mana, so
+/// the Mox is bottomed instead.
+#[test]
+fn a_one_land_rock_the_bottoming_would_disable_is_not_kept() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Island",
+            "Chrome Mox",
+            "Counterspell",
+            "Ornithopter",
+            "Memnite",
+            "Juggernaut",
+        ],
+        1,
+    );
+    assert_eq!(bottomed, ["Chrome Mox"]);
+}
+
+/// CR 103.5 + CR 107.3: an {X} tutor is read at X 0, so Green Sun's Zenith, whose base cost is
+/// one mana, keeps the cheap-tutor bonus and is kept over the hand's costlier spells, while
+/// Exsanguinate, an {X} spell that is no search, is left at the floor and bottomed.
+#[test]
+fn an_x_tutor_is_kept_over_an_x_spell_that_is_no_search() {
+    let db = integration_card_db();
+    let bottomed = bottomed_without_a_catalog(
+        &db,
+        &[
+            "Forest",
+            "Swamp",
+            "Island",
+            "Green Sun's Zenith",
+            "Exsanguinate",
+            "Wrath of God",
+            "Time Warp",
+        ],
+        2,
+    );
+    assert_eq!(bottomed, ["Exsanguinate", "Time Warp"]);
+}
+
 /// Lion's Eye Diamond's mana ability discards the hand, so it is no fast mana to an opening hand:
 /// without a catalog it is the card bottomed, where Lotus Petal is kept. With Underworld Breach,
 /// Brain Freeze and the Diamond rehearsed to a win before the first turn, the Diamond is a card

@@ -245,7 +245,10 @@ pub(crate) fn one_land_fast_mana_rocks(hand: &[ObjectId], state: &GameState) -> 
 ///   other than a land the hand keeps to play: discarding its only land
 ///   leaves it no better off;
 /// - mana of a color in the commander's color identity (Arcane Signet) needs
-///   a commander with a color (CR 903.4f: without one it makes nothing).
+///   a commander (CR 903.4f: without one it makes nothing) whose color
+///   identity has a color (CR 903.4: a colorless commander's has none);
+/// - mana counted from permanents (Rofellos, Llanowar Emissary's Forests)
+///   needs a count above zero on that battlefield.
 ///
 /// CR 704.5j: of two legendary cards of one name only one stays on the
 /// battlefield, so only the first is fast mana, and only the first is on the
@@ -278,6 +281,7 @@ pub(crate) fn cheap_mana_sources(
                         .is_some_and(|cost| costs_only_itself(cost, false))
                     && activation_conditions_hold(card, index, ability, player, board)
                     && hand_supplies_its_colors(card, ability, &cards, state, player, board)
+                    && hand_supplies_its_count(card, ability, state, player, board)
             })
     });
     one_of_each_legend(sources)
@@ -311,9 +315,9 @@ fn activation_conditions_hold<'a>(
 /// Whether the opening hand (`cards`) supplies the colors `card`'s mana
 /// `ability` reads from other cards: a colored (CR 105.2) permanent of the
 /// filter on the `board` the hand builds, a colored card of the hand the card
-/// exiles as it enters ([`exiles_from_hand_on_entry`]), or a commander with a
-/// color in its color identity (CR 903.4f). An ability that reads no other
-/// card needs nothing.
+/// exiles as it enters ([`exiles_from_hand_on_entry`]), or a commander
+/// (CR 903.4f) with a color in its color identity (CR 903.4). An ability that
+/// reads no other card needs nothing.
 fn hand_supplies_its_colors<'a>(
     card: &GameObject,
     ability: &AbilityDefinition,
@@ -352,6 +356,27 @@ fn hand_supplies_its_colors<'a>(
         }
         _ => true,
     }
+}
+
+/// Whether each amount of mana `card`'s mana `ability` makes is above zero
+/// on the `board` the opening hand builds (Rofellos, Llanowar Emissary counts
+/// the Forests there). A fixed amount is read without building the board.
+fn hand_supplies_its_count<'a>(
+    card: &GameObject,
+    ability: &AbilityDefinition,
+    state: &GameState,
+    player: PlayerId,
+    board: impl Fn() -> &'a GameState,
+) -> bool {
+    let Effect::Mana { produced, .. } = &*ability.effect else {
+        return true;
+    };
+    let mut counts_the_board = false;
+    produced.for_each_quantity_expr(&mut |count| {
+        counts_the_board |= !matches!(count, QuantityExpr::Fixed { .. });
+    });
+    let read_on = if counts_the_board { board() } else { state };
+    counts_positive(produced, read_on, player, card.id)
 }
 
 /// The sources counted so far while [`one_land_fast_mana`] tries which card
@@ -1913,8 +1938,8 @@ mod tests {
             ),
             ["Mox Opal"]
         );
-        // CR 903.4f: Arcane Signet makes mana only for a player whose
-        // commander has a color.
+        // CR 903.4f + CR 903.4: Arcane Signet makes mana only for a player
+        // with a commander whose color identity has a color.
         assert!(fast_mana(&["Island", "Arcane Signet"], None).is_empty());
         assert_eq!(
             fast_mana(
@@ -1922,6 +1947,17 @@ mod tests {
                 Some("Isamaru, Hound of Konda")
             ),
             ["Arcane Signet"]
+        );
+    }
+
+    #[test]
+    fn fast_mana_that_counts_permanents_needs_them_in_the_hand() {
+        // Rofellos, Llanowar Emissary adds {G} for each Forest its controller
+        // controls: none without a Forest in the hand.
+        assert!(fast_mana(&["Island", "Rofellos, Llanowar Emissary"], None).is_empty());
+        assert_eq!(
+            fast_mana(&["Forest", "Rofellos, Llanowar Emissary"], None),
+            ["Rofellos, Llanowar Emissary"]
         );
     }
 }

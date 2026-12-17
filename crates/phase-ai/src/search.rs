@@ -5964,26 +5964,31 @@ fn plan_aware_bottom_cards(
         .iter()
         .filter(|id| object(id).is_some_and(is_land_only_source))
         .count();
-    let one_land_rocks = crate::policies::mulligan::one_land_fast_mana_rocks(&hand, state);
+    let hand_rocks = crate::policies::mulligan::one_land_fast_mana_rocks(&hand, state);
     let role = |id: ObjectId| roles.and_then(|roles| roles.of(id));
     let is_payoff =
         |id: &ObjectId| object(id).is_some_and(|obj| is_plan_payoff_name(features, &obj.name));
     let fast_mana: Vec<ObjectId> =
         crate::policies::mulligan::cheap_mana_sources(&hand, state, player)
             .into_iter()
-            .filter(|id| !one_land_rocks.contains(id) && role(*id).is_none() && !is_payoff(id))
+            .filter(|id| role(*id).is_none() && !is_payoff(id))
             .collect();
-    let kept_needed_mana = land_count.min(land_target) + one_land_rocks.len();
-    let fast_mana_budget = (land_target + 2)
-        .saturating_sub(kept_needed_mana)
-        .min(final_hand_size.saturating_sub(kept_needed_mana + 1));
-    // The cards to bottom with the fast mana outside `unusable` promoted up
-    // to the budget, and the fast mana promoted.
+    // The cards to bottom with the one-land rocks and fast mana outside
+    // `unusable` kept, the fast mana up to the budget; and the mana kept.
     let rank = |unusable: &[ObjectId]| -> (Vec<ObjectId>, Vec<ObjectId>) {
-        let promotable: Vec<ObjectId> = fast_mana
+        let one_land_rocks: Vec<ObjectId> = hand_rocks
             .iter()
             .copied()
             .filter(|id| !unusable.contains(id))
+            .collect();
+        let kept_needed_mana = land_count.min(land_target) + one_land_rocks.len();
+        let fast_mana_budget = (land_target + 2)
+            .saturating_sub(kept_needed_mana)
+            .min(final_hand_size.saturating_sub(kept_needed_mana + 1));
+        let promotable: Vec<ObjectId> = fast_mana
+            .iter()
+            .copied()
+            .filter(|id| !unusable.contains(id) && !one_land_rocks.contains(id))
             .collect();
         let kept_fast_mana = fast_mana_to_keep(state, &promotable, fast_mana_budget);
         // What the hand can cast early with: its lands and the mana it keeps.
@@ -6041,7 +6046,7 @@ fn plan_aware_bottom_cards(
                     }
                 } else if kept_fast_mana.contains(&id) {
                     (BottomTier::FastMana, intrinsic_value(state, id))
-                } else if fast_mana.contains(&id) {
+                } else if fast_mana.contains(&id) || unusable.contains(&id) {
                     (BottomTier::Ranked, SURPLUS_MANA_KEEP_VALUE)
                 } else {
                     (BottomTier::Ranked, opening_hand_keep_value(obj, mana))
@@ -6063,26 +6068,28 @@ fn plan_aware_bottom_cards(
                 .then_with(|| tie_break(a_id, b_id))
         });
         let bottomed = scored.into_iter().take(count).map(|(id, _)| id).collect();
-        (bottomed, kept_fast_mana)
+        (bottomed, [one_land_rocks, kept_fast_mana].concat())
     };
 
-    // Fast mana is fast only with the cards the hand keeps: bottoming the
-    // artifacts Mox Opal's metalcraft counts, or the one card Chrome Mox could
-    // exile, leaves it no mana. Such a card is ranked again as surplus mana,
-    // until every card kept as fast mana still is. Each pass marks at least one
-    // more card unusable, so the loop runs at most once per card of fast mana.
+    // Mana is kept only with the cards the hand keeps: bottoming the artifacts
+    // Mox Opal's metalcraft counts, or the one card Chrome Mox could exile,
+    // leaves it no mana, as fast mana or as a one-land hand's rock. Such a card
+    // is ranked again as surplus mana, until every card kept as mana still
+    // makes it. Each pass marks at least one more card unusable, so the loop
+    // runs at most once per card of the hand's mana.
     let mut unusable: Vec<ObjectId> = Vec::new();
     loop {
-        let (bottomed, promoted) = rank(&unusable);
+        let (bottomed, kept_mana) = rank(&unusable);
         let kept: Vec<ObjectId> = hand
             .iter()
             .copied()
             .filter(|id| !bottomed.contains(id))
             .collect();
         let usable = crate::policies::mulligan::cheap_mana_sources(&kept, state, player);
-        let broken: Vec<ObjectId> = promoted
+        let usable_rocks = crate::policies::mulligan::one_land_fast_mana_rocks(&kept, state);
+        let broken: Vec<ObjectId> = kept_mana
             .into_iter()
-            .filter(|id| kept.contains(id) && !usable.contains(id))
+            .filter(|id| kept.contains(id) && !usable.contains(id) && !usable_rocks.contains(id))
             .collect();
         if broken.is_empty() {
             return bottomed;

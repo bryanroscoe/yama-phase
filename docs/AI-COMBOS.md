@@ -814,10 +814,10 @@ as `NoWin` for the rest of the game.
 - **The clock.** Outside measurement mode the rehearsals of one decision share
   `PREGAME_BUDGET_MS` (3 s), each also held to `REHEARSAL_BUDGET_MS`; measurement mode runs
   on work alone. No rehearsal starts with less than `MIN_PREGAME_SLICE_MS` (10 ms) of the
-  shared clock left, and the decision stops rehearsing once one is cut short with the shared
-  clock spent. Each combo is tried before the first turn once a game (`DeckPlan::
-  pregame_tried`), so a slow machine does not spend the clock on the same searches again at
-  each keep decision after a mulligan. A rehearsal the clock cut short is not kept and does
+  shared clock left; a rehearsal the shared clock cuts short has spent it, so none follows.
+  Each combo is tried before the first turn once a game (`DeckPlan::pregame_tried`), so a
+  slow machine does not spend the clock on the same searches again at each keep decision
+  after a mulligan. A rehearsal the clock cut short is not kept and does
   not count against `MAX_REHEARSALS`, so the seat's first main phases still try that combo
   (`next_to_rehearse` reads only what is kept and counted), however many mulligans or however
   short a `time_budget_ms` came first. A rehearsal before the first turn names no turn, so
@@ -847,12 +847,15 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
   planeswalker, in hand or the commander); Chrome Mox needs a colored card to exile; Mox
   Diamond needs a land card to discard besides one land the hand keeps to play (CR 614.1a:
   beside the hand's only land it nets no mana); Arcane Signet needs a commander with a color
-  (CR 903.4f). Of two legendary cards of one name only the first is fast mana (CR 704.5j).
-- **Judged by the hand kept.** Once the cards to bottom are chosen, the fast mana kept is read
-  again against the cards kept. One that no longer makes mana there (bottoming Ornithopter
-  leaves Mox Opal two artifacts; bottoming the only colored card leaves Chrome Mox nothing
-  to exile) is ranked as surplus mana and the bottoming is chosen again, until every card
-  kept as fast mana still is. Each pass rules out at least one more card, so it ends.
+  (CR 903.4f); a mana ability whose amount counts permanents makes some on that board
+  (Rofellos, Llanowar Emissary needs a Forest in hand). Of two legendary cards of one name
+  only the first is fast mana (CR 704.5j).
+- **Judged by the hand kept.** Once the cards to bottom are chosen, the fast mana and the
+  one-land hand's rocks kept are read again against the cards kept. One that no longer makes
+  mana there (bottoming Ornithopter leaves Mox Opal two artifacts; bottoming the only colored
+  card leaves Chrome Mox nothing to exile, as fast mana or as a one-land hand's rock) is
+  ranked as surplus mana and the bottoming is chosen again, until every card kept as mana
+  still is. Each pass rules out at least one more card, so it ends.
 - **Only the fast mana the hand needs.** With `kept = min(lands, land target) + one-land
   rocks`, at most `min(land target + 2 − kept, final hand size − kept − 1)` cards of fast mana
   are promoted, the cheapest first (ties to the higher `intrinsic_value`). The rest is surplus
@@ -862,8 +865,8 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
   fast mana.
 - **A one-land hand's rocks** (`mulligan::one_land_fast_mana_rocks`, the rocks
   `one_land_fast_mana` counts) are kept with the lands the hand needs
-  (`BottomTier::NeededMana`, formerly `NeededLand`), even when the rock is a combo card (Lotus Petal with Underworld
-  Breach). A needed land is tiered whenever a combo role, a plan payoff, promoted fast mana or
+  (`BottomTier::NeededMana`, formerly `NeededLand`), even when the rock is a combo card
+  (Lotus Petal with Underworld Breach). A needed land is tiered whenever a combo role, a plan payoff, promoted fast mana or
   such a rock is, so it stays above them. A modal DFC with a land back face counts toward the
   land target (CR 712.12); surplus lands are cut from land-only cards first, and a modal DFC
   the target does not need is ranked as the spell it also is.
@@ -874,9 +877,9 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
   cast). A creature adds its body, halved for each mana its fixed cost exceeds the hand's
   kept mana plus one more land drop. A library search of mana value 2 or less (a search that
   delivers its card, cheap land-search ramp included, or a reveal until a named card) adds
-  10; an {X} search is read at X 0 (Green Sun's Zenith, Finale of Devastation: cast that
-  cheaply, it still finds a card), while an {X} spell that finds nothing (Exsanguinate) is
-  left at 1. A permanent of fixed mana value 3 or less that draws from a triggered ability
+  10; an {X} search is read at X 0 (Green Sun's Zenith, Finale of Devastation: its base cost
+  is low, so it is cast for a small X in the early turns), while an {X} spell that is no
+  search (Exsanguinate, which needs a large X to matter) is left at 1. A permanent of fixed mana value 3 or less that draws from a triggered ability
   that can fire again and again adds 6 (Rhystic Study, Mystic Remora, Esper Sentinel; not a
   trigger on the card's own zone change, such as Wall of Omens entering). Cards it cannot
   tell apart go in `intrinsic_value`'s order. Surplus lands (−5) and the combo tiers are as
@@ -909,10 +912,13 @@ first main phase still rehearses Thassa's Oracle + Demonic Consultation to `Wins
 `fast_mana_that_needs_the_rest_of_the_hand_is_kept_only_with_it`,
 `fast_mana_the_bottoming_would_disable_is_not_kept`,
 `a_one_land_hand_keeps_the_rock_that_makes_its_mana`,
+`a_one_land_rock_the_bottoming_would_disable_is_not_kept`,
+`an_x_tutor_is_kept_over_an_x_spell_that_is_no_search`,
 `lions_eye_diamond_is_kept_only_for_its_combo`, and the unit tests
 `fast_mana_needs_what_its_mana_ability_reads_from_the_rest_of_the_hand`,
+`fast_mana_that_counts_permanents_needs_them_in_the_hand`,
 `no_pregame_rehearsal_starts_on_less_than_the_least_slice`,
-`a_pregame_rehearsal_cut_short_on_the_shared_clock_ends_the_decisions_rehearsals` and
+`a_pregame_rehearsal_that_spends_the_shared_clock_leaves_no_slice_for_the_next` and
 `a_cut_short_pregame_combo_waits_for_the_game_and_is_rehearsed_there`.
 
 ## Design

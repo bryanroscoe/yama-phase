@@ -1189,11 +1189,7 @@ fn rehearse_pregame_within(
             }
         };
         let rehearsed = rehearse_on(&root, player, combo, RehearsalClock::of(deadline));
-        let out_of_time = rehearsed.cut_short && shared.expired();
         record_rehearsal(session, player, combo, rehearsed, None);
-        if out_of_time {
-            break;
-        }
     }
 }
 
@@ -4273,44 +4269,47 @@ mod tests {
         assert_eq!(p0_plan(&session), (Vec::new(), Vec::new(), 0));
     }
 
-    /// A rehearsal the shared clock cuts short ends the decision's rehearsals: the first
-    /// combo is tried, kept as nothing and not counted, and the second is not started.
+    /// Margin over [`MIN_PREGAME_SLICE_MS`] for the shared clock of the tests whose first
+    /// rehearsal it cuts short: room for the setup before the first slice on a busy machine, far
+    /// under what Tainted Pact's rehearsal takes uncut here (hundreds of milliseconds).
+    const CUT_SHORT_CLOCK_MS: u32 = MIN_PREGAME_SLICE_MS + 50;
+
+    /// A rehearsal that spends the shared clock leaves less than the least slice, so no other
+    /// starts: the first combo is cut short, tried, kept as nothing and not counted, and the
+    /// second is not started.
     #[test]
-    fn a_pregame_rehearsal_cut_short_on_the_shared_clock_ends_the_decisions_rehearsals() {
+    fn a_pregame_rehearsal_that_spends_the_shared_clock_leaves_no_slice_for_the_next() {
         let state = before_the_first_turn();
-        let session = AiSession::from_game(&state).with_combos(P0, vec![consultation(), pact()]);
+        let session = AiSession::from_game(&state).with_combos(P0, vec![pact(), consultation()]);
         rehearse_pregame_within(
             &state,
             P0,
             &session,
             &session.combos[&P0],
             RehearsalBudget::Ms(REHEARSAL_BUDGET_MS),
-            Deadline::after(MIN_PREGAME_SLICE_MS + 5),
+            Deadline::after(CUT_SHORT_CLOCK_MS),
         );
-        assert_eq!(
-            p0_plan(&session),
-            (vec!["consultation".to_string()], Vec::new(), 0)
-        );
+        assert_eq!(p0_plan(&session), (vec!["pact".to_string()], Vec::new(), 0));
     }
 
     /// A combo whose rehearsal before the first turn was cut short is not tried again at the
     /// next keep decision, however much time that one has, and is still rehearsed in the game:
-    /// at the seat's first main phase, as the game's first counted rehearsal. (That it wins
-    /// there is pinned end to end by the `combo_execution` integration test
+    /// at the seat's first main phase, as the game's first counted rehearsal. (That such a combo
+    /// wins there is pinned end to end by the `combo_execution` integration test
     /// `pregame_rehearsals_the_clock_cuts_short_leave_the_game_its_rehearsals`.)
     #[test]
     fn a_cut_short_pregame_combo_waits_for_the_game_and_is_rehearsed_there() {
         let state = before_the_first_turn();
-        let session = AiSession::from_game(&state).with_combos(P0, vec![consultation()]);
+        let session = AiSession::from_game(&state).with_combos(P0, vec![pact()]);
         let combos = session.combos[&P0].clone();
-        let tried = (vec!["consultation".to_string()], Vec::new(), 0);
+        let tried = (vec!["pact".to_string()], Vec::new(), 0);
         rehearse_pregame_within(
             &state,
             P0,
             &session,
             &combos,
             RehearsalBudget::Ms(REHEARSAL_BUDGET_MS),
-            Deadline::after(MIN_PREGAME_SLICE_MS + 5),
+            Deadline::after(CUT_SHORT_CLOCK_MS),
         );
         assert_eq!(p0_plan(&session), tried);
         rehearse_pregame_within(
@@ -4332,11 +4331,7 @@ mod tests {
         rehearse_due(&main, P0, &config, &session, &combos);
         assert_eq!(
             p0_plan(&session),
-            (
-                vec!["consultation".to_string()],
-                vec!["consultation".to_string()],
-                1
-            )
+            (vec!["pact".to_string()], vec!["pact".to_string()], 1)
         );
     }
 }
