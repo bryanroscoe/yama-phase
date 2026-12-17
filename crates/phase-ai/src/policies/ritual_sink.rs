@@ -2976,8 +2976,9 @@ fn spell_sink(
             };
             extra_prices = others;
             // An alternative cast is priced without the activations of the
-            // permanent it puts onto the battlefield.
-            if permanent_face_activates(obj) {
+            // permanent it puts onto the battlefield, and without the casts
+            // of the card that may follow it from the graveyard.
+            if permanent_face_activates(obj) || recast_from_graveyard_again(ctx, obj, ritual) {
                 unknown.set(true);
             }
             alternative_sink(cast)
@@ -3292,19 +3293,22 @@ fn alternative_face_sink(
 /// The most casts of one card [`same_card_follow_ups`] chains.
 const MAX_FOLLOW_UP_CASTS: usize = 8;
 
-/// The totals of casting `obj` from the AI's hand for `cost`, its cost now,
+/// The totals of casting `obj` from where it is for `cost`, its cost now,
 /// and casting it again in this phase, which the ritual's mana may have to
-/// pay together, and whether a follow-up's price is not known. CR 608.2n: an
-/// instant or sorcery is put into its owner's graveyard as it resolves, and
-/// from there it is cast again with flashback (CR 702.34a), harmonize
-/// (CR 702.180a), escape (CR 702.138a), jump-start (CR 702.133a: discarding
-/// another card), or retrace (CR 702.81a: discarding a land card, once for
-/// each land card in hand), and a split card's aftermath half is cast from
-/// there (CR 702.127a). An escaped instant or sorcery escapes again while
-/// its graveyard has cards to exile ([`escape_payments`]), and a retraced
-/// one is retraced again for each land card left. A spell cast with buyback
+/// pay together, and whether a follow-up's price is not known. CR 608.2n:
+/// an instant or sorcery is put into its owner's graveyard as it resolves,
+/// and from there it is cast again with flashback (CR 702.34a), harmonize
+/// (CR 702.180a), escape (CR 702.138a), jump-start (CR 702.133a:
+/// discarding another card), or retrace (CR 702.81a: discarding a land
+/// card, once for each land card in hand), and a split card's aftermath
+/// half is cast from there (CR 702.127a). An escaped instant or sorcery
+/// escapes again while its graveyard has cards to exile
+/// ([`escape_payments`]), and a retraced one is retraced again for each
+/// land card left ([`chain_graveyard_recasts`]). A spell cast with buyback
 /// returns to its owner's hand (CR 702.27a) to be cast again, with or
-/// without buyback, as often as the buyback cost is paid. An Adventure cast from hand is
+/// without buyback, as often as the buyback cost is paid. A card cast from
+/// its graveyard is followed only when it stays there to be cast again: by
+/// retrace or escape, its first cast one of the chain. An Adventure is
 /// exiled, and its creature is cast from exile (CR 715.3d): the Adventure
 /// half `listed` among the card's alternative casts first, then the
 /// creature ([`adventure_then_creature`]). A follow-up is counted when it
@@ -3326,9 +3330,6 @@ fn same_card_follow_ups(
     let mut unknown = false;
     // A chain cut at [`MAX_FOLLOW_UP_CASTS`] while another cast would fit.
     let mut cut_short = false;
-    if obj.zone != Zone::Hand {
-        return (totals, unknown);
-    }
     let ritual = pricing.ritual.id;
     let main_phase = own_main_phase(ctx);
     let payable = |cost: &AbilityCost| cost_payments(ctx, obj, None, cost, ritual) > 0;
@@ -3348,8 +3349,19 @@ fn same_card_follow_ups(
         let prior = std::slice::from_ref(&own_cast);
         pricing.cost_from(ctx, Zone::Graveyard, cost, printed, &NO_SURCHARGE, prior)
     };
+    let in_graveyard = obj.zone == Zone::Graveyard;
     let types = &obj.card_types.core_types;
     if types.contains(&CoreType::Instant) || types.contains(&CoreType::Sorcery) {
+        let escape = effective_escape_data(ctx.state, obj.id);
+        let retrace = object_has_effective_keyword_kind(ctx.state, obj.id, KeywordKind::Retrace);
+        // Cast from the graveyard by flashback, harmonize, jump-start or
+        // aftermath, the card is exiled as it resolves; by retrace or
+        // escape it stays there.
+        if in_graveyard && escape.is_none() && !retrace {
+            return (totals, unknown);
+        }
+        // From the graveyard, the first cast is the first retrace or escape.
+        let first_from_graveyard = usize::from(in_graveyard);
         match effective_flashback_cost(ctx.state, obj.id) {
             Some(FlashbackCost::Mana(mana)) => push(after_the_first_cast(from_graveyard(mana))),
             Some(FlashbackCost::NonMana(other)) if payable(&other) => {
@@ -3361,87 +3373,31 @@ fn same_card_follow_ups(
         if let Some(mana) = effective_harmonize_cost(ctx.state, obj.id) {
             push(after_the_first_cast(from_graveyard(mana)));
         }
-        // An escaped instant or sorcery is put into the graveyard again as it
-        // resolves, so it escapes again while there are cards to exile.
-        if let Some((mana, exile)) = effective_escape_data(ctx.state, obj.id) {
+        if let Some((mana, exile)) = escape {
             let escapes = escape_payments(ctx, obj, &exile, pricing.ritual);
-            let limit = usize::try_from(escapes)
+            let available = usize::try_from(escapes)
                 .unwrap_or(usize::MAX)
-                .min(MAX_FOLLOW_UP_CASTS - 1);
-            let mut prior = vec![own_cast.clone()];
-            let escaped = spell_cast_record(obj, None, Zone::Graveyard);
-            let mut total = cost.clone();
-            for times in 1..=limit {
-                let Some(price) = pricing.cost_from(
-                    ctx,
-                    Zone::Graveyard,
-                    cost,
-                    mana.clone(),
-                    &NO_SURCHARGE,
-                    &prior,
-                ) else {
-                    push(None);
-                    break;
-                };
-                total = add_surcharge(&total, &price);
-                if total.mana_value() > reach {
-                    break;
-                }
-                push(Some(total.clone()));
-                prior.push(escaped.clone());
-                cut_short |= times == MAX_FOLLOW_UP_CASTS - 1
-                    && u32::try_from(times).is_ok_and(|times| escapes > times)
-                    && add_surcharge(&total, &price).mana_value() <= reach;
-            }
+                .saturating_sub(first_from_graveyard);
+            cut_short |=
+                chain_graveyard_recasts(ctx, pricing, cost, &mana, available, reach, &mut push);
         }
-        let player = ctx.state.players.get(ctx.ai_player.0 as usize);
-        let other_hand_cards = || {
-            player
-                .into_iter()
-                .flat_map(|player| player.hand.iter())
-                .filter(|&&id| id != obj.id && id != ritual)
-                .filter_map(|id| ctx.state.objects.get(id))
-        };
         if object_has_effective_keyword_kind(ctx.state, obj.id, KeywordKind::JumpStart)
-            && other_hand_cards().next().is_some()
+            && other_hand_cards(ctx, obj, ritual).next().is_some()
         {
             push(after_the_first_cast(from_graveyard(cost.clone())));
         }
-        if object_has_effective_keyword_kind(ctx.state, obj.id, KeywordKind::Retrace) {
-            let lands = other_hand_cards()
-                .filter(|card| card.card_types.core_types.contains(&CoreType::Land))
-                .count();
-            // Each recast follows every cast before it: the first from
-            // hand, the rest from the graveyard.
-            let recasts = lands.min(MAX_FOLLOW_UP_CASTS - 1);
-            let recast = spell_cast_record(obj, None, Zone::Graveyard);
-            let mut earlier = vec![recast; recasts];
-            if let Some(first) = earlier.first_mut() {
-                *first = own_cast.clone();
-            }
-            let mut total = cost.clone();
-            for times in 1..=recasts {
-                let prior = &earlier[..times];
-                let Some(price) = pricing.cost_from(
-                    ctx,
-                    Zone::Graveyard,
-                    cost,
-                    cost.clone(),
-                    &NO_SURCHARGE,
-                    prior,
-                ) else {
-                    push(None);
-                    break;
-                };
-                total = add_surcharge(&total, &price);
-                if total.mana_value() > reach {
-                    break;
-                }
-                push(Some(total.clone()));
-                cut_short |= times == MAX_FOLLOW_UP_CASTS - 1
-                    && lands > recasts
-                    && add_surcharge(&total, &price).mana_value() <= reach;
-            }
+        if retrace {
+            let lands = other_land_cards_in_hand(ctx, obj, ritual);
+            let available = lands.saturating_sub(first_from_graveyard);
+            cut_short |= chain_graveyard_recasts(
+                ctx,
+                pricing,
+                cost,
+                &obj.mana_cost,
+                available,
+                reach,
+                &mut push,
+            );
         }
         for keyword in effective_keyword_instances(ctx.state, obj.id, KeywordKind::Unknown) {
             let Keyword::Buyback(buyback) = keyword else {
@@ -3462,11 +3418,15 @@ fn same_card_follow_ups(
                 .min(MAX_FOLLOW_UP_CASTS);
             let mut prior: Vec<SpellCastRecord> = Vec::new();
             let mut bought = NO_SURCHARGE;
+            let from_hand = |prior: &[SpellCastRecord], way: &ManaCost| {
+                let printed = obj.mana_cost.clone();
+                pricing.cost_from(ctx, Zone::Hand, cost, printed, way, prior)
+            };
             for times in 1..=limit {
                 let price = if prior.is_empty() {
                     pricing.spell_cost(ctx, cost, &mana)
                 } else {
-                    pricing.cost_from(ctx, Zone::Hand, cost, cost.clone(), &mana, &prior)
+                    from_hand(&prior, &mana)
                 };
                 let Some(price) = price else {
                     push(None);
@@ -3478,9 +3438,7 @@ fn same_card_follow_ups(
                 }
                 push(Some(bought.clone()));
                 prior.push(own_cast.clone());
-                let plain =
-                    pricing.cost_from(ctx, Zone::Hand, cost, cost.clone(), &NO_SURCHARGE, &prior);
-                let Some(plain) = plain else {
+                let Some(plain) = from_hand(&prior, &NO_SURCHARGE) else {
                     push(None);
                     break;
                 };
@@ -3499,7 +3457,7 @@ fn same_card_follow_ups(
     let back_castable = back.card_types.core_types.contains(&CoreType::Instant) || main_phase;
     // The aftermath half is the one alternative cast the engine lists for
     // the card in its graveyard.
-    if back.keywords.contains(&Keyword::Aftermath) && back_castable {
+    if back.keywords.contains(&Keyword::Aftermath) && back_castable && !in_graveyard {
         let aftermath = if pricing.unmodified(ctx, cost) {
             Some(back.mana_cost.clone())
         } else {
@@ -3517,6 +3475,97 @@ fn same_card_follow_ups(
         adventure_then_creature(ctx, obj, back, cost, listed, pricing, &mut push);
     }
     (totals, unknown || cut_short)
+}
+
+/// The AI's cards in hand other than `obj` and the ritual.
+fn other_hand_cards<'a>(
+    ctx: &'a PolicyContext<'_>,
+    obj: &'a GameObject,
+    ritual: ObjectId,
+) -> impl Iterator<Item = &'a GameObject> {
+    ctx.state
+        .players
+        .get(ctx.ai_player.0 as usize)
+        .into_iter()
+        .flat_map(|player| player.hand.iter())
+        .filter(move |&&id| id != obj.id && id != ritual)
+        .filter_map(|id| ctx.state.objects.get(id))
+}
+
+/// CR 702.81a: the land cards in the AI's hand that `obj`'s retrace casts
+/// may discard.
+fn other_land_cards_in_hand(ctx: &PolicyContext<'_>, obj: &GameObject, ritual: ObjectId) -> usize {
+    other_hand_cards(ctx, obj, ritual)
+        .filter(|card| card.card_types.core_types.contains(&CoreType::Land))
+        .count()
+}
+
+/// CR 702.81a + CR 702.138a: whether `obj`, an instant or sorcery in the
+/// AI's graveyard, may be cast from there and stay there to be cast again
+/// this phase: retrace with two land cards to discard, or escape paid
+/// twice ([`escape_payments`]).
+fn recast_from_graveyard_again(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    ritual: &RitualCast,
+) -> bool {
+    let types = &obj.card_types.core_types;
+    if obj.zone != Zone::Graveyard
+        || !(types.contains(&CoreType::Instant) || types.contains(&CoreType::Sorcery))
+    {
+        return false;
+    }
+    let retraced_twice = object_has_effective_keyword_kind(ctx.state, obj.id, KeywordKind::Retrace)
+        && other_land_cards_in_hand(ctx, obj, ritual.id) >= 2;
+    retraced_twice
+        || effective_escape_data(ctx.state, obj.id)
+            .is_some_and(|(_, exile)| escape_payments(ctx, obj, &exile, ritual) >= 2)
+}
+
+/// CR 608.2n: the totals of casting the card `pricing` prices again from
+/// its graveyard after its cast from where it is for `cost`, up to
+/// `available` more times for `printed` each, pushed while within `reach`,
+/// at most [`MAX_FOLLOW_UP_CASTS`] casts in all. Whether a cast past that
+/// cap, with more available, still fits `reach`, or has a price not known.
+fn chain_graveyard_recasts(
+    ctx: &PolicyContext<'_>,
+    pricing: &SurchargePricing<'_>,
+    cost: &ManaCost,
+    printed: &ManaCost,
+    available: usize,
+    reach: u32,
+    push: &mut impl FnMut(Option<ManaCost>),
+) -> bool {
+    let obj = pricing.obj;
+    let mut prior = vec![spell_cast_record(obj, None, obj.zone)];
+    let recast = spell_cast_record(obj, None, Zone::Graveyard);
+    let next_price = |prior: &[SpellCastRecord]| {
+        pricing.cost_from(
+            ctx,
+            Zone::Graveyard,
+            cost,
+            printed.clone(),
+            &NO_SURCHARGE,
+            prior,
+        )
+    };
+    let limit = available.min(MAX_FOLLOW_UP_CASTS.saturating_sub(prior.len()));
+    let mut total = cost.clone();
+    for _ in 0..limit {
+        let Some(price) = next_price(&prior) else {
+            push(None);
+            return false;
+        };
+        total = add_surcharge(&total, &price);
+        if total.mana_value() > reach {
+            return false;
+        }
+        push(Some(total.clone()));
+        prior.push(recast.clone());
+    }
+    available > limit
+        && next_price(&prior)
+            .is_none_or(|price| add_surcharge(&total, &price).mana_value() <= reach)
 }
 
 /// CR 110.4: whether a face of `types` is a permanent spell, which enters
@@ -12583,18 +12632,22 @@ You can spend mana of any type to cast creature spells.";
         assert_rejected(verdict(7), "ritual_sink_unneeded");
     }
 
-    /// CR 702.27a: a `{1}` sorcery with buyback `{1}` bought back eight
-    /// times costs sixteen, which seventeen Swamps pay; a ninth cast for
-    /// one more is left uncounted within the ritual's reach of nineteen, so
-    /// its price is not known and the ritual is kept.
+    /// CR 702.27a: a `{3}` sorcery with buyback `{1}` bought back eight
+    /// times costs thirty-two, which thirty-three Swamps pay; a ninth cast
+    /// for three more is left uncounted within the ritual's reach of
+    /// thirty-five, so its price is not known and the ritual is kept. On
+    /// thirty-two Swamps the ninth cast is beyond the reach of thirty-four,
+    /// and the Swamps pay every counted total, so it is rejected.
     #[test]
     fn a_buyback_chain_past_eight_casts_keeps_the_ritual() {
-        let text = "Buyback {1}\nTarget player loses 1 life.";
-        let (state, ritual, spell) = black_sorcery_board(17, generic_cost(1), text, false, |_| {});
-        assert_neutral(
-            verdict_offering(&state, ritual, &[offer_cast(&state, spell)]),
-            "ritual_sink_present",
-        );
+        let verdict = |swamps: usize| {
+            let text = "Buyback {1}\nTarget player loses 1 life.";
+            let (state, ritual, spell) =
+                black_sorcery_board(swamps, generic_cost(3), text, false, |_| {});
+            verdict_offering(&state, ritual, &[offer_cast(&state, spell)])
+        };
+        assert_neutral(verdict(33), "ritual_sink_present");
+        assert_rejected(verdict(32), "ritual_sink_unneeded");
     }
 
     /// CR 702.138a + CR 608.2n: an escaped instant goes back to the
@@ -12731,10 +12784,11 @@ You can spend mana of any type to cast creature spells.";
     /// `{1}` more to activate for each card in your hand." costs six with
     /// its ability before the rider, which six Swamps pay; the rider's price
     /// is not known, so Dark Ritual is kept. So it is with a rider that
-    /// lowers the cost.
+    /// lowers the cost. Without a rider the six Swamps pay both, so it is
+    /// rejected.
     #[test]
     fn an_ability_s_own_cost_rider_keeps_the_ritual() {
-        let verdict = |text: &str, rider: CostModifyMode| {
+        let verdict = |text: &str, rider: Option<CostModifyMode>| {
             let mut stone = None;
             let (state, ritual, offers) = land_board(&[(ManaColor::Black, 6)], |scenario| {
                 let id = scenario
@@ -12748,27 +12802,216 @@ You can spend mana of any type to cast creature spells.";
                 state.objects[&stone.unwrap()]
                     .abilities
                     .iter()
-                    .any(|ability| ability
-                        .cost_reduction
-                        .as_ref()
-                        .is_some_and(|reduction| reduction.mode == rider)),
-                "reach guard: the rider parses"
+                    .any(|ability| ability.kind == AbilityKind::Activated
+                        && ability
+                            .cost_reduction
+                            .as_ref()
+                            .map(|reduction| &reduction.mode)
+                            == rider.as_ref()),
+                "reach guard: the ability and its rider parse"
             );
             verdict_offering(&state, ritual, &offers)
         };
         assert_neutral(
             verdict(
                 "{3}, {T}: Draw three cards. This ability costs {1} more to activate for each card in your hand.",
-                CostModifyMode::Raise,
+                Some(CostModifyMode::Raise),
             ),
             "ritual_sink_present",
         );
         assert_neutral(
             verdict(
                 "{3}, {T}: Draw a card. This ability costs {1} less to activate for each legendary creature you control.",
-                CostModifyMode::Reduce,
+                Some(CostModifyMode::Reduce),
             ),
             "ritual_sink_present",
         );
+        assert_rejected(
+            verdict("{3}, {T}: Draw three cards.", None),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 702.81a: Raven's Crime, a `{B}` sorcery with retrace, is cast from
+    /// the graveyard by discarding a land card, and again for each land card
+    /// left. With a Swamp out and two Swamps in hand it is cast twice, for
+    /// `{B}{B}`, which only Dark Ritual pays, so it is kept; with one Swamp
+    /// in hand it is cast once, which the Swamp out pays, so it is rejected.
+    #[test]
+    fn retrace_from_the_graveyard_recasts_toward_the_ritual() {
+        let verdict = |land_cards: usize| {
+            let mut crime = None;
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                for _ in 0..land_cards {
+                    scenario.add_land_to_hand(P0, "Swamp");
+                }
+                for _ in 0..2 {
+                    scenario.add_card_to_hand(P1, "Held");
+                }
+                let mut card = scenario.add_spell_to_graveyard(P0, "Raven's Crime", false);
+                card.from_oracle_text("Target player discards a card.\nRetrace");
+                card.with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                crime = Some(card.id());
+                vec![card.id()]
+            });
+            assert!(
+                object_has_effective_keyword_kind(&state, crime.unwrap(), KeywordKind::Retrace),
+                "reach guard: retrace parses"
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(2), "ritual_sink_present");
+        assert_rejected(verdict(1), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.138a + CR 608.2n: a `{1}{B}` instant with escape `{1}{B}`
+    /// in the graveyard escapes, goes back there, and escapes again while
+    /// there are two other cards to exile. With three other cards there,
+    /// four with Dark Ritual's, it escapes twice for four, which only Dark
+    /// Ritual pays on three Swamps, so it is kept; with two, three with
+    /// Dark Ritual's, it escapes once, which the Swamps pay, so it is
+    /// rejected.
+    #[test]
+    fn an_escaped_instant_in_the_graveyard_escapes_again() {
+        let verdict = |others: usize| {
+            let mut spell = None;
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 3)], |scenario| {
+                for _ in 0..others {
+                    scenario.add_spell_to_graveyard(P0, "Spent", false);
+                }
+                let mut card = scenario.add_spell_to_graveyard(P0, "Drain", true);
+                card.from_oracle_text(
+                    "Target player loses 1 life.\nEscape—{1}{B}, Exile two other cards from your graveyard.",
+                );
+                card.with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+                spell = Some(card.id());
+                vec![card.id()]
+            });
+            assert!(
+                effective_escape_data(&state, spell.unwrap()).is_some(),
+                "reach guard: escape parses"
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(3), "ritual_sink_present");
+        assert_rejected(verdict(2), "ritual_sink_unneeded");
+    }
+
+    /// CR 608.2n + CR 702.34a: a `{B}` sorcery cast from exile with an
+    /// impulse permission goes to the graveyard as it resolves, and its
+    /// flashback `{1}{B}` casts it again: three in all, which only Dark
+    /// Ritual pays on two Swamps, so it is kept; three Swamps pay it, so it
+    /// is rejected.
+    #[test]
+    fn a_card_cast_from_exile_is_recast_from_the_graveyard() {
+        use engine::types::ability::{CardPlayMode, PlayFromExileProvenance};
+        use engine::types::statics::CastFrequency;
+        use engine::types::zones::EtbTapState;
+
+        let verdict = |swamps: usize| {
+            let mut spell = None;
+            let (mut state, ritual, _) = land_board(&[(ManaColor::Black, swamps)], |scenario| {
+                let mut card = scenario.add_spell_to_exile(P0, "Drain", false);
+                card.from_oracle_text("Target player loses 1 life.\nFlashback {1}{B}");
+                card.with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                spell = Some(card.id());
+                Vec::new()
+            });
+            let spell = spell.unwrap();
+            state
+                .objects
+                .get_mut(&spell)
+                .unwrap()
+                .casting_permissions
+                .push(CastingPermission::PlayFromExile {
+                    graveyard_replacement: None,
+                    provenance: PlayFromExileProvenance::Impulse,
+                    mode: CardPlayMode::Cast,
+                    duration: Duration::Permanent,
+                    granted_to: P0,
+                    frequency: CastFrequency::Unlimited,
+                    source_id: None,
+                    invalidation: None,
+                    source_name: None,
+                    exiled_by_ability_controller: None,
+                    mana_spend_permission: None,
+                    card_filter: None,
+                    single_use_group: None,
+                    single_use: false,
+                    cast_cost_modifier: None,
+                    alt_ability_cost: None,
+                    without_paying_mana_cost: false,
+                    land_enter_tapped: EtbTapState::Unspecified,
+                });
+            assert!(
+                spell_objects_available_to_cast(&state, P0).contains(&spell),
+                "reach guard: the AI may cast the exiled card"
+            );
+            assert!(
+                matches!(
+                    effective_flashback_cost(&state, spell),
+                    Some(FlashbackCost::Mana(_))
+                ),
+                "reach guard: flashback parses"
+            );
+            verdict_offering(&state, ritual, &[offer_cast(&state, spell)])
+        };
+        assert_neutral(verdict(2), "ritual_sink_present");
+        assert_rejected(verdict(3), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.138a: an instant in the graveyard is cast from there for its
+    /// escape cost, not its mana cost, each time it escapes. A `{6}{B}`
+    /// instant with escape `{B}` and five other cards to exile, six with
+    /// Dark Ritual's, escapes three times for `{B}{B}{B}`, which one Swamp
+    /// doesn't pay, so the ritual is kept; with two other cards there it
+    /// escapes once, which the Swamp pays, so it is rejected.
+    #[test]
+    fn each_escape_from_the_graveyard_costs_the_escape_cost() {
+        let verdict = |others: usize| {
+            let mut spell = None;
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                for _ in 0..others {
+                    scenario.add_spell_to_graveyard(P0, "Spent", false);
+                }
+                let mut card = scenario.add_spell_to_graveyard(P0, "Drain", true);
+                card.from_oracle_text(
+                    "Target player loses 1 life.\nEscape—{B}, Exile two other cards from your graveyard.",
+                );
+                card.with_mana_cost(cost(6, vec![ManaCostShard::Black]));
+                spell = Some(card.id());
+                vec![card.id()]
+            });
+            assert!(
+                effective_escape_data(&state, spell.unwrap()).is_some(),
+                "reach guard: escape parses"
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(5), "ritual_sink_present");
+        assert_rejected(verdict(2), "ritual_sink_unneeded");
+    }
+
+    /// CR 702.81a: a `{2}{B}` sorcery with retrace and ten land cards in
+    /// hand is cast eight times for twenty-four, which twenty-five Swamps
+    /// pay; a ninth cast for three more fits the ritual's reach of
+    /// twenty-seven, so its price is not known and the ritual is kept. On
+    /// twenty-four Swamps the ninth cast is beyond the reach of twenty-six,
+    /// so it is rejected.
+    #[test]
+    fn a_retrace_chain_past_eight_casts_keeps_the_ritual_within_reach() {
+        let verdict = |swamps: usize| {
+            let text = "Target player loses 1 life.\nRetrace";
+            let spell_cost = cost(2, vec![ManaCostShard::Black]);
+            let (state, ritual, spell) =
+                black_sorcery_board(swamps, spell_cost, text, false, |scenario| {
+                    for _ in 0..10 {
+                        scenario.add_land_to_hand(P0, "Swamp");
+                    }
+                });
+            verdict_offering(&state, ritual, &[offer_cast(&state, spell)])
+        };
+        assert_neutral(verdict(25), "ritual_sink_present");
+        assert_rejected(verdict(24), "ritual_sink_unneeded");
     }
 }
