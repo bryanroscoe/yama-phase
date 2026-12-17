@@ -102,7 +102,9 @@
 //! animation, or a keyword grant — when the ritual buys one more activation
 //! than the sources and its non-mana costs (life, energy, counters, cards
 //! to discard, permanents to sacrifice; never a {T} or the source itself)
-//! allow, for a sink not offered now, for a set of sinks that costs more
+//! allow — no limit when the activation or a trigger of the AI's gives the
+//! resource back, as often as hand and library allow a discard it draws
+//! for — for a sink not offered now, for a set of sinks that costs more
 //! than the AI has but no more than the ritual brings it to, and for two or
 //! more sinks the sources cannot pay together but the ritual's output can
 //! (by colour, or beyond what the sources make). A spell
@@ -161,8 +163,9 @@ use engine::types::ability::{
     cost_has_component, extract_target_filter_from_effect, AbilityCost, AbilityDefinition,
     AbilityKind, ActivationRestriction, AdditionalCost, ContinuousModification, CostCategory,
     Duration, Effect, ManaProduction, ManaSpendPermission, PtValue, QuantityExpr, SacrificeCost,
-    SacrificeRequirement, TapCreaturesRequirement, TargetFilter, TargetRef, EXILE_COST_ANY_NUMBER,
-    EXILE_COST_X,
+    SacrificeRequirement, TapCreaturesRequirement, TargetFilter, TargetRef, TriggerDefinition,
+    EXILE_COST_ANY_NUMBER, EXILE_COST_X, REMOVE_COUNTER_COST_ALL, REMOVE_COUNTER_COST_ANY_NUMBER,
+    REMOVE_COUNTER_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -173,6 +176,7 @@ use engine::types::keywords::{Keyword, WardCost};
 use engine::types::mana::{ManaCost, ManaType, ManaTypeSet, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 use std::cell::OnceCell;
 use std::collections::HashSet;
@@ -181,7 +185,7 @@ use super::chalice_avoidance::spell_can_be_countered;
 use super::context::PolicyContext;
 use super::effect_timing::{reactive_face_is_idle, reactive_spell_is_idle_in, CombatTrickWindow};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
-use crate::ability_chain::collect_chain_effects;
+use crate::ability_chain::{collect_chain_effects, collect_scoped_effects, AbilityScope};
 use crate::cast_facts::is_cast_family_action;
 use crate::features::mana_ramp::is_ritual_parts;
 use crate::features::DeckFeatures;
@@ -1992,7 +1996,7 @@ fn activation_sink(
     let mana_value = mana.mana_value();
     if (mana_value == 0 && !mana.has_x())
         || mana_value > reach
-        || cost_payments(ctx, obj, &cost, ritual) == 0
+        || cost_payments(ctx, obj, ability, &cost, ritual) == 0
     {
         return None;
     }
@@ -2085,7 +2089,7 @@ fn repeat_limit(
             count.saturating_sub(used)
         });
     let payments = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
-        .map_or(1, |cost| cost_payments(ctx, obj, &cost, ritual));
+        .map_or(1, |cost| cost_payments(ctx, obj, ability, &cost, ritual));
     turn_limit.min(payments)
 }
 
@@ -2095,11 +2099,14 @@ fn repeat_limit(
 /// ([`cost_spends_source`]) is paid once. A cost paid from a resource is
 /// paid as often as the resource covers it: life, energy, the library, the
 /// source's counters, cards in hand, permanents to sacrifice, return or tap,
-/// cards to exile. A cost of any other kind is not counted against: it is
-/// taken as payable each time, which can only keep the ritual.
+/// cards to exile. A resource the activation gets back is no limit once
+/// paid ([`replenished_payments`]). A cost of any other kind, or of an amount
+/// only known on payment, is not counted against: it is taken as payable each
+/// time, which can only keep the ritual.
 fn cost_payments(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
+    ability: &AbilityDefinition,
     cost: &AbilityCost,
     ritual: ObjectId,
 ) -> u32 {
@@ -2141,53 +2148,70 @@ fn cost_payments(
             })
             .count()
     };
+    let refilled =
+        |base: u32, resource: SpentResource<'_>| replenished_payments(ctx, ability, resource, base);
     match cost {
         AbilityCost::Mana { .. } | AbilityCost::ManaDynamic { .. } => u32::MAX,
         AbilityCost::Composite { costs } => costs
             .iter()
-            .map(|cost| cost_payments(ctx, obj, cost, ritual))
+            .map(|cost| cost_payments(ctx, obj, ability, cost, ritual))
             .min()
             .unwrap_or(u32::MAX),
         // CR 118.12a: each payment chooses one of the costs, so every one
         // the AI can pay adds its payments.
         AbilityCost::OneOf { costs } => costs
             .iter()
-            .map(|cost| cost_payments(ctx, obj, cost, ritual))
+            .map(|cost| cost_payments(ctx, obj, ability, cost, ritual))
             .fold(0, u32::saturating_add),
         // CR 702.24a: the base cost is paid once per counter, so it can be
         // paid at most as often as the base.
-        AbilityCost::PerCounter { base, .. } => cost_payments(ctx, obj, base, ritual),
+        AbilityCost::PerCounter { base, .. } => cost_payments(ctx, obj, ability, base, ritual),
         // CR 119.4 + CR 704.5a: life may be paid while the total covers it,
         // but the AI keeps at least 1, so each payment comes out of `life - 1`.
-        AbilityCost::PayLife { amount } => fixed(amount).map_or(1, |each| {
-            per(
-                usize::try_from(player.life.saturating_sub(1)).unwrap_or(0),
-                each,
-            )
+        AbilityCost::PayLife { amount } => fixed(amount).map_or(u32::MAX, |each| {
+            let life = usize::try_from(player.life.saturating_sub(1)).unwrap_or(0);
+            refilled(per(life, each), SpentResource::Life)
         }),
         // CR 107.14: energy is paid from the player's energy counters.
-        AbilityCost::PayEnergy { amount } => fixed(amount).map_or(1, |each| {
-            per(usize::try_from(player.energy).unwrap_or(usize::MAX), each)
+        AbilityCost::PayEnergy { amount } => fixed(amount).map_or(u32::MAX, |each| {
+            let energy = usize::try_from(player.energy).unwrap_or(usize::MAX);
+            refilled(per(energy, each), SpentResource::Energy)
         }),
         // CR 701.17a: milling takes cards from the top of the library.
         AbilityCost::Mill { count } => per(player.library.len(), *count),
-        // CR 122.1: counters removed from the source itself.
+        // CR 122.1: counters removed from the source itself. An X, "all" or
+        // "any number of" count is chosen on payment, so it is no limit.
         AbilityCost::RemoveCounter {
             count,
             counter_type,
             target: None,
             ..
         } => {
+            if [
+                REMOVE_COUNTER_COST_X,
+                REMOVE_COUNTER_COST_ALL,
+                REMOVE_COUNTER_COST_ANY_NUMBER,
+            ]
+            .contains(count)
+            {
+                return u32::MAX;
+            }
             let on_source: u32 = match counter_type {
                 CounterMatch::Any => obj.counters.values().sum(),
                 CounterMatch::OfType(kind) => obj.counters.get(kind).copied().unwrap_or(0),
             };
-            per(usize::try_from(on_source).unwrap_or(usize::MAX), *count)
+            let base = per(usize::try_from(on_source).unwrap_or(usize::MAX), *count);
+            refilled(base, SpentResource::SourceCounters(counter_type))
         }
         // CR 701.9a: discarded from the AI's hand, which the ritual has left.
-        AbilityCost::Discard { count, filter, .. } => {
-            fixed(count).map_or(u32::MAX, |each| per(in_hand(filter.as_ref()), each))
-        }
+        AbilityCost::Discard { count, filter, .. } => fixed(count).map_or(u32::MAX, |each| {
+            let held = in_hand(filter.as_ref());
+            let payable_with_draws = per(held.saturating_add(player.library.len()), each);
+            refilled(
+                per(held, each),
+                SpentResource::HandCards { payable_with_draws },
+            )
+        }),
         // CR 701.21a: sacrificed from the permanents the AI controls that the
         // engine lets it sacrifice for this cost.
         AbilityCost::Sacrifice(sacrifice) => match &sacrifice.requirement {
@@ -2199,10 +2223,11 @@ fn cost_payments(
                     None,
                     &sacrifice.target,
                 );
-                per(
+                let base = per(
                     eligible.len(),
                     u32::try_from(bounds.min_count()).unwrap_or(u32::MAX),
-                )
+                );
+                refilled(base, SpentResource::SacrificedPermanents)
             }
             SacrificeRequirement::All => 1,
             SacrificeRequirement::Variable | SacrificeRequirement::Aggregate { .. } => u32::MAX,
@@ -2221,14 +2246,23 @@ fn cost_payments(
             let filter = filter.as_ref();
             let in_zone = match zone {
                 Some(Zone::Hand) => in_hand(filter),
-                Some(Zone::Graveyard) => ctx
+                Some(Zone::Graveyard) => {
+                    let held = ctx
+                        .state
+                        .graveyard_of(ctx.ai_player)
+                        .iter()
+                        .filter(|&&id| id != obj.id && matching(id, filter))
+                        .count();
+                    return refilled(per(held, *count), SpentResource::GraveyardCards);
+                }
+                Some(Zone::Library) => player.library.len(),
+                // The filter names whose permanents may be exiled.
+                Some(Zone::Battlefield) => ctx
                     .state
-                    .graveyard_of(ctx.ai_player)
+                    .battlefield
                     .iter()
                     .filter(|&&id| id != obj.id && matching(id, filter))
                     .count(),
-                Some(Zone::Library) => player.library.len(),
-                Some(Zone::Battlefield) => controlled(filter),
                 Some(other) => ctx
                     .state
                     .objects
@@ -2242,7 +2276,10 @@ fn cost_payments(
             per(in_zone, *count)
         }
         // Returned to hand from the permanents the AI controls.
-        AbilityCost::ReturnToHand { count, filter, .. } => per(controlled(filter.as_ref()), *count),
+        AbilityCost::ReturnToHand { count, filter, .. } => refilled(
+            per(controlled(filter.as_ref()), *count),
+            SpentResource::ReturnedPermanents,
+        ),
         // CR 701.26a: only untapped creatures can be tapped.
         AbilityCost::TapCreatures {
             requirement: TapCreaturesRequirement::Count { count },
@@ -2291,8 +2328,174 @@ fn cost_payments(
     }
 }
 
+/// What paying a non-mana cost spends that the activation could get back.
+#[derive(Clone, Copy)]
+enum SpentResource<'a> {
+    /// CR 701.9a: cards discarded from hand. Drawing a card for each one
+    /// lets the cost be paid as often as `payable_with_draws`, the cards in
+    /// hand and library together cover it (CR 121.1).
+    HandCards { payable_with_draws: u32 },
+    /// CR 701.21a: permanents sacrificed.
+    SacrificedPermanents,
+    /// Permanents returned to hand.
+    ReturnedPermanents,
+    /// CR 119.4: life paid.
+    Life,
+    /// CR 107.14: energy paid.
+    Energy,
+    /// CR 122.1: counters of this kind removed from the source.
+    SourceCounters(&'a CounterMatch),
+    /// CR 701.13a: cards exiled from the graveyard.
+    GraveyardCards,
+}
+
+/// How often a cost the AI can pay `base` times from `resource` can be paid
+/// when the activation gives the resource back: without limit when the
+/// ability's effects ([`effect_refills`]) or a trigger of a permanent the AI
+/// controls ([`trigger_refills`]) put more of it back, as often as the hand
+/// and library allow when the ability draws cards for discarded ones, else
+/// `base`. A cost not payable once stays unpayable.
+fn replenished_payments(
+    ctx: &PolicyContext<'_>,
+    ability: &AbilityDefinition,
+    resource: SpentResource<'_>,
+    base: u32,
+) -> u32 {
+    if base == 0 {
+        return 0;
+    }
+    let effects = collect_scoped_effects(ability, AbilityScope::Potential);
+    let ai_trigger_refills = ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|permanent| permanent.controller == ctx.ai_player)
+        .any(|permanent| {
+            permanent
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| trigger_refills(&entry.definition, resource))
+        });
+    if ai_trigger_refills
+        || effects
+            .iter()
+            .any(|effect| effect_refills(effect, resource))
+    {
+        return u32::MAX;
+    }
+    match resource {
+        SpentResource::HandCards { payable_with_draws }
+            if effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Draw { .. })) =>
+        {
+            payable_with_draws.max(base)
+        }
+        _ => base,
+    }
+}
+
+/// Whether `effect` puts back what paying the cost spent, without the bound
+/// a draw has: a card to hand from elsewhere, a permanent onto the
+/// battlefield (CR 111.1 for tokens), life (CR 119.4), energy (CR 107.14),
+/// a counter of the spent kind on the source (CR 701.34a for proliferate),
+/// or a card into the graveyard (CR 701.17a, CR 701.9a).
+fn effect_refills(effect: &Effect, resource: SpentResource<'_>) -> bool {
+    match resource {
+        SpentResource::HandCards { .. } => matches!(
+            effect,
+            Effect::Dig {
+                destination: None | Some(Zone::Hand),
+                ..
+            } | Effect::ChangeZone {
+                destination: Zone::Hand,
+                ..
+            } | Effect::ChangeZoneAll {
+                destination: Zone::Hand,
+                ..
+            }
+        ),
+        SpentResource::SacrificedPermanents | SpentResource::ReturnedPermanents => matches!(
+            effect,
+            Effect::Token { .. }
+                | Effect::CopyTokenOf { .. }
+                | Effect::CreateTokenCopyFromPool { .. }
+                | Effect::Investigate
+                | Effect::Populate
+                | Effect::Amass { .. }
+                | Effect::Incubate { .. }
+                | Effect::ChangeZone {
+                    destination: Zone::Battlefield,
+                    ..
+                }
+                | Effect::ChangeZoneAll {
+                    destination: Zone::Battlefield,
+                    ..
+                }
+        ),
+        SpentResource::Life => matches!(effect, Effect::GainLife { .. }),
+        SpentResource::Energy => matches!(effect, Effect::GainEnergy { .. }),
+        SpentResource::SourceCounters(spent) => match effect {
+            Effect::PutCounter {
+                counter_type,
+                target: TargetFilter::SelfRef,
+                ..
+            } => match spent {
+                CounterMatch::Any => true,
+                CounterMatch::OfType(kind) => kind == counter_type,
+            },
+            Effect::Proliferate => true,
+            _ => false,
+        },
+        SpentResource::GraveyardCards => matches!(
+            effect,
+            Effect::Mill {
+                destination: Zone::Graveyard,
+                ..
+            } | Effect::Discard { .. }
+                | Effect::DiscardCard { .. }
+        ),
+    }
+}
+
+/// Whether `trigger` reacts to paying the cost (CR 603.2), which is taken as
+/// putting back what it spent: a discard, a sacrifice or other death, or a
+/// loss of life (paying life is losing it, CR 119.4).
+fn trigger_refills(trigger: &TriggerDefinition, resource: SpentResource<'_>) -> bool {
+    match resource {
+        SpentResource::HandCards { .. } => {
+            matches!(
+                trigger.mode,
+                TriggerMode::Discarded | TriggerMode::DiscardedAll
+            )
+        }
+        SpentResource::SacrificedPermanents => match trigger.mode {
+            TriggerMode::Sacrificed
+            | TriggerMode::SacrificedOnce
+            | TriggerMode::LeavesBattlefield => true,
+            TriggerMode::ChangesZone | TriggerMode::ChangesZoneAll => {
+                trigger.origin == Some(Zone::Battlefield)
+                    || trigger.origin_zones.contains(&Zone::Battlefield)
+            }
+            _ => false,
+        },
+        SpentResource::Life => matches!(
+            trigger.mode,
+            TriggerMode::PayLife
+                | TriggerMode::LifeLost
+                | TriggerMode::LifeLostAll
+                | TriggerMode::LifeChanged
+        ),
+        SpentResource::ReturnedPermanents
+        | SpentResource::Energy
+        | SpentResource::SourceCounters(_)
+        | SpentResource::GraveyardCards => false,
+    }
+}
+
 /// Whether paying `cost` spends the source itself, so it is paid once:
-/// tapping or untapping it (CR 701.26a), unattaching it (CR 701.3d), or
+/// tapping it (CR 701.26a) or untapping it (CR 701.26b), unattaching it (CR 701.3d), or
 /// moving it — discarding it (cycling, CR 702.29a), sacrificing it (CR
 /// 701.21a), exiling it, returning it to its owner's hand, or putting it onto
 /// the battlefield (ninjutsu, CR 702.49a).
@@ -2436,6 +2639,7 @@ mod tests {
     use engine::ai_support::{ActionMetadata, AiDecisionContext, CandidateAction, TacticalClass};
     use engine::game::zones::create_object;
     use engine::types::ability::{ManaContribution, QuantityExpr, TargetFilter};
+    use engine::types::counter::CounterType;
     use engine::types::game_state::{CastPaymentMode, WaitingFor};
     use engine::types::identifiers::CardId;
     use engine::types::keywords::Keyword;
@@ -6184,6 +6388,87 @@ You can spend mana of any type to cast creature spells.";
         };
         assert_neutral(verdict(2), "ritual_sink_activation");
         assert_rejected(verdict(1), "ritual_sink_unneeded");
+    }
+
+    /// CR 701.9a + CR 121.1: "{1}{R}, Discard a card: Draw a card." gives
+    /// back each card it discards, so with one land in hand and two in the
+    /// library it is paid three times. On a Swamp and three Mountains it is
+    /// activated twice without Dark Ritual and three times with it, so the
+    /// ritual is kept. With no other card in hand it is never paid, and on
+    /// five Mountains it is activated three times either way.
+    #[test]
+    fn a_discard_cost_refilled_by_its_draw_is_paid_again() {
+        const LOOTER: &str = "{1}{R}, Discard a card: Draw a card.";
+        let verdict = |mountains: usize, in_hand: usize| {
+            outlet_board(1, LOOTER, |scenario| {
+                for _ in 0..mountains {
+                    scenario.add_basic_land(P0, ManaColor::Red);
+                }
+                for _ in 0..in_hand {
+                    scenario.add_land_to_hand(P0, "Swamp");
+                }
+                for _ in 0..2 {
+                    scenario.add_card_to_library_top(P0, "Filler");
+                }
+            })
+        };
+        assert_neutral(verdict(3, 1), "ritual_sink_activation");
+        assert_rejected(verdict(3, 0), "ritual_no_sink");
+        assert_rejected(verdict(5, 1), "ritual_sink_unneeded");
+    }
+
+    /// CR 119.4: "{1}{B}, Pay 2 life: You gain 2 life." gives back the life
+    /// it pays, so at 3 life it is paid as often as there is mana: once on
+    /// two Swamps without Dark Ritual, twice with it, so the ritual is kept.
+    #[test]
+    fn a_life_cost_refilled_by_its_life_gain_is_paid_again() {
+        assert_neutral(
+            repeat_board(2, "{1}{B}, Pay 2 life: You gain 2 life.", 3),
+            "ritual_sink_activation",
+        );
+    }
+
+    /// CR 701.21a + CR 603.2: a permanent whose trigger answers a creature
+    /// dying with a token gives back what "{2}{B}, Sacrifice a creature"
+    /// spends, so with one creature the outlet is activated once on four
+    /// Swamps without Dark Ritual and twice with it, and the ritual is kept.
+    #[test]
+    fn a_sacrifice_cost_refilled_by_a_death_trigger_is_paid_again() {
+        let verdict = outlet_board(
+            4,
+            "{2}{B}, Sacrifice a creature: Draw a card.",
+            |scenario| {
+                scenario.add_creature(P0, "Bear", 2, 2);
+                scenario.add_artifact_from_oracle(
+                    P0,
+                    "Nest",
+                    "Whenever a creature you control dies, create a 1/1 black Rat creature token.",
+                );
+            },
+        );
+        assert_neutral(verdict, "ritual_sink_activation");
+    }
+
+    /// CR 122.1 + CR 601.2b: removing X, all, or any number of counters is
+    /// a count chosen on payment, so it is no limit. "{B}, Remove ... charge
+    /// counters from this artifact: Draw a card." with two charge counters
+    /// on one Swamp is activated once without Dark Ritual and three times
+    /// with it, so each keeps the ritual.
+    #[test]
+    fn a_counter_count_chosen_on_payment_is_no_limit() {
+        for count in ["X", "all", "any number of"] {
+            let activation =
+                format!("{{B}}, Remove {count} charge counters from this artifact: Draw a card.");
+            let verdict = repeat_board_with(1, DARK_RITUAL_TEXT, &activation, |state, artifact| {
+                state
+                    .objects
+                    .get_mut(&artifact)
+                    .expect("artifact")
+                    .counters
+                    .insert(CounterType::Generic("charge".to_string()), 2);
+            });
+            assert_neutral(verdict, "ritual_sink_activation");
+        }
     }
 
     /// CR 702.29a: cycling discards the card, so a card the seat holds for
