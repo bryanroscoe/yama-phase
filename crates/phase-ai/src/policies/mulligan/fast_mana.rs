@@ -252,19 +252,19 @@ pub(crate) fn one_land_fast_mana_rocks(hand: &[ObjectId], state: &GameState) -> 
 /// - mana counted from permanents (Rofellos, Llanowar Emissary's Forests)
 ///   needs a count above zero on that battlefield.
 ///
-/// A card spent as a source enters (discarded or exiled) is spent once: two
-/// Chrome Moxes need two colored cards to exile, and an exile takes a card
-/// that is no fast mana itself first. CR 704.5j: of two legendary cards of
-/// one name only one stays on the battlefield, so only the first is fast
-/// mana, and only the first is on the board.
+/// A card spent as a source enters (discarded or exiled) is spent once and is
+/// not on that battlefield: two Chrome Moxes need two colored cards to exile,
+/// and Mox Amber cannot read the legend Chrome Mox exiles. CR 704.5j: of two
+/// legendary cards of one name only one stays on the battlefield, so only the
+/// first is fast mana, and only the first is on the board.
 pub(crate) fn cheap_mana_sources(
     hand: &[ObjectId],
     state: &GameState,
     player: PlayerId,
 ) -> Vec<ObjectId> {
     let cards: Vec<&GameObject> = hand.iter().filter_map(|id| state.objects.get(id)).collect();
-    let built = std::cell::OnceCell::new();
-    let board = || built.get_or_init(|| opening_hand_board(state, player, &cards));
+    // The cheap mana-source candidates: what each could need from the rest of
+    // the hand is asked as the hand is counted.
     let candidates: Vec<ObjectId> = cards
         .iter()
         .filter(|card| {
@@ -275,6 +275,37 @@ pub(crate) fn cheap_mana_sources(
         })
         .map(|card| card.id)
         .collect();
+    // A count that read a card a later source spends as it enters (Mox Amber
+    // the legend Chrome Mox exiles) is counted again with that card off the
+    // board, until no card it spends is on the board. The cards off the
+    // board only grow, so this ends.
+    let mut off_board: Vec<ObjectId> = Vec::new();
+    loop {
+        let (sources, spent) =
+            count_cheap_mana_sources(&cards, &candidates, &off_board, state, player);
+        let newly_spent: Vec<ObjectId> = spent
+            .into_iter()
+            .filter(|id| !off_board.contains(id))
+            .collect();
+        if newly_spent.is_empty() {
+            return sources;
+        }
+        off_board.extend(newly_spent);
+    }
+}
+
+/// [`cheap_mana_sources`]'s count of the hand (`cards`), in order, on the
+/// [`opening_hand_board`] without the cards `off_board`: the sources counted,
+/// and the cards they spend as they enter.
+fn count_cheap_mana_sources(
+    cards: &[&GameObject],
+    candidates: &[ObjectId],
+    off_board: &[ObjectId],
+    state: &GameState,
+    player: PlayerId,
+) -> (Vec<ObjectId>, Vec<ObjectId>) {
+    let built = std::cell::OnceCell::new();
+    let board = || built.get_or_init(|| opening_hand_board(state, player, cards, off_board));
     // The cards spoken for: the land the hand plays, each source counted, and
     // the card each spends as it enters.
     let mut claimed: Vec<ObjectId> = cards
@@ -284,6 +315,7 @@ pub(crate) fn cheap_mana_sources(
         .into_iter()
         .collect();
     let mut sources: Vec<&GameObject> = Vec::new();
+    let mut spent: Vec<ObjectId> = Vec::new();
     for card in cards.iter().copied() {
         if !candidates.contains(&card.id)
             || claimed.contains(&card.id)
@@ -291,10 +323,10 @@ pub(crate) fn cheap_mana_sources(
         {
             continue;
         }
-        let Some(discarded) = entry_fodder(card, &cards, &claimed, state) else {
+        let Some(discarded) = entry_fodder(card, cards, &claimed, state) else {
             continue;
         };
-        let exiled = exiled_on_entry(card, &cards, &claimed, &candidates, state);
+        let exiled = exiled_on_entry(card, cards, &claimed, candidates, state);
         let makes_mana = card.abilities.iter().enumerate().any(|(index, ability)| {
             is_fast_mana_ability(ability)
                 && activation_conditions_hold(card, index, ability, player, board)
@@ -303,12 +335,13 @@ pub(crate) fn cheap_mana_sources(
         });
         if makes_mana {
             claimed.push(card.id);
-            claimed.extend(discarded);
-            claimed.extend(exiled);
+            claimed.extend(discarded.into_iter().chain(exiled));
+            spent.extend(discarded.into_iter().chain(exiled));
             sources.push(card);
         }
     }
-    sources.into_iter().map(|card| card.id).collect()
+    let sources = sources.into_iter().map(|card| card.id).collect();
+    (sources, spent)
 }
 
 /// Whether `ability` is a mana ability (CR 605.1a) whose cost spends nothing
@@ -325,8 +358,10 @@ fn is_fast_mana_ability(ability: &AbilityDefinition) -> bool {
 
 /// The card of the opening hand (`cards`) that `card` exiles as it enters
 /// ([`exiles_from_hand_on_entry`]): a colored (CR 105.2) card of its filter
-/// not `claimed`, one that is no fast mana itself (`candidates`) first. None
-/// when it exiles nothing or finds no such card.
+/// not `claimed`, preferring one that is no cheap mana-source candidate
+/// (`candidates`), then one that is no legendary permanent, which another
+/// source may read on the board (Mox Amber). None when it exiles nothing or
+/// finds no such card.
 fn exiled_on_entry(
     card: &GameObject,
     cards: &[&GameObject],
@@ -344,7 +379,11 @@ fn exiled_on_entry(
                 && !other.color.is_empty()
                 && matches_target_filter(state, other.id, &filter, &context)
         })
-        .min_by_key(|other| candidates.contains(&other.id))
+        .min_by_key(|other| {
+            let legendary_permanent = is_permanent_card(other)
+                && other.card_types.supertypes.contains(&Supertype::Legendary);
+            (candidates.contains(&other.id), legendary_permanent)
+        })
         .map(|other| other.id)
 }
 
@@ -1244,11 +1283,16 @@ fn turn_one_board(
 }
 
 /// `player`'s main phase with every permanent card of its opening hand
-/// (`cards`) and its commanders on the battlefield, one of each
-/// legendary name (CR 704.5j): what the hand can build over its first turns,
-/// where [`cheap_mana_sources`] asks what a card needs from the rest of the
-/// hand.
-fn opening_hand_board(state: &GameState, player: PlayerId, cards: &[&GameObject]) -> GameState {
+/// (`cards`) but those `off_board` (spent as a source enters) and its
+/// commanders on the battlefield, one of each legendary name (CR 704.5j):
+/// what the hand can build over its first turns, where
+/// [`cheap_mana_sources`] asks what a card needs from the rest of the hand.
+fn opening_hand_board(
+    state: &GameState,
+    player: PlayerId,
+    cards: &[&GameObject],
+    off_board: &[ObjectId],
+) -> GameState {
     let command_zone = state.command_zone.iter().filter_map(|id| {
         state
             .objects
@@ -1258,6 +1302,7 @@ fn opening_hand_board(state: &GameState, player: PlayerId, cards: &[&GameObject]
     let permanents = cards
         .iter()
         .copied()
+        .filter(|card| !off_board.contains(&card.id))
         .chain(command_zone)
         .filter(|card| is_permanent_card(card));
     let permanents = one_of_each_legend(permanents)
@@ -2061,5 +2106,22 @@ mod tests {
             ),
             ["Mox Diamond", "Mox Diamond"]
         );
+    }
+
+    #[test]
+    fn a_card_spent_as_fast_mana_enters_is_not_on_the_board() {
+        // Chrome Mox exiles Isamaru, the one colored card it can take, so
+        // Mox Amber has no legend to read: one Mox counts, in either order.
+        for moxes in [["Chrome Mox", "Mox Amber"], ["Mox Amber", "Chrome Mox"]] {
+            let mut hand = vec!["Plains", "Island"];
+            hand.extend(moxes);
+            hand.extend(["Isamaru, Hound of Konda", "Ornithopter", "Memnite"]);
+            assert_eq!(fast_mana(&hand, None).len(), 1, "{moxes:?}");
+            // With Grizzly Bears to exile, the legend stays and both count.
+            hand.push("Grizzly Bears");
+            let mut counted = fast_mana(&hand, None);
+            counted.sort();
+            assert_eq!(counted, ["Chrome Mox", "Mox Amber"], "{moxes:?}");
+        }
     }
 }

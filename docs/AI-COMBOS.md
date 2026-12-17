@@ -852,8 +852,10 @@ The tiers, lowest first: `Ranked < FastMana < Payoff < Combo(PieceRole) < Needed
   mana ability whose amount counts permanents makes some on that board (Rofellos, Llanowar
   Emissary needs a Forest in hand). A card spent as a source enters is spent once: two
   Chrome Moxes need two colored cards to exile, two Mox Diamonds two spare lands, and an
-  exile takes a card that is no fast mana itself first. Of two legendary cards of one name
-  only the first is fast mana (CR 704.5j).
+  exile takes a card that is no cheap mana-source candidate first, then one that is no
+  legendary permanent. A card spent so is off that board: Mox Amber cannot read the legend
+  Chrome Mox exiles, and a count that read one is counted again without it. Of two legendary
+  cards of one name only the first is fast mana (CR 704.5j).
 - **Judged by the hand kept.** Once the cards to bottom are chosen, the fast mana and the
   one-land hand's rocks kept are read again against the cards kept. One that no longer makes
   mana there (bottoming Ornithopter leaves Mox Opal two artifacts; bottoming the only
@@ -924,6 +926,7 @@ first main phase still rehearses Thassa's Oracle + Demonic Consultation to `Wins
 `fast_mana_that_counts_permanents_needs_them_in_the_hand`,
 `fast_mana_makes_mana_spent_on_anything`,
 `a_card_spent_as_fast_mana_enters_is_spent_once`,
+`a_card_spent_as_fast_mana_enters_is_not_on_the_board`,
 `no_pregame_rehearsal_starts_on_less_than_the_least_slice`,
 `a_pregame_rehearsal_that_spends_the_shared_clock_leaves_no_slice_for_the_next` and
 `a_cut_short_pregame_combo_waits_for_the_game_and_is_rehearsed_there`.
