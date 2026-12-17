@@ -163,8 +163,9 @@ use engine::types::ability::{
     cost_has_component, extract_target_filter_from_effect, is_variable_remove_counter_cost_count,
     AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, AdditionalCost,
     ContinuousModification, CostCategory, Duration, Effect, ManaProduction, ManaSpendPermission,
-    PtValue, QuantityExpr, SacrificeCost, SacrificeRequirement, TapCreaturesRequirement,
-    TargetFilter, TargetRef, TriggerDefinition, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
+    PreventionAmount, PtValue, QuantityExpr, SacrificeCost, SacrificeRequirement,
+    TapCreaturesRequirement, TargetFilter, TargetRef, TriggerDefinition, EXILE_COST_ANY_NUMBER,
+    EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -1551,10 +1552,11 @@ fn drop_idle_alternative_casts(
     alternatives.retain(|alt| own_face.contains(alt) == face_idle);
 }
 
-/// The engine's alternative casts of `object_id` for `player` that cast the
-/// card's own face. The engine does not say which face an alternative casts;
-/// those it still offers once the back face is gone cast the own face, the
-/// rest the back face (CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b).
+/// The engine's alternative casts of `object_id` for `player` that do not
+/// cast its back face. The engine does not say which face an alternative
+/// casts; those it still offers once the back face is gone cast the card
+/// itself — by its own face, or face down with no text (CR 708.2) — and the
+/// rest cast the back face (CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b).
 pub(super) fn own_face_alternative_casts(
     state: &GameState,
     player: PlayerId,
@@ -2359,7 +2361,9 @@ enum SpentResource<'a> {
 /// controls that answers the payment ([`trigger_answers_payment`]), put more
 /// of it back ([`effect_refills`]); as often as the hand and library allow
 /// when either draws cards for discarded ones; else `base`. A cost not
-/// payable once stays unpayable.
+/// payable once stays unpayable. A trigger's `valid_card` is not read, so a
+/// trigger for some other object's discard, sacrifice or life loss counts
+/// too: an over-count that can only keep the ritual.
 fn replenished_payments(
     ctx: &PolicyContext<'_>,
     ability: &AbilityDefinition,
@@ -2549,8 +2553,13 @@ fn cost_spends_source(cost: &AbilityCost) -> bool {
 /// toughness changes add up (CR 613.4c), and so do counters, damage, life,
 /// cards drawn, milled, scried, searched for or discarded, tokens, and
 /// regeneration shields (CR 701.19a: each is used up by the next destruction).
-/// A removal outlet — destroy, bounce, or another zone change of a target —
-/// takes one more object each time. Everything else is had once however often
+/// So do cards exiled from the top of a library or revealed until one is
+/// found, and cards cast or played from a zone (CR 601.3), discovered (CR
+/// 701.57a) or cascaded into (CR 702.85a); conniving, exploring, manifesting
+/// and cloaking, seeking or conjuring a card; fights, edicts and copies of a
+/// spell; player counters, dungeon and ring progress, and "prevent the next
+/// N damage" shields (CR 615.7). A removal outlet — destroy, bounce, counter, gain control of, or
+/// another zone change of a target — takes one more object each time. Everything else is had once however often
 /// it is repeated — an equip or other attach, a land becoming a creature, a
 /// keyword or evasion grant, a tap or untap, a permanent moving itself.
 fn repeat_adds_to(effect: &Effect) -> bool {
@@ -2597,10 +2606,51 @@ fn repeat_adds_to(effect: &Effect) -> bool {
         | Effect::GainEnergy { .. }
         | Effect::Regenerate { .. }
         | Effect::Discard { .. }
-        | Effect::DiscardCard { .. } => true,
+        | Effect::DiscardCard { .. }
+        | Effect::ExileTop { .. }
+        | Effect::ExileFromTopUntil { .. }
+        | Effect::RevealUntil { .. }
+        | Effect::Discover { .. }
+        | Effect::Cascade
+        | Effect::FreeCastFromZones { .. }
+        | Effect::Connive { .. }
+        | Effect::Explore
+        | Effect::ExploreAll { .. }
+        | Effect::Incubate { .. }
+        | Effect::CreateTokenCopyFromPool { .. }
+        | Effect::ProliferateTarget { .. }
+        | Effect::Manifest { .. }
+        | Effect::ManifestDread
+        | Effect::Cloak { .. }
+        | Effect::Endure { .. }
+        | Effect::Seek { .. }
+        | Effect::Conjure { .. }
+        | Effect::CreateCardCopyByName { .. }
+        | Effect::MultiplyCounter { .. }
+        | Effect::DoublePTAll { .. }
+        | Effect::EachDealsDamageEqualToPower { .. }
+        | Effect::EachSourceDealsDamage { .. }
+        | Effect::Fight { .. }
+        | Effect::CopySpell { .. }
+        | Effect::GivePlayerCounter { .. }
+        | Effect::VentureIntoDungeon
+        | Effect::VentureInto { .. }
+        | Effect::RingTemptsYou
+        | Effect::Intensify { .. } => true,
+        // CR 615.7: "prevent the next N damage" shields add up; "prevent all"
+        // is had once.
+        Effect::PreventDamage {
+            amount,
+            amount_dynamic,
+            ..
+        } => amount_dynamic.is_some() || matches!(amount, PreventionAmount::Next(_)),
         Effect::Destroy { target, .. }
         | Effect::Bounce { target, .. }
-        | Effect::ChangeZone { target, .. } => !matches!(target, TargetFilter::SelfRef),
+        | Effect::ChangeZone { target, .. }
+        | Effect::CastFromZone { target, .. }
+        | Effect::Sacrifice { target, .. }
+        | Effect::Counter { target, .. }
+        | Effect::GainControl { target } => !matches!(target, TargetFilter::SelfRef),
         _ => false,
     }
 }
@@ -6482,6 +6532,18 @@ You can spend mana of any type to cast creature spells.";
             });
             assert_neutral(verdict, "ritual_sink_activation");
         }
+    }
+
+    /// CR 601.3: "{5}: Shuffle your library, then exile the top card. Until
+    /// end of turn, you may play that card without paying its mana cost."
+    /// exiles and plays one more card each time. On eight Swamps it is
+    /// activated once without Dark Ritual and twice with it, so the ritual is
+    /// kept; on ten Swamps it is activated twice either way.
+    #[test]
+    fn an_activation_that_exiles_a_card_to_play_is_repeatable() {
+        const EXILE_TO_PLAY: &str = "{5}: Shuffle your library, then exile the top card. Until end of turn, you may play that card without paying its mana cost.";
+        assert_neutral(repeat_board(8, EXILE_TO_PLAY, 20), "ritual_sink_activation");
+        assert_rejected(repeat_board(10, EXILE_TO_PLAY, 20), "ritual_sink_unneeded");
     }
 
     /// CR 702.29a: cycling discards the card, so a card the seat holds for

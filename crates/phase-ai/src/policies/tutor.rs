@@ -270,10 +270,15 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     };
     // CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b: an alternative cast of
     // an Adventure, an Omen, or the back face of a split or modal
-    // double-faced card has that face's characteristics alone; any other
-    // alternative (an alternative cost, Prototype) casts the card's own
-    // face. The engine lists the casts whose non-mana costs the AI can pay,
-    // at what each costs now, and whether each can be cast at instant speed.
+    // double-faced card has that face's characteristics alone. Any other
+    // alternative casts the card itself: by its own face (an alternative
+    // cost, Prototype), or face down as a 2/2 with no text (CR 708.2 + CR
+    // 708.2a: morph, disguise). The engine does not say which, so such a cast
+    // is credited with its own face's spell abilities and cascade but never
+    // its enters triggers, which a face-down permanent lacks; the card's
+    // normal cast still counts them. The engine lists the casts whose
+    // non-mana costs the AI can pay, at what each costs now, and whether each
+    // can be cast at instant speed.
     let alternative_draws = |card: &GameObject| {
         let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, card.id);
         if alternatives.is_empty() {
@@ -295,9 +300,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                     &card.card_types.core_types,
                     card.has_keyword(&Keyword::Cascade),
                     &card.abilities,
-                    card.trigger_definitions
-                        .iter_unchecked()
-                        .map(|entry| &entry.definition),
+                    std::iter::empty(),
                 ),
             };
             (alt.instant_speed || main_phase)
@@ -1958,6 +1961,10 @@ mod tests {
             "tutor_hold_for_next_draw"
         );
         assert_eq!(
+            split_card_verdict(&[Black, Blue, Red], Phase::End, CoreType::Instant, draw()),
+            "tutor_score"
+        );
+        assert_eq!(
             split_card_verdict(
                 &[Black, Blue, Red],
                 main,
@@ -1971,54 +1978,105 @@ mod tests {
         );
     }
 
-    /// CR 603.6a: a `{1}{U}` creature with "When this creature enters, draw a
-    /// card." gets the top card when it resolves. On a Swamp, an Island and
-    /// a Mountain it is paid beside the tutor, so the hold is released; on a
-    /// Swamp and an Island it isn't, so the tutor waits.
-    #[test]
-    fn a_castable_creature_that_draws_on_entering_releases_the_hold() {
+    /// The tutor beside a creature card with `text` costing `cost`, on
+    /// `lands`, in the AI's main phase: the verdict and the creature.
+    fn creature_card_verdict(
+        lands: &[engine::types::mana::ManaColor],
+        cost: ManaCost,
+        text: &str,
+    ) -> (&'static str, GameState, ObjectId) {
         use engine::game::scenario::{GameScenario, P0};
-        use engine::types::mana::ManaColor::{self, Black, Blue, Red};
         use engine::types::mana::ManaCostShard;
         use engine::types::phase::Phase;
 
-        let verdict = |lands: &[ManaColor]| {
-            let mut scenario = GameScenario::new();
-            scenario.at_phase(Phase::PreCombatMain);
-            for &color in lands {
-                scenario.add_basic_land(P0, color);
-            }
-            let tutor = scenario
-                .add_spell_to_hand_from_oracle(
-                    P0,
-                    "Top Tutor",
-                    true,
-                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
-                )
-                .with_mana_cost(ManaCost::Cost {
-                    shards: vec![ManaCostShard::Black],
-                    generic: 0,
-                })
-                .id();
-            scenario
-                .add_creature_to_hand_from_oracle(
-                    P0,
-                    "Entering Drawer",
-                    1,
-                    1,
-                    "When this creature enters, draw a card.",
-                )
-                .with_mana_cost(ManaCost::Cost {
-                    shards: vec![ManaCostShard::Blue],
-                    generic: 1,
-                });
-            let mut state = scenario.build().state().clone();
-            state.active_player = P0;
-            state.priority_player = P0;
-            tutor_verdict_kind(&state, tutor)
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for &color in lands {
+            scenario.add_basic_land(P0, color);
+        }
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        let creature = scenario
+            .add_creature_to_hand_from_oracle(P0, "Entering Drawer", 1, 1, text)
+            .with_mana_cost(cost)
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        (tutor_verdict_kind(&state, tutor), state, creature)
+    }
+
+    /// CR 603.6a: a `{1}{U}` creature with "When this creature enters, draw a
+    /// card." gets the top card when it resolves. On a Swamp, an Island and
+    /// a Mountain it is paid beside the tutor, so the hold is released; on a
+    /// Swamp and an Island it isn't, so the tutor waits. An enters trigger
+    /// that gains life, or one for another creature entering, reaches
+    /// nothing, so it keeps the hold.
+    #[test]
+    fn a_castable_creature_that_draws_on_entering_releases_the_hold() {
+        use engine::types::mana::ManaColor::{Black, Blue, Red};
+        use engine::types::mana::ManaCostShard;
+
+        let verdict = |lands: &[engine::types::mana::ManaColor], text: &str| {
+            let cost = ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 1,
+            };
+            creature_card_verdict(lands, cost, text).0
         };
-        assert_eq!(verdict(&[Black, Blue, Red]), "tutor_score");
-        assert_eq!(verdict(&[Black, Blue]), "tutor_hold_for_next_draw");
+        const DRAWS: &str = "When this creature enters, draw a card.";
+        assert_eq!(verdict(&[Black, Blue, Red], DRAWS), "tutor_score");
+        assert_eq!(verdict(&[Black, Blue], DRAWS), "tutor_hold_for_next_draw");
+        assert_eq!(
+            verdict(
+                &[Black, Blue, Red],
+                "When this creature enters, you gain 2 life."
+            ),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            verdict(
+                &[Black, Blue, Red],
+                "Whenever another creature you control enters, draw a card."
+            ),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 708.2 + CR 708.2a: a face-down spell is a 2/2 creature with no
+    /// text, so it has no enters trigger. A `{4}{U}` creature with morph
+    /// `{3}` and "When this creature enters, draw a card." on a Swamp and
+    /// three Islands can be cast face down beside the tutor but not face up,
+    /// so the tutor waits.
+    #[test]
+    fn a_face_down_cast_does_not_draw_on_entering() {
+        use engine::game::casting::display_alternative_spell_casts;
+        use engine::types::mana::ManaColor::{Black, Blue};
+        use engine::types::mana::ManaCostShard;
+
+        let (kind, state, creature) = creature_card_verdict(
+            &[Black, Blue, Blue, Blue],
+            ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 4,
+            },
+            "Morph {3}\nWhen this creature enters, draw a card.",
+        );
+        assert!(
+            !display_alternative_spell_casts(&state, PlayerId(0), creature).is_empty(),
+            "guard: the engine lists the face-down cast"
+        );
+        assert_eq!(kind, "tutor_hold_for_next_draw");
     }
 
     /// CR 701.57a: discover exiles from the top of the discovering player's
