@@ -2,7 +2,8 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use engine::game::casting::{
-    activation_cost_before_target_selection, can_activate_ability_now, can_pay_cost_after_auto_tap,
+    activation_cost_before_target_selection, can_activate_ability_now, can_cast_object_now,
+    can_pay_cost_after_auto_tap, display_spell_cost, spell_objects_available_to_cast,
 };
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
@@ -182,8 +183,9 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 ///
 /// * a spell or ability on the stack that draws the AI a card, anyone's
 ///   ([`node_draws_for`]), or that reaches the top card, the AI's own;
-/// * another spell in hand that does either, or has cascade (CR 702.85a),
-///   castable in this window and payable together with the tutor;
+/// * another spell the AI may cast, from its hand or another zone (CR 601.3:
+///   flashback, escape, a permission), that does either or has cascade (CR
+///   702.85a), castable in this window and payable together with the tutor;
 /// * an ability on a card in hand that does either (cycling, CR 702.29a, or
 ///   another hand-activated draw);
 /// * an activated ability on its battlefield that does either and can be
@@ -222,8 +224,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     let available = crate::zone_eval::available_mana(ctx.state, ctx.ai_player);
     let capacity = OnceCell::new();
     let tutor_cost = spell_cost_now(ctx, tutor);
-    let castable_beside_tutor = |card: &GameObject| {
-        let card_cost = spell_cost_now(ctx, card);
+    let castable_beside_tutor = |card: &GameObject, card_cost: &ManaCost| {
         let total = tutor_cost
             .mana_value()
             .saturating_add(card_cost.mana_value());
@@ -234,9 +235,43 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
             ctx.state,
             ctx.ai_player,
             card.id,
-            &sum_mana_costs([&tutor_cost, &card_cost]),
+            &sum_mana_costs([&tutor_cost, card_cost]),
         )
     };
+    // CR 601.3: every card a rule or effect lets the AI cast, from its hand or
+    // elsewhere (flashback, CR 702.34a; escape; a cast permission). A card
+    // outside its hand costs only what the engine charges from there
+    // (`display_spell_cost`), and its non-mana costs must be payable too (CR
+    // 118.3 + CR 119.4: flashback that pays 3 life needs 3 life), which the
+    // engine's castability authority settles.
+    let mut seen = HashSet::new();
+    let cast_draw = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+        .into_iter()
+        .filter(|&id| id != tutor.id && seen.insert(id))
+        .filter_map(|id| ctx.state.objects.get(&id))
+        .filter(|card| {
+            (main_phase
+                || card.card_types.core_types.contains(&CoreType::Instant)
+                || has_flash(card))
+                && (card.has_keyword(&Keyword::Cascade)
+                    || card
+                        .abilities
+                        .iter()
+                        .filter(|ability| ability.kind == AbilityKind::Spell)
+                        .any(ability_reaches_top_card))
+        })
+        .any(|card| {
+            if card.zone == Zone::Hand {
+                return castable_beside_tutor(card, &spell_cost_now(ctx, card));
+            }
+            display_spell_cost(ctx.state, ctx.ai_player, card.id).is_some_and(|card_cost| {
+                can_cast_object_now(ctx.state, ctx.ai_player, card.id)
+                    && castable_beside_tutor(card, &card_cost)
+            })
+        });
+    if cast_draw {
+        return true;
+    }
     let hand_draw = ctx
         .state
         .players
@@ -248,18 +283,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                 .filter(|id| **id != tutor.id)
                 .filter_map(|id| ctx.state.objects.get(id))
                 .any(|card| {
-                    let cast_draws = (main_phase
-                        || card.card_types.core_types.contains(&CoreType::Instant)
-                        || has_flash(card))
-                        && (card.has_keyword(&Keyword::Cascade)
-                            || card
-                                .abilities
-                                .iter()
-                                .filter(|ability| ability.kind == AbilityKind::Spell)
-                                .any(ability_reaches_top_card))
-                        && castable_beside_tutor(card);
-                    let activation_draws = card
-                        .keywords
+                    card.keywords
                         .iter()
                         .any(|keyword| matches!(keyword, Keyword::Cycling(_)))
                         || card
@@ -269,8 +293,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                                 ability.kind == AbilityKind::Activated
                                     && ability.activation_zone == Some(Zone::Hand)
                             })
-                            .any(ability_reaches_top_card);
-                    cast_draws || activation_draws
+                            .any(ability_reaches_top_card)
                 })
         });
     if hand_draw {
@@ -2074,6 +2097,73 @@ mod tests {
             with_permanent(Phase::PostCombatMain, &combat_drawer),
             "tutor_hold_for_next_draw",
             "the beginning of combat has passed"
+        );
+    }
+
+    /// CR 601.3 + CR 702.34a: a draw sorcery in the graveyard with
+    /// "Flashback—{1}{U}, Pay 3 life" is castable from there at its flashback
+    /// cost (CR 601.2f), so beside a Swamp for the {B} tutor and two Islands
+    /// for the {1}{U} it releases the hold. It is kept with one Island, at 2
+    /// life (CR 118.3 + CR 119.4: 3 life can't be paid), and when the card has
+    /// no flashback.
+    #[test]
+    fn a_flashback_draw_in_the_graveyard_releases_the_hold() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::{AbilityCost, QuantityExpr};
+        use engine::types::keywords::FlashbackCost;
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let with_draw_in_graveyard = |islands: usize, life: i32, flashback: bool| {
+            let mut lands = vec![ManaColor::Black];
+            lands.extend(std::iter::repeat_n(ManaColor::Blue, islands));
+            top_access_verdict(
+                &lands,
+                |scenario| {
+                    let mut card = scenario.add_spell_to_graveyard(P0, "Recall", false);
+                    card.with_ability(Effect::Draw {
+                        count: QuantityExpr::Fixed { value: 2 },
+                        target: TargetFilter::Controller,
+                    })
+                    .with_mana_cost(ManaCost::Cost {
+                        shards: vec![ManaCostShard::Blue],
+                        generic: 3,
+                    });
+                    if flashback {
+                        card.with_keyword(Keyword::Flashback(FlashbackCost::NonMana(
+                            AbilityCost::Composite {
+                                costs: vec![
+                                    AbilityCost::Mana {
+                                        cost: ManaCost::Cost {
+                                            shards: vec![ManaCostShard::Blue],
+                                            generic: 1,
+                                        },
+                                    },
+                                    AbilityCost::PayLife {
+                                        amount: QuantityExpr::Fixed { value: 3 },
+                                    },
+                                ],
+                            },
+                        )));
+                    }
+                },
+                life,
+            )
+        };
+        assert_eq!(with_draw_in_graveyard(2, 20, true), "tutor_score");
+        assert_eq!(
+            with_draw_in_graveyard(1, 20, true),
+            "tutor_hold_for_next_draw",
+            "one Island can't pay the {{1}}{{U}} flashback beside the tutor"
+        );
+        assert_eq!(
+            with_draw_in_graveyard(2, 2, true),
+            "tutor_hold_for_next_draw",
+            "2 life can't pay the flashback's 3 life"
+        );
+        assert_eq!(
+            with_draw_in_graveyard(2, 20, false),
+            "tutor_hold_for_next_draw",
+            "without flashback the card can't be cast from the graveyard"
         );
     }
 }

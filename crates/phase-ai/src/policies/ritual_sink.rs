@@ -60,9 +60,9 @@
 //!   output is one activation per permanent it grants to. It is recognised
 //!   card-locally (`temporary_mana_grant_parts`) before one battlefield walk
 //!   counts those permanents, and then faces the same sink question.
-//! * Another ritual or grant in hand is not counted as a sink: chaining rituals
-//!   only defers the same question, so it must not be the thing that answers
-//!   it.
+//! * Another ritual or grant the AI may cast, from any zone, is not counted as
+//!   a sink: chaining rituals only defers the same question, so it must not be
+//!   the thing that answers it.
 //! * Spell sinks are every card the engine says the AI may cast (CR 601.3,
 //!   `spell_objects_available_to_cast`): its hand, its graveyard (flashback,
 //!   escape, a cast permission), exile (an impulse draw, a plotted or foretold
@@ -539,9 +539,9 @@ struct Sink {
 /// Where a sink's cost comes from.
 enum SinkSource {
     /// A spell cast for its own cost from where it is (hand, command zone,
-    /// graveyard, exile, library top), read back from the engine when needed. `offered` is whether the engine's offer
-    /// for the card is this cast: it offers one cast per card, whichever way
-    /// it would be cast (CR 601.2b).
+    /// graveyard, exile, library top), read back from the engine when needed.
+    /// `offered` is whether the engine's offer for the card is this cast: it
+    /// offers one cast per card, whichever way it would be cast (CR 601.2b).
     Spell { offered: bool },
     /// The card's own face cast with its optional additional mana paid too
     /// (kicker, CR 702.33a), at that total cost.
@@ -574,12 +574,13 @@ enum SinkDemand {
 /// A live sink needs the ritual when it is a storm spell, when it is
 /// open-ended, when it is an activation the ritual buys one more of
 /// ([`ritual_buys_another_activation`]), or when it is not offered as a legal
-/// action right now (the
-/// engine could not pay for it without the ritual — the stand-down direction
-/// when it was withheld for another reason). Two or more live sinks need it
-/// as a set, each taken at one of its prices: its effective cost
-/// ([`effective_sink_cost`]) or one of its extra prices ([`Sink::extra_prices`]:
-/// an alternative cast or a kicked cast, each payable now on its own). A set
+/// action right now (the engine could not pay for it without the ritual — the
+/// stand-down direction when it was withheld for another reason). Two or more
+/// live sinks need it as a set, each taken at one of its prices: its effective
+/// cost ([`effective_sink_cost`]), one of its extra prices
+/// ([`Sink::extra_prices`]: an alternative cast or a kicked cast, each payable
+/// now on its own), or, for a repeatable activation, that activation taken
+/// more than once ([`repeated_activation_prices`]). A set
 /// needs the ritual when it costs more than the AI's sources make and no more
 /// than `reach`, or when the sources make enough by count but cannot pay it
 /// and the ritual's output can ([`some_set_only_the_ritual_pays`]).
@@ -641,7 +642,10 @@ fn sink_needing_the_ritual(
         }
         let mut costs = vec![own];
         costs.extend(sink.extra_prices.iter().cloned());
-        for price in warded_prices {
+        for price in repeated_activation_prices(sink, reach, colors)
+            .into_iter()
+            .chain(warded_prices)
+        {
             if !costs.contains(&price) {
                 costs.push(price);
             }
@@ -715,6 +719,28 @@ fn ritual_buys_another_activation(
             *index,
             &repeated(with_ritual),
         )
+}
+
+/// CR 602.5b: a repeatable activation ([`SinkDemand::Repeatable`]) taken two
+/// up to `limit` times, as one price each, cheapest first: each fits `reach`
+/// and, when the ritual's output is all the mana left, `colors`. A set takes
+/// one of them, or the activation once, beside its other sinks. Empty for any
+/// other sink.
+fn repeated_activation_prices(
+    sink: &Sink,
+    reach: u32,
+    colors: Option<&ManaSupply>,
+) -> Vec<ManaCost> {
+    let (SinkDemand::Repeatable { limit }, SinkSource::Activation { mana, .. }) =
+        (sink.demand, &sink.source)
+    else {
+        return Vec::new();
+    };
+    let each = mana.mana_value().max(1);
+    (2..=limit.min(reach / each))
+        .map(|times| sum_mana_costs(std::iter::repeat_n(mana, times as usize)))
+        .filter(|price| colors.is_none_or(|supply| supply.covers_pips(price, None)))
+        .collect()
 }
 
 /// CR 702.21a: each opponent's permanent on the battlefield with ward that
@@ -871,8 +897,9 @@ pub(super) fn activation_mana_payable_now(
 }
 
 /// A live sink the engine offers now, with the prices it can be had for now:
-/// its effective cost, then its extra prices ([`Sink::extra_prices`]). A set
-/// takes at most one price per sink.
+/// its effective cost, then its extra prices ([`Sink::extra_prices`]), its
+/// repeated activations ([`repeated_activation_prices`]) and its ward
+/// prices ([`ward_prices`]). A set takes at most one price per sink.
 struct PricedSink {
     object: ObjectId,
     costs: Vec<ManaCost>,
@@ -5423,20 +5450,37 @@ You can spend mana of any type to cast creature spells.";
     /// Dark Ritual and an artifact with `activation` on `swamps` Swamps at
     /// `life`, the engine offering the artifact's activation.
     fn repeat_board(swamps: usize, activation: &str, life: i32) -> PolicyVerdict {
+        repeat_board_with(swamps, DARK_RITUAL_TEXT, activation, |state, _| {
+            state.players[0].life = life;
+        })
+    }
+
+    /// A `{B}` ritual with `ritual_text` and an artifact with `activation` on
+    /// `swamps` Swamps, the state then adjusted by `adjust` (given the
+    /// artifact), the engine offering the artifact's activation.
+    fn repeat_board_with(
+        swamps: usize,
+        ritual_text: &str,
+        activation: &str,
+        adjust: impl FnOnce(&mut GameState, ObjectId),
+    ) -> PolicyVerdict {
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
         for _ in 0..swamps {
             scenario.add_basic_land(P0, ManaColor::Black);
         }
+        for _ in 0..3 {
+            scenario.add_card_to_library_top(P0, "Filler");
+        }
         let ritual = scenario
-            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .add_spell_to_hand_from_oracle(P0, "Ritual", true, ritual_text)
             .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
             .id();
         let artifact = scenario
             .add_artifact_from_oracle(P0, "Engine", activation)
             .id();
         let mut state = scenario.build().state().clone();
-        state.players[0].life = life;
+        adjust(&mut state, artifact);
         verdict_offering(&state, ritual, &[offer_activation(artifact, 0)])
     }
 
@@ -5479,6 +5523,133 @@ You can spend mana of any type to cast creature spells.";
         assert_neutral(repeat_board(3, FOUR, 20), "ritual_sink_activation");
         assert_rejected(repeat_board(4, FOUR, 20), "ritual_sink_unneeded");
         assert_rejected(repeat_board(5, FOUR, 20), "ritual_sink_unneeded");
+    }
+
+    /// CR 602.5b: "Activate no more than twice each turn" caps a `{2}` draw
+    /// at the uses left this turn. On three Swamps it is activated once
+    /// without Dark Ritual and twice with it, so with no use recorded the
+    /// ritual is kept; with one use recorded only one is left, so it is
+    /// rejected.
+    #[test]
+    fn a_turn_limit_counts_the_activations_already_used() {
+        let with_uses = |used: u32| {
+            repeat_board_with(
+                3,
+                DARK_RITUAL_TEXT,
+                "{2}: Draw a card. Activate no more than twice each turn.",
+                |state, artifact| {
+                    if used > 0 {
+                        let key = ability_usage_key(state, artifact, 0).expect("usage key");
+                        state.activated_abilities_this_turn.insert(key, used);
+                    }
+                },
+            )
+        };
+        assert_neutral(with_uses(0), "ritual_sink_activation");
+        assert_rejected(with_uses(1), "ritual_sink_unneeded");
+    }
+
+    /// CR 107.14 + CR 701.17a + CR 122.1: a non-mana cost paid from energy, by
+    /// milling, or with counters on the source allows as many activations as
+    /// it can be paid. A `{2}` draw on three Swamps is activated once without
+    /// Dark Ritual and twice with it, so the ritual is kept when that cost can
+    /// be paid twice and rejected when only once.
+    #[test]
+    fn a_non_mana_cost_allows_as_many_activations_as_it_can_pay() {
+        let verdict = |activation: &str, adjust: &dyn Fn(&mut GameState, ObjectId)| {
+            repeat_board_with(3, DARK_RITUAL_TEXT, activation, |state, artifact| {
+                adjust(state, artifact)
+            })
+        };
+        const ENERGY: &str = "{2}, Pay {E}: Draw a card.";
+        let energy = |amount: u32| {
+            move |state: &mut GameState, _: ObjectId| {
+                state.players[0].energy = amount;
+            }
+        };
+        assert_neutral(verdict(ENERGY, &energy(2)), "ritual_sink_activation");
+        assert_rejected(verdict(ENERGY, &energy(1)), "ritual_sink_unneeded");
+
+        // The board's library holds three cards: one payment of two, not two.
+        const MILL_ONE: &str = "{2}, Mill a card: Draw a card.";
+        const MILL_TWO: &str = "{2}, Mill two cards: Draw a card.";
+        let untouched = |_: &mut GameState, _: ObjectId| {};
+        assert_neutral(verdict(MILL_ONE, &untouched), "ritual_sink_activation");
+        assert_rejected(verdict(MILL_TWO, &untouched), "ritual_sink_unneeded");
+
+        const COUNTER: &str = "{2}, Remove a charge counter from this artifact: Draw a card.";
+        let charged = |amount: u32| {
+            move |state: &mut GameState, artifact: ObjectId| {
+                state
+                    .objects
+                    .get_mut(&artifact)
+                    .expect("artifact")
+                    .counters
+                    .insert(
+                        engine::types::counter::CounterType::Generic("charge".to_string()),
+                        amount,
+                    );
+            }
+        };
+        assert_neutral(verdict(COUNTER, &charged(2)), "ritual_sink_activation");
+        assert_rejected(verdict(COUNTER, &charged(1)), "ritual_sink_unneeded");
+    }
+
+    /// CR 106.4 + CR 601.2h: with its one Swamp spent on a ritual that adds
+    /// {R}{R}{B}, that output is all the mana left, so a repeated activation
+    /// is counted only as often as its colours allow. A `{B}` draw is then
+    /// activated once either way (the Swamp pays one without the ritual), so
+    /// the ritual is rejected; an `{R}` draw is activated twice with it and
+    /// never without, so it is kept.
+    #[test]
+    fn a_repeated_activation_counts_only_what_the_rituals_colours_pay() {
+        const RED_RITUAL: &str = "Add {R}{R}{B}.";
+        let verdict = |activation: &str| repeat_board_with(1, RED_RITUAL, activation, |_, _| {});
+        assert_rejected(verdict("{B}: Draw a card."), "ritual_sink_unneeded");
+        assert_neutral(verdict("{R}: Draw a card."), "ritual_sink_activation");
+    }
+
+    /// CR 602.5b + CR 601.2h: a repeatable activation is priced in a set at
+    /// each number of activations too. On six Swamps a `{3}` draw is
+    /// activated twice either way and a `{2}` sorcery is castable on its own,
+    /// but two draws and the sorcery cost eight, which only Dark Ritual's
+    /// mana reaches, so it is kept. "Activate no more than twice each turn"
+    /// caps the set at eight: kept on six Swamps, rejected on eight, which
+    /// pay it all. Uncapped on eight Swamps the ritual buys a third draw on
+    /// its own.
+    #[test]
+    fn a_repeated_activation_and_a_spell_need_the_ritual_as_a_set() {
+        let verdict = |swamps: usize, activation: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let artifact = scenario
+                .add_artifact_from_oracle(P0, "Engine", activation)
+                .id();
+            let sorcery = scenario
+                .add_spell_to_hand(P0, "Study", false)
+                .with_ability(Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                })
+                .with_mana_cost(cost(2, Vec::new()))
+                .id();
+            let state = scenario.build().state().clone();
+            let offers = [offer_activation(artifact, 0), offer_cast(&state, sorcery)];
+            verdict_offering(&state, ritual, &offers)
+        };
+        const DRAW: &str = "{3}: Draw a card.";
+        const TWICE: &str = "{3}: Draw a card. Activate no more than twice each turn.";
+        assert_neutral(verdict(6, DRAW), "ritual_sink_present");
+        assert_neutral(verdict(6, TWICE), "ritual_sink_present");
+        assert_rejected(verdict(8, TWICE), "ritual_sink_unneeded");
+        assert_neutral(verdict(8, DRAW), "ritual_sink_activation");
     }
 
     /// CR 107.3b + CR 702.34a: an `{X}{B}` sorcery with flashback `{1}{B}` in
