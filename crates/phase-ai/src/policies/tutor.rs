@@ -6,6 +6,7 @@ use engine::game::casting::{
     can_pay_cost_after_auto_tap, display_alternative_spell_casts, display_spell_cost,
     spell_objects_available_to_cast, DisplayAlternativeSpellCast,
 };
+use engine::game::combat::get_valid_attacker_ids;
 use engine::game::game_object::GameObject;
 use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
 use engine::game::turn_control::turn_decision_maker;
@@ -26,7 +27,7 @@ use engine::types::statics::StaticMode;
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
-use crate::ability_chain::collect_chain_effects;
+use crate::ability_chain::{collect_chain_effects, collect_scoped_nodes, AbilityScope};
 use crate::deck_knowledge::remaining_deck_view;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
@@ -36,7 +37,7 @@ use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::ritual_sink::{
     activation_mana_cost, activation_mana_payable_now, own_face_alternative_casts, spell_cost_now,
-    sum_mana_costs,
+    sum_mana_costs, CloneBudget,
 };
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
@@ -121,6 +122,16 @@ impl TacticalPolicy for TutorPolicy {
 /// draw step.
 const TOP_OF_LIBRARY_TUTOR_HOLD: f64 = 0.6;
 
+/// The most offers in a decision the hold weighs ([`can_draw_this_turn`]).
+const MAX_TUTOR_HOLD_CANDIDATES: usize = 256;
+
+/// The most cards and permanents [`can_draw_this_turn`] scans.
+const MAX_DRAW_SCAN_OBJECTS: usize = 128;
+
+/// How many state copies [`can_draw_this_turn`] may make to tell a card's
+/// alternative casts apart ([`creditable_alternative_casts`]).
+const MAX_TUTOR_STATE_CLONES: u32 = 4;
+
 /// Whether casting this tutor now only gives information away: an instant-speed
 /// spell (CR 304.1 / CR 702.8a) whose search (CR 701.23a) puts the card on top
 /// of the library, cast on the AI's own turn once its draw step has begun
@@ -203,6 +214,10 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 ///
 /// Every one is the stand-down direction: the tutor is cast as before.
 fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
+    // Out of time, or more offers than the hold weighs: stand down.
+    if ctx.deadline_expired() || ctx.decision.candidates.len() > MAX_TUTOR_HOLD_CANDIDATES {
+        return true;
+    }
     let stack_access = ctx.state.stack.iter().any(|entry| {
         let Some(ability) = entry.ability() else {
             return false;
@@ -211,7 +226,14 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         nodes.iter().any(|node| node_draws_for(node, ctx.ai_player))
             || (entry.controller == ctx.ai_player
                 && chain_reaches_top_card(
-                    &nodes.iter().map(|node| &node.effect).collect::<Vec<_>>(),
+                    &nodes
+                        .iter()
+                        .filter(|node| {
+                            scope_reaches_controller(node.player_scope.as_ref(), node.controller)
+                        })
+                        .map(|node| &node.effect)
+                        .collect::<Vec<_>>(),
+                    ctx.ai_player,
                 ))
     });
     if stack_access {
@@ -243,6 +265,17 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
             &sum_mana_costs([&tutor_cost, card_cost]),
         )
     };
+    let own_face_reaches = |card: &GameObject| {
+        face_reaches_top_card(
+            &card.card_types.core_types,
+            card.has_keyword(&Keyword::Cascade),
+            &card.abilities,
+            card.trigger_definitions
+                .iter_unchecked()
+                .map(|entry| &entry.definition),
+            ctx.ai_player,
+        )
+    };
     // CR 601.3: every card a rule or effect lets the AI cast, from its hand or
     // elsewhere (flashback, CR 702.34a; escape; a cast permission). A card
     // outside its hand costs only what the engine charges from there
@@ -251,14 +284,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     // engine's castability authority settles.
     let own_face_draws = |card: &GameObject| {
         (main_phase || card.card_types.core_types.contains(&CoreType::Instant) || has_flash(card))
-            && face_reaches_top_card(
-                &card.card_types.core_types,
-                card.has_keyword(&Keyword::Cascade),
-                &card.abilities,
-                card.trigger_definitions
-                    .iter_unchecked()
-                    .map(|entry| &entry.definition),
-            )
+            && own_face_reaches(card)
             && if card.zone == Zone::Hand {
                 castable_beside_tutor(card, &spell_cost_now(ctx, card))
             } else {
@@ -273,40 +299,54 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     // double-faced card has that face's characteristics alone; any other
     // casts the card's own face ([`creditable_alternative_casts`]). The engine
     // lists the casts whose non-mana costs the AI can pay, at what each costs
-    // now, and whether each can be cast at instant speed.
+    // now, and whether each can be cast at instant speed. A card none of whose
+    // faces reaches the top card is passed over before any of that is asked.
+    // When telling its casts apart needs more state copies than the hold
+    // allows, the card is taken to draw: the stand-down direction.
+    let clones = CloneBudget::new(MAX_TUTOR_STATE_CLONES);
     let alternative_draws = |card: &GameObject| {
-        let credited = creditable_alternative_casts(ctx.state, ctx.ai_player, card.id);
-        credited.casts.iter().any(|alt| {
-            let reaches = match (&card.back_face, &credited.own_face) {
-                (Some(face), Some(own_face)) if !own_face.contains(alt) => face_reaches_top_card(
-                    &face.card_types.core_types,
-                    face.keywords.contains(&Keyword::Cascade),
-                    &face.abilities,
-                    face.trigger_definitions.iter_unchecked(),
-                ),
-                _ => {
-                    credited.own_face_up
-                        && face_reaches_top_card(
-                            &card.card_types.core_types,
-                            card.has_keyword(&Keyword::Cascade),
-                            &card.abilities,
-                            card.trigger_definitions
-                                .iter_unchecked()
-                                .map(|entry| &entry.definition),
-                        )
-                }
-            };
-            (alt.instant_speed || main_phase)
-                && reaches
-                && castable_beside_tutor(card, &alt.mana_cost)
+        let own_reaches = own_face_reaches(card);
+        let back_reaches = card.back_face.as_ref().is_some_and(|face| {
+            face_reaches_top_card(
+                &face.card_types.core_types,
+                face.keywords.contains(&Keyword::Cascade),
+                &face.abilities,
+                face.trigger_definitions.iter_unchecked(),
+                ctx.ai_player,
+            )
+        });
+        if !own_reaches && !back_reaches {
+            return false;
+        }
+        creditable_alternative_casts(
+            ctx.state,
+            ctx.ai_player,
+            card,
+            FacesReaching {
+                own: own_reaches,
+                back: back_reaches,
+            },
+            &clones,
+        )
+        .is_none_or(|casts| {
+            casts.iter().any(|alt| {
+                (alt.instant_speed || main_phase) && castable_beside_tutor(card, &alt.mana_cost)
+            })
         })
+    };
+    // Past `MAX_DRAW_SCAN_OBJECTS` cards and permanents scanned, the rest are
+    // taken to draw: the stand-down direction.
+    let scanned = std::cell::Cell::new(0usize);
+    let past_scan_limit = || {
+        scanned.set(scanned.get() + 1);
+        scanned.get() > MAX_DRAW_SCAN_OBJECTS
     };
     let mut seen = HashSet::new();
     let cast_draw = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
         .into_iter()
         .filter(|&id| id != tutor.id && seen.insert(id))
         .filter_map(|id| ctx.state.objects.get(&id))
-        .any(|card| own_face_draws(card) || alternative_draws(card));
+        .any(|card| past_scan_limit() || own_face_draws(card) || alternative_draws(card));
     if cast_draw {
         return true;
     }
@@ -321,9 +361,11 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                 .filter(|id| **id != tutor.id)
                 .filter_map(|id| ctx.state.objects.get(id))
                 .any(|card| {
-                    card.keywords
-                        .iter()
-                        .any(|keyword| matches!(keyword, Keyword::Cycling(_)))
+                    past_scan_limit()
+                        || card
+                            .keywords
+                            .iter()
+                            .any(|keyword| matches!(keyword, Keyword::Cycling(_)))
                         || card
                             .abilities
                             .iter()
@@ -331,30 +373,39 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                                 ability.kind == AbilityKind::Activated
                                     && ability.activation_zone == Some(Zone::Hand)
                             })
-                            .any(ability_reaches_top_card)
+                            .any(|ability| ability_reaches_top_card(ability, ctx.ai_player))
                 })
         });
     if hand_draw {
         return true;
     }
+    let attackers = OnceCell::new();
+    let can_attack = |id: ObjectId| {
+        attackers
+            .get_or_init(|| get_valid_attacker_ids(ctx.state))
+            .contains(&id)
+    };
     ctx.state
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|obj| obj.controller == ctx.ai_player)
         .any(|obj| {
+            if past_scan_limit() {
+                return true;
+            }
             let activated_draw = obj.abilities.iter().enumerate().any(|(index, ability)| {
                 ability.kind == AbilityKind::Activated
-                    && ability_reaches_top_card(ability)
+                    && ability_reaches_top_card(ability, ctx.ai_player)
                     && activation_payable_beside(ctx, obj, index, &tutor_cost)
             });
             let triggered_draw = obj
                 .trigger_definitions
                 .iter_unchecked()
                 .map(|entry| &entry.definition)
-                .filter(|trigger| trigger_can_fire_later_this_turn(trigger, ctx.state.phase))
+                .filter(|trigger| trigger_can_fire_later_this_turn(ctx, obj, trigger, &can_attack))
                 .filter_map(|trigger| trigger.execute.as_deref())
-                .any(ability_reaches_top_card);
+                .any(|ability| ability_reaches_top_card(ability, ctx.ai_player));
             let casts_from_top = obj.static_definitions.iter_unchecked().any(|definition| {
                 matches!(
                     definition.mode,
@@ -393,67 +444,86 @@ fn activation_payable_beside(
     })
 }
 
-/// The alternative casts of a card the hold can credit with what a face
-/// does ([`face_reaches_top_card`]).
-struct CreditableAlternatives {
-    /// The engine's alternative casts, at their costs now.
-    casts: Vec<DisplayAlternativeSpellCast>,
-    /// For a card with a back face, the casts among `casts` that do not cast
-    /// it ([`own_face_alternative_casts`]).
-    own_face: Option<Vec<DisplayAlternativeSpellCast>>,
-    /// Whether the casts that do not cast the back face cast the card's own
-    /// face face up, with its text.
-    own_face_up: bool,
+/// Which of a card's faces reach the top card ([`face_reaches_top_card`]).
+#[derive(Clone, Copy)]
+struct FacesReaching {
+    own: bool,
+    back: bool,
 }
 
-/// The alternative casts of `object_id` for `player` the hold can credit.
-/// A face-down cast (CR 702.37b + CR 702.37c: morph and megamorph; CR
-/// 702.168a + CR 702.168b: disguise) is a 2/2 creature with no name,
-/// subtypes or mana cost and no text but disguise's ward {2} (CR 708.2), so
-/// it reaches nothing. Every other alternative that is not a back face casts
-/// the card's own face up — evoke (CR 702.74a), prototype (CR 702.160a),
-/// warp (CR 702.185a), a cast permission — with its triggers. A card whose
-/// own morph, megamorph or disguise lists the face-down cast is asked again
-/// without that keyword, which drops only that cast. When the keyword comes
-/// from another object's effect the engine cannot tell the face-down cast
-/// from the face-up ones, so none of them is credited; back faces still are.
+/// The alternative casts of `card` for `player` that cast a face that
+/// reaches the top card (`reaching`). A face-down cast (CR 702.37b + CR
+/// 702.37c: morph and megamorph; CR 702.168a + CR 702.168b: disguise) is a
+/// 2/2 creature with no name, subtypes or mana cost and no text but
+/// disguise's ward {2} (CR 708.2), so it reaches nothing. Every other
+/// alternative that is not a back face casts the card's own face up —
+/// evoke (CR 702.74a), prototype (CR 702.160a), warp (CR 702.185a), a cast
+/// permission — with its triggers. A card whose own morph, megamorph or
+/// disguise lists the face-down cast is asked again without that keyword,
+/// which drops only that cast. When the keyword comes from another object's
+/// effect the engine cannot tell the face-down cast from the face-up ones,
+/// so none of them is credited; back faces still are.
+///
+/// Telling the casts apart copies the state, at `clones`' expense; none is
+/// copied when every cast casts a reaching face face up. `None` when a copy
+/// is needed and none is left.
 fn creditable_alternative_casts(
     state: &GameState,
     player: PlayerId,
-    object_id: ObjectId,
-) -> CreditableAlternatives {
-    let back_face = state
-        .objects
-        .get(&object_id)
-        .is_some_and(|obj| obj.back_face.is_some());
-    let credit = |state: &GameState, casts: Vec<DisplayAlternativeSpellCast>, own_face_up: bool| {
-        CreditableAlternatives {
-            own_face: (back_face && !casts.is_empty())
-                .then(|| own_face_alternative_casts(state, player, object_id)),
-            casts,
-            own_face_up,
+    card: &GameObject,
+    reaching: FacesReaching,
+    clones: &CloneBudget,
+) -> Option<Vec<DisplayAlternativeSpellCast>> {
+    let casts = display_alternative_spell_casts(state, player, card.id);
+    let back_face = card.back_face.is_some();
+    let face_down = !casts.is_empty() && has_effective_face_down_keyword(state, card.id);
+    let every_face_reaches = reaching.own && (reaching.back || !back_face);
+    if !face_down && every_face_reaches {
+        return Some(casts);
+    }
+    // The own face's face-up casts, listed on a copy without its own morph,
+    // megamorph or disguise when it has one.
+    let mut own_face_up = !face_down;
+    let mut face_up_state = None;
+    let mut casts = casts;
+    if face_down && reaching.own {
+        let mut face_up = clones.copy(state)?;
+        if let Some(copy) = face_up.objects.get_mut(&card.id) {
+            let face_down = |keyword: &Keyword| {
+                matches!(
+                    keyword,
+                    Keyword::Morph(_) | Keyword::Megamorph(_) | Keyword::Disguise(_)
+                )
+            };
+            copy.keywords.retain(|keyword| !face_down(keyword));
+            copy.base_keywords.retain(|keyword| !face_down(keyword));
         }
+        if !has_effective_face_down_keyword(&face_up, card.id) {
+            own_face_up = true;
+            casts = display_alternative_spell_casts(&face_up, player, card.id);
+            face_up_state = Some(face_up);
+        }
+    }
+    if own_face_up && every_face_reaches {
+        return Some(casts);
+    }
+    let listing = face_up_state.as_ref().unwrap_or(state);
+    let own_face = if back_face && !casts.is_empty() {
+        Some(own_face_alternative_casts(
+            listing, player, card.id, clones,
+        )?)
+    } else {
+        None
     };
-    let casts = display_alternative_spell_casts(state, player, object_id);
-    if casts.is_empty() || !has_effective_face_down_keyword(state, object_id) {
-        return credit(state, casts, true);
-    }
-    let mut face_up_state = state.clone();
-    if let Some(card) = face_up_state.objects.get_mut(&object_id) {
-        let face_down = |keyword: &Keyword| {
-            matches!(
-                keyword,
-                Keyword::Morph(_) | Keyword::Megamorph(_) | Keyword::Disguise(_)
-            )
-        };
-        card.keywords.retain(|keyword| !face_down(keyword));
-        card.base_keywords.retain(|keyword| !face_down(keyword));
-    }
-    if has_effective_face_down_keyword(&face_up_state, object_id) {
-        return credit(state, casts, false);
-    }
-    let face_up_casts = display_alternative_spell_casts(&face_up_state, player, object_id);
-    credit(&face_up_state, face_up_casts, true)
+    Some(
+        casts
+            .into_iter()
+            .filter(|alt| match &own_face {
+                Some(own_face) if !own_face.contains(alt) => reaching.back,
+                _ => own_face_up && reaching.own,
+            })
+            .collect(),
+    )
 }
 
 /// Whether `object_id` can be cast face down by a morph, megamorph or
@@ -478,6 +548,7 @@ fn face_reaches_top_card<'a>(
     cascade: bool,
     abilities: &[AbilityDefinition],
     triggers: impl IntoIterator<Item = &'a TriggerDefinition>,
+    controller: PlayerId,
 ) -> bool {
     let permanent = !core_types.contains(&CoreType::Land)
         && core_types
@@ -487,7 +558,7 @@ fn face_reaches_top_card<'a>(
         || abilities
             .iter()
             .filter(|ability| ability.kind == AbilityKind::Spell)
-            .any(ability_reaches_top_card)
+            .any(|ability| ability_reaches_top_card(ability, controller))
         || permanent
             && triggers.into_iter().any(|trigger| {
                 trigger.mode == TriggerMode::ChangesZone
@@ -496,33 +567,53 @@ fn face_reaches_top_card<'a>(
                     && trigger
                         .execute
                         .as_deref()
-                        .is_some_and(ability_reaches_top_card)
+                        .is_some_and(|execute| ability_reaches_top_card(execute, controller))
             })
 }
 
-/// Whether `ability`'s chain draws a card or reaches the top card of the
-/// library otherwise ([`chain_reaches_top_card`]).
-fn ability_reaches_top_card(ability: &AbilityDefinition) -> bool {
-    let effects = collect_chain_effects(ability);
+/// Whether `ability`'s chain, for its `controller`, draws a card or reaches
+/// the top card of the library otherwise ([`chain_reaches_top_card`]).
+fn ability_reaches_top_card(ability: &AbilityDefinition, controller: PlayerId) -> bool {
+    let effects = effects_for_controller(ability, controller);
     effects
         .iter()
         .any(|effect| matches!(effect, Effect::Draw { .. }))
-        || chain_reaches_top_card(&effects)
+        || chain_reaches_top_card(&effects, controller)
 }
 
-/// Whether a chain of the AI's own effects gets the top card of its own
-/// library into its hand or onto the battlefield, or lets it play the card,
-/// without drawing it:
+/// The effects of `ability`'s chain done for its `controller`: a node whose
+/// "each player" scope leaves the controller out (CR 608.2c: "each
+/// opponent") acts for other players only ([`scope_reaches_controller`]).
+fn effects_for_controller(ability: &AbilityDefinition, controller: PlayerId) -> Vec<&Effect> {
+    collect_scoped_nodes(ability, AbilityScope::Unconditional)
+        .into_iter()
+        .filter(|node| scope_reaches_controller(node.player_scope.as_ref(), controller))
+        .map(|node| &*node.effect)
+        .collect()
+}
+
+/// Whether a node with this "each player" `scope` acts for its `controller`:
+/// with no scope it does, and otherwise when the scope may include the
+/// controller ([`scope_may_include`]).
+fn scope_reaches_controller(scope: Option<&PlayerFilter>, controller: PlayerId) -> bool {
+    scope.is_none_or(|scope| scope_may_include(scope, controller, controller))
+}
+
+/// Whether a chain of effects done for its `controller` gets the top card of
+/// the controller's library into its hand or onto the battlefield, or lets
+/// it cast or play the card, without drawing it:
 ///
 /// * a look at the top cards that keeps some in hand or on the battlefield
 ///   (`Dig`), or a reveal until a card that does (`RevealUntil`);
-/// * discover (CR 701.57a: the card is cast or put into hand);
+/// * discover (CR 701.57a: the card is cast or put into hand), cascade (CR
+///   702.85a), or a free cast from among cards in the library;
 /// * an exile of the top card (`ExileTop`, `ExileFromTopUntil`) that the
-///   chain then gets back: moved from exile to hand or battlefield, by a later
-///   instruction or a delayed trigger (CR 603.7a), or made playable from
-///   exile by the AI (impulse draw). An exile that nothing returns, or of
-///   another player's library, is not.
-fn chain_reaches_top_card(effects: &[&Effect]) -> bool {
+///   chain then gets back ([`recovers_from_exile`]). An exile that nothing
+///   returns, or of another player's library, is not.
+///
+/// Its callers leave out the effects done for other players only
+/// ([`effects_for_controller`]).
+fn chain_reaches_top_card(effects: &[&Effect], controller: PlayerId) -> bool {
     let kept = |zone: &Zone| matches!(zone, Zone::Hand | Zone::Battlefield);
     let reaches_directly = effects.iter().any(|effect| match effect {
         Effect::Dig {
@@ -537,6 +628,8 @@ fn chain_reaches_top_card(effects: &[&Effect]) -> bool {
             ..
         } => own_library(player) && kept(kept_destination),
         Effect::Discover { player, .. } => own_library(player),
+        Effect::Cascade => true,
+        Effect::FreeCastFromZones { zones, .. } => zones.contains(&Zone::Library),
         _ => false,
     });
     let exiles_top = effects.iter().any(|effect| match effect {
@@ -548,7 +641,11 @@ fn chain_reaches_top_card(effects: &[&Effect]) -> bool {
         | Effect::ExileFromTopUntil { player, .. } => own_library(player),
         _ => false,
     });
-    reaches_directly || exiles_top && effects.iter().any(|effect| recovers_from_exile(effect))
+    reaches_directly
+        || exiles_top
+            && effects
+                .iter()
+                .any(|effect| recovers_from_exile(effect, controller))
 }
 
 /// Whether `player` names the library of the ability's controller.
@@ -559,19 +656,30 @@ fn own_library(player: &TargetFilter) -> bool {
     )
 }
 
-/// Whether an effect gets a card the chain exiled back for the AI: a move
-/// from exile to hand or battlefield, directly or by a delayed trigger, or a
-/// permission for the AI to play it from exile.
-fn recovers_from_exile(effect: &Effect) -> bool {
+/// Whether an effect gets a card the chain exiled back for its `controller`:
+/// a move from exile to hand or battlefield, directly or by a delayed
+/// trigger; a cast of it while the ability resolves ("you may cast that
+/// card", a free cast from among cards in exile); or a permission to play it
+/// from exile.
+fn recovers_from_exile(effect: &Effect, controller: PlayerId) -> bool {
     match effect {
         Effect::ChangeZone {
             origin: Some(Zone::Exile),
             destination: Zone::Hand | Zone::Battlefield,
             ..
         } => true,
-        Effect::CreateDelayedTrigger { effect, .. } => collect_chain_effects(effect)
+        // A cast of the source itself, or of a card in a zone other than
+        // exile, does not cast the exiled card.
+        Effect::CastFromZone { target, .. } => {
+            !matches!(target, TargetFilter::SelfRef)
+                && target
+                    .extract_in_zone()
+                    .is_none_or(|zone| zone == Zone::Exile)
+        }
+        Effect::FreeCastFromZones { zones, .. } => zones.contains(&Zone::Exile),
+        Effect::CreateDelayedTrigger { effect, .. } => effects_for_controller(effect, controller)
             .into_iter()
-            .any(recovers_from_exile),
+            .any(|effect| recovers_from_exile(effect, controller)),
         Effect::GrantCastingPermission {
             permission,
             grantee,
@@ -681,19 +789,49 @@ fn scope_may_include(scope: &PlayerFilter, controller: PlayerId, player: PlayerI
     }
 }
 
-/// Whether a triggered ability of the AI's can still trigger later in its own
-/// turn, at `phase`: not one that triggers only during an opponent's turn, not
-/// a step or phase trigger whose step has passed (CR 500.1 order), and not a
-/// combat-damage trigger once combat damage is over (CR 510.2).
-fn trigger_can_fire_later_this_turn(trigger: &TriggerDefinition, phase: Phase) -> bool {
+/// Whether a triggered ability of the AI's permanent `obj` can still trigger
+/// later in its own turn: not one that triggers only during an opponent's
+/// turn, not a step or phase trigger whose step has passed (CR 500.1 order),
+/// not a combat-damage trigger once combat damage is over (CR 510.2), and not
+/// an attack trigger once attackers have been declared (CR 508.1 + CR
+/// 508.3a). An attack trigger also needs a creature that can attack this
+/// turn (`can_attack`, CR 508.1a + CR 302.6: untapped, without defender, and
+/// under the AI's control since the turn began or with haste): `obj` itself
+/// for "whenever this creature attacks", else any creature of the AI's.
+fn trigger_can_fire_later_this_turn(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    trigger: &TriggerDefinition,
+    can_attack: &impl Fn(ObjectId) -> bool,
+) -> bool {
     if matches!(
         trigger.constraint,
         Some(TriggerConstraint::OnlyDuringOpponentsTurn)
     ) {
         return false;
     }
+    let phase = ctx.state.phase;
     if let Some(step) = trigger.phase {
         return step > phase;
+    }
+    if matches!(
+        trigger.mode,
+        TriggerMode::Attacks | TriggerMode::AttackersDeclared
+    ) {
+        let attacker_ready = if trigger.mode == TriggerMode::Attacks
+            && matches!(trigger.valid_card, Some(TargetFilter::SelfRef))
+        {
+            can_attack(obj.id)
+        } else {
+            ctx.state.battlefield.iter().any(|&id| {
+                ctx.state
+                    .objects
+                    .get(&id)
+                    .is_some_and(|creature| creature.controller == ctx.ai_player)
+                    && can_attack(id)
+            })
+        };
+        return phase < Phase::DeclareAttackers && attacker_ready;
     }
     let combat_damage = matches!(
         trigger.mode,
@@ -2595,6 +2733,216 @@ mod tests {
             with_draw_in_graveyard(2, 20, false),
             "tutor_hold_for_next_draw",
             "without flashback the card can't be cast from the graveyard"
+        );
+    }
+
+    /// The top tutor on a Swamp in `phase` of the AI's turn, beside a 3/3
+    /// creature with `oracle` that `adjust` may change, read with `offers`
+    /// candidate offers.
+    fn creature_board_verdict(
+        phase: engine::types::phase::Phase,
+        oracle: &str,
+        adjust: impl FnOnce(&mut GameObject),
+    ) -> &'static str {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        let raider = scenario
+            .add_creature_from_oracle(P0, "Raider", 3, 3, oracle)
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        adjust(state.objects.get_mut(&raider).expect("raider"));
+        tutor_verdict_kind(&state, tutor)
+    }
+
+    /// CR 508.3a + CR 608.2c: "whenever this creature attacks, exile the top
+    /// card of each player's library, then you may cast any number of spells
+    /// from among those cards" exiles the AI's own top card too and casts it
+    /// while the trigger resolves, so before combat, with the creature ready
+    /// to attack, it reaches the tutored card and the hold is released. It is
+    /// kept after combat (CR 508.1), when the creature is tapped or arrived
+    /// this turn without haste (CR 508.1a + CR 302.6), and when only each
+    /// opponent's library is exiled.
+    #[test]
+    fn an_attack_trigger_that_casts_the_exiled_top_card_releases_the_hold() {
+        use engine::types::phase::Phase;
+
+        const EACH_PLAYER: &str = "Whenever this creature attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        const EACH_OPPONENT: &str = "Whenever this creature attacks, exile the top card of each opponent's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |_| {}),
+            "tutor_score"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PostCombatMain, EACH_PLAYER, |_| {}),
+            "tutor_hold_for_next_draw",
+            "attackers have been declared"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |raider| {
+                raider.tapped = true;
+            }),
+            "tutor_hold_for_next_draw",
+            "a tapped creature can't attack"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |raider| {
+                raider.summoning_sick = true;
+            }),
+            "tutor_hold_for_next_draw",
+            "a creature that arrived this turn can't attack"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_OPPONENT, |_| {}),
+            "tutor_hold_for_next_draw",
+            "only the opponents' libraries are exiled"
+        );
+    }
+
+    /// The top tutor on a Swamp in the AI's precombat main phase, with the
+    /// morph cards `add` puts in hand, read with `offers` copies of its own
+    /// cast offered, and how many state copies the verdict made.
+    fn crowded_hand_verdict(
+        add: impl FnOnce(&mut engine::game::scenario::GameScenario) -> Vec<ObjectId>,
+        offers: usize,
+    ) -> (&'static str, u32) {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        let morphs = add(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        assert!(
+            morphs
+                .iter()
+                .all(|id| state.objects[id].has_keyword_kind(KeywordKind::Morph)),
+            "reach guard: morph parses"
+        );
+        let action = GameAction::CastSpell {
+            object_id: tutor,
+            card_id: state.objects[&tutor].card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Auto,
+        };
+        let candidate = CandidateAction {
+            action: action.clone(),
+            metadata: ActionMetadata::for_actor(Some(PlayerId(0)), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority {
+                player: PlayerId(0),
+            },
+            candidates: vec![candidate.clone(); offers],
+        };
+        let config = AiConfig::default();
+        let context = crate::context::AiContext::empty(&config.weights);
+        let before = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get);
+        let started = std::time::Instant::now();
+        let verdict = TutorPolicy.verdict(&PolicyContext {
+            state: &state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: PlayerId(0),
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "bounded: {:?}",
+            started.elapsed()
+        );
+        let copies = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get) - before;
+        let kind = match verdict {
+            PolicyVerdict::Score { reason, .. } | PolicyVerdict::Reject { reason } => reason.kind,
+        };
+        (kind, copies)
+    }
+
+    /// Forty morph creatures in hand with no way to reach the top card (an
+    /// enters trigger that gains life) are
+    /// passed over before their casts are asked for, so the hold stands
+    /// without a state copy. Ten morph creatures that draw on entering, the
+    /// lands paying for none of them, need a copy each to tell their face-down
+    /// cast from a face-up one; past four copies the hold stands down. More
+    /// than 128 cards to scan, or more than 256 offers, stand it down with no
+    /// copy.
+    #[test]
+    fn a_crowded_hand_is_weighed_within_bounds() {
+        use engine::game::scenario::P0;
+
+        const GAIN: &str = "Morph {3}\nWhen this creature enters, you gain 1 life.";
+        let morphs = |count: usize, oracle: &'static str| {
+            move |scenario: &mut engine::game::scenario::GameScenario| {
+                (0..count)
+                    .map(|index| {
+                        scenario
+                            .add_creature_to_hand_from_oracle(
+                                P0,
+                                &format!("Morph {index}"),
+                                2,
+                                2,
+                                oracle,
+                            )
+                            .with_mana_cost(ManaCost::generic(9))
+                            .id()
+                    })
+                    .collect()
+            }
+        };
+        assert_eq!(
+            crowded_hand_verdict(morphs(40, GAIN), 1),
+            ("tutor_hold_for_next_draw", 0)
+        );
+        assert_eq!(
+            crowded_hand_verdict(
+                morphs(10, "Morph {3}\nWhen this creature enters, draw a card."),
+                1
+            ),
+            ("tutor_score", MAX_TUTOR_STATE_CLONES)
+        );
+        assert_eq!(
+            crowded_hand_verdict(morphs(130, GAIN), 1),
+            ("tutor_score", 0)
+        );
+        assert_eq!(
+            crowded_hand_verdict(morphs(2, GAIN), MAX_TUTOR_HOLD_CANDIDATES + 1),
+            ("tutor_score", 0)
         );
     }
 }

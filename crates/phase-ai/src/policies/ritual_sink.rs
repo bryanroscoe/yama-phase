@@ -232,6 +232,7 @@ impl TacticalPolicy for RitualSinkPolicy {
         match assess_ritual_cast(ctx) {
             RitualAssessment::NotRitual => neutral("ritual_sink_na"),
             RitualAssessment::OutputUnknown => neutral("ritual_sink_output_unknown"),
+            RitualAssessment::Unassessed => neutral("ritual_sink_unassessed"),
             RitualAssessment::Needed(kind) => neutral(kind),
             // CR 106.4: the mana empties at the end of this step or phase, so a
             // ritual with nothing to spend it on burns a card for nothing.
@@ -260,6 +261,9 @@ pub(super) enum RitualAssessment {
     /// A sink needs the ritual's mana, or the cast itself pays off; the reason
     /// kind of the first such sink.
     Needed(&'static str),
+    /// Too much to weigh within the assessment's bounds, so the ritual is
+    /// kept without a verdict.
+    Unassessed,
 }
 
 /// Assess the ritual cast `ctx.candidate` proposes ([`RitualAssessment`]).
@@ -293,6 +297,11 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     if output.total() == 0 {
         return RitualAssessment::OutputUnknown;
     }
+    // Out of time, or more cast and activation offers than one assessment
+    // weighs: the ritual is kept.
+    if ctx.deadline_expired() || ctx.decision.candidates.len() > MAX_RITUAL_CANDIDATES {
+        return RitualAssessment::Unassessed;
+    }
 
     // 3. What the pool can reach once the ritual has been paid for and has
     //    resolved, using the engine's cost-modification authority
@@ -309,6 +318,7 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
         output,
         combat: combat_trick_window(ctx, ritual),
         capacity: OnceCell::new(),
+        clones: CloneBudget::new(MAX_STATE_CLONES),
     };
 
     // 3b. Colour. When paying for the ritual can use up every mana source
@@ -352,6 +362,13 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     assess_sinks(ctx, &ritual, capacity, None)
 }
 
+/// The most offers in a decision [`assess_ritual_cast`] weighs.
+const MAX_RITUAL_CANDIDATES: usize = 256;
+
+/// The most castable cards and permanents the AI controls one pass of
+/// [`assess_sinks`] scans.
+const MAX_SINK_SCAN_OBJECTS: usize = 128;
+
 /// The ritual being assessed: what it costs and adds, the window a combat
 /// trick bought with its mana answers in, and, once asked for, what the AI's
 /// sources really make.
@@ -362,6 +379,8 @@ struct RitualCast {
     output: ManaSupply,
     combat: CombatTrickWindow,
     capacity: OnceCell<u32>,
+    /// The state copies left for telling alternative casts apart.
+    clones: CloneBudget,
 }
 
 impl RitualCast {
@@ -497,7 +516,9 @@ fn sacrifice_spares(
 }
 
 /// Steps 4–6 of [`assess_ritual_cast`] with `available` mana before the ritual:
-/// whether something in this window needs what the ritual adds.
+/// whether something in this window needs what the ritual adds. More than
+/// [`MAX_SINK_SCAN_OBJECTS`] castable cards and permanents to scan leave it
+/// unassessed.
 fn assess_sinks(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
@@ -512,8 +533,27 @@ fn assess_sinks(
     //      cast from its hand, graveyard, exile or library top, a commander
     //      in the command zone (CR 903.8), and mana-costed activations on our
     //      own battlefield or from a card off it (cycling, a graveyard return).
+    let mut seen = HashSet::new();
+    let castable: Vec<ObjectId> = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+        .into_iter()
+        .filter(|&id| id != ritual.id && seen.insert(id))
+        .collect();
+    let permanents = ctx
+        .state
+        .battlefield
+        .iter()
+        .filter(|id| {
+            ctx.state
+                .objects
+                .get(id)
+                .is_some_and(|obj| obj.controller == ctx.ai_player)
+        })
+        .count();
+    if castable.len().saturating_add(permanents) > MAX_SINK_SCAN_OBJECTS {
+        return RitualAssessment::Unassessed;
+    }
     let mut sinks = Vec::new();
-    collect_castable_spell_sinks(ctx, ritual, reach, colors, &mut sinks);
+    collect_castable_spell_sinks(ctx, ritual, &castable, reach, colors, &mut sinks);
     collect_commander_sinks(ctx, ritual, reach, colors, &mut sinks);
     collect_activation_sinks(ctx, ritual.id, reach, &mut sinks);
 
@@ -1078,7 +1118,10 @@ fn payable_with_the_ritual(
 ) -> bool {
     let both = sum_mana_costs([cost, &ritual.cost]);
     let spendable = both.mana_value().min(MAX_RITUAL_POOL_UNITS);
-    let mut with_output = ctx.state.clone();
+    // A state too large to copy is taken to need the ritual.
+    let Some(mut with_output) = bounded_state_copy(ctx.state) else {
+        return true;
+    };
     let Some(player) = with_output.players.get_mut(ctx.ai_player.0 as usize) else {
         return false;
     };
@@ -1577,21 +1620,26 @@ fn add_surcharge(cost: &ManaCost, way: &ManaCost) -> ManaCost {
 /// cheapest first, each with whether it takes any amount of mana. CR 118.9d:
 /// an alternative that casts the card's own face face up
 /// ([`own_face_up_alternative_casts`]) takes the spell's `surcharges` too, so
-/// it is priced with each way of paying them.
+/// it is priced with each way of paying them; with no legal mode choice
+/// (`None`) it cannot be cast. When `clones` cannot tell those casts apart,
+/// every alternative is taken to need any amount of mana, which keeps the
+/// ritual.
 #[allow(clippy::too_many_arguments)]
 fn alternative_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     mut alternatives: Vec<DisplayAlternativeSpellCast>,
-    surcharges: &Surcharges,
+    surcharges: Option<&Surcharges>,
+    clones: &CloneBudget,
     reach: u32,
     colors: Option<&ManaSupply>,
     main_phase: bool,
     combat: &CombatTrickWindow,
 ) -> Vec<(ManaCost, bool)> {
-    drop_idle_alternative_casts(ctx, obj, combat, &mut alternatives);
-    let own_face_up = (!alternatives.is_empty() && surcharges.add_mana())
-        .then(|| own_face_up_alternative_casts(ctx, obj));
+    drop_idle_alternative_casts(ctx, obj, combat, clones, &mut alternatives);
+    let own_face_up = (!alternatives.is_empty() && surcharges.is_none_or(Surcharges::add_mana))
+        .then(|| own_face_up_alternative_casts(ctx, obj, clones));
+    let unknown = matches!(own_face_up, Some(None));
     let unsurcharged = [NO_SURCHARGE];
     let mut costs: Vec<(ManaCost, bool)> = Vec::new();
     for alt in alternatives.iter().filter(|alt| {
@@ -1599,12 +1647,14 @@ fn alternative_casts(
     }) {
         let surcharged = own_face_up
             .as_ref()
+            .and_then(Option::as_ref)
             .is_some_and(|casts| casts.contains(alt));
-        let ways = if surcharged {
-            surcharges.ways.as_slice()
-        } else {
-            unsurcharged.as_slice()
+        let ways = match surcharges {
+            Some(own) if surcharged => own.ways.as_slice(),
+            None if surcharged => continue,
+            _ => unsurcharged.as_slice(),
         };
+        let repeatable = surcharged && surcharges.is_some_and(|own| own.repeatable);
         for way in ways {
             let mana = add_surcharge(&alt.mana_cost, way);
             let fits = (mana.mana_value() > 0 || mana.has_x())
@@ -1616,7 +1666,7 @@ fn alternative_casts(
                             .is_some_and(|perm| supply.covers_pips(&mana, Some(perm)))
                 });
             if fits {
-                let open_ended = mana.has_x() || surcharged && surcharges.repeatable;
+                let open_ended = unknown || mana.has_x() || repeatable;
                 costs.push((mana, open_ended));
             }
         }
@@ -1631,10 +1681,13 @@ fn alternative_casts(
 /// double-faced card is cast with that face's characteristics alone, so it is
 /// judged on that face; any other alternative casts the card's own face and
 /// is judged on it.
+///
+/// Telling the faces apart copies the state, at `clones`' expense.
 fn drop_idle_alternative_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     combat: &CombatTrickWindow,
+    clones: &CloneBudget,
     alternatives: &mut Vec<DisplayAlternativeSpellCast>,
 ) {
     let front_idle = reactive_spell_is_idle_in(ctx.state, ctx.ai_player, obj, combat);
@@ -1659,8 +1712,11 @@ fn drop_idle_alternative_casts(
         }
         return;
     }
-    let own_face = own_face_alternative_casts(ctx.state, ctx.ai_player, obj.id);
-    alternatives.retain(|alt| own_face.contains(alt) == face_idle);
+    // With no state copy left to tell the faces apart, both stay live, which
+    // can only keep the ritual.
+    if let Some(own_face) = own_face_alternative_casts(ctx.state, ctx.ai_player, obj.id, clones) {
+        alternatives.retain(|alt| own_face.contains(alt) == face_idle);
+    }
 }
 
 /// The engine's alternative casts of `object_id` for `player` that do not
@@ -1668,35 +1724,91 @@ fn drop_idle_alternative_casts(
 /// casts; those it still offers once the back face is gone cast the card
 /// itself — by its own face, or face down with no text (CR 708.2) — and the
 /// rest cast the back face (CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b).
+/// Asking copies the state; `None` when `clones` allows no copy.
 pub(super) fn own_face_alternative_casts(
     state: &GameState,
     player: PlayerId,
     object_id: ObjectId,
-) -> Vec<DisplayAlternativeSpellCast> {
-    let mut own_face_only = state.clone();
+    clones: &CloneBudget,
+) -> Option<Vec<DisplayAlternativeSpellCast>> {
+    let mut own_face_only = clones.copy(state)?;
     if let Some(card) = own_face_only.objects.get_mut(&object_id) {
         card.back_face = None;
     }
-    display_alternative_spell_casts(&own_face_only, player, object_id)
+    Some(display_alternative_spell_casts(
+        &own_face_only,
+        player,
+        object_id,
+    ))
+}
+
+/// The most objects a state may hold for a policy to copy it.
+pub(super) const MAX_CLONE_STATE_OBJECTS: usize = 1024;
+
+/// How many state copies one ritual assessment may make to tell a card's
+/// alternative casts apart ([`CloneBudget`]).
+const MAX_STATE_CLONES: u32 = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Test witness: how many states [`bounded_state_copy`] copied on this
+    /// thread.
+    pub(super) static STATE_COPIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A copy of `state` to probe, or `None` when it holds more than
+/// [`MAX_CLONE_STATE_OBJECTS`] objects.
+fn bounded_state_copy(state: &GameState) -> Option<GameState> {
+    if state.objects.len() > MAX_CLONE_STATE_OBJECTS {
+        return None;
+    }
+    #[cfg(test)]
+    STATE_COPIES.with(|copies| copies.set(copies.get() + 1));
+    Some(state.clone())
+}
+
+/// How many more state copies one assessment may make
+/// ([`bounded_state_copy`]).
+pub(super) struct CloneBudget(std::cell::Cell<u32>);
+
+impl CloneBudget {
+    pub(super) fn new(copies: u32) -> Self {
+        Self(std::cell::Cell::new(copies))
+    }
+
+    /// A copy of `state`, spending one, or `None` when none is left or the
+    /// state is too large to copy.
+    pub(super) fn copy(&self, state: &GameState) -> Option<GameState> {
+        let left = self.0.get().checked_sub(1)?;
+        let copy = bounded_state_copy(state)?;
+        self.0.set(left);
+        Some(copy)
+    }
 }
 
 /// The alternative casts of `obj` that cast its own face face up, with its
 /// text, so its modes and additional costs come with them (CR 118.9d). A back
 /// face is another face (CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b), and a
-/// face-down cast has no text (CR 708.2a: morph, CR 702.37c; disguise, CR
-/// 702.168b), so neither does. A card whose own morph, megamorph or disguise
+/// face-down cast has no text (CR 708.2 + CR 702.37c: morph; CR 702.168b:
+/// disguise), so neither does. A card whose own morph, megamorph or disguise
 /// lists a face-down cast is asked again without that keyword, which drops
 /// only that cast; when the keyword comes from another object, the face-down
-/// cast cannot be told from the rest, so none of them counts.
+/// cast cannot be told from the rest, so none of them counts. Each question
+/// copies the state, at `clones`' expense; `None` when none is left.
 fn own_face_up_alternative_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
-) -> Vec<DisplayAlternativeSpellCast> {
+    clones: &CloneBudget,
+) -> Option<Vec<DisplayAlternativeSpellCast>> {
     let own_face = |state: &GameState| {
         if obj.back_face.is_some() {
-            own_face_alternative_casts(state, ctx.ai_player, obj.id)
+            own_face_alternative_casts(state, ctx.ai_player, obj.id, clones)
         } else {
-            display_alternative_spell_casts(state, ctx.ai_player, obj.id)
+            Some(display_alternative_spell_casts(
+                state,
+                ctx.ai_player,
+                obj.id,
+            ))
         }
     };
     let face_down_kinds = [
@@ -1712,14 +1824,14 @@ fn own_face_up_alternative_casts(
     if !cast_face_down(ctx.state) {
         return own_face(ctx.state);
     }
-    let mut face_up = ctx.state.clone();
+    let mut face_up = clones.copy(ctx.state)?;
     if let Some(card) = face_up.objects.get_mut(&obj.id) {
         let face_down = |keyword: &Keyword| face_down_kinds.contains(&keyword.kind());
         card.keywords.retain(|keyword| !face_down(keyword));
         card.base_keywords.retain(|keyword| !face_down(keyword));
     }
     if cast_face_down(&face_up) {
-        return Vec::new();
+        return Some(Vec::new());
     }
     own_face(&face_up)
 }
@@ -1730,8 +1842,8 @@ fn own_face_up_alternative_casts(
 /// with nothing to answer now ([`reactive_spell_is_idle_in`]) gives way to a
 /// live alternative face, taking its surcharged casts with it: a split card
 /// whose idle counterspell half is offered beside a live back half is priced
-/// at the back half alone. A card no legal mode choice lets be cast is no
-/// sink ([`spell_surcharges`]).
+/// at the back half alone. A card whose own face no legal mode choice lets
+/// be cast ([`spell_surcharges`]) is a sink only through another face.
 ///
 /// CR 601.2b + CR 715.3: a card is cast one way at a time, so it is one sink.
 /// The engine offers one cast per card, so when the card has alternatives or
@@ -1754,8 +1866,13 @@ fn spell_sink(
     kind: &'static str,
 ) -> Option<Sink> {
     let combat = &ritual.combat;
-    let surcharges = spell_surcharges(ctx, obj, ritual.id)?;
-    let ways = surcharges.ways.as_slice();
+    // A card whose own face has no legal mode choice is cast only by an
+    // alternative face, if any.
+    let surcharges = spell_surcharges(ctx, obj, ritual.id);
+    let ways = surcharges
+        .as_ref()
+        .map_or(&[][..], |own| own.ways.as_slice());
+    let repeatable = surcharges.as_ref().is_some_and(|own| own.repeatable);
     let main_phase = own_main_phase(ctx);
     let normal = (!obj.card_types.core_types.contains(&CoreType::Land)
         && castable_in_window(obj, main_phase))
@@ -1768,7 +1885,8 @@ fn spell_sink(
             ctx,
             obj,
             alternatives,
-            &surcharges,
+            surcharges.as_ref(),
+            &ritual.clones,
             reach,
             colors,
             main_phase,
@@ -1813,7 +1931,7 @@ fn spell_sink(
         Some((mana_value, has_x, index)) => {
             let cost = spell_cost_now(ctx, obj);
             let way = &ways[index];
-            let open_ended = has_x || surcharges.repeatable;
+            let open_ended = has_x || repeatable;
             let alternatives = if cast_offered_now(ctx, obj.id) {
                 Some(display_alternative_spell_casts(
                     ctx.state,
@@ -1862,7 +1980,7 @@ fn spell_sink(
                         {
                             let mana = surcharged.swap_remove(position);
                             let total_value = mana.mana_value();
-                            let open_ended = mana.has_x() || surcharges.repeatable;
+                            let open_ended = mana.has_x() || repeatable;
                             (SinkSource::Kicked { mana }, total_value, open_ended)
                         } else {
                             // Each fitting alternative and surcharged cast is
@@ -2173,7 +2291,7 @@ fn modal_surcharges(
 /// alternative method, such as a Morph land) other than the ritual that costs
 /// at most `reach` AND can legally be cast in this window. CR 601.3: the
 /// engine says which cards a rule or effect lets the AI cast
-/// (`spell_objects_available_to_cast`): its hand, and its graveyard
+/// (`spell_objects_available_to_cast`, given as `castable`): its hand, and its graveyard
 /// (flashback, escape, a cast permission), exile (an impulse draw, a plotted
 /// or foretold card) or the top of its library. A card outside its hand is
 /// priced at what the engine charges from where it is ([`sink_spell_price`]),
@@ -2196,16 +2314,15 @@ fn modal_surcharges(
 fn collect_castable_spell_sinks(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
+    castable: &[ObjectId],
     reach: u32,
     colors: Option<&ManaSupply>,
     sinks: &mut Vec<Sink>,
 ) {
-    let mut seen = HashSet::new();
     sinks.extend(
-        spell_objects_available_to_cast(ctx.state, ctx.ai_player)
-            .into_iter()
-            .filter(|&oid| oid != ritual.id && seen.insert(oid))
-            .filter_map(|oid| ctx.state.objects.get(&oid))
+        castable
+            .iter()
+            .filter_map(|oid| ctx.state.objects.get(oid))
             .filter(|obj| obj.zone != Zone::Command && !is_mana_producer_spell(obj))
             .filter_map(|obj| {
                 spell_sink(
@@ -7378,6 +7495,7 @@ You can spend mana of any type to cast creature spells.";
                 output,
                 combat: combat_trick_window(&ctx, ritual_obj),
                 capacity: OnceCell::from(huge),
+                clones: CloneBudget::new(MAX_STATE_CLONES),
             };
             let started = std::time::Instant::now();
             let assessment = assess_sinks(&ctx, &cast, huge, None);
@@ -7427,5 +7545,256 @@ You can spend mana of any type to cast creature spells.";
         let sinks: Vec<PricedSink> = (1..=14).map(|power| priced(&[1 << power])).collect();
         assert_eq!(max_set_total(&sinks, 16_001), 16_001);
         assert_eq!(max_set_total(&sinks[..11], 4_001), 4_000);
+    }
+
+    /// `probe` given the context of casting `ritual` in `state` with `offers`
+    /// issued, and the ritual's cast adding `black` {B} beside `capacity`.
+    fn with_ritual_cast<R>(
+        state: &GameState,
+        ritual: ObjectId,
+        offers: &[GameAction],
+        black: u32,
+        capacity: u32,
+        probe: impl FnOnce(&PolicyContext<'_>, &RitualCast) -> R,
+    ) -> R {
+        let candidate = CandidateAction {
+            action: offer_cast(state, ritual),
+            metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority { player: AI },
+            candidates: offers
+                .iter()
+                .map(|action| CandidateAction {
+                    action: action.clone(),
+                    metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+                })
+                .collect(),
+        };
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        let ctx = PolicyContext {
+            state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: AI,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        };
+        let ritual_obj = &state.objects[&ritual];
+        let mut output = ManaSupply::default();
+        output.add(ManaType::Black, black);
+        let cast = RitualCast {
+            id: ritual,
+            cost: ritual_obj.mana_cost.clone(),
+            output,
+            combat: combat_trick_window(&ctx, ritual_obj),
+            capacity: OnceCell::from(capacity),
+            clones: CloneBudget::new(MAX_STATE_CLONES),
+        };
+        probe(&ctx, &cast)
+    }
+
+    /// A `{1}` activation of `object` repeatable without limit.
+    fn unlimited_generic_activation(object: ObjectId) -> Sink {
+        Sink {
+            kind: "ritual_sink_activation",
+            object,
+            source: SinkSource::Activation {
+                index: 0,
+                mana: ManaCost::generic(1),
+            },
+            mana_value: 1,
+            demand: SinkDemand::Repeatable { limit: u32::MAX },
+            extra_prices: Vec::new(),
+        }
+    }
+
+    /// CR 602.5b: an unlimited `{1}` activation within a reach of 100 is
+    /// priced twice through 32 times: 31 prices.
+    #[test]
+    fn repeated_activation_prices_stop_at_the_price_limit() {
+        let prices =
+            repeated_activation_prices(&unlimited_generic_activation(ObjectId(1)), 100, None);
+        let values: Vec<u32> = prices.iter().map(ManaCost::mana_value).collect();
+        assert_eq!(
+            values,
+            (2..=MAX_REPEATED_ACTIVATION_PRICES).collect::<Vec<_>>()
+        );
+    }
+
+    /// An unlimited `{1}: You gain 1 life.` on seventy Swamps, with 100 mana
+    /// before and after the ritual: the ritual buys no activation by count,
+    /// and the auto-pay probe stops at 64 activations, which the Swamps pay,
+    /// so it buys none.
+    #[test]
+    fn the_repeat_probe_stops_at_the_probe_limit() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..70 {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let engine = scenario
+            .add_artifact_from_oracle(P0, "Engine", "{1}: You gain 1 life.")
+            .id();
+        let state = scenario.build().state().clone();
+        let bought = with_ritual_cast(&state, ritual, &[], 3, 100, |ctx, _| {
+            ritual_buys_another_activation(
+                ctx,
+                &unlimited_generic_activation(engine),
+                100,
+                100,
+                None,
+            )
+        });
+        assert!(!bought);
+    }
+
+    /// CR 106.4 + CR 601.2h: a ritual adding `i32::MAX` {B} puts at most 256
+    /// in the pool, so with no lands a `{200}` cost beside its `{B}` is
+    /// payable and a `{300}` one is not.
+    #[test]
+    fn the_ritual_pool_stops_at_the_unit_limit() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let state = scenario.build().state().clone();
+        let payable = |generic: u32| {
+            with_ritual_cast(&state, ritual, &[], i32::MAX as u32, 0, |ctx, cast| {
+                payable_with_the_ritual(ctx, cast, ritual, &ManaCost::generic(generic))
+            })
+        };
+        assert!(payable(200));
+        assert!(!payable(300));
+    }
+
+    /// CR 118.9d: a {5}{G} creature with evoke {G} and kicker {4}, evoked and
+    /// kicked for {4}{G}. On a Forest and two Swamps the evoked cast is
+    /// offered, and only Dark Ritual pays it kicked, so the ritual is kept;
+    /// on a Forest and five Swamps the lands pay it kicked, and the {5}{G}
+    /// cast too, so it is rejected. A face-down cast has no text (CR 708.2 +
+    /// CR 702.37c), so a morph creature's {3} face-down cast takes no
+    /// kicker: on three Swamps it is paid without the ritual, which is
+    /// rejected.
+    #[test]
+    fn an_own_face_alternative_takes_its_surcharge_and_a_face_down_cast_does_not() {
+        let board = |forests: usize, swamps: usize, oracle: &str, shards: Vec<ManaCostShard>| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..forests {
+                scenario.add_basic_land(P0, ManaColor::Green);
+            }
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let creature = scenario
+                .add_creature_to_hand_from_oracle(P0, "Elemental", 4, 4, oracle)
+                .with_mana_cost(cost(5, shards))
+                .id();
+            let state = scenario.build().state().clone();
+            let obj = &state.objects[&creature];
+            assert!(
+                matches!(obj.additional_cost, Some(AdditionalCost::Kicker { .. })),
+                "reach guard: the kicker parses"
+            );
+            assert!(
+                obj.keywords
+                    .iter()
+                    .any(|keyword| matches!(keyword, Keyword::Evoke(_) | Keyword::Morph(_))),
+                "reach guard: the alternative parses"
+            );
+            verdict_offering(&state, ritual, &[offer_cast(&state, creature)])
+        };
+        const EVOKE: &str = "Kicker {4}\nEvoke {G}";
+        assert_neutral(
+            board(1, 2, EVOKE, vec![ManaCostShard::Green]),
+            "ritual_sink_present",
+        );
+        assert_rejected(
+            board(1, 5, EVOKE, vec![ManaCostShard::Green]),
+            "ritual_sink_unneeded",
+        );
+        assert_rejected(
+            board(
+                0,
+                3,
+                "Kicker {1}\nMorph {3}",
+                vec![ManaCostShard::Green, ManaCostShard::Green],
+            ),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// More than 256 offers, or more than 128 castable cards and permanents,
+    /// leave the ritual unassessed, and kept, with no state copied. Twenty
+    /// kicked morph creatures in hand copy the state at most eight times.
+    #[test]
+    fn a_crowded_window_is_weighed_within_bounds() {
+        let board = |cards: usize, oracle: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let creatures: Vec<ObjectId> = (0..cards)
+                .map(|index| {
+                    scenario
+                        .add_creature_to_hand_from_oracle(
+                            P0,
+                            &format!("Card {index}"),
+                            2,
+                            2,
+                            oracle,
+                        )
+                        .with_mana_cost(ManaCost::generic(9))
+                        .id()
+                })
+                .collect();
+            let state = scenario.build().state().clone();
+            (state, ritual, creatures)
+        };
+        let copies_during = |verdict: &dyn Fn() -> PolicyVerdict| {
+            let before = STATE_COPIES.with(std::cell::Cell::get);
+            let started = std::time::Instant::now();
+            let verdict = verdict();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "bounded: {:?}",
+                started.elapsed()
+            );
+            (verdict, STATE_COPIES.with(std::cell::Cell::get) - before)
+        };
+
+        let (state, ritual, creatures) = board(1, "Trample");
+        let offers = vec![offer_cast(&state, creatures[0]); MAX_RITUAL_CANDIDATES + 1];
+        let (verdict, copies) = copies_during(&|| verdict_offering(&state, ritual, &offers));
+        assert_neutral(verdict, "ritual_sink_unassessed");
+        assert_eq!(copies, 0);
+
+        let (state, ritual, _) = board(MAX_SINK_SCAN_OBJECTS, "Trample");
+        let (verdict, copies) = copies_during(&|| verdict_offering(&state, ritual, &[]));
+        assert_neutral(verdict, "ritual_sink_unassessed");
+        assert_eq!(copies, 0);
+
+        let (state, ritual, _) = board(20, "Kicker {1}\nMorph {3}");
+        let (_, copies) = copies_during(&|| verdict_offering(&state, ritual, &[]));
+        assert!(copies <= MAX_STATE_CLONES, "copies: {copies}");
     }
 }
