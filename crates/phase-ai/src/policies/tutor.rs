@@ -2,15 +2,14 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use engine::game::casting::{
-    activation_cost_before_target_selection, can_activate_ability_now,
-    can_pay_ability_mana_cost_after_auto_tap_excluding, can_pay_cost_after_auto_tap,
+    activation_cost_before_target_selection, can_activate_ability_now, can_pay_cost_after_auto_tap,
 };
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, CastingPermission, CostCategory, DamageKindFilter, DigSource,
-    Effect, LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation, ResolvedAbility,
+    AbilityDefinition, AbilityKind, CastingPermission, DamageKindFilter, DigSource, Effect,
+    LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation, ResolvedAbility,
     TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
 };
 use engine::types::actions::GameAction;
@@ -33,7 +32,9 @@ use crate::features::DeckFeatures;
 use super::activation::turn_only;
 use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
-use super::ritual_sink::{activation_mana_cost, spell_cost_now, sum_mana_costs};
+use super::ritual_sink::{
+    activation_mana_cost, activation_mana_payable_now, spell_cost_now, sum_mana_costs,
+};
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
 
@@ -305,11 +306,9 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
 
 /// CR 602.2 + CR 118.3: whether the AI can activate `obj`'s ability `index`
 /// now (the engine's activation authority: timing, restrictions, life,
-/// taps), with any mana it costs paid together with the tutor's `tutor_cost`.
-///
-/// CR 602.2b + CR 601.2g: mana abilities are activated before costs are paid,
-/// so a permanent whose cost taps it cannot also tap for that cost's mana.
-/// One that only sacrifices itself can.
+/// taps), with any mana it costs paid together with the tutor's `tutor_cost`,
+/// never by `obj` tapping for it when the cost taps `obj`
+/// ([`activation_mana_payable_now`]).
 fn activation_payable_beside(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -319,26 +318,18 @@ fn activation_payable_beside(
     if !can_activate_ability_now(ctx.state, ctx.ai_player, obj.id, index) {
         return false;
     }
-    let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index);
-    let Some(mana) = cost.as_ref().and_then(activation_mana_cost) else {
-        return true;
-    };
-    let taps_itself = cost
+    let mana = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
         .as_ref()
-        .is_some_and(|cost| cost.categories().contains(&CostCategory::TapsSelf));
-    let excluded = if taps_itself {
-        HashSet::from([obj.id])
-    } else {
-        HashSet::new()
-    };
-    can_pay_ability_mana_cost_after_auto_tap_excluding(
-        ctx.state,
-        ctx.ai_player,
-        obj.id,
-        Some(index),
-        &sum_mana_costs([tutor_cost, &mana]),
-        &excluded,
-    )
+        .and_then(activation_mana_cost);
+    mana.is_none_or(|mana| {
+        activation_mana_payable_now(
+            ctx.state,
+            ctx.ai_player,
+            obj.id,
+            index,
+            &sum_mana_costs([tutor_cost, &mana]),
+        )
+    })
 }
 
 /// Whether `ability`'s chain draws a card or reaches the top card of the
