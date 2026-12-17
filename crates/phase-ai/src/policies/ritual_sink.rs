@@ -5363,45 +5363,86 @@ fn cost_exiles_from_graveyard(cost: &AbilityCost) -> bool {
     }
 }
 
-/// Whether resolving `effect` a second time adds to the first: power and
-/// toughness changes add up (CR 613.4c), and so do counters, damage, life,
-/// cards drawn, milled, scried, searched for or discarded, tokens, and
-/// regeneration shields (CR 701.19a: each is used up by the next
-/// destruction). So do cards exiled from the top of a library or revealed
-/// until one is found, and cards cast or played from a zone (CR 601.3),
-/// discovered (CR 701.57a) or cascaded into (CR 702.85a); conniving,
-/// exploring, manifesting and cloaking, seeking or conjuring a card; fights,
-/// edicts and copies of a spell; doubling a life total, counters or mana
-/// (CR 701.10d / CR 701.10e / CR 701.10f), adding a chosen kind of counter
-/// with no condition on how many are already there (CR 608.2c), and time
-/// travel (CR 701.56a); player counters, dungeon and ring progress,
-/// and "prevent the next N damage" shields (CR 615.7). A removal outlet —
-/// destroy, bounce, counter, gain control of, goad (CR 701.15a), remove
-/// counters from, or another zone change of a target — takes one more
-/// object each time, and so does moving counters off another object (CR
-/// 122.5). Everything else is had once however often it is repeated — an
-/// equip or other attach, a land becoming a creature, a keyword or evasion
-/// grant, a tap or untap, a permanent moving itself or moving its own
-/// counters away.
+/// Whether resolving `effect` a second time adds to the first.
+///
+/// An effect with a target (CR 115.1c) may name another object or player
+/// each time — tap another creature, grant another creature a keyword,
+/// destroy, bounce or animate another permanent — so a second activation
+/// buys one more. An effect on its own source, its controller or another
+/// context reference names the same thing again.
+///
+/// Some effects add up whatever they name: power and toughness changes
+/// (CR 613.4c), counters, damage, life, cards drawn, milled, scried,
+/// searched for or discarded, tokens and regeneration shields (CR 701.19a:
+/// each is used up by the next destruction); cards exiled from the top of a
+/// library or revealed until one is found, and cards cast or played from a
+/// zone (CR 601.3), discovered (CR 701.57a) or cascaded into (CR 702.85a);
+/// conniving, exploring, manifesting and cloaking, seeking or conjuring a
+/// card; fights, edicts and copies of a spell; doubling a life total,
+/// counters or mana (CR 701.10d / CR 701.10e / CR 701.10f), adding a chosen
+/// kind of counter with no condition on how many are already there
+/// (CR 608.2c), and time travel (CR 701.56a); player counters, speed, dungeon
+/// and ring progress, the initiative, and "prevent the next N damage"
+/// shields (CR 615.7); extra turns, phases, skipped turns and steps,
+/// delayed triggers, emblems, replacements and pending cost, ability or
+/// counter grants for the next spell or permanent; votes, clashes, coin
+/// flips, die rolls, learning, foraging, drafting, heists, wishes,
+/// stickers, attractions and contraptions, piles, and choices. Moving
+/// counters off another object takes more each time (CR 122.5).
+///
+/// Others are had once whatever they name: an equip or other attach
+/// (CR 301.5c: an Equipment equips one creature), mana, shuffles and reveals,
+/// the monarchy, the day or night, winning or losing the game, ending the
+/// turn or combat, solving a case, a class level, and monstrosity, adapt,
+/// renown, harness and specialize on the permanent itself.
 fn repeat_adds_to(effect: &Effect) -> bool {
     match effect {
+        Effect::Attach { .. }
+        | Effect::Mana { .. }
+        | Effect::NoOp
+        | Effect::Cleanup { .. }
+        | Effect::Shuffle { .. }
+        | Effect::RevealHand { .. }
+        | Effect::RevealFromHand { .. }
+        | Effect::Reveal { .. }
+        | Effect::RevealTop { .. }
+        | Effect::RevealChosenNumbers { .. }
+        | Effect::BecomeMonarch { .. }
+        | Effect::LoseTheGame { .. }
+        | Effect::WinTheGame { .. }
+        | Effect::SetDayNight { .. }
+        | Effect::EndTheTurn
+        | Effect::EndCombatPhase
+        | Effect::SolveCase
+        | Effect::SetClassLevel { .. }
+        | Effect::Monstrosity { .. }
+        | Effect::Adapt { .. }
+        | Effect::Renown { .. }
+        | Effect::Harness
+        | Effect::Specialize => false,
         Effect::Pump {
             power, toughness, ..
-        } => !matches!((power, toughness), (PtValue::Fixed(0), PtValue::Fixed(0))),
+        } => {
+            !matches!((power, toughness), (PtValue::Fixed(0), PtValue::Fixed(0)))
+                || names_a_target(effect)
+        }
         Effect::GenericEffect {
             static_abilities, ..
-        } => static_abilities
-            .iter()
-            .flat_map(|definition| &definition.modifications)
-            .any(|modification| {
-                matches!(
-                    modification,
-                    ContinuousModification::AddPower { .. }
-                        | ContinuousModification::AddToughness { .. }
-                        | ContinuousModification::AddDynamicPower { .. }
-                        | ContinuousModification::AddDynamicToughness { .. }
-                )
-            }),
+        } => {
+            static_abilities
+                .iter()
+                .flat_map(|definition| &definition.modifications)
+                .any(|modification| {
+                    matches!(
+                        modification,
+                        ContinuousModification::AddPower { .. }
+                            | ContinuousModification::AddToughness { .. }
+                            | ContinuousModification::AddDynamicPower { .. }
+                            | ContinuousModification::AddDynamicToughness { .. }
+                    )
+                })
+                || names_a_target(effect)
+        }
         Effect::PumpAll { .. }
         | Effect::DoublePT { .. }
         | Effect::PutCounter { .. }
@@ -5463,26 +5504,80 @@ fn repeat_adds_to(effect: &Effect) -> bool {
             target_condition: None,
             ..
         }
-        | Effect::TimeTravel => true,
+        | Effect::TimeTravel
+        | Effect::ReduceNextSpellCost { .. }
+        | Effect::GrantNextSpellAbility { .. }
+        | Effect::AddPendingETBCounters { .. }
+        | Effect::AddPendingEntersModifications { .. }
+        | Effect::CreateDelayedTrigger { .. }
+        | Effect::CreateEmblem { .. }
+        | Effect::CreateBoon { .. }
+        | Effect::ExtraTurn { .. }
+        | Effect::AdditionalPhase { .. }
+        | Effect::GrantExtraLoyaltyActivations { .. }
+        | Effect::SkipNextTurn { .. }
+        | Effect::SkipNextStep { .. }
+        | Effect::TakeTheInitiative
+        | Effect::Planeswalk
+        | Effect::ChaosEnsues
+        | Effect::Vote { .. }
+        | Effect::Clash
+        | Effect::FlipCoins { .. }
+        | Effect::RollDie { .. }
+        | Effect::Learn
+        | Effect::Forage
+        | Effect::DraftFromSpellbook { .. }
+        | Effect::Heist { .. }
+        | Effect::HeistExile
+        | Effect::SearchOutsideGame { .. }
+        | Effect::CastCopyOfCard { .. }
+        | Effect::BlightEffect { .. }
+        | Effect::ProcessRadCounters
+        | Effect::ChangeSpeed { .. }
+        | Effect::Tribute { .. }
+        | Effect::OpenAttractions { .. }
+        | Effect::RollToVisitAttractions
+        | Effect::AssembleContraptions { .. }
+        | Effect::CrankContraptions { .. }
+        | Effect::SeparateIntoPiles { .. }
+        | Effect::PutSticker { .. }
+        | Effect::ApplySticker { .. }
+        | Effect::ReproduceEventCounters { .. }
+        | Effect::AddTargetReplacement { .. }
+        | Effect::CreateDamageReplacement { .. }
+        | Effect::CreateDrawReplacement { .. }
+        | Effect::ChooseCard { .. }
+        | Effect::ChooseFromZone { .. }
+        | Effect::ChoosePermanent { .. }
+        | Effect::ChooseOneOf { .. }
+        | Effect::ChooseCounterAdjustment { .. } => true,
         // CR 615.7: "prevent the next N damage" shields add up; "prevent all"
-        // is had once.
+        // is had once for what it names.
         Effect::PreventDamage {
             amount,
             amount_dynamic,
             ..
-        } => amount_dynamic.is_some() || matches!(amount, PreventionAmount::Next(_)),
-        Effect::Destroy { target, .. }
-        | Effect::Bounce { target, .. }
-        | Effect::ChangeZone { target, .. }
-        | Effect::CastFromZone { target, .. }
-        | Effect::Sacrifice { target, .. }
-        | Effect::Counter { target, .. }
-        | Effect::GainControl { target }
-        | Effect::Goad { target }
-        | Effect::RemoveCounter { target, .. } => !matches!(target, TargetFilter::SelfRef),
-        Effect::MoveCounters { source, .. } => !matches!(source, TargetFilter::SelfRef),
-        _ => false,
+        } => {
+            amount_dynamic.is_some()
+                || matches!(amount, PreventionAmount::Next(_))
+                || names_a_target(effect)
+        }
+        Effect::RemoveCounter { target, .. } => !target.is_context_ref(),
+        Effect::MoveCounters { source, .. } => !source.is_context_ref() || names_a_target(effect),
+        Effect::ExchangeControl { target_a, target_b } => {
+            !target_a.is_context_ref() || !target_b.is_context_ref()
+        }
+        Effect::TurnFaceUp { target } => !target.is_context_ref(),
+        _ => names_a_target(effect),
     }
+}
+
+/// CR 115.1c: whether `effect` names an object or player chosen for it,
+/// rather than its source, its controller or another context reference.
+fn names_a_target(effect: &Effect) -> bool {
+    effect
+        .target_filter()
+        .is_some_and(|filter| !filter.is_context_ref())
 }
 
 /// The mana part of an activation cost as one cost, coloured pips kept, or
@@ -13013,5 +13108,99 @@ You can spend mana of any type to cast creature spells.";
         };
         assert_neutral(verdict(25), "ritual_sink_present");
         assert_rejected(verdict(24), "ritual_sink_unneeded");
+    }
+
+    const THASSA_TEXT: &str = "Indestructible\nAs long as your devotion to blue is less than five, Thassa isn't a creature.\nAt the beginning of your end step, exile up to one other target creature you control, then return that card to the battlefield under your control.\n{3}{U}: Tap another target creature.";
+
+    /// CR 115.1c + CR 701.26a: Thassa, Deep-Dwelling's "`{3}{U}`: Tap
+    /// another target creature." taps another creature each time, so a
+    /// second activation buys one more. Facing two creatures on four Swamps
+    /// and two Islands, the lands pay one activation and Dark Ritual two, so
+    /// it is kept; on six Swamps and two Islands the lands pay two, and a
+    /// third is beyond the ritual's reach of ten, so it is rejected.
+    #[test]
+    fn a_tap_ability_on_another_target_keeps_the_ritual_for_one_more_use() {
+        let verdict = |swamps: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            for _ in 0..2 {
+                scenario.add_basic_land(P0, ManaColor::Blue);
+                scenario.add_creature(P1, "Bear", 2, 2);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let thassa = scenario
+                .add_creature_from_oracle(P0, "Thassa, Deep-Dwelling", 6, 5, THASSA_TEXT)
+                .with_mana_cost(cost(3, vec![ManaCostShard::Blue]))
+                .id();
+            let state = scenario.build().state().clone();
+            let abilities = &state.objects[&thassa].abilities;
+            let index = abilities
+                .iter()
+                .position(|ability| {
+                    ability.kind == AbilityKind::Activated
+                        && collect_chain_effects(ability)
+                            .into_iter()
+                            .any(|effect| matches!(effect, Effect::SetTapState { .. }))
+                })
+                .expect("reach guard: the tap ability parses");
+            verdict_offering(&state, ritual, &[offer_activation(thassa, index)])
+        };
+        assert_neutral(verdict(4), "ritual_sink_activation");
+        assert_rejected(verdict(6), "ritual_sink_unneeded");
+    }
+
+    /// CR 115.1c: an effect that names a target may name another one each
+    /// time, so its repeat adds to the first; one on its own source names
+    /// the same permanent again. A keyword grant, a tap and a land becoming
+    /// a creature add up on a target and not on the source; an equip moves
+    /// its Equipment to one creature (CR 301.5c).
+    #[test]
+    fn an_effect_on_another_target_adds_up_and_one_on_its_source_does_not() {
+        let adds_up = |text: &str| {
+            let mut scenario = GameScenario::new();
+            let id = scenario
+                .add_creature_from_oracle(P0, "Source", 1, 1, text)
+                .id();
+            let state = scenario.build().state().clone();
+            let ability = state.objects[&id]
+                .abilities
+                .iter()
+                .find(|ability| ability.kind == AbilityKind::Activated && !is_mana_ability(ability))
+                .cloned()
+                .expect("reach guard: the ability parses");
+            collect_chain_effects(&ability)
+                .into_iter()
+                .any(repeat_adds_to)
+        };
+        let cases = [
+            (
+                "{1}{W}: Target creature gains flying until end of turn.",
+                true,
+            ),
+            (
+                "{W}: This creature gains first strike until end of turn.",
+                false,
+            ),
+            ("{3}{U}: Tap another target creature.", true),
+            ("{1}: Untap this creature.", false),
+            (
+                "{2}: Target land becomes a 3/3 creature until end of turn. It's still a land.",
+                true,
+            ),
+            (
+                "{1}{U}: This creature becomes a 3/3 Elemental until end of turn.",
+                false,
+            ),
+            ("Equip {1}", false),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(adds_up(text), expected, "{text}");
+        }
     }
 }
