@@ -1521,12 +1521,17 @@ impl PursuitView {
         // Per card: its best weight and how many live combos are missing it.
         let mut wanted: HashMap<String, (f64, u32)> = HashMap::new();
         for missing in self.live(state, player) {
-            if missing.is_empty() {
+            // A combo listing a name twice (a piece that is also its payoff)
+            // is still one combo missing it.
+            let mut names: Vec<String> = missing.iter().map(|card| card.to_lowercase()).collect();
+            names.sort_unstable();
+            names.dedup();
+            if names.is_empty() {
                 continue;
             }
-            let weight = 1.0 / missing.len() as f64;
-            for card in missing {
-                let entry = wanted.entry(card.to_lowercase()).or_insert((0.0, 0));
+            let weight = 1.0 / names.len() as f64;
+            for card in names {
+                let entry = wanted.entry(card).or_insert((0.0, 0));
                 entry.0 = entry.0.max(weight);
                 entry.1 += 1;
             }
@@ -1538,6 +1543,19 @@ impl PursuitView {
                 (card, weight * (1.0 + SHARED_COMBO_WEIGHT_STEP * shared))
             })
             .collect()
+    }
+
+    /// Whether a combo the deciding seat rehearsed and won with names the card
+    /// `name`: one of its pieces, its payoff, its setup, or a card its winning
+    /// line cast. Membership only, wherever the card is: a card already on the
+    /// stack is no longer in reach, but it is still that combo being played.
+    pub(crate) fn names(&self, name: &str) -> bool {
+        self.combos.iter().any(|combo| {
+            combo
+                .cards()
+                .chain(combo.held.iter().map(String::as_str))
+                .any(|card| card.eq_ignore_ascii_case(name))
+        })
     }
 
     /// Whether `player` should not cast the card named `name` yet: for some

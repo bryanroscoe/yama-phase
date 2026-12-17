@@ -15,19 +15,22 @@ use engine::game::mana_abilities::is_mana_ability;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
     AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, Duration, Effect, FilterProp, GameRestriction, ProhibitedActivity,
-    RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TargetFilter, TargetRef,
+    ContinuousModification, DamageKindFilter, Duration, Effect, FilterProp, GameRestriction,
+    ProhibitedActivity, PtValue, RestrictionExpiry, RestrictionPlayerScope, StaticDefinition,
+    TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::{GameState, StackEntry, WaitingFor};
+use engine::types::game_state::{GameState, StackEntry, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
-use engine::types::mana::ManaCost;
+use engine::types::mana::{ManaColor, ManaCost};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
+use crate::ability_chain::collect_chain_effects;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
@@ -36,7 +39,8 @@ use super::activation::turn_only;
 use super::context::{collect_ability_effects, PolicyContext};
 use super::effect_classify::{
     effect_is_combat_trick_payload, extract_target_filter, precombat_main_is_last_trick_window,
-    spell_resolution_effects, targets_creatures_only, CombatBinding, TimingSubject,
+    pt_value_is_non_negative, spell_resolution_effects, targets_creatures_only, CombatBinding,
+    TimingSubject,
 };
 use super::registry::{
     DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy, STRONG_MAX,
@@ -232,7 +236,7 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 ///   response to an opponent, or over a high-stakes spell of its own, the
 ///   prohibition stops a real play;
 /// * no affordable follow-up in this window: no other nonland, non-prohibition,
-///   proactive ([`is_reactive_only_spell`]) spell in hand, the command zone
+///   proactive (not idle by [`reactive_spell_is_idle`]) spell in hand, the command zone
 ///   (`commander_tax`), or another castable
 ///   zone (`spell_objects_available_to_cast`) — nor any legal alternative
 ///   casting method (`display_alternative_spell_casts`, e.g. Morph/Disguise,
@@ -281,7 +285,7 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     let follow_up_card = |card: &GameObject| {
         !card.card_types.core_types.contains(&CoreType::Land)
             && !is_cast_prohibition_only(card)
-            && !is_reactive_only_spell(card)
+            && !reactive_spell_is_idle(ctx.state, ctx.ai_player, card)
             && (main_phase
                 || card.card_types.core_types.contains(&CoreType::Instant)
                 || has_flash(card))
@@ -431,28 +435,80 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
 const MEANINGFUL_ATTACK_DAMAGE: i32 = 2;
 
 /// Whether these attackers are pressure worth a prohibition's cover: two or
-/// more of them, at least [`MEANINGFUL_ATTACK_DAMAGE`] total combat damage, or
-/// enough damage to take an opponent's last life (CR 119.6 + CR 704.5a). A
-/// lone one-power creature is not; the card would be spent to protect almost
-/// nothing. A double striker counts its power twice (CR 702.4b: it deals
-/// damage in both combat damage steps).
+/// more of them, at least [`MEANINGFUL_ATTACK_DAMAGE`] total combat damage, an
+/// attacker whose damage does more than lower a life total
+/// ([`attacker_has_damage_rider`]), or enough damage to take an opponent's
+/// last life (CR 119.6 + CR 704.5a). A lone one-power creature is not; the
+/// card would be spent to protect almost nothing. A double striker counts its
+/// power twice (CR 702.4b: it deals damage in both combat damage steps).
 fn is_meaningful_attack<'a>(
     ctx: &PolicyContext<'_>,
     attackers: impl Iterator<Item = &'a GameObject>,
 ) -> bool {
-    let (count, damage) = attackers.fold((0usize, 0i32), |(count, damage), attacker| {
-        (count + 1, damage.saturating_add(combat_damage_of(attacker)))
-    });
+    let mut count = 0usize;
+    let mut damage = 0i32;
+    let mut rider = false;
+    for attacker in attackers {
+        count += 1;
+        let dealt = combat_damage_of(attacker);
+        damage = damage.saturating_add(dealt);
+        rider = rider || (dealt > 0 && attacker_has_damage_rider(ctx, attacker, dealt));
+    }
     if count == 0 {
         return false;
     }
     count >= 2
+        || rider
         || damage >= MEANINGFUL_ATTACK_DAMAGE
         || players::opponents(ctx.state, ctx.ai_player)
             .into_iter()
             .filter_map(|opponent| ctx.state.players.get(opponent.0 as usize))
             .any(|opponent| damage >= opponent.life)
 }
+
+/// Whether `dealt` combat damage from `attacker` does more than lower a life
+/// total: it gives poison counters (CR 702.90b infect, CR 702.164c toxic), it
+/// triggers an ability of the attacker's own on dealing combat damage, or it
+/// brings an opponent to 21 damage from this commander (CR 903.10a).
+fn attacker_has_damage_rider(ctx: &PolicyContext<'_>, attacker: &GameObject, dealt: i32) -> bool {
+    if attacker.has_keyword(&Keyword::Infect)
+        || attacker
+            .keywords
+            .iter()
+            .any(|keyword| matches!(keyword, Keyword::Toxic(_)))
+    {
+        return true;
+    }
+    let combat_damage_trigger = attacker
+        .trigger_definitions
+        .iter_unchecked()
+        .map(|entry| &entry.definition)
+        .any(|trigger| {
+            matches!(
+                trigger.mode,
+                TriggerMode::DamageDone | TriggerMode::DamageDoneOnce
+            ) && trigger.damage_kind != DamageKindFilter::NoncombatOnly
+                && matches!(trigger.valid_source, Some(TargetFilter::SelfRef))
+        });
+    if combat_damage_trigger {
+        return true;
+    }
+    attacker.is_commander
+        && players::opponents(ctx.state, ctx.ai_player)
+            .into_iter()
+            .any(|opponent| {
+                let taken = ctx
+                    .state
+                    .commander_damage
+                    .iter()
+                    .filter(|entry| entry.player == opponent && entry.commander == attacker.id)
+                    .fold(0u32, |sum, entry| sum.saturating_add(entry.damage));
+                taken.saturating_add(dealt.unsigned_abs()) >= COMMANDER_DAMAGE_TO_LOSE
+            })
+}
+
+/// CR 903.10a: combat damage from one commander that makes a player lose.
+const COMMANDER_DAMAGE_TO_LOSE: u32 = 21;
 
 fn combat_damage_of(attacker: &GameObject) -> i32 {
     let power = attacker.power.unwrap_or(0).max(0);
@@ -465,27 +521,70 @@ fn combat_damage_of(attacker: &GameObject) -> i32 {
 
 /// Whether a stack entry is something a prohibition cast now would shield.
 /// An opponent's spell or ability is the live window the prohibition answers
-/// (CR 117.7: cast in response). The AI's own entry counts only when it is
-/// high-stakes — impact worth a counter
-/// ([`COUNTER_IMPACT_THRESHOLD`], [`assess_spell_impact`]) — since a cheap
-/// creature on the stack is not worth a card's protection.
+/// (CR 117.7: cast in response). So is the AI's own triggered or activated
+/// ability, and its own spell when that spell is high-stakes: impact worth a
+/// counter ([`COUNTER_IMPACT_THRESHOLD`], [`assess_spell_impact`]), a card of
+/// a combo the seat pursues ([`crate::combo::plan::PursuitView::names`]), or a
+/// card that wins the game or makes a player lose it (CR 104.2b + CR 104.3e).
+/// An ordinary cheap spell of its own on the stack is not worth a card's
+/// protection.
 fn stack_entry_worth_shielding(ctx: &PolicyContext<'_>, entry: &StackEntry) -> bool {
-    entry.controller != ctx.ai_player
-        || assess_spell_impact(ctx.state, entry) >= COUNTER_IMPACT_THRESHOLD
+    if entry.controller != ctx.ai_player {
+        return true;
+    }
+    if !matches!(entry.kind, StackEntryKind::Spell { .. }) {
+        return true;
+    }
+    if assess_spell_impact(ctx.state, entry) >= COUNTER_IMPACT_THRESHOLD {
+        return true;
+    }
+    let Some(spell) = ctx.state.objects.get(&entry.id) else {
+        return false;
+    };
+    ctx.context.pursuit.names(&spell.name) || decides_the_game(spell)
 }
 
-/// A spell that only answers what an opponent does or has, so it is never a
-/// proactive play: an instant (or flash card) every one of whose modes
-/// (CR 700.2) either
+/// Whether `object`'s spell or triggered abilities include an effect that
+/// wins the game (CR 104.2b) or makes a chosen player lose it (CR 104.3e).
+fn decides_the_game(object: &GameObject) -> bool {
+    let triggered = object
+        .trigger_definitions
+        .iter_unchecked()
+        .filter_map(|entry| entry.definition.execute.as_deref());
+    object
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .chain(triggered)
+        .flat_map(collect_chain_effects)
+        .any(|effect| {
+            matches!(
+                effect,
+                Effect::WinTheGame { .. } | Effect::LoseTheGame { target: Some(_) }
+            )
+        })
+}
+
+/// Whether `object` is a reactive-only spell with nothing to answer right now,
+/// so casting it is not a proactive play this window. It is when it is an
+/// instant (or flash card) every one of whose modes (CR 700.2) is a
+/// [`ReactiveMode`] whose answer is absent:
 ///
-/// * targets only a spell or ability on the stack — a counter or a redirect
-///   (CR 601.2c + CR 701.6a: with nothing on the stack it has no target),
-/// * does something only if its target has a quality — a `TargetMatchesFilter`
-///   condition ("if it's blue") or a colour-restricted target ("target blue
-///   permanent") — the conditional colour-hate shape, or
-/// * is a combat-trick payload ([`effect_is_combat_trick_payload`]), whose
-///   window is combat.
-pub(super) fn is_reactive_only_spell(object: &GameObject) -> bool {
+/// * a counter or redirect — targets only a spell or ability on the stack
+///   (CR 601.2c + CR 701.6a) — with no opponent's entry on the stack;
+/// * a combat trick (a power/toughness bonus or a combat keyword grant) with no
+///   attack under way;
+/// * colour hate — a target restricted to a colour, or an effect that happens
+///   only if its target has a colour ("if it's blue") — with no opponent's
+///   permanent or spell of that colour.
+///
+/// A mode that answers something else — removal such as a -X/-X, or a
+/// condition on mana value — is not reactive, so the spell is a real play.
+pub(super) fn reactive_spell_is_idle(
+    state: &GameState,
+    player: PlayerId,
+    object: &GameObject,
+) -> bool {
     let instant_speed =
         object.card_types.core_types.contains(&CoreType::Instant) || has_flash(object);
     let mut modes = object
@@ -493,20 +592,114 @@ pub(super) fn is_reactive_only_spell(object: &GameObject) -> bool {
         .iter()
         .filter(|ability| ability.kind == AbilityKind::Spell)
         .peekable();
-    instant_speed && modes.peek().is_some() && modes.all(mode_is_reactive)
+    instant_speed
+        && modes.peek().is_some()
+        && modes.all(|mode| {
+            reactive_mode(mode).is_some_and(|reactive| !reactive.has_answer(state, player))
+        })
 }
 
-/// See [`is_reactive_only_spell`].
-fn mode_is_reactive(ability: &AbilityDefinition) -> bool {
-    if matches!(
-        ability.condition,
-        Some(AbilityCondition::TargetMatchesFilter { .. })
-    ) || effect_is_combat_trick_payload(&ability.effect)
-    {
-        return true;
+/// What a reactive spell mode answers ([`reactive_spell_is_idle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReactiveMode {
+    /// A spell or ability on the stack.
+    StackObject,
+    /// An attack in progress.
+    CombatTrick,
+    /// An opposing permanent or spell of one of these colours.
+    ColourHate(Vec<ManaColor>),
+}
+
+impl ReactiveMode {
+    fn has_answer(&self, state: &GameState, player: PlayerId) -> bool {
+        match self {
+            Self::StackObject => state.stack.iter().any(|entry| entry.controller != player),
+            Self::CombatTrick => state
+                .combat
+                .as_ref()
+                .is_some_and(|combat| !combat.attackers.is_empty()),
+            Self::ColourHate(colours) => {
+                let opposing_spells = state
+                    .stack
+                    .iter()
+                    .filter(|entry| {
+                        entry.controller != player
+                            && matches!(entry.kind, StackEntryKind::Spell { .. })
+                    })
+                    .map(|entry| entry.id);
+                state
+                    .battlefield
+                    .iter()
+                    .copied()
+                    .chain(opposing_spells)
+                    .filter_map(|id| state.objects.get(&id))
+                    .filter(|object| object.controller != player)
+                    .any(|object| object.color.iter().any(|colour| colours.contains(colour)))
+            }
+        }
     }
-    extract_target_filter(&ability.effect)
-        .is_some_and(|filter| filter_targets_stack(filter) || filter_requires_color(filter))
+}
+
+/// See [`reactive_spell_is_idle`].
+fn reactive_mode(ability: &AbilityDefinition) -> Option<ReactiveMode> {
+    if let Some(AbilityCondition::TargetMatchesFilter { filter, .. }) = &ability.condition {
+        let colours = filter_colours(filter);
+        if !colours.is_empty() {
+            return Some(ReactiveMode::ColourHate(colours));
+        }
+    }
+    if effect_is_positive_combat_trick(&ability.effect) {
+        return Some(ReactiveMode::CombatTrick);
+    }
+    let filter = extract_target_filter(&ability.effect)?;
+    if filter_targets_stack(filter) {
+        return Some(ReactiveMode::StackObject);
+    }
+    filter_requires_color(filter).then(|| ReactiveMode::ColourHate(filter_colours(filter)))
+}
+
+/// A combat-trick payload ([`effect_is_combat_trick_payload`]) that helps the
+/// creature it targets: a `Pump` only when neither change lowers
+/// ([`pt_value_is_non_negative`]; a -X/-X is removal, not a trick), a
+/// doubling, or a temporary combat modifier.
+fn effect_is_positive_combat_trick(effect: &Effect) -> bool {
+    match effect {
+        Effect::Pump {
+            power, toughness, ..
+        } => {
+            pt_value_is_non_negative(power)
+                && pt_value_is_non_negative(toughness)
+                && !matches!((power, toughness), (PtValue::Fixed(0), PtValue::Fixed(0)))
+        }
+        other => effect_is_combat_trick_payload(other),
+    }
+}
+
+/// Every colour a `HasColor` property names anywhere in `filter`.
+fn filter_colours(filter: &TargetFilter) -> Vec<ManaColor> {
+    let mut colours = Vec::new();
+    collect_filter_colours(filter, &mut colours);
+    colours
+}
+
+fn collect_filter_colours(filter: &TargetFilter, colours: &mut Vec<ManaColor>) {
+    match filter {
+        TargetFilter::Typed(typed) => {
+            for property in &typed.properties {
+                if let FilterProp::HasColor { color } = property {
+                    if !colours.contains(color) {
+                        colours.push(*color);
+                    }
+                }
+            }
+        }
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => {
+            for inner in filters {
+                collect_filter_colours(inner, colours);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether every object `filter` matches is a spell or ability on the stack.
@@ -4652,6 +4845,11 @@ mod cast_prohibition_tests {
     }
 
     fn verdict(state: &GameState, spell: ObjectId) -> PolicyVerdict {
+        let config = AiConfig::default();
+        verdict_in(state, spell, &AiContext::empty(&config.weights))
+    }
+
+    fn verdict_in(state: &GameState, spell: ObjectId, context: &AiContext) -> PolicyVerdict {
         let candidate = CandidateAction {
             action: GameAction::CastSpell {
                 object_id: spell,
@@ -4666,14 +4864,13 @@ mod cast_prohibition_tests {
             candidates: Vec::new(),
         };
         let config = AiConfig::default();
-        let context = AiContext::empty(&config.weights);
         EffectTimingPolicy.verdict(&PolicyContext {
             state,
             decision: &decision,
             candidate: &candidate,
             ai_player: P0,
             config: &config,
-            context: &context,
+            context,
             cast_facts: None,
             search_depth: crate::policies::context::SearchDepth::Root,
         })
@@ -5581,33 +5778,80 @@ mod cast_prohibition_tests {
         });
     }
 
-    /// The reactive-only class is read from parsed text: counters, conditional
-    /// colour hate (either parse shape), and nothing that acts on its own.
+    const GIANT_GROWTH_ORACLE: &str = "Target creature gets +3/+3 until end of turn.";
+    const GRASP_ORACLE: &str = "Target creature gets -4/-4 until end of turn.";
+    const DEATH_WIND_ORACLE: &str = "Target creature gets -X/-X until end of turn.";
+    const FATAL_PUSH_ORACLE: &str = "Destroy target creature if it has mana value 2 or less.";
+    const PURGE_ORACLE: &str = "Exile target black or red permanent.";
+
+    /// Reactive spells, read from parsed text, are idle only while what they
+    /// answer is absent: a counter with no opposing spell, colour hate with no
+    /// opposing permanent of its colour, a pump outside an attack. Removal —
+    /// a -X/-X or a mana-value condition — is never idle.
     #[test]
-    fn reactive_only_spells_are_recognised_from_their_parsed_text() {
+    fn reactive_spells_are_idle_only_with_nothing_to_answer() {
         let mut scenario = GameScenario::new();
-        let reactive = [
+        let [pyroblast, counterspell, red_blast, growth, purge] = [
             ("Pyroblast", PYROBLAST_ORACLE),
             ("Counterspell", COUNTERSPELL_ORACLE),
             ("Red Elemental Blast", RED_BLAST_ORACLE),
+            ("Giant Growth", GIANT_GROWTH_ORACLE),
+            ("Celestial Purge", PURGE_ORACLE),
         ]
         .map(|(name, oracle)| {
             scenario
                 .add_spell_to_hand_from_oracle(P0, name, true, oracle)
                 .id()
         });
-        let bolt = scenario
-            .add_spell_to_hand_from_oracle(P0, "Lightning Bolt", true, BOLT_ORACLE)
-            .id();
-        let state = scenario.build().state().clone();
-        for id in reactive {
-            let card = &state.objects[&id];
-            assert!(is_reactive_only_spell(card), "{} is reactive", card.name);
+        let removal = [
+            ("Lightning Bolt", BOLT_ORACLE),
+            ("Grasp of Darkness", GRASP_ORACLE),
+            ("Death Wind", DEATH_WIND_ORACLE),
+            ("Fatal Push", FATAL_PUSH_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
+        let foe = scenario.add_creature(P1, "Their Bear", 2, 2).id();
+        let mut state = scenario.build().state().clone();
+        let idle = |state: &GameState, id: ObjectId| {
+            reactive_spell_is_idle(state, P0, &state.objects[&id])
+        };
+        for id in [pyroblast, counterspell, red_blast, growth, purge] {
+            assert!(
+                idle(&state, id),
+                "{} has nothing to answer",
+                state.objects[&id].name
+            );
         }
+        for id in removal {
+            assert!(!idle(&state, id), "{} is removal", state.objects[&id].name);
+        }
+
         assert!(
-            !is_reactive_only_spell(&state.objects[&bolt]),
-            "a burn spell acts on its own"
+            state.objects[&foe].color.is_empty(),
+            "reach guard: the opposing creature starts colourless"
         );
+        state.objects.get_mut(&foe).unwrap().color = vec![ManaColor::Blue];
+        assert!(!idle(&state, pyroblast), "an opposing blue permanent");
+        assert!(!idle(&state, red_blast), "an opposing blue permanent");
+        assert!(idle(&state, purge), "nothing black or red");
+        state.objects.get_mut(&foe).unwrap().color = vec![ManaColor::Red];
+        assert!(!idle(&state, purge), "an opposing red permanent");
+
+        push_creature_spell(&mut state, P1, 1);
+        assert!(!idle(&state, counterspell), "an opposing spell to counter");
+
+        state.combat = Some(engine::game::combat::CombatState {
+            attackers: vec![engine::game::combat::AttackerInfo::attacking_player(
+                ally, P1,
+            )],
+            ..Default::default()
+        });
+        assert!(!idle(&state, growth), "an attack under way");
     }
 
     /// A counter or colour-hate instant is no follow-up for an own-turn
@@ -5637,24 +5881,31 @@ mod cast_prohibition_tests {
                 "{name} is no follow-up"
             );
         }
-        // Negative control: a proactive instant of the same cost still is.
-        let mut scenario = GameScenario::new();
-        scenario.at_phase(Phase::PreCombatMain);
-        for _ in 0..3 {
-            scenario.add_basic_land(P0, ManaColor::White);
+        // Negative controls: a proactive instant of the same cost still is, and
+        // so is -X/-X removal.
+        for (name, oracle) in [
+            ("Lightning Bolt", BOLT_ORACLE),
+            ("Grasp of Darkness", GRASP_ORACLE),
+        ] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::White);
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .with_mana_cost(ManaCost::generic(1));
+            let state = scenario.build().state().clone();
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_follow_up",
+                "{name} is a follow-up"
+            );
         }
-        let silence = scenario
-            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
-            .with_mana_cost(white(0))
-            .id();
-        scenario
-            .add_spell_to_hand_from_oracle(P0, "Lightning Bolt", true, BOLT_ORACLE)
-            .with_mana_cost(ManaCost::generic(1));
-        let state = scenario.build().state().clone();
-        assert_eq!(
-            kind(&verdict(&state, silence)),
-            "cast_prohibition_follow_up"
-        );
     }
 
     /// The AI's own cheap creature on the stack is not worth a card's cover;
@@ -5677,7 +5928,131 @@ mod cast_prohibition_tests {
         );
     }
 
-    /// A lone 1/1 is no attack worth covering; two of them are.
+    const ORACLE_WIN_TEXT: &str = "When this creature enters, look at the top X cards of your library, where X is your devotion to blue. Put up to one of them on top of your library and the rest on the bottom of your library in a random order. If X is greater than or equal to the number of cards in your library, you win the game.";
+
+    /// Moves a card from `P0`'s hand onto the stack as its spell.
+    fn cast_from_hand(state: &mut GameState, id: ObjectId) {
+        use engine::types::game_state::StackEntryKind;
+
+        state.players[0].hand.retain(|card| *card != id);
+        let obj = state.objects.get_mut(&id).unwrap();
+        obj.zone = Zone::Stack;
+        let card_id = obj.card_id;
+        state.stack.push_back(StackEntry {
+            id,
+            source_id: id,
+            controller: P0,
+            kind: StackEntryKind::Spell {
+                ability: None,
+                card_id,
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+    }
+
+    /// The AI's own spell on the stack opens the window when it wins the game,
+    /// when it is a card of a combo the seat pursues, or when it is an ability:
+    /// Silence in response protects the line.
+    #[test]
+    fn own_combo_or_game_winning_entry_on_the_stack_opens_the_window() {
+        use crate::combo::plan::PursuitView;
+        use crate::combo::{CatalogCombo, Rehearsal};
+        use crate::session::AiSession;
+        use std::sync::Arc;
+
+        let board = || {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            let oracle = scenario
+                .add_creature_to_hand_from_oracle(P0, "Win Oracle", 1, 3, ORACLE_WIN_TEXT)
+                .with_mana_cost(ManaCost::generic(2))
+                .id();
+            let breach = scenario
+                .add_spell_to_hand_from_oracle(P0, "Combo Enchantment", false, "Draw a card.")
+                .with_mana_cost(ManaCost::generic(2))
+                .id();
+            (scenario.build().state().clone(), silence, oracle, breach)
+        };
+
+        let (mut state, silence, oracle, _) = board();
+        assert!(decides_the_game(&state.objects[&oracle]), "reach guard");
+        cast_from_hand(&mut state, oracle);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_live_window",
+            "a game-winning spell of our own"
+        );
+
+        let (mut state, silence, _, breach) = board();
+        cast_from_hand(&mut state, breach);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "reach guard: an ordinary spell of our own"
+        );
+        let session = AiSession::from_game(&state)
+            .with_combos(
+                P0,
+                vec![CatalogCombo {
+                    id: "loop".to_string(),
+                    cards: vec!["Combo Enchantment".to_string(), "Other Piece".to_string()],
+                }],
+            )
+            .with_rehearsals(
+                P0,
+                [(
+                    "loop".to_string(),
+                    Rehearsal::Wins {
+                        with: Vec::new(),
+                        cast: Vec::new(),
+                        setup: Vec::new(),
+                        makes: Vec::new(),
+                        finish: Vec::new(),
+                    },
+                )],
+            );
+        let config = AiConfig::default();
+        let mut context = AiContext::empty(&config.weights);
+        context.pursuit = Arc::new(PursuitView::of(&session, P0));
+        assert_eq!(
+            kind(&verdict_in(&state, silence, &context)),
+            "cast_prohibition_live_window",
+            "a card of a combo the seat pursues"
+        );
+
+        let (mut state, silence, oracle, _) = board();
+        state.stack.push_back(StackEntry {
+            id: ObjectId(state.next_object_id),
+            source_id: oracle,
+            controller: P0,
+            kind: engine::types::game_state::StackEntryKind::ActivatedAbility {
+                source_id: oracle,
+                ability: Box::new(engine::types::ability::ResolvedAbility::new(
+                    Effect::GainLife {
+                        amount: engine::types::ability::QuantityExpr::Fixed { value: 1 },
+                        player: TargetFilter::Controller,
+                    },
+                    Vec::new(),
+                    oracle,
+                    P0,
+                )),
+            },
+        });
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_live_window",
+            "an ability of our own"
+        );
+    }
+
+    /// A lone 1/1 is no attack worth covering; two of them are, and so is a
+    /// lone 1/1 with infect.
     #[test]
     fn lone_one_power_attacker_does_not_justify_a_cast_prohibition() {
         let board = |attackers: usize| {
@@ -5703,6 +6078,23 @@ mod cast_prohibition_tests {
         assert_eq!(
             kind(&verdict(&state, silence)),
             "cast_prohibition_covers_attack"
+        );
+        let (mut state, silence) = board(1);
+        let sentinel = *state
+            .battlefield
+            .iter()
+            .find(|id| state.objects[id].name == "Sentinel")
+            .expect("the lone attacker");
+        state
+            .objects
+            .get_mut(&sentinel)
+            .unwrap()
+            .keywords
+            .push(Keyword::Infect);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "infect turns one damage into poison"
         );
     }
 }

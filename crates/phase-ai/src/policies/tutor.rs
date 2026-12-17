@@ -11,6 +11,7 @@ use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::statics::StaticMode;
 use engine::types::zones::Zone;
 
 use crate::ability_chain::collect_chain_effects;
@@ -19,7 +20,7 @@ use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
 
 use super::activation::turn_only;
-use super::context::PolicyContext;
+use super::context::{collect_ability_effects, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
@@ -162,16 +163,42 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
         })
 }
 
-/// Whether the AI holds a way to draw this turn: another spell in hand that
-/// draws, castable in this window and affordable beside the tutor, or an
-/// activated ability on its battlefield that draws. Activations are counted
-/// whatever they cost, the stand-down direction.
+/// Whether the AI has a way to draw, or cast from the top of its library, this
+/// turn, so the card the tutor puts there is not stuck until the next draw
+/// step:
+///
+/// * a spell or ability of its own already on the stack that draws;
+/// * another spell in hand that draws, castable in this window and affordable
+///   beside the tutor;
+/// * an ability on a card in hand that draws (cycling, CR 702.29a, or another
+///   hand-activated draw);
+/// * an activated ability on its battlefield that draws, whatever it costs;
+/// * a triggered ability on its battlefield that draws and can still trigger
+///   this turn — any but an untap, upkeep, or draw-step trigger;
+/// * a permission to cast the top card of its library (CR 601.2a: the card
+///   moves from there to the stack).
+///
+/// Every one is the stand-down direction: the tutor is cast as before.
 fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     let draws = |ability: &AbilityDefinition| {
         collect_chain_effects(ability)
             .into_iter()
             .any(|effect| matches!(effect, Effect::Draw { .. }))
     };
+    let stack_draw = ctx
+        .state
+        .stack
+        .iter()
+        .filter(|entry| entry.controller == ctx.ai_player)
+        .filter_map(|entry| entry.ability())
+        .any(|ability| {
+            collect_ability_effects(ability)
+                .into_iter()
+                .any(|effect| matches!(effect, Effect::Draw { .. }))
+        });
+    if stack_draw {
+        return true;
+    }
     let main_phase = matches!(
         ctx.state.phase,
         Phase::PreCombatMain | Phase::PostCombatMain
@@ -189,7 +216,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                 .filter(|id| **id != tutor.id)
                 .filter_map(|id| ctx.state.objects.get(id))
                 .any(|card| {
-                    (main_phase
+                    let cast_draws = (main_phase
                         || card.card_types.core_types.contains(&CoreType::Instant)
                         || has_flash(card))
                         && card.mana_cost.mana_value() <= left_after_tutor
@@ -197,22 +224,56 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                             .abilities
                             .iter()
                             .filter(|ability| ability.kind == AbilityKind::Spell)
-                            .any(draws)
+                            .any(draws);
+                    let activation_draws = card
+                        .keywords
+                        .iter()
+                        .any(|keyword| matches!(keyword, Keyword::Cycling(_)))
+                        || card
+                            .abilities
+                            .iter()
+                            .filter(|ability| {
+                                ability.kind == AbilityKind::Activated
+                                    && ability.activation_zone == Some(Zone::Hand)
+                            })
+                            .any(draws);
+                    cast_draws || activation_draws
                 })
         });
-    hand_draw
-        || ctx
-            .state
-            .battlefield
-            .iter()
-            .filter_map(|id| ctx.state.objects.get(id))
-            .filter(|obj| obj.controller == ctx.ai_player)
-            .any(|obj| {
-                obj.abilities
-                    .iter()
-                    .filter(|ability| ability.kind == AbilityKind::Activated)
-                    .any(draws)
-            })
+    if hand_draw {
+        return true;
+    }
+    ctx.state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player)
+        .any(|obj| {
+            let activated_draw = obj
+                .abilities
+                .iter()
+                .filter(|ability| ability.kind == AbilityKind::Activated)
+                .any(draws);
+            let triggered_draw = obj
+                .trigger_definitions
+                .iter_unchecked()
+                .map(|entry| &entry.definition)
+                .filter(|trigger| {
+                    !matches!(
+                        trigger.phase,
+                        Some(Phase::Untap | Phase::Upkeep | Phase::Draw)
+                    )
+                })
+                .filter_map(|trigger| trigger.execute.as_deref())
+                .any(draws);
+            let casts_from_top = obj.static_definitions.iter_unchecked().any(|definition| {
+                matches!(
+                    definition.mode,
+                    StaticMode::TopOfLibraryCastPermission { .. }
+                )
+            });
+            activated_draw || triggered_draw || casts_from_top
+        })
 }
 
 #[cfg(test)]
@@ -252,26 +313,26 @@ pub(crate) fn score_search_choice_selection(
     let available_mana = crate::zone_eval::available_mana(state, ai_player);
     let intent = crate::eval::strategic_intent(state, ai_player);
     let mana_constrained = materially_mana_constrained_state(state, ai_player);
-    // A seat that has rehearsed what it is missing ranks by that: the
-    // rehearsal proved each line wins from this seat's own cards, and weighs a
-    // piece by how close its combos are and how many share it. The static
-    // registry's curated names stand in only for a seat with no rehearsed want.
-    let combo_targets = if wanted.is_empty() {
-        combo_missing_piece_names(state, ai_player)
-    } else {
-        HashSet::new()
-    };
+    // Each card takes the larger of its two combo bonuses: the rehearsed want
+    // (weighted by how close its combos are and how many share it) and the
+    // static registry's curated near-reachable lines. Either alone may miss a
+    // line the other knows.
+    let combo_targets = combo_missing_piece_names(state, ai_player);
 
     let mut scored: Vec<(&str, f64)> = chosen
         .iter()
         .filter_map(|object_id| state.objects.get(object_id))
         .map(|object| {
-            let mut score = tutor_object_score(object, available_mana, intent, mana_constrained);
-            if combo_targets.contains(&object.name.as_str()) {
-                score += COMBO_PIECE_TUTOR_BONUS;
-            } else if let Some(weight) = wanted.get(&object.name.to_lowercase()) {
-                score += COMBO_PIECE_TUTOR_BONUS * weight;
-            }
+            let registry_bonus = if combo_targets.contains(&object.name.as_str()) {
+                COMBO_PIECE_TUTOR_BONUS
+            } else {
+                0.0
+            };
+            let wanted_bonus = wanted
+                .get(&object.name.to_lowercase())
+                .map_or(0.0, |weight| COMBO_PIECE_TUTOR_BONUS * weight);
+            let score = tutor_object_score(object, available_mana, intent, mana_constrained)
+                + registry_bonus.max(wanted_bonus);
             (object.name.as_str(), score)
         })
         .collect();
@@ -958,10 +1019,10 @@ mod tests {
     }
 
     /// With Heliod on the battlefield the static registry names Walking
-    /// Ballista; once the seat has a rehearsed want, the rehearsal ranks the
-    /// search instead.
+    /// Ballista. A rehearsed want adds its own bonus without erasing the
+    /// registry's, and a card both name takes the larger of the two.
     #[test]
-    fn a_rehearsed_want_outranks_the_static_registry() {
+    fn each_card_takes_the_larger_of_its_registry_and_rehearsed_bonus() {
         let mut state = GameState::new_two_player(42);
         let heliod = create_object(
             &mut state,
@@ -1006,10 +1067,21 @@ mod tests {
                 > score_search_choice_selection(&state, PlayerId(0), &[piece], &nothing),
             "reach guard: without a rehearsal the registry's piece wins"
         );
+        let score = |card: ObjectId, wanted: &HashMap<String, f64>| {
+            score_search_choice_selection(&state, PlayerId(0), &[card], wanted)
+        };
         let wanted = HashMap::from([("rehearsed piece".to_string(), 1.0)]);
-        assert!(
-            score_search_choice_selection(&state, PlayerId(0), &[piece], &wanted)
-                > score_search_choice_selection(&state, PlayerId(0), &[ballista], &wanted)
+        assert!(score(piece, &wanted) > score(piece, &nothing));
+        assert_eq!(
+            score(ballista, &wanted),
+            score(ballista, &nothing),
+            "the registry's bonus stands beside a rehearsed want"
+        );
+        let half = HashMap::from([("walking ballista".to_string(), 0.5)]);
+        assert_eq!(
+            score(ballista, &half),
+            score(ballista, &nothing),
+            "the larger bonus, not the sum and not the rehearsed half"
         );
     }
 
@@ -1071,6 +1143,59 @@ mod tests {
                     > score_search_choice_selection(&state, PlayerId(0), &[other], &wanted)
             );
         }
+    }
+
+    /// A combo whose payoff is also one of its own pieces is still one combo
+    /// missing that card: it is the last piece, not a half shared by two.
+    #[test]
+    fn a_card_a_combo_names_twice_is_counted_once() {
+        use crate::combo::plan::PursuitView;
+        use crate::combo::{CatalogCombo, Rehearsal};
+        use crate::session::AiSession;
+
+        let mut state = GameState::new_two_player(42);
+        create_object(
+            &mut state,
+            CardId(410),
+            PlayerId(0),
+            "Engine Piece".to_string(),
+            Zone::Battlefield,
+        );
+        // Two copies: `Reach::missing` lists the doubled name twice and asks
+        // the library for both.
+        for card_id in [CardId(411), CardId(412)] {
+            create_object(
+                &mut state,
+                card_id,
+                PlayerId(0),
+                "Last Piece".to_string(),
+                Zone::Library,
+            );
+        }
+        crate::test_support::register_deck_lists(&mut state, None);
+        let session = AiSession::from_game(&state)
+            .with_combos(
+                PlayerId(0),
+                vec![CatalogCombo {
+                    id: "c".to_string(),
+                    cards: vec!["Engine Piece".to_string(), "Last Piece".to_string()],
+                }],
+            )
+            .with_rehearsals(
+                PlayerId(0),
+                [(
+                    "c".to_string(),
+                    Rehearsal::Wins {
+                        with: vec!["Last Piece".to_string()],
+                        cast: Vec::new(),
+                        setup: Vec::new(),
+                        makes: Vec::new(),
+                        finish: Vec::new(),
+                    },
+                )],
+            );
+        let wanted = PursuitView::of(&session, PlayerId(0)).wanted(&state, PlayerId(0));
+        assert_eq!(wanted.get("last piece"), Some(&1.0), "{wanted:?}");
     }
 
     /// Vampiric Tutor's shape, parsed from its Oracle text, in the AI's hand at
@@ -1167,5 +1292,107 @@ mod tests {
 
         let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), true);
         assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+    }
+
+    /// Other ways the card on top is drawn or cast this turn also release the
+    /// hold: a draw spell of the AI's own already on the stack, a cycling card
+    /// in hand, a permission to cast from the top of the library, and a draw
+    /// trigger that can still fire.
+    #[test]
+    fn top_of_library_tutor_is_cast_when_the_card_can_be_reached_this_turn() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::ability::{QuantityExpr, ResolvedAbility, TargetFilter};
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+        use engine::types::phase::Phase;
+
+        let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
+        let brainstorm = create_object(
+            &mut state,
+            CardId(500),
+            PlayerId(0),
+            "Brainstorm".to_string(),
+            Zone::Stack,
+        );
+        state.stack.push_back(StackEntry {
+            id: brainstorm,
+            source_id: brainstorm,
+            controller: PlayerId(0),
+            kind: StackEntryKind::Spell {
+                ability: Some(Box::new(ResolvedAbility::new(
+                    Effect::Draw {
+                        count: QuantityExpr::Fixed { value: 3 },
+                        target: TargetFilter::Controller,
+                    },
+                    Vec::new(),
+                    brainstorm,
+                    PlayerId(0),
+                ))),
+                card_id: CardId(500),
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+        assert_eq!(
+            tutor_verdict_kind(&state, tutor),
+            "tutor_score",
+            "a draw spell on the stack"
+        );
+
+        let with_permanent = |build: &dyn Fn(&mut GameScenario)| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, engine::types::mana::ManaColor::Black);
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Top Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::generic(1))
+                .id();
+            build(&mut scenario);
+            (scenario.build().state().clone(), tutor)
+        };
+        let (state, tutor) = with_permanent(&|_| {});
+        assert_eq!(
+            tutor_verdict_kind(&state, tutor),
+            "tutor_hold_for_next_draw",
+            "reach guard: nothing else reaches the top card"
+        );
+        let (state, tutor) = with_permanent(&|scenario| {
+            scenario
+                .add_creature_to_hand_from_oracle(P0, "Cycler", 2, 2, "Cycling {2}")
+                .with_mana_cost(ManaCost::generic(5));
+        });
+        assert_eq!(
+            tutor_verdict_kind(&state, tutor),
+            "tutor_score",
+            "a cycling card in hand"
+        );
+        let (state, tutor) = with_permanent(&|scenario| {
+            scenario.add_enchantment_from_oracle(
+                P0,
+                "Top Caster",
+                "You may cast spells from the top of your library.",
+            );
+        });
+        assert_eq!(
+            tutor_verdict_kind(&state, tutor),
+            "tutor_score",
+            "a permission to cast from the top"
+        );
+        let (state, tutor) = with_permanent(&|scenario| {
+            scenario.add_enchantment_from_oracle(
+                P0,
+                "Spell Drawer",
+                "Whenever you cast a noncreature spell, draw a card.",
+            );
+        });
+        assert_eq!(
+            tutor_verdict_kind(&state, tutor),
+            "tutor_score",
+            "a draw trigger that can fire this turn"
+        );
     }
 }
