@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 use engine::game::casting::{
     activation_cost_before_target_selection, can_activate_ability_now, can_cast_object_now,
     can_pay_cost_after_auto_tap, display_alternative_spell_casts, display_spell_cost,
-    spell_objects_available_to_cast,
+    spell_objects_available_to_cast, DisplayAlternativeSpellCast,
 };
 use engine::game::game_object::GameObject;
-use engine::game::keywords::has_flash;
+use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     AbilityDefinition, AbilityKind, CastingPermission, DamageKindFilter, DigSource, Effect,
@@ -18,7 +18,7 @@ use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
-use engine::types::keywords::Keyword;
+use engine::types::keywords::{Keyword, KeywordKind};
 use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -270,38 +270,31 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     };
     // CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b: an alternative cast of
     // an Adventure, an Omen, or the back face of a split or modal
-    // double-faced card has that face's characteristics alone. Any other
-    // alternative casts the card itself: by its own face (an alternative
-    // cost, Prototype), or face down as a 2/2 with no text (CR 708.2 + CR
-    // 708.2a: morph, disguise). The engine does not say which, so such a cast
-    // is credited with its own face's spell abilities and cascade but never
-    // its enters triggers, which a face-down permanent lacks; the card's
-    // normal cast still counts them. The engine lists the casts whose
-    // non-mana costs the AI can pay, at what each costs now, and whether each
-    // can be cast at instant speed.
+    // double-faced card has that face's characteristics alone; any other
+    // casts the card's own face ([`creditable_alternative_casts`]). The engine
+    // lists the casts whose non-mana costs the AI can pay, at what each costs
+    // now, and whether each can be cast at instant speed.
     let alternative_draws = |card: &GameObject| {
-        let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, card.id);
-        if alternatives.is_empty() {
-            return false;
-        }
-        let own_face = card
-            .back_face
-            .as_ref()
-            .map(|_| own_face_alternative_casts(ctx.state, ctx.ai_player, card.id));
-        alternatives.iter().any(|alt| {
-            let reaches = match (&card.back_face, &own_face) {
+        let credited = creditable_alternative_casts(ctx.state, ctx.ai_player, card.id);
+        credited.casts.iter().any(|alt| {
+            let reaches = match (&card.back_face, &credited.own_face) {
                 (Some(face), Some(own_face)) if !own_face.contains(alt) => face_reaches_top_card(
                     &face.card_types.core_types,
                     face.keywords.contains(&Keyword::Cascade),
                     &face.abilities,
                     face.trigger_definitions.iter_unchecked(),
                 ),
-                _ => face_reaches_top_card(
-                    &card.card_types.core_types,
-                    card.has_keyword(&Keyword::Cascade),
-                    &card.abilities,
-                    std::iter::empty(),
-                ),
+                _ => {
+                    credited.own_face_up
+                        && face_reaches_top_card(
+                            &card.card_types.core_types,
+                            card.has_keyword(&Keyword::Cascade),
+                            &card.abilities,
+                            card.trigger_definitions
+                                .iter_unchecked()
+                                .map(|entry| &entry.definition),
+                        )
+                }
             };
             (alt.instant_speed || main_phase)
                 && reaches
@@ -398,6 +391,81 @@ fn activation_payable_beside(
             &sum_mana_costs([tutor_cost, &mana]),
         )
     })
+}
+
+/// The alternative casts of a card the hold can credit with what a face
+/// does ([`face_reaches_top_card`]).
+struct CreditableAlternatives {
+    /// The engine's alternative casts, at their costs now.
+    casts: Vec<DisplayAlternativeSpellCast>,
+    /// For a card with a back face, the casts among `casts` that do not cast
+    /// it ([`own_face_alternative_casts`]).
+    own_face: Option<Vec<DisplayAlternativeSpellCast>>,
+    /// Whether the casts that do not cast the back face cast the card's own
+    /// face face up, with its text.
+    own_face_up: bool,
+}
+
+/// The alternative casts of `object_id` for `player` the hold can credit.
+/// A face-down cast (CR 702.37b + CR 702.37c: morph and megamorph; CR
+/// 702.168a + CR 702.168b: disguise) is a 2/2 creature with no name,
+/// subtypes or mana cost and no text but disguise's ward {2} (CR 708.2), so
+/// it reaches nothing. Every other alternative that is not a back face casts
+/// the card's own face up — evoke (CR 702.74a), prototype (CR 702.160a),
+/// warp (CR 702.185a), a cast permission — with its triggers. A card whose
+/// own morph, megamorph or disguise lists the face-down cast is asked again
+/// without that keyword, which drops only that cast. When the keyword comes
+/// from another object's effect the engine cannot tell the face-down cast
+/// from the face-up ones, so none of them is credited; back faces still are.
+fn creditable_alternative_casts(
+    state: &GameState,
+    player: PlayerId,
+    object_id: ObjectId,
+) -> CreditableAlternatives {
+    let back_face = state
+        .objects
+        .get(&object_id)
+        .is_some_and(|obj| obj.back_face.is_some());
+    let credit = |state: &GameState, casts: Vec<DisplayAlternativeSpellCast>, own_face_up: bool| {
+        CreditableAlternatives {
+            own_face: (back_face && !casts.is_empty())
+                .then(|| own_face_alternative_casts(state, player, object_id)),
+            casts,
+            own_face_up,
+        }
+    };
+    let casts = display_alternative_spell_casts(state, player, object_id);
+    if casts.is_empty() || !has_effective_face_down_keyword(state, object_id) {
+        return credit(state, casts, true);
+    }
+    let mut face_up_state = state.clone();
+    if let Some(card) = face_up_state.objects.get_mut(&object_id) {
+        let face_down = |keyword: &Keyword| {
+            matches!(
+                keyword,
+                Keyword::Morph(_) | Keyword::Megamorph(_) | Keyword::Disguise(_)
+            )
+        };
+        card.keywords.retain(|keyword| !face_down(keyword));
+        card.base_keywords.retain(|keyword| !face_down(keyword));
+    }
+    if has_effective_face_down_keyword(&face_up_state, object_id) {
+        return credit(state, casts, false);
+    }
+    let face_up_casts = display_alternative_spell_casts(&face_up_state, player, object_id);
+    credit(&face_up_state, face_up_casts, true)
+}
+
+/// Whether `object_id` can be cast face down by a morph, megamorph or
+/// disguise keyword it has, printed or granted.
+fn has_effective_face_down_keyword(state: &GameState, object_id: ObjectId) -> bool {
+    [
+        KeywordKind::Morph,
+        KeywordKind::Megamorph,
+        KeywordKind::Disguise,
+    ]
+    .into_iter()
+    .any(|kind| object_has_effective_keyword_kind(state, object_id, kind))
 }
 
 /// Whether casting a face with these characteristics gets the AI the top
@@ -2053,30 +2121,104 @@ mod tests {
         );
     }
 
-    /// CR 708.2 + CR 708.2a: a face-down spell is a 2/2 creature with no
-    /// text, so it has no enters trigger. A `{4}{U}` creature with morph
-    /// `{3}` and "When this creature enters, draw a card." on a Swamp and
-    /// three Islands can be cast face down beside the tutor but not face up,
-    /// so the tutor waits.
+    /// Whether `cost` and the tutor's `{B}` can be paid together.
+    fn payable_beside_tutor(state: &GameState, card: ObjectId, cost: &ManaCost) -> bool {
+        use engine::types::mana::ManaCostShard;
+
+        let tutor = ManaCost::Cost {
+            shards: vec![ManaCostShard::Black],
+            generic: 0,
+        };
+        can_pay_cost_after_auto_tap(state, PlayerId(0), card, &sum_mana_costs([&tutor, cost]))
+    }
+
+    /// Whether the engine lists an alternative cast of `card` costing `cost`.
+    fn alternative_listed(state: &GameState, card: ObjectId, cost: &ManaCost) -> bool {
+        display_alternative_spell_casts(state, PlayerId(0), card)
+            .iter()
+            .any(|alt| alt.mana_cost == *cost)
+    }
+
+    /// `{4}{U}`, the creature's own cost in these tests.
+    fn four_and_blue() -> ManaCost {
+        ManaCost::Cost {
+            shards: vec![engine::types::mana::ManaCostShard::Blue],
+            generic: 4,
+        }
+    }
+
+    /// CR 702.37b + CR 702.37c + CR 708.2: a face-down spell is a 2/2
+    /// creature with no text, so it has no enters trigger. A `{4}{U}` creature
+    /// with morph `{3}` and "When this creature enters, draw a card." on a
+    /// Swamp and three Islands can be cast face down for `{3}` beside the
+    /// tutor but not face up, so the tutor waits.
     #[test]
     fn a_face_down_cast_does_not_draw_on_entering() {
-        use engine::game::casting::display_alternative_spell_casts;
         use engine::types::mana::ManaColor::{Black, Blue};
-        use engine::types::mana::ManaCostShard;
 
         let (kind, state, creature) = creature_card_verdict(
             &[Black, Blue, Blue, Blue],
-            ManaCost::Cost {
-                shards: vec![ManaCostShard::Blue],
-                generic: 4,
-            },
+            four_and_blue(),
             "Morph {3}\nWhen this creature enters, draw a card.",
         );
-        assert!(
-            !display_alternative_spell_casts(&state, PlayerId(0), creature).is_empty(),
-            "guard: the engine lists the face-down cast"
-        );
+        let face_down = ManaCost::generic(3);
+        assert!(alternative_listed(&state, creature, &face_down));
+        assert!(payable_beside_tutor(&state, creature, &face_down));
+        assert!(!payable_beside_tutor(&state, creature, &four_and_blue()));
         assert_eq!(kind, "tutor_hold_for_next_draw");
+    }
+
+    /// CR 702.74a: an evoked creature is cast face up, so its enters trigger
+    /// draws. A `{4}{U}` creature with evoke `{2}{U}` and "When this creature
+    /// enters, draw two cards." on a Swamp and three Islands is paid beside
+    /// the tutor only evoked, which releases the hold. On a Swamp and two
+    /// Islands it can't be, so the tutor waits.
+    #[test]
+    fn an_evoked_creature_draws_on_entering() {
+        use engine::types::mana::ManaColor::{Black, Blue};
+        use engine::types::mana::ManaCostShard;
+
+        const TEXT: &str = "Evoke {2}{U}\nWhen this creature enters, draw two cards.";
+        let evoke = ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 2,
+        };
+        let (kind, state, creature) =
+            creature_card_verdict(&[Black, Blue, Blue, Blue], four_and_blue(), TEXT);
+        assert!(alternative_listed(&state, creature, &evoke));
+        assert!(payable_beside_tutor(&state, creature, &evoke));
+        assert!(!payable_beside_tutor(&state, creature, &four_and_blue()));
+        assert_eq!(kind, "tutor_score");
+        let (kind, _, _) = creature_card_verdict(&[Black, Blue, Blue], four_and_blue(), TEXT);
+        assert_eq!(kind, "tutor_hold_for_next_draw");
+    }
+
+    /// A card with morph `{3}` and evoke `{3}{U}` is credited for its evoked
+    /// cast and not its face-down one (CR 702.37c + CR 702.74a). On a Swamp
+    /// and three Islands only the face-down cast is paid beside the tutor, so
+    /// the tutor waits; with a fourth Island the evoked cast is, so the hold
+    /// is released.
+    #[test]
+    fn a_morph_card_is_credited_for_its_face_up_alternative_only() {
+        use engine::types::mana::ManaColor::{Black, Blue};
+        use engine::types::mana::ManaCostShard;
+
+        const TEXT: &str = "Morph {3}\nEvoke {3}{U}\nWhen this creature enters, draw a card.";
+        let evoke = ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 3,
+        };
+        let (kind, state, creature) =
+            creature_card_verdict(&[Black, Blue, Blue, Blue], four_and_blue(), TEXT);
+        assert!(alternative_listed(&state, creature, &ManaCost::generic(3)));
+        assert!(alternative_listed(&state, creature, &evoke));
+        assert!(!payable_beside_tutor(&state, creature, &evoke));
+        assert_eq!(kind, "tutor_hold_for_next_draw");
+        let (kind, state, creature) =
+            creature_card_verdict(&[Black, Blue, Blue, Blue, Blue], four_and_blue(), TEXT);
+        assert!(payable_beside_tutor(&state, creature, &evoke));
+        assert!(!payable_beside_tutor(&state, creature, &four_and_blue()));
+        assert_eq!(kind, "tutor_score");
     }
 
     /// CR 701.57a: discover exiles from the top of the discovering player's

@@ -2552,16 +2552,22 @@ fn cost_spends_source(cost: &AbilityCost) -> bool {
 /// Whether resolving `effect` a second time adds to the first: power and
 /// toughness changes add up (CR 613.4c), and so do counters, damage, life,
 /// cards drawn, milled, scried, searched for or discarded, tokens, and
-/// regeneration shields (CR 701.19a: each is used up by the next destruction).
-/// So do cards exiled from the top of a library or revealed until one is
-/// found, and cards cast or played from a zone (CR 601.3), discovered (CR
-/// 701.57a) or cascaded into (CR 702.85a); conniving, exploring, manifesting
-/// and cloaking, seeking or conjuring a card; fights, edicts and copies of a
-/// spell; player counters, dungeon and ring progress, and "prevent the next
-/// N damage" shields (CR 615.7). A removal outlet — destroy, bounce, counter, gain control of, or
-/// another zone change of a target — takes one more object each time. Everything else is had once however often
-/// it is repeated — an equip or other attach, a land becoming a creature, a
-/// keyword or evasion grant, a tap or untap, a permanent moving itself.
+/// regeneration shields (CR 701.19a: each is used up by the next
+/// destruction). So do cards exiled from the top of a library or revealed
+/// until one is found, and cards cast or played from a zone (CR 601.3),
+/// discovered (CR 701.57a) or cascaded into (CR 702.85a); conniving,
+/// exploring, manifesting and cloaking, seeking or conjuring a card; fights,
+/// edicts and copies of a spell; doubling a life total, counters or mana
+/// (CR 701.10d / CR 701.10e / CR 701.10f), adding a chosen kind of counter,
+/// and time travel (CR 701.56a); player counters, dungeon and ring progress,
+/// and "prevent the next N damage" shields (CR 615.7). A removal outlet —
+/// destroy, bounce, counter, gain control of, goad (CR 701.15a), remove
+/// counters from, or another zone change of a target — takes one more
+/// object each time, and so does moving counters off another object (CR
+/// 122.5). Everything else is had once however often it is repeated — an
+/// equip or other attach, a land becoming a creature, a keyword or evasion
+/// grant, a tap or untap, a permanent moving itself or moving its own
+/// counters away.
 fn repeat_adds_to(effect: &Effect) -> bool {
     match effect {
         Effect::Pump {
@@ -2636,7 +2642,10 @@ fn repeat_adds_to(effect: &Effect) -> bool {
         | Effect::VentureIntoDungeon
         | Effect::VentureInto { .. }
         | Effect::RingTemptsYou
-        | Effect::Intensify { .. } => true,
+        | Effect::Intensify { .. }
+        | Effect::Double { .. }
+        | Effect::PutChosenCounter { .. }
+        | Effect::TimeTravel => true,
         // CR 615.7: "prevent the next N damage" shields add up; "prevent all"
         // is had once.
         Effect::PreventDamage {
@@ -2650,7 +2659,10 @@ fn repeat_adds_to(effect: &Effect) -> bool {
         | Effect::CastFromZone { target, .. }
         | Effect::Sacrifice { target, .. }
         | Effect::Counter { target, .. }
-        | Effect::GainControl { target } => !matches!(target, TargetFilter::SelfRef),
+        | Effect::GainControl { target }
+        | Effect::Goad { target }
+        | Effect::RemoveCounter { target, .. } => !matches!(target, TargetFilter::SelfRef),
+        Effect::MoveCounters { source, .. } => !matches!(source, TargetFilter::SelfRef),
         _ => false,
     }
 }
