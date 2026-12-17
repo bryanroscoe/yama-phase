@@ -20,7 +20,7 @@ use engine::types::ability::{
     TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
-use engine::types::card_type::CoreType;
+use engine::types::card_type::{CardType, CoreType};
 use engine::types::game_state::{GameState, StackEntry, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
@@ -591,10 +591,27 @@ pub(super) fn reactive_spell_is_idle(
     player: PlayerId,
     object: &GameObject,
 ) -> bool {
-    let instant_speed =
-        object.card_types.core_types.contains(&CoreType::Instant) || has_flash(object);
-    let mut modes = object
-        .abilities
+    reactive_face_is_idle(
+        state,
+        player,
+        &object.card_types,
+        has_flash(object),
+        &object.abilities,
+    )
+}
+
+/// [`reactive_spell_is_idle`] for one face's characteristics, such as an
+/// Adventure or the back face of a split card, which is cast with its own
+/// characteristics (CR 709.3b + CR 715.3b).
+pub(super) fn reactive_face_is_idle(
+    state: &GameState,
+    player: PlayerId,
+    card_types: &CardType,
+    flash: bool,
+    abilities: &[AbilityDefinition],
+) -> bool {
+    let instant_speed = card_types.core_types.contains(&CoreType::Instant) || flash;
+    let mut modes = abilities
         .iter()
         .filter(|ability| ability.kind == AbilityKind::Spell)
         .peekable();
