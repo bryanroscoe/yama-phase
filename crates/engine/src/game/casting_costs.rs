@@ -22160,16 +22160,20 @@ enum AutoTapFunding {
 /// Engine heuristic (no CR): how Phase 2 ranks a color-locked generic source
 /// whose activation harms its controller (Ancient Tomb's `{C}{C}`, Hall of the
 /// Bandit Lord's `{C}`, an Eldrazi Spawn's sacrifice), and when sacrifice rows
-/// (Treasure, Lotus Petal) may pay. Auto-pay spends such a row only when it
-/// has to.
+/// (Treasure, Lotus Petal) and rows with a mana activation cost (a Signet) may
+/// pay. Auto-pay spends such a row only when it has to.
 #[derive(Clone, Copy)]
 enum PenalizedColorLockedOrder<'a> {
     /// Rank every penalized color-locked row in class 2, behind painless lands.
+    /// The only pass where sacrifice rows and rows with a mana activation cost
+    /// pay.
     DemoteAll,
-    /// Skip every penalized color-locked row and every sacrifice row.
+    /// Skip every penalized color-locked row, every sacrifice row, and every
+    /// row with a mana activation cost.
     SkipAll,
     /// Rank these sources in class 0 and skip every other penalized
-    /// color-locked row and every sacrifice row.
+    /// color-locked row, every sacrifice row, and every row with a mana
+    /// activation cost.
     PromoteSet(&'a HashSet<ObjectId>),
     /// Rank every penalized color-locked row in class 0 with the free ones.
     PromoteAll,
@@ -22545,12 +22549,17 @@ fn plan_auto_tap_rows_in_order(
     let penalized_color_locked = |option: &ManaSourceOption| {
         option.penalty != mana_sources::ManaSourcePenalty::None && color_locked(option)
     };
+    // A sacrificed permanent never comes back, so sacrifice rows wait for the
+    // last-resort pass. So do rows with a mana activation cost: their width is
+    // gross output, and the earlier passes count it as net.
+    let held_for_last_pass = |option: &ManaSourceOption| {
+        option.penalty == mana_sources::ManaSourcePenalty::Sacrifices
+            || mana_source_has_mana_sub_cost(state, option)
+    };
     // `None` skips the row.
     let generic_priority =
         |option: &ManaSourceOption, order: PenalizedColorLockedOrder<'_>| -> Option<u8> {
-            // A sacrificed source never comes back, so sacrifice rows wait for
-            // the last-resort pass.
-            if option.penalty == mana_sources::ManaSourcePenalty::Sacrifices
+            if held_for_last_pass(option)
                 && matches!(
                     order,
                     PenalizedColorLockedOrder::SkipAll | PenalizedColorLockedOrder::PromoteSet(_)
@@ -22651,26 +22660,28 @@ fn plan_auto_tap_rows_in_order(
     };
     if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
         // At most three linear passes. First pay without penalized color-locked
-        // rows or sacrifice rows. If that falls short, promote multi-mana
+        // rows, sacrifice rows, or rows with a mana activation cost. If that
+        // falls short, promote multi-mana
         // penalized color-locked rows (Ancient Tomb's `{C}{C}`) in source order
         // until their extra mana covers the shortfall, and pay with those spent
         // first and the other skipped rows still unused: one penalty then pays
         // two or more generic. A single-mana penalized row (Hall of the Bandit
-        // Lord) or a sacrifice row (Crystal Vein's `{C}{C}` included) is never
-        // promoted. If that still falls short, rank every penalized
-        // color-locked row in class 2 and let sacrifice rows pay.
+        // Lord), a sacrifice row (Crystal Vein's `{C}{C}` included), or a row
+        // with a mana activation cost is never promoted. If that still falls
+        // short, rank every penalized color-locked row in class 2 and let the
+        // held rows pay.
         let first_new_row = plan.to_tap.len();
         let plan_with = |order: PenalizedColorLockedOrder<'_>| {
             let mut candidate = plan.clone();
             fill_generic(&mut candidate, order);
             candidate
         };
-        let painless = plan_with(PenalizedColorLockedOrder::SkipAll);
-        plan = if painless.remaining_generic == 0 {
-            painless
+        let first_pass = plan_with(PenalizedColorLockedOrder::SkipAll);
+        plan = if first_pass.remaining_generic == 0 {
+            first_pass
         } else {
-            let shortfall = painless.remaining_generic;
-            let painless_width: HashMap<ObjectId, usize> = painless.to_tap[first_new_row..]
+            let shortfall = first_pass.remaining_generic;
+            let first_pass_width: HashMap<ObjectId, usize> = first_pass.to_tap[first_new_row..]
                 .iter()
                 .map(|option| (option.object_id, generic_width(option)))
                 .collect();
@@ -22682,14 +22693,17 @@ fn plan_auto_tap_rows_in_order(
                 }
                 if plan.used_sources.contains(&option.object_id)
                     || !penalized_color_locked(option)
-                    || option.penalty == mana_sources::ManaSourcePenalty::Sacrifices
+                    || held_for_last_pass(option)
                 {
                     continue;
                 }
                 let width = generic_width(option);
                 if width >= 2 && promoted.insert(option.object_id) {
-                    // Promoting a source gives up whatever its painless row paid.
-                    let displaced = painless_width.get(&option.object_id).copied().unwrap_or(0);
+                    // Promoting a source gives up whatever its first-pass row paid.
+                    let displaced = first_pass_width
+                        .get(&option.object_id)
+                        .copied()
+                        .unwrap_or(0);
                     gained += width.saturating_sub(displaced);
                 }
             }

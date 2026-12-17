@@ -107,6 +107,7 @@ Shuffle this artifact and your graveyard into their owner's library.";
 const AETHER_SPELLBOMB_ORACLE: &str = "{U}, Sacrifice this artifact: Return target creature \
 to its owner's hand.\n{1}, Sacrifice this artifact: Draw a card.";
 const ELDRAZI_SPAWN_ORACLE: &str = "Sacrifice this creature: Add {C}.";
+const AZORIUS_SIGNET_ORACLE: &str = "{1}, {T}: Add {W}{U}.";
 const ENDLESS_ONE_ORACLE: &str = "This creature enters with X +1/+1 counters on it.";
 
 /// A dual land whose only mana ability is intrinsic to its two basic land types.
@@ -322,6 +323,30 @@ fn autotap_spends_the_fewest_ancient_tombs_on_a_large_board() {
         .filter(|tomb| !outcome.state().objects[tomb].tapped)
         .count();
     assert_eq!(untapped_tombs, 1);
+    assert_eq!(outcome.state().players[0].mana_pool.total(), 0);
+}
+
+/// Azorius Signet makes two mana but spends one to activate, so the Forest and
+/// the Signet make only two of Worn Powerstone's `{3}`. Ancient Tomb and the
+/// Forest pay it, and the Signet stays untapped.
+#[test]
+fn autotap_does_not_count_a_signet_activation_cost_as_generic_mana() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let forest = scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    let signet = scenario
+        .add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE)
+        .id();
+    let worn_powerstone = worn_powerstone_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(worn_powerstone).resolve();
+
+    outcome.assert_zone(&[worn_powerstone], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+    assert!(outcome.state().objects[&tomb].tapped);
+    assert!(outcome.state().objects[&forest].tapped);
+    assert!(!outcome.state().objects[&signet].tapped);
     assert_eq!(outcome.state().players[0].mana_pool.total(), 0);
 }
 
