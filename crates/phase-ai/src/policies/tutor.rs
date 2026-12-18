@@ -3386,6 +3386,15 @@ mod tests {
         add: impl FnOnce(&mut engine::game::scenario::GameScenario) -> Vec<ObjectId>,
         offers: usize,
     ) -> (&'static str, u32) {
+        crowded_hand_verdict_after(add, offers, |_| {})
+    }
+
+    /// [`crowded_hand_verdict`] with `adjust` applied to the built state.
+    fn crowded_hand_verdict_after(
+        add: impl FnOnce(&mut engine::game::scenario::GameScenario) -> Vec<ObjectId>,
+        offers: usize,
+        adjust: impl FnOnce(&mut GameState),
+    ) -> (&'static str, u32) {
         use engine::game::scenario::{GameScenario, P0};
         use engine::types::mana::{ManaColor, ManaCostShard};
         use engine::types::phase::Phase;
@@ -3409,6 +3418,7 @@ mod tests {
         let mut state = scenario.build().state().clone();
         state.active_player = P0;
         state.priority_player = P0;
+        adjust(&mut state);
         assert!(
             morphs
                 .iter()
@@ -3505,6 +3515,60 @@ mod tests {
         );
         assert_eq!(
             crowded_hand_verdict(morphs(2, GAIN), MAX_TUTOR_HOLD_CANDIDATES + 1),
+            ("tutor_score", 0)
+        );
+    }
+
+    /// The ten morph creatures that draw on entering need state copies, but
+    /// beside more than 256 delayed triggers, with few objects in the game,
+    /// the state is too large to scan or copy, and the hold stands down
+    /// with no copy.
+    #[test]
+    fn a_state_with_too_many_delayed_triggers_stands_the_hold_down_uncopied() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::{DelayedTriggerCondition, QuantityExpr};
+        use engine::types::phase::Phase;
+
+        let morphs = |scenario: &mut engine::game::scenario::GameScenario| {
+            (0..10)
+                .map(|index| {
+                    scenario
+                        .add_creature_to_hand_from_oracle(
+                            P0,
+                            &format!("Morph {index}"),
+                            2,
+                            2,
+                            "Morph {3}\nWhen this creature enters, draw a card.",
+                        )
+                        .with_mana_cost(ManaCost::generic(9))
+                        .id()
+                })
+                .collect()
+        };
+        let crowd_delayed_triggers = |state: &mut GameState| {
+            let source = state.battlefield[0];
+            let draw = AbilityDefinition::new(
+                AbilityKind::Spell,
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                },
+            );
+            for _ in 0..=super::super::ritual_sink::MAX_DELAYED_TRIGGER_SCAN {
+                let resolved =
+                    engine::game::ability_utils::build_resolved_from_def(&draw, source, P0);
+                state.delayed_triggers.push(DelayedTrigger::new(
+                    DelayedTriggerCondition::AtNextPhase { phase: Phase::End },
+                    Box::new(resolved),
+                    P0,
+                    source,
+                    false,
+                ));
+            }
+            assert!(state.objects.len() < 64, "few objects");
+        };
+        assert_eq!(
+            crowded_hand_verdict_after(morphs, 1, crowd_delayed_triggers),
             ("tutor_score", 0)
         );
     }
