@@ -628,9 +628,10 @@ fn scope_reaches_controller(scope: Option<&PlayerFilter>, controller: PlayerId) 
 ///   702.85a), or a free cast from among cards in the library;
 /// * manifesting (CR 701.40a), manifesting dread (CR 701.62a) or cloaking
 ///   (CR 701.58a) the top card: it is put onto the battlefield face down;
-/// * a reveal of the top card (CR 701.20a), or a look that keeps cards
-///   where they are for the chain to move (`Dig` with no destination: the
-///   engine leaves the kept cards in place for the instructions after it),
+/// * a reveal of the top card (CR 701.20a), or a look with no destination
+///   (`Dig`: the engine leaves the kept cards in place for the instructions
+///   after it, and one that keeps none, a look at or reveal of the top cards
+///   whose count may vary, leaves them all for those instructions to place),
 ///   that the chain then gets ([`moves_shown_top_card`]);
 /// * a move from the library to hand or battlefield in a chain that doesn't
 ///   search it (a search's move is a tutor's, not the top card's);
@@ -638,8 +639,9 @@ fn scope_reaches_controller(scope: Option<&PlayerFilter>, controller: PlayerId) 
 ///   chain then gets back ([`recovers_from_exile`]). An exile that nothing
 ///   returns, or of another player's library, is not.
 ///
-/// A look that keeps no card gets none. Its callers leave out the effects
-/// done for other players only ([`effects_for_controller`]).
+/// A look that puts what it keeps into a zone and keeps no card gets none.
+/// Its callers leave out the effects done for other players only
+/// ([`effects_for_controller`]).
 fn chain_reaches_top_card(effects: &[&Effect], controller: PlayerId) -> bool {
     let reaches_directly = effects.iter().any(|effect| match effect {
         Effect::Dig {
@@ -675,9 +677,8 @@ fn chain_reaches_top_card(effects: &[&Effect], controller: PlayerId) -> bool {
             player,
             destination: None,
             source: DigSource::Library,
-            keep_count,
             ..
-        } => own_library(player) && *keep_count != Some(0),
+        } => own_library(player),
         _ => false,
     });
     let searches = effects
@@ -3408,11 +3409,12 @@ mod tests {
         }))
     }
 
-    /// A look at the top cards that keeps some in place for the chain to move
-    /// reaches the top card when the chain puts them into hand or onto the
-    /// battlefield. The engine leaves kept cards with no destination where
-    /// they are, so a look alone doesn't, and neither does one that keeps
-    /// none.
+    /// A look at the top cards with no destination reaches the top card when
+    /// the chain puts what it shows into hand or onto the battlefield: one
+    /// that keeps some leaves them in place for the chain to move, and one
+    /// that keeps none, a look or reveal whose count may vary, leaves every
+    /// card it shows for the chain to place. A look alone doesn't, and
+    /// neither does one that puts what it keeps into hand and keeps none.
     #[test]
     fn a_look_reaches_the_top_card_when_its_kept_cards_are_moved() {
         assert!(reaches(&chain(
@@ -3420,10 +3422,11 @@ mod tests {
             Some(move_shown_card(None, "Battlefield"))
         )));
         assert!(!reaches(&chain(dig(None, 1), None)));
-        assert!(!reaches(&chain(
+        assert!(reaches(&chain(
             dig(None, 0),
             Some(move_shown_card(None, "Hand"))
         )));
+        assert!(!reaches(&chain(dig(None, 0), None)));
         assert!(reaches(&chain(dig(Some("Hand"), 1), None)));
         assert!(!reaches(&chain(dig(Some("Hand"), 0), None)));
     }

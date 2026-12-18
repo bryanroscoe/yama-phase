@@ -76,6 +76,19 @@
 //!   hand for mana may be left out of the chain to be cast instead. One whose
 //!   output the card doesn't fix keeps the ritual unassessed while something
 //!   else is live.
+//! * The ritual, and the first four other fixed-output rituals, may be cast
+//!   again once they resolve, and each recast is burst mana chained after
+//!   its card's cast, never a sink (`burst_recasts`): from the graveyard
+//!   with flashback, harmonize, jump-start or a permission to cast it from
+//!   there once, with escape once for each payment its graveyard makes, with
+//!   retrace once for each land card in hand, and from hand after buyback as
+//!   often as that is paid (CR 608.2n, CR 702.27a). A card cast now from its
+//!   graveyard is recast only by escape or retrace, and a replacement that
+//!   may keep it out of the graveyard ("exile it instead") leaves it none
+//!   from there. The way that nets the most is taken, at most eight casts a
+//!   card; one that nets mana past that, or that the state once the ritual
+//!   resolves is not known for, keeps the ritual unassessed while something
+//!   else is live.
 //! * A payment the stack may still ask the AI for as it resolves (a counter
 //!   that taxes its target's controller, ward, a tax or upkeep trigger, a
 //!   cost paid during resolution) can take the ritual's mana, so no veto
@@ -132,9 +145,11 @@
 //! * Storm/prowess payoffs on our own board (a trigger on each spell cast,
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
 //!   the mana buys. That is the last stand-down. One the AI controls off the
-//!   battlefield, an emblem (CR 114.4) or a delayed trigger left by a spell
+//!   battlefield, an emblem (CR 114.4), a trigger stated to function in the
+//!   command zone (CR 113.6b), or a delayed trigger left by a spell
 //!   (CR 603.7a) that casting the ritual triggers, keeps it at once; a
-//!   commander in the command zone is no emblem. A delayed trigger that
+//!   commander in the command zone whose triggers function only on the
+//!   battlefield is no payoff there. A delayed trigger that
 //!   copies the spell cast (CR 707.10) copies the ritual too, whoever
 //!   controls it, so its mana is not known: no veto stands while something
 //!   else the AI may cast or activate is live. One of the AI's that also does
@@ -224,7 +239,11 @@
 //! kept.
 //!
 //! Only once every pass so far vetoes: the bursts besides the ritual cost one
-//! look at the castable list and one at the hand, the chained passes reuse
+//! look at the castable list and one at the hand, the recasts the state once
+//! the ritual resolves, one more copy for the other rituals, a look at the
+//! replacements of every object for each of at most five cards and, without
+//! a keyword to recast it, the castable list on that state; the chained
+//! passes reuse
 //! the same `RitualCast`, so its caches, eight state copies and 64 probes
 //! cover every pass, the chain is redrawn at most four more times to leave
 //! out a card exiled from hand, and all of that runs again at most once with
@@ -257,7 +276,9 @@ use engine::game::casting::{
 use engine::game::combat::get_valid_attacker_ids;
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
-use engine::game::functioning_abilities::battlefield_active_statics;
+use engine::game::functioning_abilities::{
+    active_replacements, battlefield_active_statics, trigger_opts_in_to_command_zone,
+};
 use engine::game::game_object::{BackFaceData, GameObject};
 use engine::game::keywords::{
     effective_escape_data, effective_flashback_cost, effective_foretell_cost,
@@ -278,9 +299,9 @@ use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, AbilityTag, ActivationRestriction, AdditionalCost,
     CastingPermission, ContinuousModification, CostCategory, DelayedTriggerCondition, DoorLockOp,
     Duration, Effect, ManaProduction, ManaSpendPermission, ModalChoice, PreventionAmount, PtValue,
-    QuantityExpr, ResolvedAbility, SacrificeCost, SacrificeRequirement, SpellContext,
-    StaticDefinition, TapCreaturesRequirement, TargetFilter, TargetRef, TriggerDefinition,
-    EXILE_COST_ANY_NUMBER, EXILE_COST_X,
+    QuantityExpr, ReplacementDefinition, ResolvedAbility, SacrificeCost, SacrificeRequirement,
+    SpellContext, StaticDefinition, TapCreaturesRequirement, TargetFilter, TargetRef,
+    TriggerDefinition, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
@@ -295,6 +316,7 @@ use engine::types::keywords::{
 use engine::types::mana::{ManaCost, ManaType, ManaTypeSet, ManaUnit, SpecialAction};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::replacements::ReplacementEvent;
 use engine::types::statics::{CostModifyMode, CostReductionReach, StaticMode};
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
@@ -311,6 +333,7 @@ use crate::ability_chain::{
 };
 use crate::cast_facts::is_cast_family_action;
 use crate::features::mana_ramp::{is_hand_exile_mana_ability, is_ritual_parts};
+use crate::features::spellslinger_prowess::is_cast_payoff_parts;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
 use crate::zone_eval::available_mana;
@@ -498,9 +521,11 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
         by_capacity
     };
     // 8. Another ritual, or a card exiled from hand for mana, may be cast
-    //    beside this one and buy what neither buys alone: first with the
-    //    sources by count, then, like step 7, with what they really make.
-    let bursts = other_burst_mana(ctx, ritual.id);
+    //    beside this one and buy what neither buys alone, and so may the
+    //    ritual and those rituals cast again once they have resolved: first
+    //    with the sources by count, then, like step 7, with what they really
+    //    make.
+    let bursts = other_burst_mana(ctx, &ritual);
     let mut assessed = assess_chained_bursts(ctx, &ritual, &bursts, available, vetoed);
     if assessed.vetoes() && capacity > available {
         assessed = assess_chained_bursts(ctx, &ritual, &bursts, capacity, assessed);
@@ -710,14 +735,23 @@ fn cost_spends_mana(cost: &AbilityCost) -> bool {
 }
 
 /// Burst mana the AI may make in this window besides the ritual: the card,
-/// what it costs, what it adds when that is known card-locally, and whether
-/// it is a card exiled from hand for mana (CR 113.6m), which may be cast
-/// instead.
+/// what it costs, what it adds when that is known card-locally, whether it
+/// is a card exiled from hand for mana (CR 113.6m), which may be cast
+/// instead, and whether it is the card cast again once its cast has resolved
+/// ([`burst_recasts`]).
 struct OtherBurst {
     id: ObjectId,
     cost: ManaCost,
     output: Option<ManaSupply>,
     is_hand_exile: bool,
+    recast: bool,
+}
+
+/// The bursts [`other_burst_mana`] finds beside the ritual, and whether a
+/// recast of one may add mana they leave out ([`burst_recasts`]).
+struct Bursts {
+    list: Vec<OtherBurst>,
+    recasts_unknown: bool,
 }
 
 /// The most cards exiled from hand for mana [`assess_chained_bursts`] leaves
@@ -734,16 +768,18 @@ const MAX_LEFT_OUT_BURSTS: usize = 4;
 /// that still vetoes, each chained card exiled from hand for mana is left
 /// out in turn, at most [`MAX_LEFT_OUT_BURSTS`], so it may be cast instead
 /// while another burst still chains. A burst whose output is not known
-/// card-locally and fits the chained reach keeps the ritual unassessed when
-/// something the AI may cast or activate is live, since it may buy that.
+/// card-locally and fits the chained reach, or a recast that may add mana
+/// left out, keeps the ritual unassessed when something the AI may cast or
+/// activate is live, since it may buy that.
 fn assess_chained_bursts(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
-    bursts: &[OtherBurst],
+    found: &Bursts,
     board: u32,
     vetoed: RitualAssessment,
 ) -> RitualAssessment {
-    if bursts.is_empty() {
+    let bursts = found.list.as_slice();
+    if bursts.is_empty() && !found.recasts_unknown {
         return vetoed;
     }
     let chain = chain_bursts(ctx, ritual, bursts, board, None);
@@ -773,9 +809,10 @@ fn assess_chained_bursts(
             }
         }
     }
-    let unknown_fits = bursts
-        .iter()
-        .any(|burst| burst.output.is_none() && burst.cost.mana_value() <= chain.reach);
+    let unknown_fits = found.recasts_unknown
+        || bursts
+            .iter()
+            .any(|burst| burst.output.is_none() && burst.cost.mana_value() <= chain.reach);
     if unknown_fits && live_non_producer(ctx, ritual) {
         return RitualAssessment::Unassessed;
     }
@@ -812,7 +849,9 @@ struct BurstChain {
 /// unchecked from then on, the stand-down direction, and so do sources that
 /// make more than the count. One that the colours left
 /// can't pay may be paid once a later one adds its colour, so the walk
-/// repeats until no more is chained, at most once per burst.
+/// repeats until no more is chained, at most once per burst. A recast is
+/// chained only after its card's own cast: the ritual's, or another burst
+/// chained before it.
 fn chain_bursts(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
@@ -833,10 +872,13 @@ fn chain_bursts(
     if chain.colors.is_none() && ritual.capacity(ctx) <= board {
         chain.board_left = Some(board.saturating_sub(ritual.cost.mana_value()));
     }
+    let mut taken = vec![false; bursts.len()];
+    let mut chained = 0;
     loop {
-        let chained_before = chain.spent.len();
-        for burst in bursts {
-            if left_out == Some(burst.id) || chain.spent.contains(&burst.id) {
+        let chained_before = chained;
+        for (burst, taken) in bursts.iter().zip(taken.iter_mut()) {
+            let cast_before = burst.id == ritual.id || chain.spent.contains(&burst.id);
+            if *taken || left_out == Some(burst.id) || (burst.recast && !cast_before) {
                 continue;
             }
             let Some(adds) = burst.output else {
@@ -871,9 +913,13 @@ fn chain_bursts(
             chain.reach = chain.reach - price + adds.total();
             chain.cost = add_surcharge(&chain.cost, &burst.cost);
             chain.output.add_supply(&adds);
-            chain.spent.push(burst.id);
+            if !chain.spent.contains(&burst.id) {
+                chain.spent.push(burst.id);
+            }
+            *taken = true;
+            chained += 1;
         }
-        if chain.spent.len() == chained_before {
+        if chained == chained_before {
             return chain;
         }
     }
@@ -938,15 +984,16 @@ fn assess_chain(
 /// mana cost. A card the seat holds for a combo is left alone, as it is as a
 /// sink ([`sink_is_live`]). A temporary mana-ability grant, an additional
 /// cost or an `{X}` may share or vary what the ritual's costs use, so its
-/// output is not taken as known.
-fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<OtherBurst> {
+/// output is not taken as known. The ritual's recasts, and those of the
+/// other rituals, follow ([`burst_recasts`]).
+fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> Bursts {
     let main_phase = own_main_phase(ctx);
     let held = |obj: &GameObject| {
         ctx.context
             .pursuit
             .holds(ctx.state, ctx.ai_player, &obj.name)
     };
-    let mut seen = HashSet::from([ritual]);
+    let mut seen = HashSet::from([ritual.id]);
     let mut bursts = Vec::new();
     for id in spell_objects_available_to_cast(ctx.state, ctx.ai_player) {
         let Some(obj) = ctx.state.objects.get(&id) else {
@@ -971,6 +1018,7 @@ fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<OtherBurst
             cost,
             output,
             is_hand_exile: false,
+            recast: false,
         });
     }
     let hand = ctx
@@ -995,10 +1043,233 @@ fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<OtherBurst
                 .unwrap_or(NO_SURCHARGE),
             output: fixed_mana_output_of_chain(ability).filter(|supply| supply.total() > 0),
             is_hand_exile: true,
+            recast: false,
         });
     }
     bursts.sort_by_key(|burst| burst.cost.mana_value());
-    bursts
+    let (recasts, recasts_unknown) = burst_recasts(ctx, ritual, &bursts);
+    bursts.extend(recasts);
+    bursts.sort_by_key(|burst| burst.cost.mana_value());
+    Bursts {
+        list: bursts,
+        recasts_unknown,
+    }
+}
+
+/// The most other rituals whose recasts [`burst_recasts`] reads.
+const MAX_RECAST_RITUALS: usize = 4;
+
+/// CR 608.2n: the casts again in this window of the ritual and of the
+/// cheapest [`MAX_RECAST_RITUALS`] other rituals among `bursts` that add a
+/// known amount, once each has resolved ([`card_recasts`]), and whether a
+/// recast may add mana they leave out. The ritual's are read on the state
+/// once it has resolved ([`RitualCast::after_ritual`]), the others' on one
+/// more copy of that state, made at the expense of the ritual's copies, with
+/// them in their owners' graveyards too. A state not known leaves the
+/// recasts it is read for out.
+fn burst_recasts(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    bursts: &[OtherBurst],
+) -> (Vec<OtherBurst>, bool) {
+    let mut recasts = Vec::new();
+    let Some(resolved) = ritual.after_ritual(ctx) else {
+        return (recasts, true);
+    };
+    let mut unknown = false;
+    // A spell that grants mana abilities adds nothing more cast again once
+    // the sources it grants to are tapped.
+    if let Some(obj) = ctx
+        .state
+        .objects
+        .get(&ritual.id)
+        .filter(|obj| is_ritual_parts(&obj.card_types.core_types, &obj.abilities))
+    {
+        unknown |= card_recasts(
+            ctx,
+            ritual,
+            (obj, &ritual.cost, ritual.output),
+            resolved,
+            &mut recasts,
+        );
+    }
+    let others: Vec<(&GameObject, &ManaCost, ManaSupply)> = bursts
+        .iter()
+        .filter(|burst| !burst.is_hand_exile)
+        .filter_map(|burst| {
+            Some((
+                ctx.state.objects.get(&burst.id)?,
+                &burst.cost,
+                burst.output?,
+            ))
+        })
+        .take(MAX_RECAST_RITUALS)
+        .collect();
+    if others.is_empty() {
+        return (recasts, unknown);
+    }
+    let Some(mut copy) = ritual.clones.copy(resolved) else {
+        return (recasts, true);
+    };
+    for &(obj, _, _) in &others {
+        if obj.zone != Zone::Graveyard
+            && move_scratch_card(&mut copy, obj.id, obj.owner, obj.zone, Zone::Graveyard).is_none()
+        {
+            unknown = true;
+        }
+    }
+    for card in others {
+        unknown |= card_recasts(ctx, ritual, card, &copy, &mut recasts);
+    }
+    (recasts, unknown)
+}
+
+/// CR 608.2n: the casts again in this window of `card`, a ritual of the AI's
+/// cast for a cost that adds a known amount, once it has resolved into its
+/// owner's graveyard, each a burst pushed onto `recasts`, read on
+/// `resolved`, a state with it there. A replacement that may put it
+/// elsewhere ([`may_skip_the_graveyard`]) leaves it no recast from there.
+/// From there it is cast once more with flashback (CR 702.34a), harmonize
+/// (CR 702.180a), jump-start (CR 702.133a: discarding another card), or a
+/// permission to cast it from there (CR 601.3), and once for each payment
+/// of escape (CR 702.138a, [`escape_payments`]) or each land card in hand
+/// to discard for retrace (CR 702.81a). Cast with buyback, it returns to
+/// its owner's hand instead (CR 702.27a), to be bought back again as often
+/// as the buyback cost is paid. A card cast now from its graveyard stays
+/// there only for escape or retrace, its cast now the first. The way that
+/// nets the most mana is taken, at most [`MAX_FOLLOW_UP_CASTS`] casts, each
+/// at the price of the first ([`SurchargePricing`]). Whether a way's price
+/// is not known, or a way that adds more than it costs has casts left past
+/// that cap.
+fn card_recasts(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    (obj, cost, output): (&GameObject, &ManaCost, ManaSupply),
+    resolved: &GameState,
+    recasts: &mut Vec<OtherBurst>,
+) -> bool {
+    let pricing = SurchargePricing::for_card(ritual, obj);
+    let in_graveyard = usize::from(obj.zone == Zone::Graveyard);
+    let mut ways: Vec<(usize, Option<ManaCost>)> = Vec::new();
+    if !may_skip_the_graveyard(ctx, obj) {
+        let own_cast = spell_cast_record(obj, None, obj.zone);
+        let from_graveyard = |printed: ManaCost| {
+            let prior = std::slice::from_ref(&own_cast);
+            pricing.cost_from(ctx, Zone::Graveyard, cost, printed, &NO_SURCHARGE, prior)
+        };
+        if in_graveyard == 0 {
+            match effective_flashback_cost(resolved, obj.id) {
+                Some(FlashbackCost::Mana(mana)) => ways.push((1, from_graveyard(mana))),
+                Some(FlashbackCost::NonMana(other))
+                    if cost_payments(ctx, obj, None, &other, ritual.id) > 0 =>
+                {
+                    let mana = activation_mana_cost(&other).unwrap_or(NO_SURCHARGE);
+                    ways.push((1, from_graveyard(mana)));
+                }
+                Some(FlashbackCost::NonMana(_)) | None => {}
+            }
+            if let Some(mana) = effective_harmonize_cost(resolved, obj.id) {
+                ways.push((1, from_graveyard(mana)));
+            }
+            if object_has_effective_keyword_kind(resolved, obj.id, KeywordKind::JumpStart)
+                && other_hand_cards(ctx, obj, ritual.id).next().is_some()
+            {
+                ways.push((1, from_graveyard(obj.mana_cost.clone())));
+            }
+        }
+        if let Some((mana, exile)) = effective_escape_data(resolved, obj.id) {
+            let payments =
+                usize::try_from(escape_payments(ctx, obj, &exile, ritual)).unwrap_or(usize::MAX);
+            ways.push((payments.saturating_sub(in_graveyard), from_graveyard(mana)));
+        }
+        if object_has_effective_keyword_kind(resolved, obj.id, KeywordKind::Retrace) {
+            let lands = other_land_cards_in_hand(ctx, obj, ritual.id);
+            let printed = obj.mana_cost.clone();
+            ways.push((lands.saturating_sub(in_graveyard), from_graveyard(printed)));
+        }
+        if ways.is_empty()
+            && in_graveyard == 0
+            && spell_objects_available_to_cast(resolved, ctx.ai_player).contains(&obj.id)
+        {
+            ways.push((1, from_graveyard(obj.mana_cost.clone())));
+        }
+    }
+    if in_graveyard == 0 {
+        for keyword in effective_keyword_instances(ctx.state, obj.id, KeywordKind::Unknown) {
+            let Keyword::Buyback(buyback) = keyword else {
+                continue;
+            };
+            let (mana, payments) = match &buyback {
+                BuybackCost::Mana(mana) => (mana.clone(), u32::MAX),
+                BuybackCost::NonMana(other) => (
+                    activation_mana_cost(other).unwrap_or(NO_SURCHARGE),
+                    cost_payments(ctx, obj, None, other, ritual.id),
+                ),
+            };
+            let payments = usize::try_from(payments).unwrap_or(usize::MAX);
+            ways.push((payments, pricing.spell_cost(ctx, cost, &mana)));
+        }
+    }
+    let adds = output.total();
+    let mut unknown = false;
+    let mut best: Option<(u32, usize, ManaCost)> = None;
+    for (casts, price) in ways {
+        let Some(price) = price else {
+            unknown = true;
+            continue;
+        };
+        let Some(net) = adds.checked_sub(price.mana_value()).filter(|&net| net > 0) else {
+            continue;
+        };
+        unknown |= casts > MAX_FOLLOW_UP_CASTS;
+        let casts = casts.min(MAX_FOLLOW_UP_CASTS);
+        let gain = net.saturating_mul(u32::try_from(casts).unwrap_or(u32::MAX));
+        if best.as_ref().is_none_or(|(most, _, _)| gain > *most) {
+            best = Some((gain, casts, price));
+        }
+    }
+    if let Some((_, casts, price)) = best {
+        recasts.extend((0..casts).map(|_| OtherBurst {
+            id: obj.id,
+            cost: price.clone(),
+            output: Some(output),
+            is_hand_exile: false,
+            recast: true,
+        }));
+    }
+    unknown
+}
+
+/// CR 614.1a + CR 616.1: whether a replacement effect may put `obj`
+/// somewhere other than its owner's graveyard as it would be put there
+/// ("exile it instead"): its own, a permanent's, one in the command zone,
+/// or one a resolved spell or ability created, that applies to it.
+fn may_skip_the_graveyard(ctx: &PolicyContext<'_>, obj: &GameObject) -> bool {
+    let redirects = |host: ObjectId, definition: &ReplacementDefinition| {
+        matches!(
+            definition.event,
+            ReplacementEvent::Moved | ReplacementEvent::ChangeZone
+        ) && definition.destination_zone == Some(Zone::Graveyard)
+            && definition.valid_card.as_ref().is_none_or(|filter| {
+                matches_target_filter(
+                    ctx.state,
+                    obj.id,
+                    filter,
+                    &FilterContext::from_source(ctx.state, host),
+                )
+            })
+    };
+    let hosted = active_replacements(ctx.state).any(|(_, host, definition)| {
+        (host.id == obj.id || matches!(host.zone, Zone::Battlefield | Zone::Command))
+            && redirects(host.id, definition)
+    });
+    hosted
+        || ctx
+            .state
+            .pending_damage_replacements
+            .iter()
+            .filter(|definition| !definition.is_consumed)
+            .any(|definition| redirects(definition.source_object.unwrap_or(obj.id), definition))
 }
 
 /// Whether the AI may now cast something other than `ritual` that is no pure
@@ -4740,7 +5011,8 @@ fn creature_after_adventure(
 /// CR 702.138a: how many times the AI's graveyard pays `cost`, the non-mana
 /// part of `obj`'s escape cost, one escape after another: each exile of a
 /// fixed number of other cards there takes that many of them, with the
-/// cards the ritual adds once it resolves ([`ritual_graveyard_cards`]); any
+/// cards the ritual adds once it resolves ([`ritual_graveyard_cards`]), the
+/// ritual itself not one of them for its own escape; any
 /// other part is paid as often as [`cost_payments`] counts.
 fn escape_payments(
     ctx: &PolicyContext<'_>,
@@ -4765,9 +5037,12 @@ fn escape_payments(
                 .iter()
                 .filter(|&&id| id != obj.id)
                 .count();
+            // The ritual's own escape exiles cards other than it.
+            let own = obj.id == ritual.id && ritual_joins_the_graveyard(ctx, ritual);
             u32::try_from(others)
                 .unwrap_or(u32::MAX)
                 .saturating_add(ritual_graveyard_cards(ctx, ritual))
+                .saturating_sub(u32::from(own))
                 .checked_div(*count)
                 .unwrap_or(u32::MAX)
         }
@@ -5667,19 +5942,23 @@ fn collect_special_action_sinks(
 /// ([`off_battlefield_cast_payoffs`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct OffBoardCastPayoffs {
-    /// A cast payoff of the AI's: an emblem's (CR 114.4) or a delayed
-    /// trigger's (CR 603.7a) that does something other than copy the spell,
-    /// whether or not it copies it too.
+    /// A cast payoff of the AI's: an emblem's (CR 114.4), a trigger's that
+    /// functions in the command zone (CR 113.6b), or a delayed trigger's
+    /// (CR 603.7a) that does something other than copy the spell, whether or
+    /// not it copies it too.
     pays_off: bool,
     /// A delayed trigger, anyone's, that copies the spell (CR 707.10).
     copies: bool,
 }
 
 /// CR 114.4 + CR 603.7a: the cast payoffs off the battlefield that casting
-/// `ritual` triggers: an emblem the AI controls in the command zone that
-/// pays off casts ([`object_pays_off_casts`]), not a commander or other card
-/// there, and each delayed trigger, of any player's, waiting for a spell
-/// cast that the ritual's cast matches ([`delayed_cast_trigger_matches`]).
+/// `ritual` triggers: an object the AI controls in the command zone that is
+/// an emblem paying off casts ([`object_pays_off_casts`]), or has a cast
+/// payoff trigger stated to function there (CR 113.6b + CR 113.6p: a
+/// commander's or plane's that names the command zone), not a commander's
+/// that functions only on the battlefield, and each delayed trigger, of any
+/// player's, waiting for a spell cast that the ritual's cast matches
+/// ([`delayed_cast_trigger_matches`]).
 /// One that copies the spell copies the ritual; one of the AI's that does
 /// anything else as well pays off the cast.
 /// `None`, the ritual unassessed, past [`MAX_SINK_SCAN_OBJECTS`] objects in
@@ -5699,8 +5978,15 @@ fn off_battlefield_cast_payoffs(
             .command_zone
             .iter()
             .filter_map(|id| ctx.state.objects.get(id))
+            .filter(|obj| obj.controller == ctx.ai_player)
             .any(|obj| {
-                obj.is_emblem && obj.controller == ctx.ai_player && object_pays_off_casts(obj)
+                let in_command_zone = obj
+                    .trigger_definitions
+                    .iter_unchecked()
+                    .map(|entry| &entry.definition)
+                    .filter(|definition| trigger_opts_in_to_command_zone(definition));
+                (obj.is_emblem && object_pays_off_casts(obj))
+                    || is_cast_payoff_parts(in_command_zone)
             }),
         copies: false,
     };
@@ -15768,6 +16054,16 @@ You can spend mana of any type to cast creature spells.";
     /// command zone that draws a card for each instant it casts, an emblem
     /// when `is_emblem`.
     fn command_zone_payoff_verdict(controller: PlayerId, is_emblem: bool) -> PolicyVerdict {
+        command_zone_trigger_verdict(controller, is_emblem, &[])
+    }
+
+    /// [`command_zone_payoff_verdict`] with the draw trigger stated to
+    /// function in `trigger_zones`.
+    fn command_zone_trigger_verdict(
+        controller: PlayerId,
+        is_emblem: bool,
+        trigger_zones: &[Zone],
+    ) -> PolicyVerdict {
         let mut payoff = None;
         let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
             payoff = Some(
@@ -15789,6 +16085,10 @@ You can spend mana of any type to cast creature spells.";
         let obj = state.objects.get_mut(&payoff).unwrap();
         obj.zone = Zone::Command;
         obj.is_emblem = is_emblem;
+        if !trigger_zones.is_empty() {
+            let trigger = obj.trigger_definitions.get_mut(0).unwrap();
+            trigger.definition.trigger_zones = trigger_zones.to_vec();
+        }
         verdict_offering(&state, ritual, &offers)
     }
 
@@ -16289,5 +16589,383 @@ You can spend mana of any type to cast creature spells.";
         };
         assert_neutral(verdict(true), "ritual_sink_unassessed");
         assert_rejected_at(verdict(false), "ritual_no_sink", 3);
+    }
+
+    /// CR 113.6b + CR 113.6p: an object of the AI's in the command zone, no
+    /// emblem, whose draw trigger is stated to function there pays off Dark
+    /// Ritual's cast, so it is kept; an opponent's doesn't, and one whose
+    /// trigger functions only on the battlefield is no payoff.
+    #[test]
+    fn a_command_zone_trigger_that_functions_there_keeps_the_ritual() {
+        let verdict = |controller: PlayerId, zones: &[Zone]| {
+            command_zone_trigger_verdict(controller, false, zones)
+        };
+        assert_neutral(
+            verdict(AI, &[Zone::Command, Zone::Battlefield]),
+            "ritual_sink_cast_payoff",
+        );
+        assert_rejected_at(
+            verdict(OPPONENT, &[Zone::Command, Zone::Battlefield]),
+            "ritual_no_sink",
+            3,
+        );
+        assert_rejected_at(verdict(AI, &[Zone::Battlefield]), "ritual_no_sink", 3);
+    }
+
+    const FLASHBACK_GRANT_TEXT: &str = "Each instant and sorcery card in your graveyard has flashback. The flashback cost is equal to that card's mana cost.";
+    const ESCAPE_GRANT_TEXT: &str = "Each nonland card in your graveyard has escape. The escape cost is equal to the card's mana cost plus exile three other cards from your graveyard.";
+    const EXILE_INSTEAD_TEXT: &str =
+        "If a card or token would be put into a graveyard from anywhere, exile it instead.";
+    const OPPONENTS_EXILE_INSTEAD_TEXT: &str =
+        "If a card would be put into an opponent's graveyard from anywhere, exile it instead.";
+
+    /// [`land_board`] with an enchantment of the AI's with `grant` on the
+    /// battlefield.
+    fn granted_board(
+        grant: &str,
+        lands: &[(ManaColor, usize)],
+        stage: impl FnOnce(&mut GameScenario) -> Vec<ObjectId>,
+    ) -> (GameState, ObjectId, Vec<GameAction>) {
+        land_board(lands, |scenario| {
+            scenario.add_enchantment_from_oracle(P0, "Grant", grant);
+            stage(scenario)
+        })
+    }
+
+    /// Puts `card`, in the AI's hand, into its graveyard.
+    fn put_into_graveyard(state: &mut GameState, card: ObjectId) {
+        state.players[0].hand.retain(|id| *id != card);
+        state.graveyard_of_mut(P0).push_back(card);
+        state.objects.get_mut(&card).unwrap().zone = Zone::Graveyard;
+    }
+
+    /// A five-mana creature, `{3}{B}{B}`.
+    fn add_five_drop(scenario: &mut GameScenario) -> ObjectId {
+        scenario
+            .add_creature_to_hand(P0, "Five Drop", 5, 5)
+            .with_mana_cost(cost(3, vec![ManaCostShard::Black, ManaCostShard::Black]))
+            .id()
+    }
+
+    /// CR 608.2n + CR 702.34a: with every instant in the AI's graveyard
+    /// given flashback at its mana cost, Dark Ritual resolves there and is
+    /// cast again for `{B}`, so two Swamps reach six: it is kept beside
+    /// Duress and a `{4}{B}{B}` creature, and rejected beside Duress alone,
+    /// which the Swamps pay. On a Swamp it reaches five, short of that
+    /// creature, and with nothing else in hand there is no sink.
+    #[test]
+    fn a_flashback_grant_recasts_the_ritual_into_its_reach() {
+        let verdict = |swamps: usize, six_drop: bool| {
+            let (state, ritual, offers) = granted_board(
+                FLASHBACK_GRANT_TEXT,
+                &[(ManaColor::Black, swamps)],
+                |scenario| {
+                    if six_drop {
+                        add_six_drop(scenario, ManaCostShard::Black);
+                    }
+                    if swamps > 1 {
+                        vec![add_duress(scenario)]
+                    } else {
+                        Vec::new()
+                    }
+                },
+            );
+            let mut resolved = state.clone();
+            put_into_graveyard(&mut resolved, ritual);
+            assert!(
+                matches!(
+                    effective_flashback_cost(&resolved, ritual),
+                    Some(FlashbackCost::Mana(_))
+                ),
+                "reach guard: the grant gives the ritual flashback in the graveyard"
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(2, true), "ritual_sink_present");
+        assert_rejected(verdict(2, false), "ritual_sink_unneeded");
+        assert_rejected_at(verdict(1, false), "ritual_no_sink", 5);
+        assert_rejected_at(verdict(1, true), "ritual_no_sink", 5);
+    }
+
+    /// CR 106.4 + CR 601.2h: on a Swamp and an Island, Dark Ritual and its
+    /// flashback reach six with the Island's `{U}` beside black, so a
+    /// `{4}{U}` creature is a sink and a `{4}{U}{U}` one is not.
+    #[test]
+    fn a_recast_ritual_pays_only_the_colours_it_and_the_lands_make() {
+        let verdict = |pips: Vec<ManaCostShard>| {
+            let (state, ritual, offers) = granted_board(
+                FLASHBACK_GRANT_TEXT,
+                &[(ManaColor::Black, 1), (ManaColor::Blue, 1)],
+                |scenario| {
+                    scenario
+                        .add_creature_to_hand(P0, "Drake", 5, 5)
+                        .with_mana_cost(cost(4, pips));
+                    Vec::new()
+                },
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(vec![ManaCostShard::Blue]), "ritual_sink_present");
+        assert_rejected_at(
+            verdict(vec![ManaCostShard::Blue, ManaCostShard::Blue]),
+            "ritual_no_sink",
+            6,
+        );
+    }
+
+    /// CR 702.34a: Dark Ritual cast now from the graveyard by flashback is
+    /// exiled as it resolves, so it is not cast again, and a `{3}{B}{B}`
+    /// creature stays beyond its reach of three on a Swamp.
+    #[test]
+    fn a_ritual_cast_by_flashback_is_not_recast() {
+        let (mut state, ritual, offers) =
+            granted_board(FLASHBACK_GRANT_TEXT, &[(ManaColor::Black, 1)], |scenario| {
+                add_five_drop(scenario);
+                Vec::new()
+            });
+        put_into_graveyard(&mut state, ritual);
+        assert_rejected_at(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_no_sink",
+            3,
+        );
+    }
+
+    /// CR 614.1a: a replacement that exiles a card instead of putting it into
+    /// the AI's graveyard keeps Dark Ritual out of it, so the flashback grant
+    /// doesn't recast it and a `{3}{B}{B}` creature stays beyond its reach of
+    /// three on a Swamp. One that exiles only an opponent's cards, the AI's
+    /// own, leaves the recast to reach five, and the ritual is kept; the
+    /// same under an opponent's control exiles the AI's.
+    #[test]
+    fn a_replacement_that_exiles_the_ritual_leaves_no_recast() {
+        let verdict = |text: &str, controller: PlayerId| {
+            let (state, ritual, offers) =
+                granted_board(FLASHBACK_GRANT_TEXT, &[(ManaColor::Black, 1)], |scenario| {
+                    scenario.add_enchantment_from_oracle(controller, "Exiler", text);
+                    add_five_drop(scenario);
+                    Vec::new()
+                });
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_rejected_at(verdict(EXILE_INSTEAD_TEXT, AI), "ritual_no_sink", 3);
+        assert_neutral(
+            verdict(OPPONENTS_EXILE_INSTEAD_TEXT, AI),
+            "ritual_sink_present",
+        );
+        assert_rejected_at(
+            verdict(OPPONENTS_EXILE_INSTEAD_TEXT, OPPONENT),
+            "ritual_no_sink",
+            3,
+        );
+    }
+
+    /// CR 702.138a: with every nonland card in the AI's graveyard given
+    /// escape for its mana cost and three other cards, Dark Ritual escapes
+    /// once it has resolved when three land cards lie there with it, so a
+    /// Swamp reaches five and a `{3}{B}{B}` creature keeps it; with two it
+    /// can't escape and stays at three. Cast now from the graveyard, its
+    /// cast is the first escape: three cards leave none to escape again,
+    /// and six one more.
+    #[test]
+    fn an_escape_grant_recasts_the_ritual_while_its_graveyard_pays() {
+        let verdict = |land_cards: usize, from_graveyard: bool| {
+            let (mut state, ritual, offers) =
+                granted_board(ESCAPE_GRANT_TEXT, &[(ManaColor::Black, 1)], |scenario| {
+                    for _ in 0..land_cards {
+                        scenario.add_land_to_graveyard(P0, "Spent Land");
+                    }
+                    add_five_drop(scenario);
+                    Vec::new()
+                });
+            if from_graveyard {
+                put_into_graveyard(&mut state, ritual);
+            }
+            let mut resolved = state.clone();
+            if !from_graveyard {
+                put_into_graveyard(&mut resolved, ritual);
+            }
+            assert!(
+                effective_escape_data(&resolved, ritual).is_some(),
+                "reach guard: the grant gives the ritual escape in the graveyard"
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(3, false), "ritual_sink_present");
+        assert_rejected_at(verdict(2, false), "ritual_no_sink", 3);
+        assert_rejected_at(verdict(3, true), "ritual_no_sink", 3);
+        assert_neutral(verdict(6, true), "ritual_sink_present");
+    }
+
+    /// CR 702.27a: Dark Ritual with buyback `{1}` returns to hand to be cast
+    /// again for `{1}{B}`, a mana more than it costs each time, so a Swamp
+    /// reaches a `{4}{B}{B}` creature through eight recasts. With buyback
+    /// `{2}` it adds no more than it costs and stays at three, unless a
+    /// static making instants cost `{1}` less brings the price under its
+    /// output. Bought back past eight casts it may reach anything, so a
+    /// `{10}{B}{B}` creature beyond the eight leaves it unassessed.
+    #[test]
+    fn a_buyback_ritual_recasts_while_buying_it_back_nets_mana() {
+        let verdict = |buyback: &str, reducer: bool, generic: u32| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            if reducer {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Reducer",
+                    "Instant spells you cast cost {1} less to cast.",
+                );
+            }
+            let text = format!("Buyback {buyback}\n{DARK_RITUAL_TEXT}");
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Bought Ritual", true, &text)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario
+                .add_creature_to_hand(P0, "Big", 6, 6)
+                .with_mana_cost(cost(
+                    generic,
+                    vec![ManaCostShard::Black, ManaCostShard::Black],
+                ));
+            let state = scenario.build().state().clone();
+            assert!(
+                effective_keyword_instances(&state, ritual, KeywordKind::Unknown)
+                    .iter()
+                    .any(|keyword| matches!(keyword, Keyword::Buyback(_))),
+                "reach guard: buyback parses"
+            );
+            verdict_offering(&state, ritual, &[])
+        };
+        assert_neutral(verdict("{1}", false, 4), "ritual_sink_present");
+        assert_rejected_at(verdict("{2}", false, 4), "ritual_no_sink", 3);
+        assert_neutral(verdict("{2}", true, 4), "ritual_sink_present");
+        assert_neutral(verdict("{1}", false, 10), "ritual_sink_unassessed");
+    }
+
+    /// CR 106.4 + CR 608.2n: on a Swamp with the flashback grant, two Dark
+    /// Rituals and their flashbacks reach nine, so a `{7}{B}{B}` creature
+    /// keeps the first; a lone Dark Ritual and its flashback reach five.
+    #[test]
+    fn another_chained_ritual_is_recast_too() {
+        let nine_drop = |scenario: &mut GameScenario| {
+            scenario.add_enchantment_from_oracle(P0, "Grant", FLASHBACK_GRANT_TEXT);
+            scenario
+                .add_creature_to_hand(P0, "Huge", 9, 9)
+                .with_mana_cost(cost(7, vec![ManaCostShard::Black, ManaCostShard::Black]));
+            Vec::new()
+        };
+        assert_neutral(two_ritual_verdict(1, nine_drop), "ritual_sink_present");
+        let (state, ritual, offers) =
+            granted_board(FLASHBACK_GRANT_TEXT, &[(ManaColor::Black, 1)], |scenario| {
+                scenario
+                    .add_creature_to_hand(P0, "Huge", 9, 9)
+                    .with_mana_cost(cost(7, vec![ManaCostShard::Black, ManaCostShard::Black]));
+                Vec::new()
+            });
+        assert_rejected_at(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_no_sink",
+            5,
+        );
+    }
+
+    const ONCE_FROM_GRAVEYARD_TEXT: &str = "Once during each of your turns, you may cast an instant or sorcery spell from your graveyard. If a spell cast this way would be put into your graveyard, exile it instead.";
+
+    /// CR 601.3 + CR 608.2n: a permission to cast an instant from the AI's
+    /// graveyard once each turn lets Dark Ritual be cast again from there
+    /// for `{B}`, so a Swamp reaches five: a `{3}{B}{B}` creature keeps it,
+    /// and a `{4}{B}{B}` one, which a second recast would reach, does not.
+    #[test]
+    fn a_graveyard_cast_permission_recasts_the_ritual_once() {
+        let verdict = |six_drop: bool| {
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                scenario.add_creature_from_oracle(P0, "Permitter", 1, 1, ONCE_FROM_GRAVEYARD_TEXT);
+                if six_drop {
+                    add_six_drop(scenario, ManaCostShard::Black);
+                } else {
+                    add_five_drop(scenario);
+                }
+                Vec::new()
+            });
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(false), "ritual_sink_present");
+        assert_rejected_at(verdict(true), "ritual_no_sink", 5);
+    }
+
+    /// CR 608.2n: another ritual is cast again only after its own cast. One
+    /// that costs `{4}{B}{B}`, beyond Dark Ritual's reach of three on a
+    /// Swamp, is never cast, so its flashback for `{B}` is not chained and a
+    /// `{4}{B}{B}` creature stays out of reach.
+    #[test]
+    fn a_recast_follows_its_cards_own_cast() {
+        let mut other = None;
+        let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            other = Some(
+                scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Costly Ritual",
+                        true,
+                        "Add {B}{B}{B}{B}.\nFlashback {B}",
+                    )
+                    .with_mana_cost(cost(4, vec![ManaCostShard::Black, ManaCostShard::Black]))
+                    .id(),
+            );
+            add_six_drop(scenario, ManaCostShard::Black);
+            Vec::new()
+        });
+        assert!(
+            effective_flashback_cost(&state, other.unwrap()).is_some(),
+            "reach guard: flashback parses"
+        );
+        assert_rejected_at(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_no_sink",
+            3,
+        );
+    }
+
+    /// CR 702.34a: a `{B}` ritual adding `{B}{B}{B}` with flashback `{1}{B}`
+    /// is cast again for its flashback cost, not its mana cost, so a Swamp
+    /// reaches four: a `{2}{B}{B}` creature keeps it, and a `{3}{B}{B}` one
+    /// is no sink.
+    #[test]
+    fn a_printed_flashback_recasts_the_ritual_at_its_flashback_cost() {
+        let verdict = |five_drop: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Encore Ritual",
+                    true,
+                    &format!("{DARK_RITUAL_TEXT}\nFlashback {{1}}{{B}}"),
+                )
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            if five_drop {
+                add_five_drop(&mut scenario);
+            } else {
+                scenario
+                    .add_creature_to_hand(P0, "Four Drop", 4, 4)
+                    .with_mana_cost(cost(2, vec![ManaCostShard::Black, ManaCostShard::Black]));
+            }
+            let state = scenario.build().state().clone();
+            let mut resolved = state.clone();
+            put_into_graveyard(&mut resolved, ritual);
+            assert!(
+                matches!(
+                    effective_flashback_cost(&resolved, ritual),
+                    Some(FlashbackCost::Mana(_))
+                ),
+                "reach guard: flashback parses"
+            );
+            verdict_offering(&state, ritual, &[])
+        };
+        assert_neutral(verdict(false), "ritual_sink_present");
+        assert_rejected_at(verdict(true), "ritual_no_sink", 4);
     }
 }
