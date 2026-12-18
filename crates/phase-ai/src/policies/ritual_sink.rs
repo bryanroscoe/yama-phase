@@ -113,12 +113,13 @@
 //!   return), and a card off the battlefield is one sink however it is cast
 //!   or activated. Mana abilities are never sinks (CR 605.1a: they make
 //!   mana, they do not spend it), sorcery-speed activations count only
-//!   in our own main phase, mirroring the spell scan, and a `{T}` one only
-//!   on an untapped permanent (CR 107.5). One that taps its permanent and
-//!   adds up when repeated needs the ritual too when an untapper of the
-//!   AI's, an ability or a spell, lets it be activated again for more than
-//!   the sources pay and no more than the ritual reaches (CR 701.26b,
-//!   `untaps_buy_another_activation`).
+//!   in our own main phase unless the board lets them be activated as an
+//!   instant, a `{T}` one only on an untapped permanent (CR 107.5), a `{Q}`
+//!   one only on a tapped one (CR 107.6), and neither on a summoning-sick
+//!   creature (CR 302.6). A `{T}` ability needs the ritual too when an
+//!   untapper of the AI's, an ability or a spell, lets it be activated again,
+//!   or at all on a tapped permanent, for more than the sources pay and no
+//!   more than the ritual reaches (CR 701.26b, `untaps_need_the_ritual`).
 //! * A special action that costs mana is a sink too (CR 116.2): turning a
 //!   face-down permanent face up for its morph, megamorph or disguise cost or
 //!   a manifested creature card's mana cost, and foretelling a card from hand
@@ -288,7 +289,7 @@ use engine::game::casting::{
     object_permits_non_controller_activation, spell_objects_available_to_cast,
     DisplayAlternativeSpellCast,
 };
-use engine::game::combat::get_valid_attacker_ids;
+use engine::game::combat::{get_valid_attacker_ids, has_summoning_sickness};
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::functioning_abilities::{
@@ -318,7 +319,8 @@ use engine::types::ability::{
     ManaSpendPermission, ModalChoice, PreventionAmount, PtValue, QuantityExpr, ResolvedAbility,
     SacrificeCost, SacrificeRequirement, SpellContext, StackAbilityKind, StaticDefinition,
     TapCreaturesRequirement, TapStateChange, TargetChoiceTiming, TargetFilter, TargetRef,
-    TriggerConstraint, TriggerDefinition, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
+    TriggerConstraint, TriggerDefinition, TriggerDefinitionRef, TriggerLimitSpend,
+    EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
@@ -1471,12 +1473,13 @@ struct ActivationBoard {
     untappers: OnceCell<Vec<Untapper>>,
 }
 
-/// A trigger of a permanent of the AI's ([`ActivationBoard`]): the permanent
-/// and the trigger.
+/// A trigger of a permanent of the AI's ([`ActivationBoard`]): the permanent,
+/// the trigger, and the key its turn limit is spent under ([`trigger_turn_cap`]).
 #[derive(Debug, Clone)]
 struct BoardTrigger {
     source: ObjectId,
     trigger: TriggerDefinition,
+    ledger: TriggerDefinitionRef,
 }
 
 impl BoardTrigger {
@@ -1495,7 +1498,7 @@ impl ActivationBoard {
     /// the assessment.
     fn untappers(&self, ctx: &PolicyContext<'_>, ritual: ObjectId) -> &[Untapper] {
         self.untappers
-            .get_or_init(|| collect_untappers(ctx, ritual))
+            .get_or_init(|| collect_untappers(ctx, self, ritual))
     }
 
     fn read(&mut self, definition: &StaticDefinition) {
@@ -1763,6 +1766,10 @@ impl RitualCast {
                         triggers.push(BoardTrigger {
                             source: card.id,
                             trigger: trigger.clone(),
+                            ledger: card
+                                .trigger_definition_ref(entry)
+                                .limit_ledger_ref(trigger)
+                                .into_owned(),
                         });
                     }
                 }
@@ -2254,6 +2261,8 @@ fn assess_sinks_in(
     if sinks.is_empty() {
         return if pays_off_casts() {
             RitualAssessment::Needed("ritual_sink_cast_payoff")
+        } else if untaps_need_the_ritual(ctx, ritual, pass) {
+            RitualAssessment::Needed("ritual_sink_untap_repeat")
         } else if ctx.deadline_expired() {
             RitualAssessment::Unassessed
         } else {
@@ -2492,6 +2501,10 @@ enum SinkDemand {
 /// cannot pay now needs the ritual on its own, and one it can pay is one more
 /// price a set may take.
 ///
+/// When none of that needs it, a `{T}` ability an untapper lets the AI
+/// activate more often only with the ritual does ([`untaps_need_the_ritual`]),
+/// weighed last since its probes share the budget.
+///
 /// A sink is live unless it is a spell with nothing to answer now
 /// ([`super::effect_timing::reactive_spell_is_idle_in`], in the ritual's combat window), or a card
 /// the seat holds for a combo it is putting together
@@ -2537,23 +2550,39 @@ fn sink_needing_the_ritual(
     {
         return needed(repeated);
     }
-    if live
-        .iter()
-        .any(|sink| untaps_buy_another_activation(ctx, ritual, sink, pass))
-    {
-        return Some(RitualAssessment::Needed("ritual_sink_untap_repeat"));
-    }
     if let Some(unoffered) = live
         .iter()
         .find(|sink| !sink_offered_now(ctx, ritual, sink))
     {
         return needed(unoffered);
     }
+    if let Some(assessment) = priced_sets_need_the_ritual(ctx, ritual, &live, pass) {
+        return Some(assessment);
+    }
+    untaps_need_the_ritual(ctx, ritual, pass)
+        .then_some(RitualAssessment::Needed("ritual_sink_untap_repeat"))
+}
+
+/// The priced half of [`sink_needing_the_ritual`]: the `live` sinks' ward
+/// prices and the sets they make.
+fn priced_sets_need_the_ritual(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    live: &[&Sink],
+    pass: &SinkPass<'_>,
+) -> Option<RitualAssessment> {
+    let SinkPass {
+        available,
+        reach,
+        colors,
+        ..
+    } = *pass;
+    let needed = |sink: &Sink| Some(RitualAssessment::Needed(sink.kind));
     let Some(warded) = warded_opposing_permanents(ctx) else {
         return Some(RitualAssessment::Unassessed);
     };
     let mut priced: Vec<PricedSink> = Vec::with_capacity(live.len());
-    for sink in &live {
+    for sink in live {
         if ctx.deadline_expired() {
             return Some(RitualAssessment::Unassessed);
         }
@@ -2665,24 +2694,29 @@ struct Untapper {
     cost: ManaCost,
     /// What it untaps, read from `source`.
     filter: TargetFilter,
-    /// Whether it is had once in this window: a spell (CR 608.2n), or an
-    /// ability whose cost spends its source or that is activated only once.
-    one_shot: bool,
+    /// How many times it may untap this turn: a spell once (CR 608.2n), and
+    /// an ability as often as its non-mana costs are paid ([`cost_payments`]:
+    /// once when they tap, untap or otherwise spend its source) and its turn
+    /// limit allows ([`activation_uses_left`]).
+    uses: u32,
+    /// Whether paying for it spends its source ([`cost_spends_source`]), so it
+    /// can't untap that source for another activation.
+    spends_source: bool,
 }
-
-/// The most one-shot untappers [`untaps_buy_another_activation`] strings
-/// together after one activation.
-const MAX_UNTAP_CHAIN: usize = 4;
 
 /// The AI's untappers in this window, read once per assessment
 /// ([`ActivationBoard::untappers`]): each activated ability of a permanent
-/// it controls that untaps a permanent, isn't a mana ability, is legal now
-/// (an "activate only as a sorcery" one in the AI's own main phase,
-/// CR 602.5d; a `{T}` one on an untapped permanent, CR 602.2), and whose
-/// non-mana costs [`cost_payments`] counts paid, at its effective cost; and
-/// each spell the AI may cast now that untaps one and adds no mana, not a
-/// card it holds for a combo, at what it costs now.
-fn collect_untappers(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<Untapper> {
+/// it controls that untaps a permanent, isn't a mana ability, may be
+/// activated in this window ([`activation_timing_allows`]) and whose source
+/// can pay its `{T}` or `{Q}` ([`pays_its_own_tap_symbols`]), at its
+/// effective cost; and each spell the AI may cast now that untaps one, adds
+/// no mana, has a mana cost (CR 118.6) and an additional cost [`cost_payments`]
+/// counts paid, and isn't a card it holds for a combo, at what it costs now.
+fn collect_untappers(
+    ctx: &PolicyContext<'_>,
+    board: &ActivationBoard,
+    ritual: ObjectId,
+) -> Vec<Untapper> {
     let untaps = |ability: &AbilityDefinition| {
         collect_chain_effects(ability)
             .into_iter()
@@ -2705,14 +2739,10 @@ fn collect_untappers(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<Untapper>
         .filter(|obj| obj.controller == ctx.ai_player)
     {
         for (index, ability) in obj.abilities.iter().enumerate() {
-            if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
-                continue;
-            }
-            let sorcery_speed = ability
-                .activation_restrictions
-                .iter()
-                .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery));
-            if sorcery_speed && !main_phase {
+            if ability.kind != AbilityKind::Activated
+                || is_mana_ability(ability)
+                || !activation_timing_allows(board, ability, main_phase)
+            {
                 continue;
             }
             let Some(filter) = untaps(ability) else {
@@ -2723,19 +2753,21 @@ fn collect_untappers(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<Untapper>
             else {
                 continue;
             };
-            let Some(mana) = activation_mana_cost(&cost) else {
+            let categories = cost.categories();
+            if !pays_its_own_tap_symbols(board, obj, &categories) {
                 continue;
-            };
-            let taps = cost.categories().contains(&CostCategory::TapsSelf);
-            let payments = cost_payments(ctx, obj, Some(ability), &cost, ritual);
-            if payments == 0 || (taps && obj.tapped) {
+            }
+            let uses = cost_payments(ctx, obj, Some(ability), &cost, ritual)
+                .min(activation_uses_left(ctx, obj, index, ability));
+            if uses == 0 {
                 continue;
             }
             untappers.push(Untapper {
                 source: obj.id,
-                cost: mana,
+                cost: activation_mana_cost(&cost).unwrap_or_else(ManaCost::zero),
                 filter,
-                one_shot: payments == 1 || activated_only_once(ability),
+                uses,
+                spends_source: cost_spends_source(&cost),
             });
         }
     }
@@ -2761,121 +2793,342 @@ fn collect_untappers(ctx: &PolicyContext<'_>, ritual: ObjectId) -> Vec<Untapper>
         else {
             continue;
         };
+        let cost = spell_cost_now(ctx, obj);
+        // CR 118.6: no mana cost is an unpayable cost.
+        let unpayable = matches!(cost, ManaCost::NoCost)
+            || matches!(
+                &obj.additional_cost,
+                Some(AdditionalCost::Required(required))
+                    if cost_payments(ctx, obj, None, required, ritual) == 0
+            );
+        if unpayable {
+            continue;
+        }
         untappers.push(Untapper {
             source: obj.id,
-            cost: spell_cost_now(ctx, obj),
+            cost,
             filter,
-            one_shot: true,
+            uses: 1,
+            spends_source: true,
         });
     }
     untappers
 }
 
-/// CR 701.26b + CR 602.2: whether untapping `sink`'s permanent lets the AI
-/// activate it again only with the ritual. The sink is an activation that
-/// taps its own permanent, adds up when repeated ([`repeat_adds_to`]) and
-/// isn't activated only once (CR 602.5b); an untapper counts when what it
-/// untaps admits that permanent, read from the untapper, and it isn't spent
-/// on itself. A sequence is the activation, then an untap and the
-/// activation again: through the one-shot untappers cheapest first, at most
-/// [`MAX_UNTAP_CHAIN`] of them, or a repeatable one again and again, at
-/// most [`MAX_FOLLOW_UP_CASTS`] times. It needs the ritual when its total
-/// fits `reach` and, when the ritual's output is all the mana left, `colors`,
-/// and the sources can't pay it: more than they make, or, by count within
-/// them, an auto-pay probe of the total fails.
-fn untaps_buy_another_activation(
+/// CR 602.5d: whether `ability` may be activated in this window: one
+/// activated only as a sorcery in the AI's own main phase, unless the board
+/// lets it be activated as an instant.
+fn activation_timing_allows(
+    board: &ActivationBoard,
+    ability: &AbilityDefinition,
+    main_phase: bool,
+) -> bool {
+    main_phase
+        || board.as_instant
+        || !ability
+            .activation_restrictions
+            .iter()
+            .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery))
+}
+
+/// Whether `obj` can pay the `{T}` or `{Q}` among a cost's `categories` now:
+/// `{T}` only untapped (CR 107.5), `{Q}` only tapped (CR 107.6), and neither
+/// while it is summoning sick ([`summoning_sick`]).
+fn pays_its_own_tap_symbols(
+    board: &ActivationBoard,
+    obj: &GameObject,
+    categories: &[CostCategory],
+) -> bool {
+    let taps = categories.contains(&CostCategory::TapsSelf);
+    let untaps = categories.contains(&CostCategory::UntapsSelf);
+    !(taps && obj.tapped)
+        && !(untaps && !obj.tapped)
+        && !((taps || untaps) && summoning_sick(board, obj))
+}
+
+/// CR 302.6 + CR 702.10c: whether `obj` is a creature whose `{T}` and `{Q}`
+/// abilities can't be activated this turn: one the engine finds summoning
+/// sick, its own haste read ([`has_summoning_sickness`]), unless the board
+/// grants haste or lets abilities be activated as though it had it
+/// ([`ActivationBoard::haste`], each taken to apply to it).
+fn summoning_sick(board: &ActivationBoard, obj: &GameObject) -> bool {
+    !board.haste && has_summoning_sickness(obj)
+}
+
+/// CR 602.5b: how many more times `obj`'s ability `index` may be activated
+/// this turn, read from the engine's counts: what an "activate only once
+/// each turn", "activate only once" or "activate only N times each turn"
+/// limit leaves; `u32::MAX` with none. A static raising such a limit isn't
+/// read.
+fn activation_uses_left(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    index: usize,
+    ability: &AbilityDefinition,
+) -> u32 {
+    let key = ability_usage_key(ctx.state, obj.id, index);
+    let used_this_turn = key
+        .as_ref()
+        .and_then(|key| ctx.state.activated_abilities_this_turn.get(key).copied())
+        .unwrap_or(0);
+    let used_this_game = key
+        .as_ref()
+        .and_then(|key| ctx.state.activated_abilities_this_game.get(key).copied())
+        .unwrap_or(0);
+    ability
+        .activation_restrictions
+        .iter()
+        .filter_map(|restriction| match restriction {
+            ActivationRestriction::OnlyOnceEachTurn => Some(1u32.saturating_sub(used_this_turn)),
+            ActivationRestriction::OnlyOnce => Some(1u32.saturating_sub(used_this_game)),
+            ActivationRestriction::MaxTimesEachTurn { count } => {
+                Some(u32::from(*count).saturating_sub(used_this_turn))
+            }
+            _ => None,
+        })
+        .min()
+        .unwrap_or(u32::MAX)
+}
+
+/// A `{T}` ability of a permanent of the AI's that an untapper may let it
+/// activate again ([`tap_sink`]).
+struct TapSink<'a> {
+    obj: &'a GameObject,
+    index: usize,
+    /// The mana part of its effective cost.
+    mana: ManaCost,
+    /// How many times it may be activated this turn, the `{T}` aside
+    /// ([`payments_besides_tapping`], [`activation_uses_left`]).
+    activations: u32,
+    /// Whether another activation adds to the first ([`repeat_adds_to`]).
+    adds_up: bool,
+}
+
+/// `obj`'s ability `index` as a [`TapSink`]: a non-mana activated ability
+/// whose cost taps `obj`, legal now but for `obj` being tapped: it may be
+/// activated in this window ([`activation_timing_allows`]), `obj` isn't
+/// summoning sick ([`summoning_sick`]), its effective cost has no {X} (an
+/// {X} activation takes any amount, [`activation_demand`]), and it may be
+/// activated at least once more.
+fn tap_sink<'a>(
+    ctx: &PolicyContext<'_>,
+    board: &ActivationBoard,
+    obj: &'a GameObject,
+    index: usize,
+    ritual: ObjectId,
+    main_phase: bool,
+) -> Option<TapSink<'a>> {
+    let ability = obj.abilities.get(index)?;
+    if ability.kind != AbilityKind::Activated
+        || is_mana_ability(ability)
+        || activation_has_x(ability)
+        || !activation_timing_allows(board, ability, main_phase)
+    {
+        return None;
+    }
+    let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)?;
+    if !cost.categories().contains(&CostCategory::TapsSelf) || summoning_sick(board, obj) {
+        return None;
+    }
+    let mana = activation_mana_cost(&cost).unwrap_or_else(ManaCost::zero);
+    let activations = payments_besides_tapping(ctx, obj, ability, &cost, ritual)
+        .min(activation_uses_left(ctx, obj, index, ability));
+    (!mana.has_x() && activations > 0).then(|| TapSink {
+        obj,
+        index,
+        mana,
+        activations,
+        adds_up: collect_chain_effects(ability)
+            .into_iter()
+            .any(repeat_adds_to),
+    })
+}
+
+/// How many times the AI can pay the non-mana part of `cost` for `obj`'s
+/// `ability`, its `{T}` aside, which an untap lets it pay again
+/// ([`cost_payments`]).
+fn payments_besides_tapping(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    ability: &AbilityDefinition,
+    cost: &AbilityCost,
+    ritual: ObjectId,
+) -> u32 {
+    match cost {
+        AbilityCost::Tap => u32::MAX,
+        AbilityCost::Composite { costs } => costs
+            .iter()
+            .filter(|part| !matches!(part, AbilityCost::Tap))
+            .map(|part| cost_payments(ctx, obj, Some(ability), part, ritual))
+            .min()
+            .unwrap_or(u32::MAX),
+        other => cost_payments(ctx, obj, Some(ability), other, ritual),
+    }
+}
+
+/// CR 701.26b + CR 107.5: whether untapping a permanent of the AI's lets it
+/// activate one of its `{T}` abilities ([`tap_sink`]) more often only with
+/// the ritual ([`untap_sequence_needs_the_ritual`]), through its untappers
+/// but for cards spent for mana beside the ritual.
+fn untaps_need_the_ritual(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
-    sink: &Sink,
     pass: &SinkPass<'_>,
 ) -> bool {
-    let SinkSource::Activation { index, mana } = &sink.source else {
-        return false;
-    };
-    let Some(obj) = ctx
-        .state
-        .objects
-        .get(&sink.object)
-        .filter(|obj| obj.zone == Zone::Battlefield)
-    else {
-        return false;
-    };
-    let Some(ability) = obj.abilities.get(*index) else {
-        return false;
-    };
-    let taps = ability
-        .cost
-        .as_ref()
-        .is_some_and(|cost| cost.categories().contains(&CostCategory::TapsSelf));
-    if !taps
-        || activated_only_once(ability)
-        || !collect_chain_effects(ability)
-            .into_iter()
-            .any(repeat_adds_to)
-    {
-        return false;
-    }
-    let untappers: Vec<&Untapper> = ritual
-        .activation_board(ctx)
+    let board = ritual.activation_board(ctx);
+    let untappers: Vec<&Untapper> = board
         .untappers(ctx, ritual.id)
         .iter()
         .filter(|untapper| !pass.excluded.contains(&untapper.source))
-        .filter(|untapper| !(untapper.one_shot && untapper.source == obj.id))
-        .filter(|untapper| {
-            let context = FilterContext::from_source(ctx.state, untapper.source);
-            matches_target_filter(ctx.state, obj.id, &untapper.filter, &context)
-        })
         .collect();
     if untappers.is_empty() {
         return false;
     }
-    let needs_the_ritual = |total: &ManaCost| {
-        let value = total.mana_value();
-        if value > pass.reach
-            || pass
-                .colors
-                .is_some_and(|supply| !supply_covers_cost(ctx, supply, obj.id, total))
-        {
-            return false;
-        }
-        if value > pass.available {
-            return value > ritual.capacity(ctx).max(pass.available);
-        }
-        ritual.probes.take(ctx)
-            && !activation_mana_payable_now(ctx.state, ctx.ai_player, obj.id, *index, total)
-    };
-    let mut one_shots: Vec<&Untapper> = untappers
+    let main_phase = own_main_phase(ctx);
+    for obj in ctx
+        .state
+        .battlefield
         .iter()
-        .copied()
-        .filter(|untapper| untapper.one_shot)
-        .collect();
-    one_shots.sort_by_key(|untapper| untapper.cost.mana_value());
-    let mut total = mana.clone();
-    for untapper in one_shots.into_iter().take(MAX_UNTAP_CHAIN) {
-        total = sum_mana_costs([&total, &untapper.cost, mana]);
-        if total.mana_value() > pass.reach {
-            break;
-        }
-        if needs_the_ritual(&total) {
-            return true;
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player && !pass.excluded.contains(&obj.id))
+    {
+        for index in 0..obj.abilities.len() {
+            if ctx.deadline_expired() {
+                return false;
+            }
+            let Some(sink) = tap_sink(ctx, board, obj, index, ritual.id, main_phase) else {
+                continue;
+            };
+            if untap_sequence_needs_the_ritual(ctx, ritual, &sink, &untappers, pass) {
+                return true;
+            }
         }
     }
-    untappers
+    false
+}
+
+/// Whether `untappers` let `sink` be activated more often only with the
+/// ritual. An untapper counts unless it is spent on the sink's own
+/// permanent, when what it untaps admits that permanent once tapped
+/// ([`as_if_tapped`]), and gives as many untaps as its uses; the untaps are
+/// taken cheapest first, at most [`MAX_FOLLOW_UP_CASTS`] of them. An untapped
+/// permanent is activated, then untapped and activated again for each
+/// activation it has left, when another activation adds to the first. A
+/// tapped one is untapped and activated, and again for each one left when
+/// another adds up. The longest sequence that fits `reach` and, when the
+/// ritual's output is all the mana left, `colors`, needs the ritual when the
+/// sources can't pay it ([`sources_cannot_pay`]).
+fn untap_sequence_needs_the_ritual(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    sink: &TapSink<'_>,
+    untappers: &[&Untapper],
+    pass: &SinkPass<'_>,
+) -> bool {
+    let obj = sink.obj;
+    let leading = !obj.tapped;
+    let more = sink.activations.saturating_sub(u32::from(leading));
+    let pairs = match (leading, sink.adds_up) {
+        (_, true) => more,
+        (true, false) => 0,
+        (false, false) => more.min(1),
+    };
+    let pairs = usize::try_from(pairs)
+        .unwrap_or(usize::MAX)
+        .min(MAX_FOLLOW_UP_CASTS);
+    if pairs == 0 {
+        return false;
+    }
+    let most_uses = u32::try_from(MAX_FOLLOW_UP_CASTS).unwrap_or(u32::MAX);
+    let mut untaps: Vec<&ManaCost> = untappers
         .iter()
-        .filter(|untapper| !untapper.one_shot)
-        .any(|untapper| {
-            let mut total = mana.clone();
-            for _ in 0..MAX_FOLLOW_UP_CASTS {
-                total = sum_mana_costs([&total, &untapper.cost, mana]);
-                if total.mana_value() > pass.reach {
-                    return false;
-                }
-                if needs_the_ritual(&total) {
-                    return true;
-                }
-            }
-            false
+        .filter(|untapper| !(untapper.spends_source && untapper.source == obj.id))
+        .filter(|untapper| {
+            let context = FilterContext::from_source(ctx.state, untapper.source);
+            let filter = if leading {
+                Cow::Owned(as_if_tapped(&untapper.filter))
+            } else {
+                Cow::Borrowed(&untapper.filter)
+            };
+            matches_target_filter(ctx.state, obj.id, &filter, &context)
         })
+        .flat_map(|untapper| {
+            std::iter::repeat_n(
+                &untapper.cost,
+                usize::try_from(untapper.uses.min(most_uses)).unwrap_or(MAX_FOLLOW_UP_CASTS),
+            )
+        })
+        .collect();
+    untaps.sort_by_key(|cost| cost.mana_value());
+    let fits = |total: &ManaCost| {
+        total.mana_value() <= pass.reach
+            && pass
+                .colors
+                .is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, total))
+    };
+    let mut total = if leading {
+        sink.mana.clone()
+    } else {
+        ManaCost::zero()
+    };
+    let mut longest = None;
+    for untap in untaps.into_iter().take(pairs) {
+        total = sum_mana_costs([&total, untap, &sink.mana]);
+        if !fits(&total) {
+            break;
+        }
+        longest = Some(total.clone());
+    }
+    longest.is_some_and(|total| {
+        sources_cannot_pay(ctx, ritual, obj.id, sink.index, &total, pass.available)
+    })
+}
+
+/// Whether the AI's sources can't pay `total` for `object`'s ability
+/// `index`: it is more than they make, or, within that, an auto-pay probe
+/// fails or none is left in the budget, which keeps the ritual.
+fn sources_cannot_pay(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    object: ObjectId,
+    index: usize,
+    total: &ManaCost,
+    available: u32,
+) -> bool {
+    if total.mana_value() > ritual.capacity(ctx).max(available) {
+        return true;
+    }
+    !ritual.probes.take(ctx)
+        || !activation_mana_payable_now(ctx.state, ctx.ai_player, object, index, total)
+}
+
+/// CR 701.26b: `filter` read for a permanent that is untapped now and will
+/// be tapped when an untapper names it, its first activation having tapped
+/// it: a tapped property holds, and a filter that needs it untapped admits
+/// nothing.
+fn as_if_tapped(filter: &TargetFilter) -> TargetFilter {
+    match filter {
+        TargetFilter::Typed(typed) if typed.properties.contains(&FilterProp::Untapped) => {
+            TargetFilter::None
+        }
+        TargetFilter::Typed(typed) => {
+            let mut typed = typed.clone();
+            typed
+                .properties
+                .retain(|property| *property != FilterProp::Tapped);
+            TargetFilter::Typed(typed)
+        }
+        TargetFilter::Not { filter } => TargetFilter::Not {
+            filter: Box::new(as_if_tapped(filter)),
+        },
+        TargetFilter::And { filters } => TargetFilter::And {
+            filters: filters.iter().map(as_if_tapped).collect(),
+        },
+        TargetFilter::Or { filters } => TargetFilter::Or {
+            filters: filters.iter().map(as_if_tapped).collect(),
+        },
+        other => other.clone(),
+    }
 }
 
 /// Whether a repeatable activation ([`SinkDemand::Repeatable`]) can be had
@@ -6704,7 +6957,8 @@ fn off_battlefield_activation_sources<'a>(
 }
 
 /// `obj`'s activated ability `index` as a sink: a non-mana ability that is
-/// legal in this window (a `{T}` one on an untapped permanent, CR 107.5),
+/// legal in this window ([`activation_timing_allows`]; on the battlefield, a
+/// `{T}` or `{Q}` one its permanent can pay, [`pays_its_own_tap_symbols`]),
 /// whose non-mana costs [`cost_payments`] counts at
 /// least one payment of once `ritual` is cast, and whose mana cost spends
 /// some mana (or has an {X}) within `reach`.
@@ -6720,19 +6974,12 @@ fn activation_sink(
     if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
         return None;
     }
-    let sorcery_speed = ability
-        .activation_restrictions
-        .iter()
-        .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery));
-    if (sorcery_speed && !main_phase) || ability.cost.is_none() {
+    let board = ritual.activation_board(ctx);
+    if !activation_timing_allows(board, ability, main_phase) || ability.cost.is_none() {
         return None;
     }
     let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)?;
-    // CR 107.5: a tapped permanent can't be tapped again to pay a {T} cost.
-    if obj.tapped
-        && obj.zone == Zone::Battlefield
-        && cost.categories().contains(&CostCategory::TapsSelf)
-    {
+    if obj.zone == Zone::Battlefield && !pays_its_own_tap_symbols(board, obj, &cost.categories()) {
         return None;
     }
     let mana = activation_mana_cost(&cost)?;
@@ -6791,15 +7038,16 @@ fn activation_demand(
 /// How many activations of `ability`, which attaches `obj` itself, pay off
 /// though a second attach adds nothing ([`repeat_adds_to`]), counted among
 /// the hosts it may name: the objects the AI controls the attach admits,
-/// besides `obj`. Each payoff below is held to what its trigger may do this
-/// turn ([`trigger_turn_cap`]), and the most any of them pays off is taken.
+/// besides `obj`. Each payoff below is held to what its trigger may still do
+/// this turn ([`trigger_turn_cap`]), and the most any of them pays off is
+/// taken.
 ///
 /// - CR 702.6a: an equip targets a host each time it is activated, so a
 ///   trigger of the AI's on one of them becoming the target of an ability
 ///   like it ([`admits_own_activation`]) pays off every one, even naming the
 ///   host `obj` is attached to, where the attach does nothing (CR 701.3b):
-///   without end, or, for a trigger held to a number of times each turn,
-///   that many for each host it watches, added up over the triggers.
+///   without end when one such trigger isn't held to a number each turn,
+///   else at most [`targeting_payoffs`].
 /// - CR 701.3a: a trigger of `obj`'s on becoming attached or unattached
 ///   ([`own_move_triggers`]), or of the AI's on something like `obj` becoming
 ///   attached, pays off moves between any two hosts, its own among them:
@@ -6845,33 +7093,31 @@ fn attach_repeats(
         .map(|candidate| candidate.id)
         .collect();
     let board = ritual.activation_board(ctx);
-    // Each trigger held to a number each turn pays off that many equips for
-    // each host it watches, on top of the others'.
-    let mut targeted = 0u32;
+    let mut repeats = 0;
     if ability.target_choice_timing == TargetChoiceTiming::Stack {
-        for payoff in &board.targeting_triggers {
-            let admitted = payoff
-                .trigger
-                .valid_source
-                .as_ref()
-                .is_none_or(|source| admits_own_activation(source, ability));
-            if !admitted {
-                continue;
-            }
-            let watched = hosts
-                .iter()
-                .filter(|&&host| payoff.names(ctx.state, host) == Some(true))
-                .count();
-            let watched = u32::try_from(watched).unwrap_or(u32::MAX);
-            let paid = match trigger_turn_cap(ctx, &payoff.trigger) {
-                _ if watched == 0 => 0,
-                Some(cap) => cap.saturating_mul(watched),
-                None => u32::MAX,
-            };
-            targeted = targeted.saturating_add(paid);
-        }
+        let watching: Vec<(Vec<bool>, Option<u32>)> = board
+            .targeting_triggers
+            .iter()
+            .filter(|payoff| {
+                payoff
+                    .trigger
+                    .valid_source
+                    .as_ref()
+                    .is_none_or(|source| admits_own_activation(source, ability))
+            })
+            .map(|payoff| {
+                let watched = hosts
+                    .iter()
+                    .map(|&host| payoff.names(ctx.state, host) == Some(true))
+                    .collect();
+                (
+                    watched,
+                    trigger_turn_cap(ctx, &payoff.trigger, &payoff.ledger),
+                )
+            })
+            .collect();
+        repeats = targeting_payoffs(&watching);
     }
-    let mut repeats = targeted;
     let own_host = obj
         .attached_to
         .as_ref()
@@ -6888,15 +7134,17 @@ fn attach_repeats(
             others.min(cap)
         }
     };
+    // Every move sets off all of them together, so the one that may go on
+    // longest sets the count.
     let move_triggers = own_move_triggers(obj).chain(
         board
             .attaching_triggers
             .iter()
             .filter(|payoff| payoff.names(ctx.state, obj.id) != Some(false))
-            .map(|payoff| &payoff.trigger),
+            .map(|payoff| (&payoff.trigger, payoff.ledger.clone())),
     );
-    for trigger in move_triggers {
-        repeats = repeats.max(moves(trigger_turn_cap(ctx, trigger)));
+    for (trigger, ledger) in move_triggers {
+        repeats = repeats.max(moves(trigger_turn_cap(ctx, trigger, &ledger)));
     }
     if attachment_pays_off(obj) {
         repeats = repeats.max(others);
@@ -6904,35 +7152,99 @@ fn attach_repeats(
     repeats
 }
 
-/// How many times `trigger`, a trigger of the AI's, may trigger the rest of
-/// this turn on what the AI does, when it is held to a number (CR 603.2):
-/// once for a "for the first time each turn" or other once-only
-/// trigger, its number for one that triggers only the first N times each
-/// turn, and none on a turn it doesn't trigger in (one held to its
-/// controller's turn, or to an opponent's) or for one only an opponent's
-/// spell or ability sets off. `None` when it isn't held.
-fn trigger_turn_cap(ctx: &PolicyContext<'_>, trigger: &TriggerDefinition) -> Option<u32> {
-    if trigger.mode == TriggerMode::BecomesTargetOnce {
-        return Some(1);
-    }
+/// How many more times `trigger`, a trigger of the AI's whose limit is spent
+/// under `ledger`, may trigger this turn on what the AI does, when it is held
+/// to a number (CR 603.2): a once-each-turn or once-each-game trigger once
+/// unless it has triggered already, one that triggers only the first N times
+/// each turn N less the times it has, a "do this only once each turn" one or
+/// another held to one event once, and none on a turn or phase it doesn't
+/// trigger in (its controller's turn, an opponent's, or its controller's main
+/// phase, CR 505.1), for one only an opponent's spell or ability sets off, or
+/// for one only an opponent's life loss sets off. `None` when it isn't held:
+/// a trigger on "one or more" objects becoming a target
+/// (`TriggerMode::BecomesTargetOnce`) triggers once for each spell or
+/// ability, as often as they target.
+fn trigger_turn_cap(
+    ctx: &PolicyContext<'_>,
+    trigger: &TriggerDefinition,
+    ledger: &TriggerDefinitionRef,
+) -> Option<u32> {
+    let state = ctx.state;
+    let unless_spent = |spent: &HashSet<TriggerDefinitionRef>| u32::from(!spent.contains(ledger));
+    let none_unless = |holds: bool| (!holds).then_some(0);
     match trigger.constraint.as_ref()? {
-        TriggerConstraint::OncePerTurn { .. }
-        | TriggerConstraint::OncePerGame
-        | TriggerConstraint::OncePerOpponentPerTurn
+        TriggerConstraint::OncePerTurn {
+            spent_by: TriggerLimitSpend::Triggering,
+        } => Some(unless_spent(&state.triggers_fired_this_turn)),
+        TriggerConstraint::OncePerGame => Some(unless_spent(&state.triggers_fired_this_game)),
+        TriggerConstraint::MaxTimesPerTurn { max } => Some(
+            max.saturating_sub(
+                state
+                    .trigger_fire_counts_this_turn
+                    .get(ledger)
+                    .copied()
+                    .unwrap_or(0),
+            ),
+        ),
+        TriggerConstraint::OncePerTurn {
+            spent_by: TriggerLimitSpend::IndicatedAction,
+        }
         | TriggerConstraint::NthSpellThisTurn { .. }
         | TriggerConstraint::NthDrawThisTurn { .. }
         | TriggerConstraint::AtClassLevel { .. } => Some(1),
-        TriggerConstraint::MaxTimesPerTurn { max } => Some(*max),
+        TriggerConstraint::OncePerOpponentPerTurn => Some(0),
         TriggerConstraint::EventSourceControlledBy { controller } => {
-            (*controller != ControllerRef::You).then_some(0)
+            none_unless(*controller == ControllerRef::You)
         }
         TriggerConstraint::OnlyDuringOpponentsTurn => {
-            (ctx.state.active_player == ctx.ai_player).then_some(0)
+            none_unless(players::is_opponents_turn(state, ctx.ai_player))
         }
-        TriggerConstraint::OnlyDuringYourTurn | TriggerConstraint::OnlyDuringYourMainPhase => {
-            (ctx.state.active_player != ctx.ai_player).then_some(0)
+        TriggerConstraint::OnlyDuringYourTurn => {
+            none_unless(players::is_turn_player(state, ctx.ai_player))
+        }
+        TriggerConstraint::OnlyDuringYourMainPhase => none_unless(
+            players::is_turn_player(state, ctx.ai_player)
+                && matches!(state.phase, Phase::PreCombatMain | Phase::PostCombatMain),
+        ),
+    }
+}
+
+/// CR 702.6a + CR 603.2: how many equips the targeting triggers in `watching`
+/// pay off, each given as the hosts it watches, by position, and its
+/// [`trigger_turn_cap`]: without end when one that watches a host isn't held
+/// to a number. Else each equip names one host and sets off every trigger
+/// watching it at once, so the equips that pay off are at most the most any
+/// trigger watching a host gives, summed over the hosts, and at most the
+/// most any trigger watching a set of hosts gives, summed over those sets.
+fn targeting_payoffs(watching: &[(Vec<bool>, Option<u32>)]) -> u32 {
+    let watching: Vec<&(Vec<bool>, Option<u32>)> = watching
+        .iter()
+        .filter(|(watched, _)| watched.contains(&true))
+        .collect();
+    let mut per_host: Vec<u32> = Vec::new();
+    let mut per_set: Vec<(&[bool], u32)> = Vec::new();
+    for (watched, cap) in watching {
+        let Some(cap) = *cap else {
+            return u32::MAX;
+        };
+        per_host.resize(per_host.len().max(watched.len()), 0);
+        for (most, _) in per_host
+            .iter_mut()
+            .zip(watched)
+            .filter(|(_, watches)| **watches)
+        {
+            *most = (*most).max(cap);
+        }
+        match per_set
+            .iter_mut()
+            .find(|(set, _)| *set == watched.as_slice())
+        {
+            Some((_, most)) => *most = (*most).max(cap),
+            None => per_set.push((watched, cap)),
         }
     }
+    let sum = |caps: &mut dyn Iterator<Item = u32>| caps.fold(0, u32::saturating_add);
+    sum(&mut per_host.into_iter()).min(sum(&mut per_set.into_iter().map(|(_, most)| most)))
 }
 
 /// CR 115.1 + CR 602.1: whether a "becomes the target of" trigger's
@@ -6992,15 +7304,24 @@ fn only_sacrifices_its_source(trigger: &TriggerDefinition) -> bool {
 
 /// CR 701.3a + CR 603.2: `obj`'s triggers on its own becoming attached or
 /// unattached, which every move sets off, but for those that only sacrifice
-/// it.
-fn own_move_triggers(obj: &GameObject) -> impl Iterator<Item = &TriggerDefinition> {
+/// it, each with the key its turn limit is spent under.
+fn own_move_triggers(
+    obj: &GameObject,
+) -> impl Iterator<Item = (&TriggerDefinition, TriggerDefinitionRef)> {
     obj.trigger_definitions
         .iter_unchecked()
-        .map(|entry| &entry.definition)
-        .filter(|trigger| {
+        .filter(|entry| {
+            let trigger = &entry.definition;
             matches!(trigger.mode, TriggerMode::Attached | TriggerMode::Unattach)
                 && matches!(trigger.valid_card, None | Some(TargetFilter::SelfRef))
                 && !only_sacrifices_its_source(trigger)
+        })
+        .map(|entry| {
+            let ledger = obj
+                .trigger_definition_ref(entry)
+                .limit_ledger_ref(&entry.definition)
+                .into_owned();
+            (&entry.definition, ledger)
         })
 }
 
@@ -7082,9 +7403,9 @@ fn activation_scales_with_mana(ability: &AbilityDefinition) -> bool {
 }
 
 /// How many times the AI could activate `obj`'s ability `index` now, mana
-/// aside: what an "activate only N times each turn" limit leaves this turn
-/// (CR 602.5b), and how often [`cost_payments`] counts its non-mana costs
-/// paid once `ritual` is cast.
+/// aside: what its turn limit leaves ([`activation_uses_left`]), and how
+/// often [`cost_payments`] counts its non-mana costs paid once `ritual` is
+/// cast.
 fn repeat_limit(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -7092,20 +7413,7 @@ fn repeat_limit(
     ability: &AbilityDefinition,
     ritual: ObjectId,
 ) -> u32 {
-    let turn_limit = ability
-        .activation_restrictions
-        .iter()
-        .filter_map(|restriction| match restriction {
-            ActivationRestriction::MaxTimesEachTurn { count } => Some(u32::from(*count)),
-            _ => None,
-        })
-        .min()
-        .map_or(u32::MAX, |count| {
-            let used = ability_usage_key(ctx.state, obj.id, index)
-                .and_then(|key| ctx.state.activated_abilities_this_turn.get(&key).copied())
-                .unwrap_or(0);
-            count.saturating_sub(used)
-        });
+    let turn_limit = activation_uses_left(ctx, obj, index, ability);
     let payments = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
         .map_or(1, |cost| {
             cost_payments(ctx, obj, Some(ability), &cost, ritual)
@@ -18271,7 +18579,7 @@ You can spend mana of any type to cast creature spells.";
         )
     }
 
-    /// CR 701.26b + CR 602.2: an artifact that untaps another artifact lets a
+    /// CR 701.26b + CR 107.5: an artifact that untaps another artifact lets a
     /// `{3}, {T}` pinger be activated twice for seven. Five Mountains make
     /// five, and the ritual's seven reach it, so the ritual is kept; four
     /// reach six, short of it, and seven pay it alone: each rejects it, as
@@ -18358,11 +18666,12 @@ You can spend mana of any type to cast creature spells.";
         let own = song_verdict(
             6,
             |scenario| {
-                vec![offered_artifact(
+                let rod = offered_artifact(
                     scenario,
                     "Rod",
                     "{3}, {T}: Rod deals 1 damage to any target.\n{2}: Untap Rod.",
-                )]
+                );
+                vec![rod, (rod.0, Some(1))]
             },
             |_| {},
         );
@@ -18555,5 +18864,742 @@ You can spend mana of any type to cast creature spells.";
             }),
             "ritual_sink_unneeded",
         );
+    }
+
+    const VALIANT_TEXT: &str = "Whenever Squire becomes the target of a spell or ability you control for the first time each turn, put a +1/+1 counter on it.";
+
+    /// An object a board's stage notes for its adjustment to find.
+    #[derive(Default)]
+    struct Noted(Cell<Option<ObjectId>>);
+
+    impl Noted {
+        fn note(&self, id: ObjectId) -> ObjectId {
+            self.0.set(Some(id));
+            id
+        }
+
+        fn id(&self) -> ObjectId {
+            self.0.get().expect("noted when the board was staged")
+        }
+    }
+
+    /// CR 107.5 + CR 701.26b: a tapped `{3}, {T}` pinger beside an untapper
+    /// of artifacts is untapped and activated for four, which three
+    /// Mountains make only with the ritual, so it is kept; four Mountains
+    /// make it alone, and with the untapper tapped or gone the pinger can't
+    /// be activated: each rejects it.
+    #[test]
+    fn an_untapper_lets_a_tapped_tap_sink_be_activated() {
+        let verdict = |mountains: usize, key: Option<bool>| {
+            let (rod, key_id) = (Noted::default(), Noted::default());
+            song_verdict(
+                mountains,
+                |scenario| {
+                    rod.note(scenario.add_artifact_from_oracle(P0, "Rod", ROD_TEXT).id());
+                    match key {
+                        Some(tapped) => {
+                            let key = offered_artifact(scenario, "Key", KEY_TEXT);
+                            key_id.note(key.0);
+                            if tapped {
+                                Vec::new()
+                            } else {
+                                vec![key]
+                            }
+                        }
+                        None => Vec::new(),
+                    }
+                },
+                |state| {
+                    state.objects.get_mut(&rod.id()).unwrap().tapped = true;
+                    if key == Some(true) {
+                        state.objects.get_mut(&key_id.id()).unwrap().tapped = true;
+                    }
+                },
+            )
+        };
+        assert_neutral(verdict(3, Some(false)), "ritual_sink_untap_repeat");
+        assert_rejected(verdict(4, Some(false)), "ritual_sink_unneeded");
+        assert_rejected_at(verdict(3, Some(true)), "ritual_no_sink", 5);
+        assert_rejected_at(verdict(3, None), "ritual_no_sink", 5);
+    }
+
+    /// CR 701.21a + CR 701.9a: a `{T}` pinger that also sacrifices itself, or
+    /// discards the only other card in hand, is activated once whatever
+    /// untaps it, so an untapped one on five Mountains rejects the ritual. A
+    /// tapped one is untapped and activated once, which three Mountains make
+    /// only with it. With two cards to discard the untapped one goes again.
+    #[test]
+    fn a_tap_sink_s_other_costs_bound_its_untapped_activations() {
+        const SACRIFICED: &str = "{3}, {T}, Sacrifice Rod: Rod deals 1 damage to any target.";
+        const DISCARDING: &str = "{3}, {T}, Discard a card: Rod deals 1 damage to any target.";
+        let verdict = |mountains: usize, text: &'static str, tapped: bool, cards: usize| {
+            let rod_id = Noted::default();
+            song_verdict(
+                mountains,
+                |scenario| {
+                    for _ in 0..cards {
+                        scenario.add_land_to_hand(P0, "Mountain");
+                    }
+                    let rod = offered_artifact(scenario, "Rod", text);
+                    rod_id.note(rod.0);
+                    let key = offered_artifact(scenario, "Key", KEY_TEXT);
+                    if tapped {
+                        vec![key]
+                    } else {
+                        vec![rod, key]
+                    }
+                },
+                |state| {
+                    if tapped {
+                        state.objects.get_mut(&rod_id.id()).unwrap().tapped = true;
+                    }
+                },
+            )
+        };
+        assert_rejected(verdict(5, SACRIFICED, false, 0), "ritual_sink_unneeded");
+        assert_neutral(verdict(3, SACRIFICED, true, 0), "ritual_sink_untap_repeat");
+        assert_rejected(verdict(5, DISCARDING, false, 1), "ritual_sink_unneeded");
+        assert_neutral(verdict(5, DISCARDING, false, 2), "ritual_sink_untap_repeat");
+    }
+
+    /// CR 122.1: an untapper paid by removing a charge counter untaps as
+    /// often as it has counters. With two, thirteen Mountains pay the pinger
+    /// and two untaps and pings alone, so the ritual is rejected; with three,
+    /// the third untap and ping takes fifteen, which only the ritual reaches.
+    #[test]
+    fn an_untapper_untaps_only_as_often_as_its_costs_are_paid() {
+        const CHARGED_KEY: &str =
+            "{1}, Remove a charge counter from Key: Untap another target artifact.";
+        let verdict = |counters: u32| {
+            let key = Noted::default();
+            song_verdict(
+                13,
+                |scenario| {
+                    let charged = offered_artifact(scenario, "Key", CHARGED_KEY);
+                    key.note(charged.0);
+                    vec![offered_artifact(scenario, "Rod", ROD_TEXT), charged]
+                },
+                |state| {
+                    state.objects.get_mut(&key.id()).unwrap().counters.insert(
+                        engine::types::counter::CounterType::Generic("charge".to_string()),
+                        counters,
+                    );
+                },
+            )
+        };
+        assert_rejected(verdict(2), "ritual_sink_unneeded");
+        assert_neutral(verdict(3), "ritual_sink_untap_repeat");
+    }
+
+    /// CR 302.6: a creature that untaps an artifact for `{1}, {T}` can't be
+    /// activated the turn it arrives, so on five Mountains it rejects the
+    /// ritual beside a `{3}, {T}` pinger; with haste it keeps it. CR 107.6:
+    /// an artifact that untaps one for `{1}, {Q}` must be tapped to pay its
+    /// `{Q}`: untapped it rejects the ritual, tapped it keeps it.
+    #[test]
+    fn an_untapper_must_pay_its_own_tap_or_untap_symbol() {
+        const TINKER: &str = "{1}, {T}: Untap another target artifact.";
+        let creature = |text: &str, offered: bool| {
+            let tinker_id = Noted::default();
+            song_verdict(
+                5,
+                |scenario| {
+                    let rod = offered_artifact(scenario, "Rod", ROD_TEXT);
+                    let tinker = tinker_id.note(
+                        scenario
+                            .add_creature_from_oracle(P0, "Tinker", 1, 1, text)
+                            .id(),
+                    );
+                    if offered {
+                        vec![rod, (tinker, Some(0))]
+                    } else {
+                        vec![rod]
+                    }
+                },
+                |state| {
+                    state
+                        .objects
+                        .get_mut(&tinker_id.id())
+                        .unwrap()
+                        .summoning_sick = true;
+                },
+            )
+        };
+        assert_rejected(creature(TINKER, false), "ritual_sink_unneeded");
+        let hasty = format!("Haste\n{TINKER}");
+        assert_neutral(creature(&hasty, true), "ritual_sink_untap_repeat");
+        const RELEASE: &str = "{1}, {Q}: Untap another target artifact.";
+        let mut scenario = GameScenario::new();
+        let release = scenario
+            .add_artifact_from_oracle(P0, "Release", RELEASE)
+            .id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&release].abilities.iter().any(|ability| {
+                ability
+                    .cost
+                    .as_ref()
+                    .is_some_and(|cost| cost.categories().contains(&CostCategory::UntapsSelf))
+            }),
+            "reach guard: the untap symbol parses"
+        );
+        let untap_symbol = |tapped: bool| {
+            let release_id = Noted::default();
+            song_verdict(
+                5,
+                |scenario| {
+                    let rod = offered_artifact(scenario, "Rod", ROD_TEXT);
+                    let release = offered_artifact(scenario, "Release", RELEASE);
+                    release_id.note(release.0);
+                    if tapped {
+                        vec![rod, release]
+                    } else {
+                        vec![rod]
+                    }
+                },
+                |state| {
+                    state.objects.get_mut(&release_id.id()).unwrap().tapped = tapped;
+                },
+            )
+        };
+        assert_rejected(untap_symbol(false), "ritual_sink_unneeded");
+        assert_neutral(untap_symbol(true), "ritual_sink_untap_repeat");
+    }
+
+    /// CR 701.26b: an untapper of tapped artifacts admits a `{T}` pinger
+    /// that is untapped now, since its first activation taps it, so five
+    /// Mountains keep the ritual.
+    #[test]
+    fn an_untapper_of_tapped_permanents_admits_a_tap_sink_its_activation_taps() {
+        const TAPPED_KEY: &str = "{1}, {T}: Untap target tapped artifact.";
+        let mut scenario = GameScenario::new();
+        let key = scenario
+            .add_artifact_from_oracle(P0, "Key", TAPPED_KEY)
+            .id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&key]
+                .abilities
+                .iter()
+                .flat_map(collect_chain_effects)
+                .any(|effect| matches!(
+                    effect,
+                    Effect::SetTapState {
+                        target: TargetFilter::Typed(typed),
+                        ..
+                    } if typed.properties.contains(&FilterProp::Tapped)
+                )),
+            "reach guard: the untapper names tapped artifacts"
+        );
+        let verdict = song_verdict(
+            5,
+            |scenario| {
+                vec![
+                    offered_artifact(scenario, "Rod", ROD_TEXT),
+                    offered_artifact(scenario, "Key", TAPPED_KEY),
+                ]
+            },
+            |_| {},
+        );
+        assert_neutral(verdict, "ritual_sink_untap_repeat");
+    }
+
+    /// CR 602.5b: a pinger that untaps itself for `{2}` only once each turn
+    /// is activated, untapped and activated again for eight, which six
+    /// Mountains make only with the ritual; eleven Mountains pay that alone
+    /// and reject it, while an untap it may repeat takes thirteen for a third
+    /// ping and keeps it.
+    #[test]
+    fn a_self_untap_activated_once_each_turn_gives_one_more_activation() {
+        let verdict = |mountains: usize, untap: &str| {
+            let text = format!("{ROD_TEXT}\n{untap}");
+            song_verdict(
+                mountains,
+                |scenario| {
+                    let rod = offered_artifact(scenario, "Rod", &text);
+                    vec![rod, (rod.0, Some(1))]
+                },
+                |_| {},
+            )
+        };
+        const ONCE: &str = "{2}: Untap Rod. Activate only once each turn.";
+        assert_neutral(verdict(6, ONCE), "ritual_sink_untap_repeat");
+        assert_rejected(verdict(11, ONCE), "ritual_sink_unneeded");
+        assert_neutral(verdict(11, "{2}: Untap Rod."), "ritual_sink_untap_repeat");
+    }
+
+    /// CR 603.2: a permanent that draws when any creature of the AI's becomes
+    /// the target of what it controls, only once each turn, pays off one
+    /// equip however many creatures it watches: beside two 1/1s on a Swamp,
+    /// a plain `{1}` equip rejects the ritual, which the same trigger without
+    /// the limit keeps. Beside a creature with its own first-time-each-turn
+    /// trigger, the two trigger on the same equip, so a Swamp rejects it.
+    #[test]
+    fn a_once_each_turn_targeting_trigger_pays_off_once_across_its_hosts() {
+        const WATCHER: &str = "Whenever a creature you control becomes the target of a spell or ability you control, draw a card.";
+        let once = format!("{WATCHER} This ability triggers only once each turn.");
+        let mut scenario = GameScenario::new();
+        let watcher = scenario
+            .add_enchantment_from_oracle(P0, "Watcher", &once)
+            .id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&watcher]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| matches!(
+                    entry.definition.constraint,
+                    Some(TriggerConstraint::OncePerTurn { .. })
+                )),
+            "reach guard: the trigger parses held to once each turn"
+        );
+        let verdict = |text: &str, creatures: usize, squire: bool| {
+            equip_verdict(1, ("Blade", PLAIN_EQUIPMENT_TEXT), creatures, |scenario| {
+                scenario.add_enchantment_from_oracle(P0, "Watcher", text);
+                if squire {
+                    scenario.add_creature_from_oracle(P0, "Squire", 1, 1, VALIANT_TEXT);
+                }
+            })
+        };
+        assert_rejected(verdict(&once, 2, false), "ritual_sink_unneeded");
+        assert_neutral(verdict(WATCHER, 2, false), "ritual_sink_activation");
+        assert_rejected(verdict(&once, 0, true), "ritual_sink_unneeded");
+    }
+
+    /// CR 603.2: a trigger that triggers only the first two times each turn
+    /// pays off two equips, so a 1/1 on a Swamp keeps the ritual for two
+    /// `{1}` equips and two Swamps reject it; once it has triggered twice
+    /// this turn, it pays off none and a Swamp rejects it.
+    #[test]
+    fn a_trigger_held_to_twice_each_turn_pays_off_what_it_has_left() {
+        const TWICE: &str = "Whenever a creature you control becomes the target of a spell or ability you control, draw a card. This ability triggers only the first two times each turn.";
+        let verdict = |swamps: usize, fired: u32| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..swamps {
+                scenario.add_basic_land(P0, ManaColor::Black);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let blade = scenario
+                .add_artifact_from_oracle(P0, "Blade", PLAIN_EQUIPMENT_TEXT)
+                .with_subtypes(vec!["Equipment"])
+                .id();
+            scenario.add_creature(P0, "Memnite", 1, 1);
+            let watcher = scenario
+                .add_enchantment_from_oracle(P0, "Watcher", TWICE)
+                .id();
+            let mut state = scenario.build().state().clone();
+            let entry = state.objects[&watcher]
+                .trigger_definitions
+                .iter_unchecked()
+                .next()
+                .expect("the trigger parses")
+                .clone();
+            assert_eq!(
+                entry.definition.constraint,
+                Some(TriggerConstraint::MaxTimesPerTurn { max: 2 }),
+                "reach guard: the trigger parses held to twice each turn"
+            );
+            let ledger = state.objects[&watcher]
+                .trigger_definition_ref(&entry)
+                .limit_ledger_ref(&entry.definition)
+                .into_owned();
+            if fired > 0 {
+                state.trigger_fire_counts_this_turn.insert(ledger, fired);
+            }
+            let index = state.objects[&blade]
+                .abilities
+                .iter()
+                .position(equips)
+                .expect("reach guard: equip parses");
+            verdict_offering(&state, ritual, &[offer_activation(blade, index)])
+        };
+        assert_neutral(verdict(1, 0), "ritual_sink_activation");
+        assert_rejected(verdict(2, 0), "ritual_sink_unneeded");
+        assert_rejected(verdict(1, 2), "ritual_sink_unneeded");
+    }
+
+    /// CR 603.2 + CR 505.1: a trigger held to its controller's main phase
+    /// pays off nothing in the AI's own beginning of combat or in an
+    /// opponent's main phase, and isn't held in the AI's main phase; a
+    /// trigger on one or more objects becoming a target isn't held to a
+    /// number each turn. A once-each-turn trigger pays off once, and none
+    /// once it has triggered this turn; one only an opponent's life loss
+    /// sets off pays off none.
+    #[test]
+    fn a_main_phase_trigger_pays_off_only_in_its_controller_s_main_phase() {
+        let mut scenario = GameScenario::new();
+        let watcher = scenario
+            .add_enchantment_from_oracle(
+                P0,
+                "Watcher",
+                "Whenever a creature you control becomes the target of a spell or ability you control, draw a card.",
+            )
+            .id();
+        let base = scenario.build().state().clone();
+        let entry = base.objects[&watcher]
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("the trigger parses")
+            .clone();
+        let ledger = base.objects[&watcher].trigger_definition_ref(&entry);
+        let mut main_phase_only = entry.definition.clone();
+        main_phase_only.constraint = Some(TriggerConstraint::OnlyDuringYourMainPhase);
+        let mut one_or_more = entry.definition.clone();
+        one_or_more.mode = TriggerMode::BecomesTargetOnce;
+        let cap =
+            |from: &GameState, phase: Phase, active: PlayerId, trigger: &TriggerDefinition| {
+                let mut state = from.clone();
+                state.phase = phase;
+                state.active_player = active;
+                let candidate = CandidateAction {
+                    action: GameAction::PassPriority,
+                    metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+                };
+                let decision = AiDecisionContext {
+                    waiting_for: WaitingFor::Priority { player: AI },
+                    candidates: Vec::new(),
+                };
+                let config = AiConfig::default();
+                let context = AiContext::empty(&config.weights);
+                let ctx = PolicyContext {
+                    state: &state,
+                    decision: &decision,
+                    candidate: &candidate,
+                    ai_player: AI,
+                    config: &config,
+                    context: &context,
+                    cast_facts: None,
+                    search_depth: crate::policies::context::SearchDepth::Root,
+                };
+                trigger_turn_cap(&ctx, trigger, &ledger)
+            };
+        assert_eq!(cap(&base, Phase::PreCombatMain, AI, &main_phase_only), None);
+        assert_eq!(
+            cap(&base, Phase::BeginCombat, AI, &main_phase_only),
+            Some(0)
+        );
+        assert_eq!(
+            cap(&base, Phase::PreCombatMain, P1, &main_phase_only),
+            Some(0)
+        );
+        assert_eq!(cap(&base, Phase::BeginCombat, AI, &one_or_more), None);
+        let mut once = entry.definition.clone();
+        once.constraint = Some(TriggerConstraint::OncePerTurn {
+            spent_by: TriggerLimitSpend::Triggering,
+        });
+        assert_eq!(cap(&base, Phase::PreCombatMain, AI, &once), Some(1));
+        let mut spent = base.clone();
+        spent.triggers_fired_this_turn.insert(ledger.clone());
+        assert_eq!(cap(&spent, Phase::PreCombatMain, AI, &once), Some(0));
+        let mut opponent_life_loss = entry.definition.clone();
+        opponent_life_loss.constraint = Some(TriggerConstraint::OncePerOpponentPerTurn);
+        assert_eq!(
+            cap(&base, Phase::PreCombatMain, AI, &opponent_life_loss),
+            Some(0)
+        );
+    }
+
+    /// CR 702.6a + CR 603.2: equips set off every trigger watching the host
+    /// they name at once, so the most a trigger watching a host gives counts
+    /// once per host, and the most a trigger watching a set of hosts gives
+    /// once per set: the lesser sum is the bound. One trigger not held to a
+    /// number on a watched host pays off every equip.
+    #[test]
+    fn targeting_payoffs_count_each_equip_once() {
+        assert_eq!(targeting_payoffs(&[(vec![true, true], Some(1))]), 1);
+        assert_eq!(
+            targeting_payoffs(&[(vec![true], Some(1)), (vec![true], Some(1))]),
+            1
+        );
+        assert_eq!(
+            targeting_payoffs(&[
+                (vec![true, false], Some(1)),
+                (vec![true, true], Some(1)),
+                (vec![false, true], Some(1)),
+            ]),
+            2
+        );
+        assert_eq!(
+            targeting_payoffs(&[(vec![true, false], Some(2)), (vec![false, true], Some(3))]),
+            5
+        );
+        assert_eq!(targeting_payoffs(&[(vec![true], None)]), u32::MAX);
+        assert_eq!(targeting_payoffs(&[(vec![false], None)]), 0);
+    }
+
+    /// CR 107.5: a pinger whose own `{1}, {T}` untaps an artifact can't
+    /// untap itself after a ping, since the ping tapped it, so five
+    /// Mountains reject the ritual.
+    #[test]
+    fn a_tap_sink_s_own_tap_untapper_doesn_t_untap_it() {
+        let verdict = song_verdict(
+            5,
+            |scenario| {
+                let rod = offered_artifact(
+                    scenario,
+                    "Rod",
+                    "{3}, {T}: Rod deals 1 damage to any target.\n{1}, {T}: Untap target artifact.",
+                );
+                vec![rod, (rod.0, Some(1))]
+            },
+            |_| {},
+        );
+        assert_rejected(verdict, "ritual_sink_unneeded");
+    }
+
+    /// CR 602.5d: an untapper activated only as a sorcery doesn't untap in
+    /// an opponent's end step, so five Mountains reject the ritual beside a
+    /// `{3}, {T}` pinger; a permanent letting abilities be activated as
+    /// instants makes it keep the ritual.
+    #[test]
+    fn a_sorcery_speed_untapper_untaps_off_turn_only_as_an_instant() {
+        const SLOW_KEY: &str =
+            "{1}, {T}: Untap another target artifact. Activate only as a sorcery.";
+        let verdict = |as_instant: bool| {
+            song_verdict(
+                5,
+                |scenario| {
+                    if as_instant {
+                        scenario
+                            .add_artifact_from_oracle(P0, "Permission", "")
+                            .with_static(StaticMode::ActivateAsInstant {
+                                cost_category: CostCategory::ManaOnly,
+                                keyword: None,
+                            });
+                    }
+                    let rod = offered_artifact(scenario, "Rod", ROD_TEXT);
+                    let key = offered_artifact(scenario, "Key", SLOW_KEY);
+                    if as_instant {
+                        vec![rod, key]
+                    } else {
+                        vec![rod]
+                    }
+                },
+                opponent_end_step,
+            )
+        };
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
+        assert_neutral(verdict(true), "ritual_sink_untap_repeat");
+    }
+
+    /// CR 701.26b: a free `{T}` untapper is no sink, but it lets a tapped
+    /// `{4}, {T}` pinger be activated, which three Mountains make only with
+    /// the ritual: kept, where nothing else spends its mana.
+    #[test]
+    fn a_free_untapper_lets_a_tapped_tap_sink_need_the_ritual_alone() {
+        let rod = Noted::default();
+        let verdict = song_verdict(
+            3,
+            |scenario| {
+                rod.note(
+                    scenario
+                        .add_artifact_from_oracle(
+                            P0,
+                            "Rod",
+                            "{4}, {T}: Rod deals 1 damage to any target.",
+                        )
+                        .id(),
+                );
+                scenario.add_artifact_from_oracle(P0, "Key", "{T}: Untap another target artifact.");
+                Vec::new()
+            },
+            |state| {
+                state.objects.get_mut(&rod.id()).unwrap().tapped = true;
+            },
+        );
+        assert_neutral(verdict, "ritual_sink_untap_repeat");
+    }
+
+    /// CR 601.2b + CR 601.2h: an untap spell that also costs a creature to
+    /// sacrifice is cast only with one, so on five Mountains beside a
+    /// `{3}, {T}` pinger it keeps the ritual with a creature and rejects it
+    /// without.
+    #[test]
+    fn an_untap_spell_needs_its_additional_cost_paid() {
+        const SACRIFICIAL: &str =
+            "As an additional cost to cast this spell, sacrifice a creature.\nUntap target artifact.";
+        let verdict = |creature: bool| {
+            let reset = Noted::default();
+            song_verdict(
+                5,
+                |scenario| {
+                    if creature {
+                        scenario.add_creature(P0, "Memnite", 1, 1);
+                    }
+                    let rod = offered_artifact(scenario, "Rod", ROD_TEXT);
+                    let untap = reset.note(
+                        scenario
+                            .add_spell_to_hand_from_oracle(P0, "Reset", true, SACRIFICIAL)
+                            .with_mana_cost(cost(0, vec![ManaCostShard::Red]))
+                            .id(),
+                    );
+                    vec![rod, (untap, None)]
+                },
+                |state| {
+                    assert!(
+                        matches!(
+                            state.objects[&reset.id()].additional_cost,
+                            Some(AdditionalCost::Required(_))
+                        ),
+                        "reach guard: the sacrifice is a required additional cost"
+                    );
+                },
+            )
+        };
+        assert_neutral(verdict(true), "ritual_sink_untap_repeat");
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
+    }
+
+    /// CR 107.5: a tapped artifact whose `{3}, {T}` shuffles its owner's
+    /// library is untapped and activated once, though a second shuffle adds
+    /// nothing, so three Mountains keep the ritual beside an untapper.
+    #[test]
+    fn an_untapper_lets_a_tapped_tap_sink_be_activated_once_though_it_doesn_t_add_up() {
+        let rod = Noted::default();
+        let verdict = song_verdict(
+            3,
+            |scenario| {
+                rod.note(
+                    scenario
+                        .add_artifact_from_oracle(P0, "Rod", "{3}, {T}: Shuffle your library.")
+                        .id(),
+                );
+                vec![offered_artifact(scenario, "Key", KEY_TEXT)]
+            },
+            |state| {
+                state.objects.get_mut(&rod.id()).unwrap().tapped = true;
+            },
+        );
+        assert_neutral(verdict, "ritual_sink_untap_repeat");
+    }
+
+    /// CR 302.6: a creature's `{T}` ability can't be activated the turn it
+    /// arrives, so an untapper of creatures doesn't repeat it: five
+    /// Mountains reject the ritual beside a summoning-sick `{3}, {T}` pinger,
+    /// and keep it beside one that isn't.
+    #[test]
+    fn an_untapper_doesn_t_repeat_a_summoning_sick_creature_s_tap_ability() {
+        let verdict = |sick: bool| {
+            let pinger_id = Noted::default();
+            song_verdict(
+                5,
+                |scenario| {
+                    let pinger = scenario
+                        .add_creature_from_oracle(
+                            P0,
+                            "Pinger",
+                            1,
+                            1,
+                            "{3}, {T}: Pinger deals 1 damage to any target.",
+                        )
+                        .id();
+                    pinger_id.note(pinger);
+                    let key = offered_artifact(
+                        scenario,
+                        "Key",
+                        "{1}, {T}: Untap another target creature.",
+                    );
+                    if sick {
+                        vec![key]
+                    } else {
+                        vec![(pinger, Some(0)), key]
+                    }
+                },
+                |state| {
+                    state
+                        .objects
+                        .get_mut(&pinger_id.id())
+                        .unwrap()
+                        .summoning_sick = sick;
+                },
+            )
+        };
+        assert_rejected(verdict(true), "ritual_sink_unneeded");
+        assert_neutral(verdict(false), "ritual_sink_untap_repeat");
+    }
+
+    /// The untap check settles a total its sources make by count with an
+    /// auto-pay probe, and keeps the ritual when none is left in the budget;
+    /// a total beyond what they make needs no probe. A `{3}, {T}` pinger and
+    /// an untapper of artifacts take seven: seven Mountains pay it, unless
+    /// the budget is spent, and five can't, whatever the budget.
+    #[test]
+    fn the_untap_check_keeps_the_ritual_without_a_probe() {
+        let check = |mountains: u32, probes: u32| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..mountains {
+                scenario.add_basic_land(P0, ManaColor::Red);
+            }
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Seething Song", true, SEETHING_SONG_TEXT)
+                .with_mana_cost(cost(2, vec![ManaCostShard::Red]))
+                .id();
+            scenario.add_artifact_from_oracle(P0, "Rod", ROD_TEXT);
+            scenario.add_artifact_from_oracle(P0, "Key", KEY_TEXT);
+            let state = scenario.build().state().clone();
+            let candidate = CandidateAction {
+                action: offer_cast(&state, ritual),
+                metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+            };
+            let decision = AiDecisionContext {
+                waiting_for: WaitingFor::Priority { player: AI },
+                candidates: Vec::new(),
+            };
+            let config = AiConfig::default();
+            let context = AiContext::empty(&config.weights);
+            let ctx = PolicyContext {
+                state: &state,
+                decision: &decision,
+                candidate: &candidate,
+                ai_player: AI,
+                config: &config,
+                context: &context,
+                cast_facts: None,
+                search_depth: crate::policies::context::SearchDepth::Root,
+            };
+            let mut output = ManaSupply::default();
+            output.add(ManaType::Red, 5);
+            let mut cast = RitualCast::new(ritual, cost(2, vec![ManaCostShard::Red]), output);
+            cast.probes = ProbeBudget::new(probes);
+            let pass = SinkPass {
+                available: mountains,
+                reach: mountains + 2,
+                colors: None,
+                cost: &cast.cost,
+                output: &cast.output,
+                excluded: &[],
+            };
+            let needed = untaps_need_the_ritual(&ctx, &cast, &pass);
+            (needed, cast.probes.0.get())
+        };
+        assert_eq!(check(7, 1), (false, 0));
+        assert_eq!(check(7, 0), (true, 0));
+        assert_eq!(check(5, 1), (true, 1));
+    }
+
+    /// CR 118.6: a card with no mana cost can't be cast for one, so an
+    /// untap spell without a mana cost doesn't repeat a `{3}, {T}` pinger:
+    /// five Mountains reject the ritual.
+    #[test]
+    fn an_untap_spell_without_a_mana_cost_is_no_untapper() {
+        let verdict = song_verdict(
+            5,
+            |scenario| {
+                let rod = offered_artifact(scenario, "Rod", ROD_TEXT);
+                let reset = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Reset", true, "Untap target artifact.")
+                    .with_mana_cost(ManaCost::NoCost)
+                    .id();
+                vec![rod, (reset, None)]
+            },
+            |_| {},
+        );
+        assert_rejected(verdict, "ritual_sink_unneeded");
     }
 }
