@@ -214,9 +214,10 @@
 //! `fixed_mana_output`, or `temporary_mana_grant_parts`) runs first and exits
 //! every non-ritual `CastSpell` candidate before any state read beyond the
 //! candidate's own object. The scan gate (`too_large_to_scan_per_offer`: out
-//! of time, more than 256 permanents, 256 transient continuous effects, 1024
-//! objects or 256 objects on the stack, or more than 256 offers) follows at
-//! once and leaves the ritual kept, before its effective cascade and storm
+//! of time, more than 256 permanents, 256 transient continuous effects, 256
+//! delayed triggers, 1024 objects, 256 objects on the stack, 1024 entries in
+//! any record that grows with the game (`state_too_large`), or more than 256
+//! offers) follows at once and leaves the ritual kept, before its effective cascade and storm
 //! keywords, `granted_mana_output`, `available_mana`, `display_spell_cost`,
 //! `combat_trick_window`, `mana_capacity` and `assess_sinks` read anything.
 //! Past it, the command zone and the delayed triggers, at most 128 each or
@@ -329,9 +330,9 @@ use engine::types::ability::{
     DelayedTriggerCondition, DigSource, DoorLockOp, Duration, Effect, FilterProp, LibraryPosition,
     ManaProduction, ManaSpendPermission, ModalChoice, PlayerFilter, PlayerRelation,
     PreventionAmount, PtValue, QuantityExpr, QuantityRef, ReplacementPlayerScope, ResolvedAbility,
-    SacrificeCost, SacrificeRequirement, SpellContext, StackAbilityKind, StaticDefinition,
-    TapCreaturesRequirement, TapStateChange, TargetChoiceTiming, TargetFilter, TargetRef,
-    TriggerConstraint, TriggerDefinition, TriggerDefinitionRef, TriggerLimitSpend,
+    SacrificeCost, SacrificeRequirement, SpellContext, StackAbilityKind, StaticCondition,
+    StaticDefinition, TapCreaturesRequirement, TapStateChange, TargetChoiceTiming, TargetFilter,
+    TargetRef, TriggerConstraint, TriggerDefinition, TriggerDefinitionRef, TriggerLimitSpend,
     EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
@@ -351,7 +352,10 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::proposed_event::ProposedEvent;
 use engine::types::replacements::ReplacementEvent;
-use engine::types::statics::{CastFrequency, CostModifyMode, CostReductionReach, StaticMode};
+use engine::types::statics::{
+    CastFrequency, CostModifyMode, CostReductionReach, GraveyardPermissionPool,
+    PermissionCastLimit, StaticMode,
+};
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 use std::borrow::Cow;
@@ -2368,11 +2372,53 @@ struct Sink {
     /// none equal to its own cost or to another, cheapest first. A set may
     /// take this sink at any one of them. Empty for anything else.
     extra_prices: Vec<ManaCost>,
+    /// The extra prices that use up one card other than this sink's own,
+    /// with that card: a follow-up cast or activation of a card a search
+    /// finds or a recovery moves or lets be cast. A price more than one card
+    /// gives, or one the sink has another way, uses none.
+    consumes: Vec<(ManaCost, ObjectId)>,
     /// A spell's own price before and after the ritual resolves, when either
     /// differs from its cost now ([`ritual_resolution`]); `None` otherwise.
     own_prices: Option<SinkPrice>,
     /// How it uses the AI's graveyard ([`GraveyardUse`]).
     graveyard: GraveyardUse,
+}
+
+impl Sink {
+    /// Adds `price` to the sink's extra prices, using up `card` when given
+    /// ([`Sink::consumes`]).
+    fn add_extra_price(&mut self, price: ManaCost, card: Option<ObjectId>) {
+        add_extra_price(&mut self.extra_prices, &mut self.consumes, price, card);
+    }
+
+    /// The card `price` uses up, when one ([`Sink::consumes`]).
+    fn consumed_by(&self, price: &ManaCost) -> Option<ObjectId> {
+        self.consumes
+            .iter()
+            .find(|(listed, _)| listed == price)
+            .map(|(_, card)| *card)
+    }
+}
+
+/// See [`Sink::add_extra_price`]: a price listed already with another card,
+/// or with none, uses up no card.
+fn add_extra_price(
+    extra_prices: &mut Vec<ManaCost>,
+    consumes: &mut Vec<(ManaCost, ObjectId)>,
+    price: ManaCost,
+    card: Option<ObjectId>,
+) {
+    if !extra_prices.contains(&price) {
+        if let Some(card) = card {
+            consumes.push((price.clone(), card));
+        }
+        extra_prices.push(price);
+        return;
+    }
+    let same_card = card.is_some_and(|card| consumes.contains(&(price.clone(), card)));
+    if !same_card {
+        consumes.retain(|(listed, _)| *listed != price);
+    }
 }
 
 /// How a sink uses the AI's graveyard, which a set of sinks shares.
@@ -2417,6 +2463,9 @@ struct SinkPrice {
     /// ([`set_price`]); `before` and `after` are the card's own, with every
     /// card there it may exile.
     undelved: Option<Box<SinkPrice>>,
+    /// The one card other than its sink's own this price uses up, when one
+    /// ([`Sink::consumes`]): a set takes no other price or sink that uses it.
+    consumes: Option<ObjectId>,
 }
 
 impl SinkPrice {
@@ -2426,6 +2475,7 @@ impl SinkPrice {
             before: price.clone(),
             after: price,
             undelved: None,
+            consumes: None,
         }
     }
 }
@@ -2641,14 +2691,16 @@ fn priced_sets_need_the_ritual(
             .clone()
             .unwrap_or_else(|| SinkPrice::unchanged(own));
         let mut costs = vec![own];
-        for price in sink
-            .extra_prices
-            .iter()
-            .cloned()
-            .chain(repeated_activation_prices(sink, reach, colors))
-            .chain(warded_prices)
-            .map(SinkPrice::unchanged)
-        {
+        let extra = sink.extra_prices.iter().map(|price| SinkPrice {
+            consumes: sink.consumed_by(price),
+            ..SinkPrice::unchanged(price.clone())
+        });
+        for price in extra.chain(
+            repeated_activation_prices(sink, reach, colors)
+                .into_iter()
+                .chain(warded_prices)
+                .map(SinkPrice::unchanged),
+        ) {
             if !costs.contains(&price) {
                 costs.push(price);
             }
@@ -2710,7 +2762,29 @@ fn priced_sets_need_the_ritual(
             .unwrap_or(live[0]);
         return needed(competing);
     }
-    let most = max_set_total(&priced, reach);
+    // The dearest set may take one card twice ([`SinkPrice::consumes`]), so
+    // it is reckoned without the prices that use up a card, and the sets
+    // with them are weighed one by one below.
+    let uses_up_a_card = priced
+        .iter()
+        .any(|sink| sink.costs.iter().any(|price| price.consumes.is_some()));
+    let most = if uses_up_a_card {
+        let without_used_up: Vec<PricedSink> = priced
+            .iter()
+            .map(|sink| PricedSink {
+                costs: sink
+                    .costs
+                    .iter()
+                    .filter(|price| price.consumes.is_none())
+                    .cloned()
+                    .collect(),
+                ..sink.clone()
+            })
+            .collect();
+        max_set_total(&without_used_up, reach)
+    } else {
+        max_set_total(&priced, reach)
+    };
     // `available_mana` counts sources; a source that makes more than one mana
     // can pay a set above that count, so a set costing more is taken as
     // beyond the sources only above what they really make.
@@ -3781,6 +3855,20 @@ fn some_set_only_the_ritual_pays(
             .filter(move |(index, _)| mask & (1 << index) != 0)
             .map(|(_, price)| *price)
     };
+    // CR 400.7: a card is cast or moved once, so a set doesn't take it both
+    // as a sink of its own and as another sink's follow-up, nor as two
+    // sinks' follow-ups ([`SinkPrice::consumes`]).
+    let uses_a_card_twice = |mask: u32| {
+        let mut used: Vec<ObjectId> = Vec::new();
+        chosen(mask).any(|(sink, price)| {
+            price.consumes.is_some_and(|card| {
+                let taken = used.contains(&card)
+                    || chosen(mask).any(|(other, _)| other != sink && live[other].object == card);
+                used.push(card);
+                taken
+            })
+        })
+    };
     let mut sets: Vec<(u32, SinkPrice)> = (1u32..(1 << prices.len()))
         .filter_map(|mask| {
             let sinks: Vec<usize> = chosen(mask).map(|(sink, _)| sink).collect();
@@ -3789,7 +3877,7 @@ fn some_set_only_the_ritual_pays(
                 .enumerate()
                 .all(|(index, sink)| !sinks[..index].contains(sink));
             let lacks_required = required.is_some_and(|required| !sinks.contains(&required));
-            if sinks.len() < 2 || !distinct || lacks_required {
+            if sinks.len() < 2 || !distinct || lacks_required || uses_a_card_twice(mask) {
                 return None;
             }
             let set: Vec<(&PricedSink, &SinkPrice)> = chosen(mask)
@@ -3852,6 +3940,7 @@ fn set_price(
             before: sum_mana_costs(set.iter().map(|(_, price)| &price.before)),
             after: sum_mana_costs(set.iter().map(|(_, price)| &price.after)),
             undelved: None,
+            consumes: None,
         };
     }
     let card = |sink: &PricedSink| ctx.state.objects.get(&sink.object);
@@ -3895,6 +3984,7 @@ fn set_price(
         before: side(|price| &price.before, fuel.before),
         after: side(|price| &price.after, fuel.after.saturating_add(entering)),
         undelved: None,
+        consumes: None,
     }
 }
 
@@ -4837,9 +4927,12 @@ pub(super) const MAX_STATE_RECORDS: usize = 1024;
 /// entries in any record that grows with the game rather than with its
 /// objects: pending and fired triggers, activation and resolution counts,
 /// this turn's and this game's histories, last known information, links,
-/// permissions used, restrictions, extra turns and phases, and the like.
-/// Each check is a length, so it costs no scan of its own; a zone's list of
-/// objects is bounded by the objects.
+/// permissions used, restrictions, extra turns and phases, the rules
+/// journal, and the like, counting the entries of a record keyed by object,
+/// player or set across all its keys. A record's own length costs no scan;
+/// a record of records is summed only once its keys are within the bound,
+/// and no further than it. A zone's list of objects is bounded by the
+/// objects.
 pub(super) fn state_too_large(state: &GameState) -> bool {
     if state.battlefield.len() > MAX_BATTLEFIELD_SCAN
         || state.stack.len() > MAX_STACK_SCAN
@@ -4988,8 +5081,99 @@ pub(super) fn state_too_large(state: &GameState) -> bool {
         state.linked_exile_lki.len(),
         state.horde_postcombat_activation_queue.len(),
         state.baxter_set_aside.len(),
+        state.resolved_rules_journal.entries().len(),
+        state.resolved_rules_journal.nodes().len(),
+        state.resolved_rules_journal.produced_mana().len(),
+        state.resolved_rules_journal.spent_mana().len(),
+        state.lki_copiable_values_by_incarnation.len(),
+        state.control_change_observations.len(),
+        state.control_change_captures.len(),
+        state.layer_control_changes.as_slice().len(),
+        state.announced_control_changes.as_slice().len(),
+        state.tracked_set_member_origins.len(),
+        state.commander_cast_owners.len(),
+        state.active_payment_pins.len(),
+        state.consumed_before_priority_trigger_events.len(),
+        state.active_interaction_slots.len(),
+        state.pending_taps_for_mana_overrides.len(),
+        state.return_result_frames.len(),
+        state
+            .combat_prevention_tally
+            .as_ref()
+            .map_or(0, |tally| tally.len()),
     ];
-    records.into_iter().any(|len| len > MAX_STATE_RECORDS)
+    if records.into_iter().any(|len| len > MAX_STATE_RECORDS) {
+        return true;
+    }
+    // Each outer record is bounded above, so each of these sums stops
+    // within that many steps.
+    records_exceed(
+        state
+            .abilities_activated_this_turn_by_player
+            .values()
+            .map(|records| records.len()),
+    ) || records_exceed(
+        state
+            .lki_by_incarnation
+            .values()
+            .map(|records| records.len()),
+    ) || records_exceed(
+        state
+            .lki_copiable_values_by_incarnation
+            .values()
+            .map(|records| records.len()),
+    ) || records_exceed(
+        state
+            .departed_stack_spells
+            .values()
+            .map(|records| records.len()),
+    ) || records_exceed(state.linked_exile_lki.values().map(|records| records.len()))
+        || records_exceed(
+            state
+                .cards_exiled_with_source_this_turn
+                .values()
+                .map(|records| records.len()),
+        )
+        || records_exceed(
+            state
+                .stack_trigger_event_batches
+                .values()
+                .map(|records| records.len()),
+        )
+        || records_exceed(
+            state
+                .tracked_set_member_origins
+                .values()
+                .map(|records| records.len()),
+        )
+        || records_exceed(
+            state
+                .return_result_frames
+                .values()
+                .map(|records| records.len()),
+        )
+        || records_exceed(
+            state
+                .unbounded_loop_pile
+                .values()
+                .map(|records| records.len()),
+        )
+        || records_exceed(
+            state
+                .unbounded_counter_targets
+                .values()
+                .map(|records| records.len()),
+        )
+}
+
+/// Whether the entries of a record of records come to more than
+/// [`MAX_STATE_RECORDS`], counted no further than that.
+fn records_exceed(lengths: impl Iterator<Item = usize>) -> bool {
+    let mut total = 0usize;
+    lengths.into_iter().any(|length| {
+        total = total.saturating_add(length);
+        total > MAX_STATE_RECORDS
+    })
 }
 
 /// Whether a policy stands down rather than scan this state: out of time,
@@ -5124,10 +5308,10 @@ fn own_face_up_alternative_casts(
 /// ([`Deliveries::draws_need_the_ritual_first`]): the sources can't pay the
 /// card and the ritual together, or the card moves the AI's hand away.
 /// When every fitting alternative, surcharged cast and follow-up is payable
-/// on its own, they are the sink's extra prices ([`Sink::extra_prices`]), since two of them may still not be payable
-/// together. Each fitting alternative, surcharged cost and follow-up total
-/// is probed once. A price that is not known takes any amount of mana,
-/// which keeps the ritual.
+/// on its own, they are the sink's extra prices ([`Sink::extra_prices`]),
+/// since two of them may still not be payable together. Each fitting
+/// alternative, surcharged cost and follow-up total is probed once. A price
+/// that is not known takes any amount of mana, which keeps the ritual.
 fn spell_sink(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -5269,6 +5453,7 @@ fn spell_sink(
         }
     };
     let mut extra_prices = Vec::new();
+    let mut consumes = Vec::new();
     let (source, mana_value, open_ended) = match normal {
         None => {
             let (cast, others) = match idle_face_alternatives.or_else(live_alternatives) {
@@ -5342,13 +5527,14 @@ fn spell_sink(
                             colors,
                         );
                         let deliveries =
-                            Deliveries::of(cast_resolutions(obj)).with_permanent_grants(obj);
+                            Deliveries::of(cast_resolutions(obj)).with_permanent_grants(ctx, obj);
                         let mut found =
                             search_follow_ups(ctx, ritual, obj, &deliveries.searches, main_phase);
                         found.merge(recovery_follow_ups(
                             ctx,
                             ritual,
                             obj,
+                            Some(obj.id),
                             &deliveries.recoveries,
                             main_phase,
                         ));
@@ -5365,6 +5551,8 @@ fn spell_sink(
                         };
                         let (drawn, draw_unknown, draw_graveyard) =
                             follow_up_totals(ctx, obj, &own, drawn, reach, colors);
+                        // A drawn card isn't one known card.
+                        let drawn = drawn.into_iter().map(|(total, _)| (total, None));
                         graveyard_after.set(
                             graveyard_after
                                 .get()
@@ -5384,7 +5572,7 @@ fn spell_sink(
                         if other_unknown || draw_unknown {
                             unknown.set(true);
                         }
-                        let mut surcharged: Vec<ManaCost> = ways
+                        let mut surcharged: Vec<(ManaCost, Option<ObjectId>)> = ways
                             .iter()
                             .enumerate()
                             .filter(|&(other, _)| other != index)
@@ -5396,19 +5584,20 @@ fn spell_sink(
                                         supply_covers_cost(ctx, supply, obj.id, total)
                                     })
                             })
+                            .chain(activations)
+                            .map(|total| (total, None))
                             .collect();
                         // Already fitted at the card's price after the ritual,
                         // and with what its searches find or recover and its
                         // draws deliver.
-                        surcharged.extend(activations);
                         surcharged.extend(searched);
                         let drawn_from = surcharged.len();
                         surcharged.extend(drawn);
                         if let Some(position) =
-                            surcharged.iter().position(|total| !payable_now(total))
+                            surcharged.iter().position(|(total, _)| !payable_now(total))
                         {
                             draw_kept.set(position >= drawn_from);
-                            let mana = surcharged.swap_remove(position);
+                            let (mana, _) = surcharged.swap_remove(position);
                             let total_value = mana.mana_value();
                             let open_ended = mana.has_x() || repeatable;
                             (SinkSource::Kicked { mana }, total_value, open_ended)
@@ -5419,10 +5608,10 @@ fn spell_sink(
                             // Each fitting alternative and surcharged cast is
                             // payable on its own, but maybe not beside another
                             // sink: a set may price this one at any of them.
-                            let prices = fitting.into_iter().map(|(mana, _)| mana);
-                            for price in prices.chain(surcharged) {
-                                if price != own && !extra_prices.contains(&price) {
-                                    extra_prices.push(price);
+                            let prices = fitting.into_iter().map(|(mana, _)| (mana, None));
+                            for (price, card) in prices.chain(surcharged) {
+                                if price != own {
+                                    add_extra_price(&mut extra_prices, &mut consumes, price, card);
                                 }
                             }
                             extra_prices.sort_by_key(ManaCost::mana_value);
@@ -5466,6 +5655,7 @@ fn spell_sink(
         mana_value,
         demand,
         extra_prices,
+        consumes,
         own_prices,
         graveyard,
     })
@@ -5562,6 +5752,7 @@ fn ritual_resolution(
             before: before.clone(),
             after: after.clone(),
             undelved: None,
+            consumes: None,
         }));
         before = less_generic(&before, fuel.before);
         after = less_generic(&after, fuel.after);
@@ -5570,6 +5761,7 @@ fn ritual_resolution(
         before,
         after,
         undelved,
+        consumes: None,
     });
     Some(RitualResolution { own, unlocked })
 }
@@ -5726,7 +5918,7 @@ fn same_card_follow_ups(
             if used.unknown {
                 push(None);
             }
-            for (price, use_) in used.prices {
+            for (price, use_, _) in used.prices {
                 graveyard = graveyard.merge(use_);
                 // CR 107.3a: an {X} use takes the most X that `reach` leaves
                 // beside the cast at X = 0, so the lands must pay that much
@@ -7154,6 +7346,7 @@ fn collect_special_action_sinks(
             source: SinkSource::SpecialAction { action, mana },
             mana_value,
             extra_prices: Vec::new(),
+            consumes: Vec::new(),
             own_prices: None,
             graveyard: GraveyardUse::Untouched,
         });
@@ -7596,6 +7789,7 @@ fn activation_sink(
         },
         mana_value,
         extra_prices: Vec::new(),
+        consumes: Vec::new(),
         own_prices: None,
         graveyard: if cost_exiles_from_graveyard(&cost) {
             GraveyardUse::Exiles
@@ -7615,7 +7809,15 @@ fn activation_sink(
         }
     }
     if !deliveries.recoveries.is_empty() {
-        let recovered = recovery_follow_ups(ctx, ritual, obj, &deliveries.recoveries, main_phase);
+        let moved_away = cost_moves_its_source(&cost).then_some(obj.id);
+        let recovered = recovery_follow_ups(
+            ctx,
+            ritual,
+            obj,
+            moved_away,
+            &deliveries.recoveries,
+            main_phase,
+        );
         let demand = follow_up_demand(ctx, ritual, pass, obj, index, &mana, recovered);
         if keeps_the_ritual_with(&mut sink, index, RECOVERY_FOLLOW_UP, demand) {
             return Some(sink);
@@ -7655,10 +7857,8 @@ fn keeps_the_ritual_with(
     match demand {
         FollowUpDemand::Absent => false,
         FollowUpDemand::Priced { prices, graveyard } => {
-            for price in prices {
-                if !sink.extra_prices.contains(&price) {
-                    sink.extra_prices.push(price);
-                }
+            for (price, card) in prices {
+                sink.add_extra_price(price, card);
             }
             sink.extra_prices.sort_by_key(ManaCost::mana_value);
             sink.graveyard = sink.graveyard.merge(graveyard);
@@ -7705,8 +7905,9 @@ const DRAW_FOLLOW_UP: &str = "ritual_sink_draw_follow_up";
 /// [`draw_follow_ups`]).
 #[derive(Debug, Default)]
 struct FollowUps {
-    /// The mana of each use, with how it uses the graveyard.
-    prices: Vec<(ManaCost, GraveyardUse)>,
+    /// The mana of each use, with how it uses the graveyard and the card it
+    /// uses up, when one card gives that price ([`Sink::consumes`]).
+    prices: Vec<(ManaCost, GraveyardUse, Option<ObjectId>)>,
     /// A use whose cost a modifier may change
     /// ([`graveyard_cast_cost_may_change`], or an activation-cost change,
     /// CR 118.7), or whose card is not known: its price is not known
@@ -7723,11 +7924,35 @@ impl FollowUps {
 
     /// Adds a use at `price` that spends some mana, once.
     fn push(&mut self, price: ManaCost, graveyard: GraveyardUse) {
-        if (price.mana_value() > 0 || price.has_x())
-            && !self.prices.iter().any(|(listed, _)| *listed == price)
-        {
-            self.prices.push((price, graveyard));
+        self.push_using(price, graveyard, None);
+    }
+
+    /// Adds a use at `price` of `card`, once; a price another card gives
+    /// too uses up neither.
+    fn push_using(&mut self, price: ManaCost, graveyard: GraveyardUse, card: Option<ObjectId>) {
+        if price.mana_value() == 0 && !price.has_x() {
+            return;
         }
+        match self
+            .prices
+            .iter_mut()
+            .find(|(listed, _, _)| *listed == price)
+        {
+            Some((_, _, listed_card)) => {
+                if *listed_card != card {
+                    *listed_card = None;
+                }
+            }
+            None => self.prices.push((price, graveyard, card)),
+        }
+    }
+
+    /// These uses, each using up `card`.
+    fn of_card(mut self, card: ObjectId) -> Self {
+        for (_, _, used) in &mut self.prices {
+            *used = Some(card);
+        }
+        self
     }
 
     fn merge(&mut self, other: FollowUps) {
@@ -7735,8 +7960,8 @@ impl FollowUps {
         if other.cards == DeliveredCards::Several {
             self.cards = DeliveredCards::Several;
         }
-        for (price, graveyard) in other.prices {
-            self.push(price, graveyard);
+        for (price, graveyard, card) in other.prices {
+            self.push_using(price, graveyard, card);
         }
     }
 }
@@ -7822,6 +8047,36 @@ fn graveyard_follow_ups(
     if from == Zone::Stack || obj.card_types.core_types.contains(&CoreType::Land) {
         return follow_ups;
     }
+    let casts = graveyard_casts(ctx, ritual, board, obj, main_phase);
+    if casts.is_empty() {
+        return follow_ups;
+    }
+    if graveyard_cast_cost_may_change(ctx, ritual, obj) {
+        follow_ups.unknown = true;
+        return follow_ups;
+    }
+    for (price, graveyard) in casts {
+        follow_ups.push(price, graveyard);
+    }
+    follow_ups
+}
+
+/// CR 601.3: how `obj`, a card of the AI's in its graveyard or put there,
+/// may be cast from there in this window, at its printed price: flashback
+/// (CR 702.34a), harmonize (CR 702.180a), escape while other cards there
+/// pay it (CR 702.138a), jump-start with another card in hand
+/// (CR 702.133a), retrace with a land card in hand (CR 702.81a), a static
+/// letting a player cast spells from a graveyard
+/// ([`ActivationBoard::graveyard_casts`]), its aftermath half
+/// (CR 702.127a) and disturb (CR 702.146a), each with how it uses the
+/// graveyard.
+fn graveyard_casts(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    board: &ActivationBoard,
+    obj: &GameObject,
+    main_phase: bool,
+) -> Vec<(ManaCost, GraveyardUse)> {
     let mut casts: Vec<(ManaCost, GraveyardUse)> = Vec::new();
     if castable_in_window(obj, main_phase) {
         match effective_flashback_cost(ctx.state, obj.id) {
@@ -7871,17 +8126,7 @@ fn graveyard_follow_ups(
             }
         }
     }
-    if casts.is_empty() {
-        return follow_ups;
-    }
-    if graveyard_cast_cost_may_change(ctx, ritual, obj) {
-        follow_ups.unknown = true;
-        return follow_ups;
-    }
-    for (price, graveyard) in casts {
-        follow_ups.push(price, graveyard);
-    }
-    follow_ups
+    casts
 }
 
 /// CR 601.2f: whether a cost modification may change what casting `obj`
@@ -7973,8 +8218,9 @@ enum SearchDestination<'a> {
 enum GraveyardGrant<'a> {
     /// Flashback at this cost (CR 702.34a, [`CastRoute::Flashback`]).
     Flashback(&'a ManaCost),
-    /// Any way the card may be cast.
-    Permission,
+    /// Any way the card may be cast, or only by the keyword of this kind
+    /// the permission requires (CR 118.9b, [`CastRoute::Keyword`]).
+    Permission(Option<KeywordKind>),
     /// A permission that adds a cost of its own, whose price isn't read.
     PermissionAtExtraCost,
 }
@@ -8239,9 +8485,24 @@ fn moves_the_hand_away(ability: &AbilityDefinition) -> bool {
 /// Whether an instruction's player `target` is its controller, or each
 /// player of an "each player" scope that may include the controller
 /// ([`scope_may_include_controller`]). A chosen or targeted player isn't:
-/// the AI picks one, an opponent for a move of a hand.
+/// the AI picks one, an opponent for a move of a hand. A filter for the
+/// cards of a hand names it by their controller and owner: the
+/// instruction's controller, the scoped player, or anyone ("exile all cards
+/// from your hand", "each player exiles their hand").
 fn names_its_controller(target: &TargetFilter) -> bool {
-    own_library(target) || matches!(target, TargetFilter::ScopedPlayer)
+    let names = |controller: &ControllerRef| {
+        matches!(controller, ControllerRef::You | ControllerRef::ScopedPlayer)
+    };
+    match target {
+        TargetFilter::Typed(typed) => {
+            typed.controller.as_ref().is_none_or(names)
+                && typed.properties.iter().all(|property| match property {
+                    FilterProp::Owned { controller } => names(controller),
+                    _ => true,
+                })
+        }
+        target => own_library(target) || matches!(target, TargetFilter::ScopedPlayer),
+    }
 }
 
 /// What one or more abilities that resolve together deliver from the AI's
@@ -8275,9 +8536,9 @@ impl<'a> Deliveries<'a> {
     /// CR 604.2 + CR 601.3: once `obj` is a permanent, its statics that let
     /// the AI cast cards from its graveyard, or from the top of its library
     /// ([`permanent_cast_grants`]).
-    fn with_permanent_grants(mut self, obj: &'a GameObject) -> Self {
+    fn with_permanent_grants(mut self, ctx: &PolicyContext<'_>, obj: &'a GameObject) -> Self {
         if enters_as_permanent(&obj.card_types) {
-            let (recoveries, draws) = permanent_cast_grants(obj);
+            let (recoveries, draws) = permanent_cast_grants(ctx, obj);
             self.recoveries.extend(recoveries);
             self.draws.extend(draws);
         }
@@ -8484,14 +8745,17 @@ fn search_follow_ups(
             if !admits(card, search.filter, &filter_context) {
                 continue;
             }
-            found.merge(delivered_card_uses(
-                ctx,
-                ritual,
-                card,
-                (Zone::Library, search.destination),
-                &top_grants,
-                main_phase,
-            ));
+            found.merge(
+                delivered_card_uses(
+                    ctx,
+                    ritual,
+                    card,
+                    (Zone::Library, search.destination),
+                    &top_grants,
+                    main_phase,
+                )
+                .of_card(card.id),
+            );
         }
         if !found.is_empty() {
             found.cards = search.cards;
@@ -8620,8 +8884,11 @@ fn delivered_card_uses(
         SearchDestination::GraveyardCast(GraveyardGrant::Flashback(cost)) => {
             (Zone::Graveyard, CastRoute::Flashback(cost))
         }
-        SearchDestination::GraveyardCast(GraveyardGrant::Permission) => {
+        SearchDestination::GraveyardCast(GraveyardGrant::Permission(None)) => {
             (Zone::Graveyard, CastRoute::AnyWay)
+        }
+        SearchDestination::GraveyardCast(GraveyardGrant::Permission(Some(kind))) => {
+            (Zone::Graveyard, CastRoute::Keyword(kind))
         }
         SearchDestination::GraveyardCast(GraveyardGrant::PermissionAtExtraCost) => {
             return FollowUps {
@@ -8641,10 +8908,15 @@ struct Recovery<'a> {
     filter: &'a TargetFilter,
     cards: DeliveredCards,
     destination: SearchDestination<'a>,
+    /// Whose graveyards a permission to cast from one reaches.
+    pool: GraveyardPermissionPool,
+    /// A condition a permission works only while it holds
+    /// ([`static_condition_may_hold`]).
+    condition: Option<&'a StaticCondition>,
 }
 
 /// How many cards a targeted instruction of `node` moves: one, or more
-/// when it takes more than one target (CR 115.1d).
+/// when it takes more than one target (CR 601.2c + CR 115.1).
 fn targeted_cards(node: &AbilityDefinition) -> DeliveredCards {
     match node.multi_target.as_ref() {
         Some(spec) => spec
@@ -8755,14 +9027,16 @@ fn recoveries(ability: &AbilityDefinition) -> Vec<Recovery<'_>> {
                 filter,
                 cards,
                 destination,
+                pool: GraveyardPermissionPool::OwnGraveyard,
+                condition: None,
             });
         }
     }
     found
 }
 
-/// CR 611.3a + CR 601.3: the cards in the AI's graveyard a continuous
-/// effect of `definition`, created by `node`, lets be cast from there:
+/// CR 611.2 + CR 611.2c + CR 601.3: the cards in the AI's graveyard a
+/// continuous effect of `definition`, created by `node`, lets be cast from there:
 /// flashback granted to the cards it affects (`target` for its own
 /// target), or a permission it grants the AI to cast the cards that
 /// permission's filter admits.
@@ -8787,6 +9061,8 @@ fn graveyard_grants<'a>(
                 filter,
                 cards,
                 destination: SearchDestination::GraveyardCast(GraveyardGrant::Flashback(cost)),
+                pool: GraveyardPermissionPool::OwnGraveyard,
+                condition: definition.condition.as_ref(),
             }),
             ContinuousModification::GrantStaticAbility { definition } => {
                 graveyard_permission(definition)
@@ -8796,39 +9072,55 @@ fn graveyard_grants<'a>(
         .collect()
 }
 
-/// CR 601.3: the cards in its controller's graveyard a
-/// `GraveyardCastPermission` static lets be cast from there: several, or
-/// one when it allows one cast a turn.
+/// CR 601.3: the cards a `GraveyardCastPermission` static lets its
+/// controller cast from their graveyard, or from any graveyard: several,
+/// or one when it allows one cast a turn or one cast in all. CR 118.9b: one
+/// requiring a keyword's alternative cost casts only by that keyword.
 fn graveyard_permission(definition: &StaticDefinition) -> Option<Recovery<'_>> {
     let StaticMode::GraveyardCastPermission {
         frequency,
         extra_cost,
+        required_cast_keyword,
+        pool,
+        cast_limit,
         ..
     } = &definition.mode
     else {
         return None;
     };
+    let one_cast = matches!(frequency, CastFrequency::OncePerTurn)
+        || matches!(cast_limit, PermissionCastLimit::Single);
     Some(Recovery {
         origin: Zone::Graveyard,
         filter: definition.affected.as_ref()?,
-        cards: match frequency {
-            CastFrequency::OncePerTurn => DeliveredCards::One,
-            _ => DeliveredCards::Several,
+        cards: if one_cast {
+            DeliveredCards::One
+        } else {
+            DeliveredCards::Several
         },
         destination: SearchDestination::GraveyardCast(match extra_cost {
             Some(_) => GraveyardGrant::PermissionAtExtraCost,
-            None => GraveyardGrant::Permission,
+            None => GraveyardGrant::Permission(*required_cast_keyword),
         }),
+        pool: *pool,
+        condition: definition.condition.as_ref(),
     })
 }
 
 /// CR 604.2 + CR 601.3: the statics of `obj`, as a permanent, that let its
 /// controller cast cards from their graveyard ([`graveyard_permission`]),
 /// and those that let them cast the top card of their library at its cost,
-/// a card they can't see (CR 401.2), as a look at that card.
-fn permanent_cast_grants(obj: &GameObject) -> (Vec<Recovery<'_>>, Vec<LibraryDraw<'_>>) {
+/// a card they can't see (CR 401.2), as a look at that card. A permission
+/// to cast from the top whose condition can't hold now
+/// ([`static_condition_may_hold`]), or that one the AI has already covers
+/// (one that admits every card, or the same cards), opens nothing.
+fn permanent_cast_grants<'a>(
+    ctx: &PolicyContext<'_>,
+    obj: &'a GameObject,
+) -> (Vec<Recovery<'a>>, Vec<LibraryDraw<'a>>) {
     let mut recoveries = Vec::new();
     let mut draws = Vec::new();
+    let held = OnceCell::new();
     for definition in obj.static_definitions.iter_all() {
         match &definition.mode {
             StaticMode::GraveyardCastPermission { .. } => {
@@ -8839,26 +9131,59 @@ fn permanent_cast_grants(obj: &GameObject) -> (Vec<Recovery<'_>>, Vec<LibraryDra
                 alt_cost: None,
                 frequency,
                 ..
-            } => draws.push(LibraryDraw {
-                route: DrawRoute::Look,
-                filter: definition.affected.as_ref(),
-                cards: match frequency {
-                    CastFrequency::OncePerTurn => DeliveredCards::One,
-                    _ => DeliveredCards::Several,
-                },
-                destination: SearchDestination::LibraryTop,
-            }),
+            } if static_condition_may_hold(ctx, definition.condition.as_ref()) => {
+                let filter = definition.affected.as_ref();
+                let held: &Vec<(ObjectId, &TargetFilter)> =
+                    held.get_or_init(|| top_of_library_cast_grants(ctx));
+                let covered = held.iter().any(|(_, listed)| {
+                    *listed == &TargetFilter::Any || filter.is_some_and(|filter| *listed == filter)
+                });
+                if covered {
+                    continue;
+                }
+                draws.push(LibraryDraw {
+                    route: DrawRoute::Look,
+                    filter,
+                    cards: match frequency {
+                        CastFrequency::OncePerTurn => DeliveredCards::One,
+                        _ => DeliveredCards::Several,
+                    },
+                    destination: SearchDestination::LibraryTop,
+                });
+            }
             _ => {}
         }
     }
     (recoveries, draws)
 }
 
+/// CR 611.3a: whether a static's `condition` may hold now for the AI, so
+/// its effect applies: whose turn it is, read; any other condition taken to
+/// hold, the direction that keeps the ritual.
+fn static_condition_may_hold(ctx: &PolicyContext<'_>, condition: Option<&StaticCondition>) -> bool {
+    let own_turn = || ctx.state.active_player == ctx.ai_player;
+    match condition {
+        Some(StaticCondition::DuringYourTurn) => own_turn(),
+        Some(StaticCondition::DuringOpponentsTurn) => !own_turn(),
+        Some(StaticCondition::Not { condition }) => match condition.as_ref() {
+            StaticCondition::DuringYourTurn => !own_turn(),
+            StaticCondition::DuringOpponentsTurn => own_turn(),
+            _ => true,
+        },
+        Some(StaticCondition::And { conditions }) => conditions
+            .iter()
+            .all(|condition| static_condition_may_hold(ctx, Some(condition))),
+        _ => true,
+    }
+}
+
 /// CR 400.7: the uses in this window of a card `recoveries`, of `source`
 /// with the AI as its controller (CR 112.2 / CR 113.8), may move or let be
 /// cast: a card the AI owns in the recovery's zone that its filter admits,
-/// read with `source` and the AI, other than `source` itself off the
-/// battlefield, and no token (CR 111.7). Its uses are read as
+/// read with `source` and the AI, and no token (CR 111.7). The card the
+/// sink itself moves away (`moved_away`: a spell's own card, cast; one an
+/// activation's cost moves) is not there to recover; a card whose ability
+/// returns itself is, and its use follows. Its uses are read as
 /// [`delivered_card_uses`] reads them; a recovery of several cards
 /// delivers several only when more than one card it may move has a use. A
 /// card taken from the graveyard leaves the rest of it to other sinks, as
@@ -8870,6 +9195,7 @@ fn recovery_follow_ups(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
     source: &GameObject,
+    moved_away: Option<ObjectId>,
     recoveries: &[Recovery<'_>],
     main_phase: bool,
 ) -> FollowUps {
@@ -8890,32 +9216,56 @@ fn recovery_follow_ups(
     } else {
         Vec::new()
     };
+    let castable = OnceCell::new();
     for recovery in recoveries {
-        let pool = match recovery.origin {
-            Zone::Graveyard => ctx.state.graveyard_of(ctx.ai_player),
-            Zone::Exile => &ctx.state.exile,
-            Zone::Battlefield => &ctx.state.battlefield,
-            Zone::Command => &ctx.state.command_zone,
+        if !static_condition_may_hold(ctx, recovery.condition) {
+            continue;
+        }
+        // CR 109.5 + CR 404.1: a permission to cast from any graveyard
+        // reaches every player's, and casts cards the AI doesn't own.
+        let any_graveyard = recovery.origin == Zone::Graveyard
+            && recovery.pool == GraveyardPermissionPool::AnyGraveyard;
+        let pools: Vec<_> = match recovery.origin {
+            Zone::Graveyard if any_graveyard => ctx
+                .state
+                .players
+                .iter()
+                .map(|player| ctx.state.graveyard_of(player.id))
+                .collect(),
+            Zone::Graveyard => vec![ctx.state.graveyard_of(ctx.ai_player)],
+            Zone::Exile => vec![&ctx.state.exile],
+            Zone::Battlefield => vec![&ctx.state.battlefield],
+            Zone::Command => vec![&ctx.state.command_zone],
             _ => continue,
         };
-        if pool.len() > MAX_SEARCH_LIBRARY_SCAN {
+        if pools.iter().map(|pool| pool.len()).sum::<usize>() > MAX_SEARCH_LIBRARY_SCAN {
             follow_ups.unknown = true;
             continue;
         }
         let mut found = FollowUps::default();
         let mut with_uses = 0;
-        for card in pool.iter().filter_map(|id| ctx.state.objects.get(id)) {
+        let cards = pools
+            .into_iter()
+            .flatten()
+            .filter_map(|id| ctx.state.objects.get(id));
+        for card in cards {
             if ctx.deadline_expired() {
                 follow_ups.unknown = true;
                 return follow_ups;
             }
-            let itself = card.id == source.id && recovery.origin != Zone::Battlefield;
-            if itself
-                || card.owner != ctx.ai_player
+            if moved_away == Some(card.id)
+                || (card.owner != ctx.ai_player && !any_graveyard)
                 || card.is_token
                 || !matches_target_filter(ctx.state, card.id, recovery.filter, &filter_context)
             {
                 continue;
+            }
+            if let SearchDestination::GraveyardCast(grant) = recovery.destination {
+                let castable = castable
+                    .get_or_init(|| spell_objects_available_to_cast(ctx.state, ctx.ai_player));
+                if !grant_adds_a_cast(ctx, ritual, card, grant, castable, main_phase) {
+                    continue;
+                }
             }
             let mut uses = delivered_card_uses(
                 ctx,
@@ -8930,11 +9280,11 @@ fn recovery_follow_ups(
             }
             with_uses += 1;
             if recovery.origin == Zone::Graveyard {
-                for (_, use_) in &mut uses.prices {
+                for (_, use_, _) in &mut uses.prices {
                     *use_ = use_.merge(GraveyardUse::Exiles);
                 }
             }
-            found.merge(uses);
+            found.merge(uses.of_card(card.id));
         }
         if recovery.cards == DeliveredCards::Several && with_uses > 1 {
             found.cards = DeliveredCards::Several;
@@ -8942,6 +9292,35 @@ fn recovery_follow_ups(
         follow_ups.merge(found);
     }
     follow_ups
+}
+
+/// CR 601.3: whether `grant` lets `card`, in a graveyard, be cast from there
+/// for less than it can be now: a card the engine already lets the AI cast
+/// from there ([`spell_objects_available_to_cast`], `castable`) by a cast
+/// whose mana value is no more than the grant's ([`graveyard_casts`]) gains
+/// no use, and its own cast there is a sink of its own. A grant at a cost
+/// of its own adds one, its price not known.
+fn grant_adds_a_cast(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    card: &GameObject,
+    grant: GraveyardGrant<'_>,
+    castable: &[ObjectId],
+    main_phase: bool,
+) -> bool {
+    let granted = match grant {
+        GraveyardGrant::Flashback(ManaCost::SelfManaCost) | GraveyardGrant::Permission(None) => {
+            card.mana_cost.mana_value()
+        }
+        GraveyardGrant::Flashback(cost) => cost.mana_value(),
+        GraveyardGrant::Permission(Some(_)) | GraveyardGrant::PermissionAtExtraCost => {
+            return true;
+        }
+    };
+    !castable.contains(&card.id)
+        || !graveyard_casts(ctx, ritual, ritual.activation_board(ctx), card, main_phase)
+            .iter()
+            .any(|(mana, _)| mana.mana_value() <= granted)
 }
 
 /// CR 118.9 + CR 702.119a: the mana a keyword of `card` lets it be cast
@@ -8954,49 +9333,63 @@ fn recovery_follow_ups(
 /// mana with an {X} for the rest, any amount up to its printed generic mana.
 fn keyword_alternative_costs(card: &GameObject) -> Vec<ManaCost> {
     let mut costs = Vec::new();
-    for keyword in &card.keywords {
-        let cost = match keyword {
-            Keyword::Evoke(EvokeCost::Mana(mana))
-            | Keyword::Blitz(BlitzCost::Mana(mana))
-            | Keyword::Bestow(BestowCost::Mana(mana))
-            | Keyword::Dash(mana)
-            | Keyword::Spectacle(mana)
-            | Keyword::Surge(mana)
-            | Keyword::Prowl(mana)
-            | Keyword::Overload(mana)
-            | Keyword::Mutate(mana)
-            | Keyword::Freerunning(mana)
-            | Keyword::Warp(mana)
-            | Keyword::Sneak(mana)
-            | Keyword::WebSlinging(mana)
-            | Keyword::Cleave(mana)
-            | Keyword::MoreThanMeetsTheEye(mana)
-            | Keyword::Awaken { cost: mana, .. }
-            | Keyword::Prototype { cost: mana, .. }
-            | Keyword::Impending { cost: mana, .. } => mana.clone(),
-            Keyword::Emerge(emerge) => match &emerge.mana_cost {
-                ManaCost::Cost { shards, .. } => ManaCost::Cost {
-                    shards: shards
-                        .iter()
-                        .cloned()
-                        .chain(std::iter::once(ManaCostShard::X))
-                        .collect(),
-                    generic: 0,
-                },
-                _ => continue,
-            },
-            _ => continue,
-        };
-        if matches!(cost, ManaCost::Cost { .. }) && !costs.contains(&cost) {
+    for cost in card.keywords.iter().filter_map(keyword_alternative_cost) {
+        if !costs.contains(&cost) {
             costs.push(cost);
         }
     }
     costs
 }
 
-/// CR 702.37c + CR 702.168a: what casting `card` face down by its morph,
+/// See [`keyword_alternative_costs`]: one keyword's fixed cost.
+fn keyword_alternative_cost(keyword: &Keyword) -> Option<ManaCost> {
+    let cost = match keyword {
+        Keyword::Evoke(EvokeCost::Mana(mana))
+        | Keyword::Blitz(BlitzCost::Mana(mana))
+        | Keyword::Bestow(BestowCost::Mana(mana))
+        | Keyword::Dash(mana)
+        | Keyword::Spectacle(mana)
+        | Keyword::Surge(mana)
+        | Keyword::Prowl(mana)
+        | Keyword::Overload(mana)
+        | Keyword::Mutate(mana)
+        | Keyword::Freerunning(mana)
+        | Keyword::Warp(mana)
+        | Keyword::Sneak(mana)
+        | Keyword::WebSlinging(mana)
+        | Keyword::Cleave(mana)
+        | Keyword::MoreThanMeetsTheEye(mana)
+        | Keyword::Awaken { cost: mana, .. }
+        | Keyword::Prototype { cost: mana, .. }
+        | Keyword::Impending { cost: mana, .. } => mana.clone(),
+        Keyword::Emerge(emerge) => match &emerge.mana_cost {
+            ManaCost::Cost { shards, .. } => ManaCost::Cost {
+                shards: shards
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(ManaCostShard::X))
+                    .collect(),
+                generic: 0,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    matches!(cost, ManaCost::Cost { .. }).then_some(cost)
+}
+
+/// CR 702.37a + CR 702.168a: what casting `card` face down by its morph,
 /// megamorph or disguise costs.
 const FACE_DOWN_CAST_COST: u32 = 3;
+
+/// Whether a permission requiring a keyword of `kind` lets a card be cast
+/// face down ([`casts_face_down`]).
+fn face_down_kind(kind: KeywordKind) -> bool {
+    matches!(
+        kind,
+        KeywordKind::Morph | KeywordKind::Megamorph | KeywordKind::Disguise
+    )
+}
 
 /// Whether `card` may be cast face down for [`FACE_DOWN_CAST_COST`].
 fn casts_face_down(card: &GameObject) -> bool {
@@ -9050,6 +9443,9 @@ enum CastRoute<'a> {
     /// alternative cost, so no other applies, and it casts the card's own
     /// face.
     Flashback(&'a ManaCost),
+    /// CR 118.9b: only by the alternative cost of its keyword of this kind,
+    /// which a permission requires.
+    Keyword(KeywordKind),
 }
 
 /// The ways the AI may spend mana in this window on `card`, a card an
@@ -9099,6 +9495,21 @@ fn found_card_uses(
             CastRoute::AnyWay => std::iter::once(card.mana_cost.clone())
                 .chain(keyword_alternative_costs(card))
                 .collect(),
+            CastRoute::Keyword(kind) => {
+                let required = || {
+                    card.keywords
+                        .iter()
+                        .filter(|keyword| keyword.kind() == kind)
+                };
+                let costs: Vec<ManaCost> =
+                    required().filter_map(keyword_alternative_cost).collect();
+                // A required keyword whose cost isn't fixed here is not known;
+                // a face-down cast is read below.
+                if costs.is_empty() && required().next().is_some() && !face_down_kind(kind) {
+                    uses.unknown = true;
+                }
+                costs
+            }
         };
         if let Some(additional) = additional {
             for cost in own_face {
@@ -9107,7 +9518,15 @@ fn found_card_uses(
                 }
             }
         }
-        if matches!(route, CastRoute::AnyWay) && casts_face_down(card) {
+        // CR 708.4 + CR 302.1: a face-down spell is a creature spell with no
+        // text, so a flash of the face-up card doesn't let it be cast outside
+        // the AI's main phase.
+        let face_down = match route {
+            CastRoute::AnyWay => true,
+            CastRoute::Keyword(kind) => face_down_kind(kind),
+            CastRoute::Flashback(_) => false,
+        };
+        if face_down && main_phase && casts_face_down(card) {
             casts.push(ManaCost::generic(FACE_DOWN_CAST_COST));
         }
     }
@@ -9191,10 +9610,10 @@ fn follow_up_totals(
     follow_ups: FollowUps,
     reach: u32,
     colors: Option<&ManaSupply>,
-) -> (Vec<ManaCost>, bool, GraveyardUse) {
-    let mut totals: Vec<ManaCost> = Vec::new();
+) -> (Vec<(ManaCost, Option<ObjectId>)>, bool, GraveyardUse) {
+    let mut totals: Vec<(ManaCost, Option<ObjectId>)> = Vec::new();
     let mut graveyard = GraveyardUse::Untouched;
-    for (price, use_) in follow_ups.prices {
+    for (price, use_, card) in follow_ups.prices {
         let total = add_surcharge(cast, &without_x(&price));
         let Some(spare) = reach.checked_sub(total.mana_value()) else {
             continue;
@@ -9205,9 +9624,19 @@ fn follow_up_totals(
             total
         };
         let covered = colors.is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &total));
-        if covered && !totals.contains(&total) {
-            graveyard = graveyard.merge(use_);
-            totals.push(total);
+        if !covered {
+            continue;
+        }
+        match totals.iter_mut().find(|(listed, _)| *listed == total) {
+            Some((_, listed_card)) => {
+                if *listed_card != card {
+                    *listed_card = None;
+                }
+            }
+            None => {
+                graveyard = graveyard.merge(use_);
+                totals.push((total, card));
+            }
         }
     }
     let several = follow_ups.cards == DeliveredCards::Several && !totals.is_empty();
@@ -9264,7 +9693,7 @@ enum FollowUpDemand {
     /// Each total fits and the sources pay it now: more prices for a set
     /// ([`Sink::extra_prices`]), cheapest first, with the graveyard they use.
     Priced {
-        prices: Vec<ManaCost>,
+        prices: Vec<(ManaCost, Option<ObjectId>)>,
         graveyard: GraveyardUse,
     },
     /// A total that fits, which the sources can't pay now.
@@ -9303,9 +9732,9 @@ fn follow_up_demand(
     };
     let unpaid =
         |total: &ManaCost| sources_cannot_pay(ctx, ritual, obj.id, index, total, pass.available);
-    let mut prices: Vec<ManaCost> = Vec::new();
+    let mut prices: Vec<(ManaCost, Option<ObjectId>)> = Vec::new();
     let mut graveyard = GraveyardUse::Untouched;
-    for (price, use_) in follow_ups.prices {
+    for (price, use_, card) in follow_ups.prices {
         let total = sum_mana_costs([mana, &price]);
         if !fits(&total) {
             continue;
@@ -9324,14 +9753,22 @@ fn follow_up_demand(
             return FollowUpDemand::Unpaid(total);
         }
         graveyard = graveyard.merge(use_);
-        if total != *mana && !prices.contains(&total) {
-            prices.push(total);
+        if total == *mana {
+            continue;
+        }
+        match prices.iter_mut().find(|(listed, _)| *listed == total) {
+            Some((_, listed_card)) => {
+                if *listed_card != card {
+                    *listed_card = None;
+                }
+            }
+            None => prices.push((total, card)),
         }
     }
     if prices.is_empty() {
         return FollowUpDemand::Absent;
     }
-    prices.sort_by_key(ManaCost::mana_value);
+    prices.sort_by_key(|(price, _)| price.mana_value());
     FollowUpDemand::Priced { prices, graveyard }
 }
 
@@ -10251,6 +10688,19 @@ fn trigger_answers_payment(trigger: &TriggerDefinition, resource: SpentResource<
         | SpentResource::Energy
         | SpentResource::SourceCounters(_)
         | SpentResource::GraveyardCards => false,
+    }
+}
+
+/// CR 400.7: whether paying `cost` moves its source to another zone:
+/// spending it ([`cost_spends_source`]) other than by tapping, untapping or
+/// unattaching it, which leave it where it is.
+fn cost_moves_its_source(cost: &AbilityCost) -> bool {
+    match cost {
+        AbilityCost::Tap | AbilityCost::Untap | AbilityCost::Unattach => false,
+        AbilityCost::Composite { costs } => costs.iter().any(cost_moves_its_source),
+        AbilityCost::OneOf { costs } => costs.iter().all(cost_moves_its_source),
+        AbilityCost::PerCounter { base, .. } => cost_moves_its_source(base),
+        other => cost_spends_source(other),
     }
 }
 
@@ -13501,6 +13951,72 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(count, 0, "more lands than the scan takes are not counted");
     }
 
+    /// CR 608.2b: an opponent's Swat ("destroy target creature with power 2
+    /// or less") on the stack targets the AI's Grizzly Bears. Rush of Blood
+    /// doubles the Bears' power, so Swat finds its target illegal and does
+    /// nothing; at `{2}{R}` it needs Dark Ritual beside a Swamp and a
+    /// Mountain, which is kept. An unrestricted destroy can't be answered so,
+    /// and the ritual is rejected.
+    #[test]
+    fn a_trick_taking_its_creature_out_of_a_pending_spell_s_filter_keeps_the_ritual() {
+        use engine::types::ability::{ResolvedAbility, TargetRef};
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+
+        let board = |removal_text: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario.add_basic_land(P0, ManaColor::Red);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Rush of Blood",
+                    true,
+                    "Target creature gets +X/+0 until end of turn, where X is its power.",
+                )
+                .with_mana_cost(cost(2, vec![ManaCostShard::Red]));
+            let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+            let removal = scenario
+                .add_spell_to_hand_from_oracle(OPPONENT, "Swat", false, removal_text)
+                .id();
+            let mut state = scenario.build().state().clone();
+            let effect = (*state.objects[&removal].abilities[0].effect).clone();
+            let spell = create_object(
+                &mut state,
+                CardId(78),
+                OPPONENT,
+                "Their Spell".to_string(),
+                Zone::Stack,
+            );
+            state.stack.push_back(StackEntry {
+                id: spell,
+                source_id: spell,
+                controller: OPPONENT,
+                kind: StackEntryKind::Spell {
+                    ability: Some(Box::new(ResolvedAbility::new(
+                        effect,
+                        vec![TargetRef::Object(bears)],
+                        spell,
+                        OPPONENT,
+                    ))),
+                    card_id: CardId(78),
+                    casting_variant: Default::default(),
+                    actual_mana_spent: 0,
+                },
+            });
+            verdict_offering(&state, ritual, &[])
+        };
+        assert_neutral(
+            board("Destroy target creature with power 2 or less."),
+            "ritual_sink_present",
+        );
+        assert_rejected(board("Destroy target creature."), "ritual_sink_unneeded");
+    }
+
     /// CR 704.5g: a {3}{G} instant giving +7/+7, cast on a Swamp and a Forest
     /// in the AI's main phase, saves its 2/2 from an opponent's 3 damage on
     /// the stack, aimed at it or at every creature, so Dark Ritual is kept.
@@ -15190,6 +15706,7 @@ You can spend mana of any type to cast creature spells.";
             mana_value: 1,
             demand: SinkDemand::Repeatable { limit: u32::MAX },
             extra_prices: Vec::new(),
+            consumes: Vec::new(),
             own_prices: None,
             graveyard: GraveyardUse::Untouched,
         }
@@ -24365,7 +24882,7 @@ You can spend mana of any type to cast creature spells.";
         );
     }
 
-    /// CR 702.34a + CR 611.3a: a `{B}` sorcery giving each instant and
+    /// CR 702.34a + CR 611.2c: a `{B}` sorcery giving each instant and
     /// sorcery card in the AI's graveyard flashback at its mana cost, then a
     /// `{B}{B}` sorcery there cast by it, is three on one Swamp: it is kept.
     /// With an empty graveyard it is rejected.
@@ -24535,7 +25052,7 @@ You can spend mana of any type to cast creature spells.";
         assert_neutral(verdict(2), "ritual_sink_present");
     }
 
-    /// CR 702.37c + CR 708.2: a found `{6}{B}` creature with morph is cast
+    /// CR 702.37a + CR 708.2: a found `{6}{B}` creature with morph is cast
     /// face down for `{3}`, five with Demonic Tutor, which three Swamps
     /// don't pay and Dark Ritual reaches: it is kept. Its required `{2}`
     /// additional cost isn't paid face down. Without morph it is rejected.
@@ -24604,5 +25121,490 @@ You can spend mana of any type to cast creature spells.";
             |_| {},
         );
         assert_neutral(verdict, "ritual_sink_present");
+    }
+
+    /// A `{B}{B}` sorcery with flashback `{B}{B}` in the AI's graveyard.
+    fn add_flashback_sorcery_to_graveyard(scenario: &mut GameScenario) {
+        scenario
+            .add_spell_to_graveyard(P0, "Spent Insight", false)
+            .from_oracle_text(SIGN_IN_BLOOD_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black; 2]))
+            .with_keyword(Keyword::Flashback(FlashbackCost::Mana(cost(
+                0,
+                vec![ManaCostShard::Black; 2],
+            ))));
+    }
+
+    /// CR 400.7 + CR 702.34a: a `{B}` sorcery giving the graveyard's
+    /// instants and sorceries flashback at their mana cost adds no cast of
+    /// a `{B}{B}` sorcery there with flashback `{B}{B}` already, which is a
+    /// sink of its own. The grant and the sorcery's flashback are three,
+    /// which four Swamps pay, and Dark Ritual is rejected; the sorcery is
+    /// not taken both as the grant's follow-up and as its own sink.
+    #[test]
+    fn a_grant_over_a_card_s_own_graveyard_cast_adds_nothing() {
+        let verdict = search_verdict(
+            4,
+            (
+                false,
+                "Each instant and sorcery card in your graveyard gains flashback until end of turn. The flashback cost is equal to its mana cost.",
+                cost(0, vec![ManaCostShard::Black]),
+            ),
+            add_flashback_sorcery_to_graveyard,
+            |_| {},
+        );
+        assert_rejected(verdict, "ritual_sink_unneeded");
+    }
+
+    /// CR 604.2 + CR 601.3: a `{B}` artifact letting the AI cast sorceries
+    /// from its graveyard adds no cast of a sorcery there it may flash back
+    /// already for as much: on four Swamps Dark Ritual is rejected.
+    #[test]
+    fn a_permanent_s_permission_over_a_card_s_own_graveyard_cast_adds_nothing() {
+        let verdict = engine_offered_verdict(
+            &[(ManaColor::Black, 4)],
+            |scenario| {
+                scenario
+                    .add_artifact_to_hand_from_oracle(
+                        P0,
+                        "Graveyard Lens",
+                        "You may cast sorcery spells from your graveyard.",
+                    )
+                    .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                add_flashback_sorcery_to_graveyard(scenario);
+            },
+            |_| {},
+        );
+        assert_rejected(verdict, "ritual_sink_unneeded");
+    }
+
+    /// CR 400.7: a `{B}{B}` creature card the AI may cast from its graveyard
+    /// under an enchantment's permission is a sink of its own, so Raise Dead
+    /// returning it is not priced with its cast beside it: Raise Dead and the
+    /// creature from the graveyard are three, which four Swamps pay, and Dark
+    /// Ritual is rejected. On two Swamps they need it, and it is kept.
+    #[test]
+    fn a_card_is_not_both_its_own_sink_and_a_recovery_s_follow_up() {
+        let verdict = |swamps: usize| {
+            raise_dead_verdict(swamps, |scenario| {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Open Crypt",
+                    "You may cast creature spells from your graveyard.",
+                );
+                add_creature_to_graveyard_at(scenario, cost(0, vec![ManaCostShard::Black; 2]));
+            })
+        };
+        assert_rejected(verdict(4), "ritual_sink_unneeded");
+        assert_neutral(verdict(2), "ritual_sink_present");
+    }
+
+    /// CR 601.3: a `{B}` artifact letting the AI cast spells from the top of
+    /// its library, then Sign in Blood from there, is three on a Swamp: Dark
+    /// Ritual is kept for the draw. Beside an enchantment granting that
+    /// already, the artifact opens nothing, and it is rejected.
+    #[test]
+    fn a_second_permission_to_cast_from_the_top_opens_nothing() {
+        let verdict = |held: bool| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, 1)],
+                |scenario| {
+                    scenario
+                        .add_artifact_to_hand_from_oracle(
+                            P0,
+                            "Top Lens",
+                            "You may cast spells from the top of your library.",
+                        )
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                    add_sign_in_blood_to_library(scenario);
+                    scenario.add_land_to_library_top(P0, "Swamp");
+                    if held {
+                        scenario.add_enchantment_from_oracle(
+                            P0,
+                            "Open Vault",
+                            "You may cast spells from the top of your library.",
+                        );
+                    }
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict(false), "ritual_sink_draw_follow_up");
+        assert_rejected(verdict(true), "ritual_sink_unneeded");
+    }
+
+    /// CR 611.2c: an artifact's once-a-turn "`{B}`: you may cast a creature
+    /// spell from your graveyard this turn", with two `{B}{B}` creature cards
+    /// there, delivers one: the activation and either card are three, which
+    /// three Swamps pay, so Dark Ritual is rejected rather than taking any
+    /// amount for two cards it can't both cast. On one Swamp it is kept.
+    #[test]
+    fn a_grant_of_one_cast_from_the_graveyard_delivers_one_card() {
+        let verdict = |swamps: usize| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, swamps)],
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Crypt Key",
+                        "{B}: You may cast a creature spell from your graveyard this turn. Activate only once each turn.",
+                    );
+                    for _ in 0..2 {
+                        add_creature_to_graveyard_at(
+                            scenario,
+                            cost(0, vec![ManaCostShard::Black; 2]),
+                        );
+                    }
+                },
+                |_| {},
+            )
+        };
+        assert_rejected(verdict(3), "ritual_sink_unneeded");
+        assert_neutral(verdict(1), "ritual_sink_recovery_follow_up");
+    }
+
+    /// CR 400.7 + CR 121.1: a `{2}{U}` spell that exiles the AI's own hand,
+    /// then draws that many, takes Dark Ritual with it, so on a Swamp and
+    /// three Islands the ritual is cast first, for Sign in Blood drawn: it is
+    /// kept. One that has each opponent exile their hand is rejected.
+    #[test]
+    fn an_exile_of_the_ai_s_own_hand_moves_the_ritual_away() {
+        let verdict = |text: &str| {
+            search_verdict_on(
+                &[(ManaColor::Black, 1), (ManaColor::Blue, 3)],
+                (false, text, cost(2, vec![ManaCostShard::Blue])),
+                add_sign_in_blood_to_library,
+                |_| {},
+            )
+        };
+        assert_neutral(
+            verdict("Exile all cards from your hand, then draw that many cards."),
+            "ritual_sink_draw_follow_up",
+        );
+        assert_rejected(
+            verdict("Each opponent exiles all cards from their hand. Draw two cards."),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// A state with few objects is too large to scan past 1024 activations
+    /// this turn, and past 1024 cards exiled with sources this turn across
+    /// two sources.
+    #[test]
+    fn records_kept_per_player_or_per_object_count_every_entry() {
+        let mut state = small_state();
+        let source = state.battlefield[0];
+        let record = engine::types::game_state::AbilityActivationRecord {
+            activator: P0,
+            source,
+            source_lki: state.objects[&source].snapshot_public_characteristics(),
+            source_zone: Zone::Battlefield,
+            ability_tag: None,
+            is_loyalty_ability: false,
+            activation_cost: engine::types::events::BoundActivationCost::Unknown,
+            targets: Vec::new(),
+        };
+        let activations = state
+            .abilities_activated_this_turn_by_player
+            .entry(P0)
+            .or_default();
+        for _ in 0..MAX_STATE_RECORDS {
+            activations.push_back(record.clone());
+        }
+        assert!(!state_too_large(&state));
+        state
+            .abilities_activated_this_turn_by_player
+            .entry(P1)
+            .or_default()
+            .push_back(record);
+        assert!(state_too_large(&state));
+
+        let mut state = small_state();
+        let half = MAX_STATE_RECORDS / 2;
+        for key in [ObjectId(9001), ObjectId(9002)] {
+            state
+                .cards_exiled_with_source_this_turn
+                .insert(key, vec![source; half]);
+        }
+        assert!(!state_too_large(&state));
+        state
+            .cards_exiled_with_source_this_turn
+            .get_mut(&ObjectId(9001))
+            .unwrap()
+            .push(source);
+        assert!(state_too_large(&state));
+        assert!(bounded_state_copy(&state).is_none());
+    }
+
+    /// CR 708.4 + CR 302.1: a face-down spell has no text, so a morph
+    /// creature's printed flash doesn't let it be cast face down on an
+    /// opponent's end step. An instant tutor finding a `{6}{B}` creature
+    /// with flash and morph there is rejected on three Swamps, and kept in
+    /// the AI's main phase, where the `{3}` face-down cast fits.
+    #[test]
+    fn a_face_down_cast_waits_for_the_main_phase() {
+        let verdict = |end_step: bool| {
+            search_verdict(
+                3,
+                (
+                    true,
+                    DEMONIC_TUTOR_TEXT,
+                    cost(1, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario
+                        .add_creature_to_library_top(P0, "Hidden Knight", 5, 5)
+                        .with_mana_cost(cost(6, vec![ManaCostShard::Black]))
+                        .with_keyword(Keyword::Flash)
+                        .with_keyword(Keyword::Morph(MorphCost::Mana(ManaCost::generic(4))));
+                },
+                move |state| {
+                    if end_step {
+                        opponent_end_step(state);
+                    }
+                },
+            )
+        };
+        assert_rejected(verdict(true), "ritual_sink_unneeded");
+        assert_neutral(verdict(false), "ritual_sink_present");
+    }
+
+    /// CR 400.7: a `{B}{B}` creature card in the AI's graveyard with "{B}:
+    /// return this card from your graveyard to your hand", then its cast,
+    /// is three on one Swamp: Dark Ritual is kept. A `{5}{B}` one is out of
+    /// reach after it, and the ritual is rejected.
+    #[test]
+    fn a_card_returning_itself_is_followed_by_its_cast() {
+        let verdict = |mana_cost: ManaCost| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, 1)],
+                |scenario| {
+                    scenario
+                        .add_creature_to_graveyard(P0, "Returning Knight", 2, 2)
+                        .from_oracle_text("{B}: Return this card from your graveyard to your hand.")
+                        .with_mana_cost(mana_cost);
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(
+            verdict(cost(0, vec![ManaCostShard::Black; 2])),
+            "ritual_sink_recovery_follow_up",
+        );
+        assert_rejected(
+            verdict(cost(5, vec![ManaCostShard::Black])),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 611.3a: a permission that works only during the AI's turn opens
+    /// nothing on an opponent's. A `{B}` flash artifact letting the AI cast
+    /// an instant from its graveyard once in each of its turns, then a
+    /// `{B}{B}` instant there, is three on one Swamp in the AI's main phase:
+    /// Dark Ritual is kept. On an opponent's end step it is rejected.
+    #[test]
+    fn a_permission_for_the_ai_s_turn_opens_nothing_on_an_opponent_s() {
+        let verdict = |end_step: bool| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, 1)],
+                |scenario| {
+                    scenario
+                        .add_artifact_to_hand_from_oracle(
+                            P0,
+                            "Turn Lens",
+                            "Flash\nOnce during each of your turns, you may cast an instant spell from your graveyard.",
+                        )
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                        .with_keyword(Keyword::Flash);
+                    scenario
+                        .add_spell_to_graveyard(P0, "Spent Insight", true)
+                        .from_oracle_text(SIGN_IN_BLOOD_TEXT)
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black; 2]));
+                },
+                move |state| {
+                    if end_step {
+                        opponent_end_step(state);
+                    }
+                },
+            )
+        };
+        assert_neutral(verdict(false), "ritual_sink_present");
+        assert_rejected(verdict(true), "ritual_sink_unneeded");
+    }
+
+    /// CR 118.9b: a permission to cast creature cards from the graveyard by
+    /// their blitz casts a `{B}` creature card there with blitz `{5}{B}{B}`
+    /// and evoke `{B}` only for the blitz, out of reach on one Swamp: Dark
+    /// Ritual is rejected. A permission open to any cast takes its `{B}`, two with the
+    /// `{B}` artifact, and it is kept.
+    #[test]
+    fn a_permission_requiring_a_keyword_casts_by_that_keyword_only() {
+        let verdict = |required: Option<&str>| {
+            let mut mode = serde_json::json!({"frequency": "Unlimited", "play_mode": "Cast"});
+            if let Some(keyword) = required {
+                mode["required_cast_keyword"] = serde_json::json!(keyword);
+            }
+            let permission: StaticDefinition = serde_json::from_value(serde_json::json!({
+                "mode": {"GraveyardCastPermission": mode},
+                "affected": {
+                    "type": "Typed",
+                    "type_filters": ["Creature"],
+                    "controller": "You",
+                    "properties": [{"type": "InZone", "zone": "Graveyard"}],
+                },
+                "modifications": [],
+            }))
+            .expect("reach guard: a permission");
+            engine_offered_verdict(
+                &[(ManaColor::Black, 1)],
+                |scenario| {
+                    scenario
+                        .add_artifact_to_hand_from_oracle(P0, "Blitz Lens", "")
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                        .with_static_definition(permission);
+                    scenario
+                        .add_creature_to_graveyard(P0, "Fallen Knight", 2, 2)
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                        .with_keyword(Keyword::Blitz(BlitzCost::Mana(cost(
+                            5,
+                            vec![ManaCostShard::Black; 2],
+                        ))))
+                        .with_keyword(Keyword::Evoke(EvokeCost::Mana(cost(
+                            0,
+                            vec![ManaCostShard::Black],
+                        ))));
+                },
+                |_| {},
+            )
+        };
+        assert_rejected(verdict(Some("Blitz")), "ritual_sink_unneeded");
+        assert_neutral(verdict(None), "ritual_sink_present");
+    }
+
+    /// CR 109.5 + CR 404.1: a `{B}` sorcery letting the AI cast instants and
+    /// sorceries from any graveyard this turn reaches a `{B}{B}` sorcery in
+    /// an opponent's: the two are three on one Swamp, and Dark Ritual is
+    /// kept. With that graveyard empty it is rejected.
+    #[test]
+    fn a_permission_for_any_graveyard_reaches_an_opponent_s() {
+        let verdict = |present: bool| {
+            search_verdict(
+                1,
+                (
+                    false,
+                    "Until end of turn, you may cast instant and sorcery spells from any graveyard.",
+                    cost(0, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    if present {
+                        scenario
+                            .add_spell_to_graveyard(OPPONENT, "Their Insight", false)
+                            .from_oracle_text(SIGN_IN_BLOOD_TEXT)
+                            .with_mana_cost(cost(0, vec![ManaCostShard::Black; 2]));
+                    }
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict(true), "ritual_sink_present");
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
+    }
+
+    /// CR 601.3 + CR 702.34a: a `{B}` sorcery giving the graveyard's instants
+    /// and sorceries flashback at their mana cost adds no cast of a `{1}{B}`
+    /// sorcery there with flashback `{B}` already: the grant and that
+    /// flashback are two, which two Swamps pay, and Dark Ritual is rejected
+    /// rather than kept for the grant and a `{1}{B}` flashback.
+    #[test]
+    fn a_grant_dearer_than_a_card_s_own_graveyard_cast_adds_nothing() {
+        let verdict = search_verdict(
+            2,
+            (
+                false,
+                "Each instant and sorcery card in your graveyard gains flashback until end of turn. The flashback cost is equal to its mana cost.",
+                cost(0, vec![ManaCostShard::Black]),
+            ),
+            |scenario| {
+                scenario
+                    .add_spell_to_graveyard(P0, "Spent Insight", false)
+                    .from_oracle_text(SIGN_IN_BLOOD_TEXT)
+                    .with_mana_cost(cost(1, vec![ManaCostShard::Black]))
+                    .with_keyword(Keyword::Flashback(FlashbackCost::Mana(cost(
+                        0,
+                        vec![ManaCostShard::Black],
+                    ))));
+            },
+            |_| {},
+        );
+        assert_rejected(verdict, "ritual_sink_unneeded");
+    }
+
+    /// CR 400.7 + CR 601.2c: a `{B}{B}` sorcery flashed back for `{B}` that
+    /// returns target card from the AI's graveyard to its hand is on the
+    /// stack as its target is chosen, so it can't return itself: with only
+    /// a land card there to return, on one Swamp, Dark Ritual is rejected.
+    #[test]
+    fn a_spell_cast_from_the_graveyard_does_not_return_itself() {
+        let verdict = engine_offered_verdict(
+            &[(ManaColor::Black, 1)],
+            |scenario| {
+                scenario
+                    .add_spell_to_graveyard(P0, "Recall Rite", false)
+                    .from_oracle_text("Return target card from your graveyard to your hand.")
+                    .with_mana_cost(cost(0, vec![ManaCostShard::Black; 2]))
+                    .with_keyword(Keyword::Flashback(FlashbackCost::Mana(cost(
+                        0,
+                        vec![ManaCostShard::Black],
+                    ))));
+                scenario.add_land_to_graveyard(P0, "Swamp");
+            },
+            |_| {},
+        );
+        assert_rejected(verdict, "ritual_sink_unneeded");
+    }
+
+    /// CR 611.3a: a `{B}` flash artifact letting the AI cast instants from
+    /// the top of its library during its turn, then a `{B}{B}` instant from
+    /// there, is three on one Swamp in the AI's main phase: Dark Ritual is
+    /// kept. On an opponent's end step the permission opens nothing, and it
+    /// is rejected.
+    #[test]
+    fn a_permission_to_cast_from_the_top_in_the_ai_s_turn_opens_nothing_on_an_opponent_s() {
+        let verdict = |end_step: bool| {
+            let permission: StaticDefinition = serde_json::from_value(serde_json::json!({
+                "mode": {"TopOfLibraryCastPermission": {
+                    "library": "You",
+                    "play_mode": "Cast",
+                    "frequency": "Unlimited",
+                    "alt_cost": null,
+                }},
+                "affected": {"type": "Typed", "type_filters": ["Instant"], "controller": null, "properties": []},
+                "modifications": [],
+                "condition": {"type": "DuringYourTurn"},
+            }))
+            .expect("reach guard: a permission");
+            engine_offered_verdict(
+                &[(ManaColor::Black, 1)],
+                |scenario| {
+                    scenario
+                        .add_artifact_to_hand_from_oracle(P0, "Turn Lens", "Flash")
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                        .with_keyword(Keyword::Flash)
+                        .with_static_definition(permission);
+                    scenario
+                        .add_spell_to_library_top(P0, "Spent Insight", true)
+                        .from_oracle_text(SIGN_IN_BLOOD_TEXT)
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black; 2]));
+                    scenario.add_land_to_library_top(P0, "Swamp");
+                },
+                move |state| {
+                    if end_step {
+                        opponent_end_step(state);
+                    }
+                },
+            )
+        };
+        assert_neutral(verdict(false), "ritual_sink_draw_follow_up");
+        assert_rejected(verdict(true), "ritual_sink_unneeded");
     }
 }

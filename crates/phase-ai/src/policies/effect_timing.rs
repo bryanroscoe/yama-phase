@@ -23,17 +23,17 @@ use engine::game::mana_abilities::is_mana_ability;
 use engine::game::restrictions::ability_confined_to_sorcery_timing;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
-    AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, DamageKindFilter, DoublePTMode, Duration, Effect, FilterProp,
-    GameRestriction, ProhibitedActivity, PtValue, ResolvedAbility, RestrictionExpiry,
-    RestrictionPlayerScope, StaticDefinition, TargetFilter, TargetRef, TriggerCondition,
-    TriggerDefinition,
+    AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction, Comparator,
+    ContinuousModification, DamageKindFilter, DoublePTMode, Duration, Effect, EffectScope,
+    FilterProp, GameRestriction, ProhibitedActivity, PtStat, PtValue, PtValueScope,
+    ResolvedAbility, RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TapStateChange,
+    TargetFilter, TargetRef, TriggerCondition, TriggerDefinition,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::{CardType, CoreType};
 use engine::types::game_state::{GameState, StackEntry, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
-use engine::types::keywords::Keyword;
+use engine::types::keywords::{Keyword, KeywordKind};
 use engine::types::mana::{ManaColor, ManaCost};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -58,8 +58,8 @@ use super::registry::{
 use super::ritual_sink::{
     activation_mana_value, cast_trigger_matches, command_zone_object_pays_off_casts,
     delayed_event_triggers, sacrifices_a_source_the_ai_does_not_control,
-    too_large_to_scan_per_offer, DelayedResolution, ProbeBudget, MAX_SINK_SCAN_OBJECTS,
-    MAX_STACK_SCAN,
+    too_large_to_scan_per_offer, DelayedResolution, ProbeBudget, MAX_BATTLEFIELD_SCAN,
+    MAX_SINK_SCAN_OBJECTS, MAX_STACK_SCAN,
 };
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
@@ -1557,13 +1557,18 @@ enum Threatened<'a> {
 /// ability on the stack, whoever controls it, would damage, shrink, or fight
 /// a creature `player` controls that the trick can target, or have it deal
 /// damage, and the trick raises the side that answers it
-/// ([`PendingRemoval::answered_by`]).
+/// ([`PendingRemoval::answered_by`]). It also answers one whose filter the
+/// trick takes that creature out of ([`trick_evades_filter`]): an opponent's
+/// spell or ability targeting it, which then finds its target illegal and
+/// does nothing to it (CR 608.2b), or a mass harmful effect of anyone's that
+/// affects only what matches its filter as it resolves (CR 608.2c).
 ///
 /// A conservative liveness check, not a survival solve: it compares no
 /// damage or toughness amounts and ignores deathtouch (CR 704.5h), so a pump
 /// too small to save the creature still counts, the stand-down direction.
-/// A stack of more than [`MAX_STACK_SCAN`] objects is not walked, and the
-/// trick is taken to answer something on it.
+/// A stack of more than [`MAX_STACK_SCAN`] objects or a battlefield of more
+/// than [`MAX_BATTLEFIELD_SCAN`] permanents is not walked, and the trick is
+/// taken to answer something on it.
 fn trick_meets_pending_removal(
     state: &GameState,
     player: PlayerId,
@@ -1574,14 +1579,14 @@ fn trick_meets_pending_removal(
     if state.stack.is_empty() {
         return false;
     }
-    if state.stack.len() > MAX_STACK_SCAN {
+    if state.stack.len() > MAX_STACK_SCAN || state.battlefield.len() > MAX_BATTLEFIELD_SCAN {
         return true;
     }
     let sides: Vec<PtSide> = [PtSide::Power, PtSide::Toughness]
         .into_iter()
         .filter(|side| trick_raises(trick, *side))
         .collect();
-    if sides.is_empty() {
+    if sides.is_empty() && !trick_grants_keywords(trick) {
         return false;
     }
     let threatened = |id: ObjectId| {
@@ -1591,31 +1596,202 @@ fn trick_meets_pending_removal(
                 && object.card_types.core_types.contains(&CoreType::Creature)
         }) && trick_can_target(state, player, source, target, id)
     };
+    let threatened_matching = |node: &ResolvedAbility, filter: &TargetFilter| {
+        let context = FilterContext::from_ability(node);
+        state
+            .battlefield
+            .iter()
+            .any(|&id| threatened(id) && matches_target_filter(state, id, filter, &context))
+    };
     state
         .stack
         .iter()
-        .filter_map(|entry| entry.ability())
-        .flat_map(collect_resolved_abilities)
-        .any(|node| {
-            let Some((removal, reach)) = pending_removal(state, node) else {
-                return false;
-            };
-            if !sides.iter().any(|side| removal.answered_by(*side)) {
-                return false;
-            }
-            match reach {
-                Threatened::Targets(named) => named.is_some_and(threatened)
-                    || node.targets.iter().any(
-                        |target_ref| matches!(target_ref, TargetRef::Object(id) if threatened(*id)),
-                    ),
-                Threatened::Matching(filter) => {
-                    let context = FilterContext::from_ability(node);
-                    state.battlefield.iter().any(|&id| {
-                        threatened(id) && matches_target_filter(state, id, filter, &context)
-                    })
-                }
-            }
+        .filter_map(|entry| entry.ability().map(|ability| (entry.controller, ability)))
+        .flat_map(|(controller, ability)| {
+            collect_resolved_abilities(ability)
+                .into_iter()
+                .map(move |node| (controller, node))
         })
+        .any(|(controller, node)| {
+            let answered = pending_removal(state, node).is_some_and(|(removal, reach)| {
+                sides.iter().any(|side| removal.answered_by(*side))
+                    && match reach {
+                        Threatened::Targets(named) => {
+                            named.is_some_and(threatened)
+                                || node.targets.iter().any(|target_ref| {
+                                    matches!(target_ref, TargetRef::Object(id) if threatened(*id))
+                                })
+                        }
+                        Threatened::Matching(filter) => threatened_matching(node, filter),
+                    }
+            });
+            answered
+                || (controller != player
+                    && target_filters(node).any(|filter| trick_evades_filter(trick, filter, false))
+                    && node.targets.iter().any(
+                        |target_ref| matches!(target_ref, TargetRef::Object(id) if threatened(*id)),
+                    ))
+                || mass_harm_filter(&node.effect).is_some_and(|filter| {
+                    trick_evades_filter(trick, filter, false) && threatened_matching(node, filter)
+                })
+        })
+}
+
+/// The filters a stack node's object targets must match as it resolves
+/// (CR 608.2b): its effect's target filter, and a condition its target must
+/// meet ("if it has mana value 2 or less").
+fn target_filters(node: &ResolvedAbility) -> impl Iterator<Item = &TargetFilter> {
+    let condition = match &node.condition {
+        Some(AbilityCondition::TargetMatchesFilter { filter, .. }) => Some(filter),
+        _ => None,
+    };
+    extract_target_filter(&node.effect)
+        .into_iter()
+        .chain(condition)
+}
+
+/// The filter of an untargeted effect that harms every permanent matching it
+/// as it resolves (CR 608.2c): destruction, damage, a toughness or power
+/// loss, a move off the battlefield, a change of control, tapping, goading.
+fn mass_harm_filter(effect: &Effect) -> Option<&TargetFilter> {
+    match effect {
+        Effect::DestroyAll { target, .. }
+        | Effect::DamageAll { target, .. }
+        | Effect::BounceAll { target, .. }
+        | Effect::GainControlAll { target }
+        | Effect::GoadAll { target } => Some(target),
+        Effect::ChangeZoneAll {
+            destination,
+            target,
+            ..
+        } if *destination != Zone::Battlefield => Some(target),
+        Effect::PumpAll {
+            power,
+            toughness,
+            target,
+        } if !pt_value_is_non_negative(power) || !pt_value_is_non_negative(toughness) => {
+            Some(target)
+        }
+        Effect::SetTapState {
+            target,
+            scope: EffectScope::All,
+            state: TapStateChange::Tap,
+        } => Some(target),
+        _ => None,
+    }
+}
+
+/// CR 608.2b + CR 608.2c: whether a trick on a creature matching `filter` may
+/// take it out of it, read with `negated` once for each `Not` above. More
+/// power or toughness leaves an upper bound on the current value (CR 208.4b +
+/// CR 613.4b-c: base power and toughness don't change), and a keyword it
+/// grants leaves a filter for creatures without it. Like the check it serves,
+/// it errs toward liveness: leaving any part of the filter counts.
+fn trick_evades_filter(trick: &Effect, filter: &TargetFilter, negated: bool) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => typed
+            .properties
+            .iter()
+            .any(|property| trick_evades_property(trick, property, negated)),
+        TargetFilter::Not { filter } => trick_evades_filter(trick, filter, !negated),
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => filters
+            .iter()
+            .any(|filter| trick_evades_filter(trick, filter, negated)),
+        _ => false,
+    }
+}
+
+/// See [`trick_evades_filter`].
+fn trick_evades_property(trick: &Effect, property: &FilterProp, negated: bool) -> bool {
+    match property {
+        FilterProp::Not { prop } => trick_evades_property(trick, prop, !negated),
+        FilterProp::AnyOf { props } => props
+            .iter()
+            .any(|property| trick_evades_property(trick, property, negated)),
+        FilterProp::PtComparison {
+            stat,
+            scope: PtValueScope::Current,
+            comparator,
+            ..
+        } => {
+            let bounded_above = if negated {
+                matches!(comparator, Comparator::GE | Comparator::GT | Comparator::NE)
+            } else {
+                matches!(comparator, Comparator::LE | Comparator::LT | Comparator::EQ)
+            };
+            let raised = match stat {
+                PtStat::Power => trick_raises(trick, PtSide::Power),
+                PtStat::Toughness => trick_raises(trick, PtSide::Toughness),
+                PtStat::TotalPowerToughness => {
+                    trick_raises(trick, PtSide::Power) || trick_raises(trick, PtSide::Toughness)
+                }
+            };
+            bounded_above && raised
+        }
+        FilterProp::ToughnessGTPower => trick_raises(
+            trick,
+            if negated {
+                PtSide::Toughness
+            } else {
+                PtSide::Power
+            },
+        ),
+        FilterProp::PowerExceedsBase | FilterProp::PowerGTSource => {
+            negated && trick_raises(trick, PtSide::Power)
+        }
+        FilterProp::WithoutKeyword { value } => {
+            !negated && trick_grants_keyword(trick, |keyword| keyword == value)
+        }
+        FilterProp::WithKeyword { value } => {
+            negated && trick_grants_keyword(trick, |keyword| keyword == value)
+        }
+        FilterProp::WithoutKeywordKind { value } => {
+            !negated && trick_grants_keyword_kind(trick, *value)
+        }
+        FilterProp::HasKeywordKind { value } => negated && trick_grants_keyword_kind(trick, *value),
+        _ => false,
+    }
+}
+
+/// The keyword grants of a combat-trick payload: their keywords and, for a
+/// keyword whose number is computed later, its kind.
+fn granted_keywords(trick: &Effect) -> impl Iterator<Item = &ContinuousModification> {
+    let static_abilities: &[StaticDefinition] = match trick {
+        Effect::GenericEffect {
+            static_abilities, ..
+        } => static_abilities,
+        _ => &[],
+    };
+    static_abilities
+        .iter()
+        .flat_map(|definition| &definition.modifications)
+        .filter(|modification| {
+            matches!(
+                modification,
+                ContinuousModification::AddKeyword { .. }
+                    | ContinuousModification::AddDynamicKeyword { .. }
+            )
+        })
+}
+
+fn trick_grants_keywords(trick: &Effect) -> bool {
+    granted_keywords(trick).next().is_some()
+}
+
+fn trick_grants_keyword(trick: &Effect, granted: impl Fn(&Keyword) -> bool) -> bool {
+    granted_keywords(trick).any(|modification| {
+        matches!(modification, ContinuousModification::AddKeyword { keyword } if granted(keyword))
+    })
+}
+
+fn trick_grants_keyword_kind(trick: &Effect, kind: KeywordKind) -> bool {
+    granted_keywords(trick).any(|modification| match modification {
+        ContinuousModification::AddKeyword { keyword } => keyword.kind() == kind,
+        ContinuousModification::AddDynamicKeyword { kind: dynamic, .. } => {
+            dynamic.with_value(0).kind() == kind
+        }
+        _ => false,
+    })
 }
 
 /// What a stack node does to creatures a pump can answer, and which ones
@@ -7071,6 +7247,105 @@ mod cast_prohibition_tests {
             vec![TargetRef::Object(foe)],
             None
         ));
+    }
+
+    const RUSH_OF_BLOOD_ORACLE: &str =
+        "Target creature gets +X/+0 until end of turn, where X is its power.";
+    const SWAT_ORACLE: &str = "Destroy target creature with power 2 or less.";
+    const CUT_DOWN_ORACLE: &str =
+        "Destroy target creature with total power and toughness 5 or less.";
+    const SOLAR_TIDE_MODE_ORACLE: &str = "Destroy all creatures with power 2 or less.";
+    const RETRIBUTION_ORACLE: &str =
+        "Destroy all creatures with power 4 or greater. They can't be regenerated.";
+    const DEFENESTRATE_ORACLE: &str = "Destroy target creature without flying.";
+    const JUMP_ORACLE: &str = "Target creature gains flying until end of turn.";
+
+    /// CR 608.2b + CR 608.2c: a trick that takes the AI's creature out of a
+    /// pending spell's filter answers it. More power leaves "power 2 or less"
+    /// and "total power and toughness 5 or less", targeted or for every
+    /// creature, and flying leaves "without flying"; more toughness leaves
+    /// only the total. More power never takes a 4/4 out of "power 4 or
+    /// greater" or a 2/2 out of a bound on base power (CR 208.4b), and the
+    /// AI's own targeted spell is not answered. Past the battlefield bound the trick is taken to answer.
+    #[test]
+    fn a_trick_answers_a_spell_whose_filter_it_takes_its_creature_out_of() {
+        let mut scenario = GameScenario::new();
+        let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let [rush, growth, toughen, jump] = [
+            ("Rush of Blood", RUSH_OF_BLOOD_ORACLE),
+            ("Giant Growth", GIANT_GROWTH_ORACLE),
+            ("Toughen", "Target creature gets +0/+3 until end of turn."),
+            ("Jump", JUMP_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let [swat, cut_down, solar_tide, retribution, defenestrate] = [
+            ("Swat", SWAT_ORACLE),
+            ("Cut Down", CUT_DOWN_ORACLE),
+            ("Solar Tide", SOLAR_TIDE_MODE_ORACLE),
+            ("Retribution of the Meek", RETRIBUTION_ORACLE),
+            ("Defenestrate", DEFENESTRATE_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P1, name, false, oracle)
+                .id()
+        });
+        let base = scenario.build().state().clone();
+        let effect_of = |id: ObjectId| (*base.objects[&id].abilities[0].effect).clone();
+        let meets_from = |controller, trick: ObjectId, removal: Effect, state: &GameState| {
+            let mut state = state.clone();
+            let targets = if extract_target_filter(&removal).is_some() {
+                vec![TargetRef::Object(bears)]
+            } else {
+                Vec::new()
+            };
+            push_ability(&mut state, controller, swat, removal, targets);
+            let trick = effect_of(trick);
+            trick_meets_pending_removal(&state, P0, rush, &trick, extract_target_filter(&trick))
+        };
+        let meets = |trick, removal| meets_from(P1, trick, removal, &base);
+
+        for removal in [swat, solar_tide] {
+            assert!(meets(rush, effect_of(removal)), "{removal:?}");
+            assert!(meets(growth, effect_of(removal)), "{removal:?}");
+            assert!(!meets(toughen, effect_of(removal)), "{removal:?}");
+        }
+        assert!(meets(rush, effect_of(cut_down)));
+        assert!(meets(toughen, effect_of(cut_down)));
+        let mut strong = base.clone();
+        let creature = strong.objects.get_mut(&bears).unwrap();
+        creature.power = Some(4);
+        creature.toughness = Some(4);
+        assert!(!meets_from(P1, rush, effect_of(retribution), &strong));
+        assert!(!meets_from(P1, growth, effect_of(retribution), &strong));
+        assert!(meets(jump, effect_of(defenestrate)));
+        assert!(!meets(rush, effect_of(defenestrate)));
+        assert!(!meets(jump, effect_of(swat)));
+        assert!(!meets_from(P0, rush, effect_of(swat), &base));
+
+        let mut base_power = effect_of(swat);
+        let Effect::Destroy {
+            target: TargetFilter::Typed(typed),
+            ..
+        } = &mut base_power
+        else {
+            panic!("reach guard: a typed destroy");
+        };
+        let Some(FilterProp::PtComparison { scope, .. }) = typed.properties.first_mut() else {
+            panic!("reach guard: a power comparison");
+        };
+        *scope = PtValueScope::Base;
+        assert!(!meets(rush, base_power.clone()));
+
+        let mut crowded = base.clone();
+        for _ in 0..MAX_BATTLEFIELD_SCAN {
+            crowded.battlefield.push_back(bears);
+        }
+        assert!(meets_from(P1, rush, base_power, &crowded));
     }
 
     /// Puts `count` triggered abilities of the opponent's that do `effect` on
