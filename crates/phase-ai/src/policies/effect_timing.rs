@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use engine::ai_support::current_target_selection_targets;
 use engine::database::synthesis::KeywordTriggerInstaller;
 use engine::game::casting::{
@@ -20,15 +22,22 @@ use engine::game::functioning_abilities::active_trigger_definitions;
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
-use engine::game::restrictions::ability_confined_to_sorcery_timing;
+use engine::game::restrictions::{
+    ability_confined_to_sorcery_timing, spell_confined_to_sorcery_timing,
+};
 use engine::game::{players, turn_control};
 use engine::types::ability::{
-    AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction, Comparator,
-    ContinuousModification, DamageKindFilter, DoublePTMode, Duration, Effect, EffectScope,
-    FilterProp, GameRestriction, ProhibitedActivity, PtStat, PtValue, PtValueScope,
-    ResolvedAbility, RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TapStateChange,
-    TargetFilter, TargetRef, TriggerCondition, TriggerDefinition,
+    quantity_expr_grammar_any, FilterGrammarNode, ManaProduction, ObjectProperty, ParsedCondition,
+    QuantityExpr, QuantityRef, StaticCondition, TapCreaturesAggregateStat, TapCreaturesRequirement,
 };
+use engine::types::ability::{
+    AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
+    Comparator, ContinuousModification, DamageKindFilter, DoublePTMode, Duration, Effect,
+    EffectScope, FilterProp, GameRestriction, ProhibitedActivity, PtStat, PtValue, PtValueScope,
+    ResolvedAbility, RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TapStateChange,
+    TargetFilter, TargetRef, TriggerCondition, TriggerDefinition, TypedFilter,
+};
+use engine::types::ability_visit::{self, DefinitionNode};
 use engine::types::actions::GameAction;
 use engine::types::card_type::{CardType, CoreType};
 use engine::types::game_state::{GameState, StackEntry, StackEntryKind, WaitingFor};
@@ -1293,9 +1302,14 @@ fn decides_the_game(object: &GameObject) -> bool {
 /// * a counter or redirect — targets only a spell or ability on the stack
 ///   (CR 601.2c + CR 701.6a) — with no opponent's entry on the stack;
 /// * a combat trick (a power/toughness bonus or a combat keyword grant) with no
-///   attack under way, and no damage, toughness loss, or fight on the stack,
+///   attack under way; no damage, toughness loss, or fight on the stack,
 ///   whoever controls it, against a creature it can pump that its bonus
-///   answers ([`trick_meets_pending_removal`]);
+///   answers, and no harmful spell or ability whose target or filter the
+///   trick takes that creature out of, by raising a bounded side or granting
+///   the keyword it excludes ([`trick_meets_pending_removal`]); and nothing
+///   else the AI may use in this window that reads the power or toughness it
+///   raises, such as a spell dealing damage equal to a sacrificed creature's
+///   power ([`trick_feeds_noncombat_payoff`]);
 /// * colour hate — a target restricted to a colour, or an effect that happens
 ///   only if its target has a colour ("if it's blue") — with no opponent's
 ///   permanent or spell of that colour.
@@ -1424,7 +1438,9 @@ impl ReactiveMode<'_> {
                         })
                     }
                 };
-                meets_combat || trick_meets_pending_removal(state, player, source, trick, target)
+                meets_combat
+                    || trick_meets_pending_removal(state, player, source, trick, target)
+                    || trick_feeds_noncombat_payoff(state, player, source, trick, target)
             }
             (Self::ColourTarget(colours) | Self::ColourCondition(colours), _) => {
                 let opposing_spells = state
@@ -1559,9 +1575,10 @@ enum Threatened<'a> {
 /// damage, and the trick raises the side that answers it
 /// ([`PendingRemoval::answered_by`]). It also answers one whose filter the
 /// trick takes that creature out of ([`trick_evades_filter`]): an opponent's
-/// spell or ability targeting it, which then finds its target illegal and
-/// does nothing to it (CR 608.2b), or a mass harmful effect of anyone's that
-/// affects only what matches its filter as it resolves (CR 608.2c).
+/// spell or ability that harms its target ([`targeted_harm`]) and then finds
+/// it illegal, doing nothing to it (CR 608.2b), or a mass harmful effect of
+/// anyone's, which affects only what matches its filter as it resolves
+/// (CR 115.10 + CR 608.2h).
 ///
 /// A conservative liveness check, not a survival solve: it compares no
 /// damage or toughness amounts and ignores deathtouch (CR 704.5h), so a pump
@@ -1603,6 +1620,15 @@ fn trick_meets_pending_removal(
             .iter()
             .any(|&id| threatened(id) && matches_target_filter(state, id, filter, &context))
     };
+    let evades = |node: &ResolvedAbility, creature: ObjectId, filter: &TargetFilter| {
+        let context = FilterContext::from_ability(node);
+        let reading = FilterReading {
+            state,
+            creature,
+            context: &context,
+        };
+        trick_evades_filter(&reading, trick, filter, false)
+    };
     state
         .stack
         .iter()
@@ -1625,21 +1651,27 @@ fn trick_meets_pending_removal(
                         Threatened::Matching(filter) => threatened_matching(node, filter),
                     }
             });
-            answered
-                || (controller != player
-                    && target_filters(node).any(|filter| trick_evades_filter(trick, filter, false))
-                    && node.targets.iter().any(
-                        |target_ref| matches!(target_ref, TargetRef::Object(id) if threatened(*id)),
-                    ))
-                || mass_harm_filter(&node.effect).is_some_and(|filter| {
-                    trick_evades_filter(trick, filter, false) && threatened_matching(node, filter)
+            let escapes_its_target = controller != player
+                && targeted_harm(&node.effect)
+                && node.targets.iter().any(|target_ref| {
+                    matches!(target_ref, TargetRef::Object(id) if threatened(*id)
+                        && target_filters(node).any(|filter| evades(node, *id, filter)))
+                });
+            let escapes_its_sweep = mass_harm_filter(&node.effect).is_some_and(|filter| {
+                let context = FilterContext::from_ability(node);
+                state.battlefield.iter().any(|&id| {
+                    threatened(id)
+                        && matches_target_filter(state, id, filter, &context)
+                        && evades(node, id, filter)
                 })
+            });
+            answered || escapes_its_target || escapes_its_sweep
         })
 }
 
 /// The filters a stack node's object targets must match as it resolves
-/// (CR 608.2b): its effect's target filter, and a condition its target must
-/// meet ("if it has mana value 2 or less").
+/// (CR 608.2b), and a condition its target must meet ("if it has mana value
+/// 2 or less"), which gates the node's own effect (CR 608.2c).
 fn target_filters(node: &ResolvedAbility) -> impl Iterator<Item = &TargetFilter> {
     let condition = match &node.condition {
         Some(AbilityCondition::TargetMatchesFilter { filter, .. }) => Some(filter),
@@ -1650,9 +1682,37 @@ fn target_filters(node: &ResolvedAbility) -> impl Iterator<Item = &TargetFilter>
         .chain(condition)
 }
 
+/// Whether an effect harms the object it targets, so a target that leaves
+/// its filter is spared (CR 608.2b): destruction, a move off the
+/// battlefield, a change of control, damage, a fight, a power or toughness
+/// loss, tapping, phasing out, goading, or removing its counters. A rider
+/// such as "can't block" isn't harm.
+fn targeted_harm(effect: &Effect) -> bool {
+    match effect {
+        Effect::Destroy { .. }
+        | Effect::Bounce { .. }
+        | Effect::GainControl { .. }
+        | Effect::DealDamage { .. }
+        | Effect::Fight { .. }
+        | Effect::PhaseOut { .. }
+        | Effect::Goad { .. }
+        | Effect::RemoveCounter { .. } => true,
+        Effect::ChangeZone { destination, .. } => *destination != Zone::Battlefield,
+        Effect::Pump {
+            power, toughness, ..
+        } => !pt_value_is_non_negative(power) || !pt_value_is_non_negative(toughness),
+        Effect::SetTapState {
+            state: TapStateChange::Tap,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
 /// The filter of an untargeted effect that harms every permanent matching it
-/// as it resolves (CR 608.2c): destruction, damage, a toughness or power
-/// loss, a move off the battlefield, a change of control, tapping, goading.
+/// as it resolves (CR 115.10 + CR 608.2h): destruction, damage, a toughness
+/// or power loss, a move off the battlefield, a change of control (CR
+/// 611.2c), tapping, goading.
 fn mass_harm_filter(effect: &Effect) -> Option<&TargetFilter> {
     match effect {
         Effect::DestroyAll { target, .. }
@@ -1681,33 +1741,106 @@ fn mass_harm_filter(effect: &Effect) -> Option<&TargetFilter> {
     }
 }
 
-/// CR 608.2b + CR 608.2c: whether a trick on a creature matching `filter` may
-/// take it out of it, read with `negated` once for each `Not` above. More
-/// power or toughness leaves an upper bound on the current value (CR 208.4b +
-/// CR 613.4b-c: base power and toughness don't change), and a keyword it
-/// grants leaves a filter for creatures without it. Like the check it serves,
-/// it errs toward liveness: leaving any part of the filter counts.
-fn trick_evades_filter(trick: &Effect, filter: &TargetFilter, negated: bool) -> bool {
+/// A threatened creature, against which a stack node's filters are read.
+struct FilterReading<'a> {
+    state: &'a GameState,
+    creature: ObjectId,
+    context: &'a FilterContext<'a>,
+}
+
+impl FilterReading<'_> {
+    fn holds(&self, filter: &TargetFilter) -> bool {
+        matches_target_filter(self.state, self.creature, filter, self.context)
+    }
+
+    fn holds_property(&self, property: &FilterProp) -> bool {
+        self.holds(&TargetFilter::Typed(TypedFilter {
+            properties: vec![property.clone()],
+            ..TypedFilter::default()
+        }))
+    }
+}
+
+/// CR 608.2b + CR 608.2h: whether a trick may take the threatened creature
+/// out of `filter`, or, `negated` once for each `Not` above, into it. More
+/// power or toughness leaves an upper bound on the current value, and a
+/// keyword it grants leaves a filter for creatures without it; base power
+/// and toughness don't change (CR 208.4b + CR 613.4b + CR 613.4c). Leaving a
+/// conjunction takes leaving one part; leaving a disjunction takes leaving
+/// every part the creature matches now, so a 2/2 under "power or toughness
+/// 2 or less" needs both raised, and a 2/4 only its power. Under `negated`
+/// the two swap (CR 608.2b's legality is the whole filter's).
+fn trick_evades_filter(
+    reading: &FilterReading<'_>,
+    trick: &Effect,
+    filter: &TargetFilter,
+    negated: bool,
+) -> bool {
+    let every_part_now = |parts: &[TargetFilter]| {
+        let now: Vec<&TargetFilter> = parts
+            .iter()
+            .filter(|part| reading.holds(part) != negated)
+            .collect();
+        !now.is_empty()
+            && now
+                .iter()
+                .all(|part| trick_evades_filter(reading, trick, part, negated))
+    };
     match filter {
+        TargetFilter::Typed(typed) if negated => {
+            let types_only = TargetFilter::Typed(TypedFilter {
+                properties: Vec::new(),
+                ..typed.clone()
+            });
+            let unmet: Vec<&FilterProp> = typed
+                .properties
+                .iter()
+                .filter(|property| !reading.holds_property(property))
+                .collect();
+            reading.holds(&types_only)
+                && !unmet.is_empty()
+                && unmet
+                    .iter()
+                    .all(|property| trick_evades_property(reading, trick, property, true))
+        }
         TargetFilter::Typed(typed) => typed
             .properties
             .iter()
-            .any(|property| trick_evades_property(trick, property, negated)),
-        TargetFilter::Not { filter } => trick_evades_filter(trick, filter, !negated),
-        TargetFilter::And { filters } | TargetFilter::Or { filters } => filters
+            .any(|property| trick_evades_property(reading, trick, property, false)),
+        TargetFilter::Not { filter } => trick_evades_filter(reading, trick, filter, !negated),
+        TargetFilter::And { filters } if !negated => filters
             .iter()
-            .any(|filter| trick_evades_filter(trick, filter, negated)),
+            .any(|filter| trick_evades_filter(reading, trick, filter, false)),
+        TargetFilter::Or { filters } if negated => filters
+            .iter()
+            .any(|filter| trick_evades_filter(reading, trick, filter, true)),
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => every_part_now(filters),
         _ => false,
     }
 }
 
 /// See [`trick_evades_filter`].
-fn trick_evades_property(trick: &Effect, property: &FilterProp, negated: bool) -> bool {
+fn trick_evades_property(
+    reading: &FilterReading<'_>,
+    trick: &Effect,
+    property: &FilterProp,
+    negated: bool,
+) -> bool {
     match property {
-        FilterProp::Not { prop } => trick_evades_property(trick, prop, !negated),
-        FilterProp::AnyOf { props } => props
+        FilterProp::Not { prop } => trick_evades_property(reading, trick, prop, !negated),
+        FilterProp::AnyOf { props } if negated => props
             .iter()
-            .any(|property| trick_evades_property(trick, property, negated)),
+            .any(|property| trick_evades_property(reading, trick, property, true)),
+        FilterProp::AnyOf { props } => {
+            let now: Vec<&FilterProp> = props
+                .iter()
+                .filter(|property| reading.holds_property(property))
+                .collect();
+            !now.is_empty()
+                && now
+                    .iter()
+                    .all(|property| trick_evades_property(reading, trick, property, false))
+        }
         FilterProp::PtComparison {
             stat,
             scope: PtValueScope::Current,
@@ -1749,6 +1882,447 @@ fn trick_evades_property(trick: &Effect, property: &FilterProp, negated: bool) -
             !negated && trick_grants_keyword_kind(trick, *value)
         }
         FilterProp::HasKeywordKind { value } => negated && trick_grants_keyword_kind(trick, *value),
+        _ => false,
+    }
+}
+
+/// Whether more power or toughness on a creature `player` controls, as
+/// `trick` gives it, feeds something else the AI may use outside combat in
+/// this window (CR 208.1): a spell it may cast, other than the trick, or an
+/// ability or keyword of a permanent it controls, that reads the side the
+/// trick raises ([`ability_reads_sides`]). Sorcery-speed spells and
+/// abilities count only in a main phase of the AI's own turn (CR 307.1 +
+/// CR 602.5d). It needs a creature the trick can pump; a battlefield of more
+/// than [`MAX_BATTLEFIELD_SCAN`] permanents or more than
+/// [`MAX_SINK_SCAN_OBJECTS`] castable cards is not walked, and the trick is
+/// taken to feed one. A liveness check: what it feeds may not be worth the
+/// trick, or may want a different creature.
+fn trick_feeds_noncombat_payoff(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    trick: &Effect,
+    target: Option<&TargetFilter>,
+) -> bool {
+    let sides: Vec<PtSide> = [PtSide::Power, PtSide::Toughness]
+        .into_iter()
+        .filter(|side| trick_raises(trick, *side))
+        .collect();
+    if sides.is_empty() {
+        return false;
+    }
+    if state.battlefield.len() > MAX_BATTLEFIELD_SCAN {
+        return true;
+    }
+    let pumpable = state.battlefield.iter().any(|&id| {
+        state.objects.get(&id).is_some_and(|object| {
+            object.controller == player
+                && object.card_types.core_types.contains(&CoreType::Creature)
+        }) && trick_can_target(state, player, source, target, id)
+    });
+    if !pumpable {
+        return false;
+    }
+    let main_phase = turn_control::turn_decision_maker(state) == player
+        && matches!(state.phase, Phase::PreCombatMain | Phase::PostCombatMain);
+    let castable = spell_objects_available_to_cast(state, player);
+    if castable.len() > MAX_SINK_SCAN_OBJECTS {
+        return true;
+    }
+    let spell_reads = castable
+        .iter()
+        .filter(|&&id| id != source)
+        .filter_map(|id| state.objects.get(id))
+        .any(|spell| {
+            (main_phase || !spell_confined_to_sorcery_timing(state, player, spell.id))
+                && spell
+                    .abilities
+                    .iter()
+                    .filter(|ability| ability.kind == AbilityKind::Spell)
+                    .any(|ability| ability_reads_sides(ability, &sides))
+        });
+    spell_reads
+        || state
+            .battlefield
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|permanent| permanent.controller == player)
+            .any(|permanent| permanent_reads_sides(state, player, permanent, main_phase, &sides))
+}
+
+/// Whether a permanent the AI controls reads `sides` of a creature: crew,
+/// or saddle in the AI's main phase, which tap creatures with enough total
+/// power (CR 702.122a + CR 702.171a); a non-mana activated ability it may
+/// activate in this window; or a trigger or static ability.
+fn permanent_reads_sides(
+    state: &GameState,
+    player: PlayerId,
+    permanent: &GameObject,
+    main_phase: bool,
+    sides: &[PtSide],
+) -> bool {
+    let taps_for_power = sides.contains(&PtSide::Power)
+        && permanent.keywords.iter().any(|keyword| match keyword {
+            Keyword::Crew { .. } => true,
+            Keyword::Saddle(_) => main_phase,
+            _ => false,
+        });
+    let activation_reads = permanent
+        .abilities
+        .iter()
+        .enumerate()
+        .any(|(index, ability)| {
+            ability.kind == AbilityKind::Activated
+                && !is_mana_ability(ability)
+                && (main_phase
+                    || !ability
+                        .activation_restrictions
+                        .iter()
+                        .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery))
+                    || !ability_confined_to_sorcery_timing(state, player, permanent.id, index))
+                && ability_reads_sides(ability, sides)
+        });
+    taps_for_power
+        || activation_reads
+        || active_trigger_definitions(state, permanent)
+            .any(|active| trigger_reads_sides(active.definition, sides))
+        || permanent
+            .static_definitions
+            .iter_all()
+            .any(|definition| static_reads_sides(definition, sides))
+}
+
+/// Whether an ability, through any effect, cost or condition it carries,
+/// reads `sides` of a creature: a quantity of its current power or
+/// toughness ([`quantity_reads_sides`], not its base power, CR 208.4b), a
+/// fight (CR 701.14a), damage a creature deals as the source (CR 120.2b), or
+/// a lower bound on its current power or toughness ([`filter_rewards_sides`]).
+fn ability_reads_sides(ability: &AbilityDefinition, sides: &[PtSide]) -> bool {
+    let effect_reads = ability_visit::visit_ability_def(ability, &mut |effect| {
+        if effect_reads_sides(effect, sides) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    effect_reads
+        || ability_visit::nodes::visit_ability_def(ability, &mut |node| {
+            if definition_node_reads_sides(node, sides) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+}
+
+fn trigger_reads_sides(trigger: &TriggerDefinition, sides: &[PtSide]) -> bool {
+    let effect_reads = ability_visit::visit_trigger(trigger, &mut |effect| {
+        if effect_reads_sides(effect, sides) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    effect_reads
+        || ability_visit::nodes::visit_trigger(trigger, &mut |node| {
+            if definition_node_reads_sides(node, sides) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+}
+
+fn static_reads_sides(definition: &StaticDefinition, sides: &[PtSide]) -> bool {
+    let effect_reads = ability_visit::visit_static(definition, &mut |effect| {
+        if effect_reads_sides(effect, sides) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    effect_reads
+        || ability_visit::nodes::visit_static(definition, &mut |node| {
+            if definition_node_reads_sides(node, sides) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+}
+
+/// The costs, conditions and filters of one definition node that read
+/// `sides` ([`ability_reads_sides`]); its effects are walked apart.
+fn definition_node_reads_sides(node: DefinitionNode<'_>, sides: &[PtSide]) -> bool {
+    match node {
+        DefinitionNode::Ability(ability) => {
+            ability
+                .cost
+                .as_ref()
+                .is_some_and(|cost| cost_reads_sides(cost, sides))
+                || ability
+                    .condition
+                    .as_ref()
+                    .is_some_and(|condition| ability_condition_reads_sides(condition, sides))
+                || ability.activation_restrictions.iter().any(|restriction| {
+                    matches!(
+                        restriction,
+                        ActivationRestriction::RequiresCondition {
+                            condition: Some(ParsedCondition::QuantityComparison { lhs, rhs, .. }),
+                        } if quantity_reads_sides(lhs, sides) || quantity_reads_sides(rhs, sides)
+                    )
+                })
+        }
+        DefinitionNode::Trigger(trigger) => trigger.condition.as_ref().is_some_and(|condition| {
+            condition.any_leaf(|leaf| trigger_condition_leaf_reads_sides(leaf, sides))
+        }),
+        DefinitionNode::Static(definition) => {
+            definition
+                .affected
+                .as_ref()
+                .is_some_and(|filter| filter_rewards_sides(filter, false, sides))
+                || definition
+                    .condition
+                    .as_ref()
+                    .is_some_and(|condition| static_condition_reads_sides(condition, sides))
+        }
+        DefinitionNode::Replacement(_) => false,
+    }
+}
+
+/// CR 702.122a + CR 702.171a: a cost that taps creatures with enough total
+/// power, or one that taps creatures with a lower bound of power or
+/// toughness.
+fn cost_reads_sides(cost: &AbilityCost, sides: &[PtSide]) -> bool {
+    let mut reads = false;
+    cost.for_each_cost_node(&mut |node| {
+        reads |= match node {
+            AbilityCost::TapCreatures {
+                requirement:
+                    TapCreaturesRequirement::Aggregate {
+                        stat: TapCreaturesAggregateStat::TotalPower,
+                        ..
+                    },
+                ..
+            } => sides.contains(&PtSide::Power),
+            AbilityCost::TapCreatures { filter, .. } => filter_rewards_sides(filter, false, sides),
+            _ => false,
+        };
+    });
+    reads
+}
+
+fn ability_condition_reads_sides(condition: &AbilityCondition, sides: &[PtSide]) -> bool {
+    condition.any_quantity_expr(&|quantity| quantity_reads_sides(quantity, sides))
+        || condition.any_filter_grammar(&|node| match node {
+            FilterGrammarNode::Filter(filter) => filter_rewards_sides(filter, false, sides),
+            FilterGrammarNode::Prop(_) | FilterGrammarNode::Player(_) => false,
+        })
+}
+
+fn static_condition_reads_sides(condition: &StaticCondition, sides: &[PtSide]) -> bool {
+    match condition {
+        StaticCondition::IsPresent {
+            filter: Some(filter),
+        }
+        | StaticCondition::SourceMatchesFilter { filter } => {
+            filter_rewards_sides(filter, false, sides)
+        }
+        StaticCondition::QuantityComparison { lhs, rhs, .. } => {
+            quantity_reads_sides(lhs, sides) || quantity_reads_sides(rhs, sides)
+        }
+        StaticCondition::QuantityQuality { quantity, .. } => quantity_reads_sides(quantity, sides),
+        StaticCondition::And { conditions } | StaticCondition::Or { conditions } => conditions
+            .iter()
+            .any(|condition| static_condition_reads_sides(condition, sides)),
+        StaticCondition::Not { condition } => static_condition_reads_sides(condition, sides),
+        _ => false,
+    }
+}
+
+fn trigger_condition_leaf_reads_sides(leaf: &TriggerCondition, sides: &[PtSide]) -> bool {
+    match leaf {
+        TriggerCondition::ControlsType { filter }
+        | TriggerCondition::ControlCount { filter, .. }
+        | TriggerCondition::SourceMatchesFilter { filter } => {
+            filter_rewards_sides(filter, false, sides)
+        }
+        TriggerCondition::QuantityComparison { lhs, rhs, .. } => {
+            quantity_reads_sides(lhs, sides) || quantity_reads_sides(rhs, sides)
+        }
+        TriggerCondition::QuantityQuality { quantity, .. } => quantity_reads_sides(quantity, sides),
+        _ => false,
+    }
+}
+
+/// Whether one effect reads `sides`: a fight (CR 701.14a), damage dealt by
+/// a creature as its source (CR 120.2b), a quantity it resolves with
+/// ([`effect_quantities`]), or its target filter's lower bound.
+fn effect_reads_sides(effect: &Effect, sides: &[PtSide]) -> bool {
+    let power = sides.contains(&PtSide::Power);
+    let deals_as_source = match effect {
+        Effect::Fight { .. } => true,
+        Effect::DealDamage {
+            damage_source: Some(_),
+            ..
+        }
+        | Effect::EachSourceDealsDamage { .. }
+        | Effect::EachDealsDamageEqualToPower { .. } => power,
+        _ => false,
+    };
+    deals_as_source
+        || effect_quantities(effect)
+            .into_iter()
+            .any(|quantity| quantity_reads_sides(quantity, sides))
+        || extract_target_filter(effect)
+            .is_some_and(|filter| filter_rewards_sides(filter, false, sides))
+}
+
+/// The quantities an effect resolves with (CR 608.2h), for the effects
+/// whose amount commonly follows a creature's power or toughness: damage,
+/// life, cards drawn, milled, discarded, scried, surveiled or looked at,
+/// counters, tokens, a power and toughness change, and mana.
+fn effect_quantities(effect: &Effect) -> Vec<&QuantityExpr> {
+    match effect {
+        Effect::DealDamage { amount, .. }
+        | Effect::DamageAll { amount, .. }
+        | Effect::DamageEachPlayer { amount, .. }
+        | Effect::EachSourceDealsDamage { amount, .. }
+        | Effect::GainLife { amount, .. }
+        | Effect::LoseLife { amount, .. } => vec![amount],
+        Effect::Draw { count, .. }
+        | Effect::Mill { count, .. }
+        | Effect::Discard { count, .. }
+        | Effect::Scry { count, .. }
+        | Effect::Surveil { count, .. }
+        | Effect::PutCounter { count, .. }
+        | Effect::PutCounterAll { count, .. }
+        | Effect::RemoveCounter { count, .. } => vec![count],
+        Effect::Dig {
+            count,
+            keep_count_expr,
+            ..
+        } => std::iter::once(count).chain(keep_count_expr).collect(),
+        Effect::Token {
+            count,
+            power,
+            toughness,
+            ..
+        } => std::iter::once(count)
+            .chain(pt_quantity(power))
+            .chain(pt_quantity(toughness))
+            .collect(),
+        Effect::Pump {
+            power, toughness, ..
+        }
+        | Effect::PumpAll {
+            power, toughness, ..
+        } => pt_quantity(power)
+            .into_iter()
+            .chain(pt_quantity(toughness))
+            .collect(),
+        Effect::Mana {
+            produced:
+                ManaProduction::Colorless { count, .. }
+                | ManaProduction::AnyOneColor { count, .. }
+                | ManaProduction::AnyCombination { count, .. }
+                | ManaProduction::ChosenColor { count, .. },
+            ..
+        } => vec![count],
+        _ => Vec::new(),
+    }
+}
+
+fn pt_quantity(value: &PtValue) -> Option<&QuantityExpr> {
+    match value {
+        PtValue::Quantity(quantity) => Some(quantity),
+        PtValue::Fixed(_) | PtValue::Variable(_) => None,
+    }
+}
+
+/// Whether a quantity reads a creature's current power or toughness on one
+/// of `sides`, directly, as an aggregate over creatures, or as a count of
+/// objects with a lower bound on it ("for each creature you control with
+/// power 4 or greater"); its base power doesn't change (CR 208.4b + CR
+/// 613.4b + CR 613.4c).
+fn quantity_reads_sides(quantity: &QuantityExpr, sides: &[PtSide]) -> bool {
+    let power = sides.contains(&PtSide::Power);
+    let toughness = sides.contains(&PtSide::Toughness);
+    let counts_by_sides = quantity_expr_grammar_any(quantity, &|node| match node {
+        FilterGrammarNode::Filter(filter) => filter_rewards_sides(filter, false, sides),
+        FilterGrammarNode::Prop(_) | FilterGrammarNode::Player(_) => false,
+    });
+    counts_by_sides
+        || quantity.any_ref(&mut |reference| match reference {
+            QuantityRef::Power { .. } => power,
+            QuantityRef::Toughness { .. } => toughness,
+            QuantityRef::PropertyAggregate(aggregate) => match aggregate.property() {
+                ObjectProperty::Power => power,
+                ObjectProperty::Toughness => toughness,
+                ObjectProperty::ManaValue | ObjectProperty::ManaSymbolCount(_) => false,
+            },
+            _ => false,
+        })
+}
+
+/// Whether `filter`, read with `negated` once for each `Not` above, has a
+/// lower bound on a creature's current power or toughness on one of
+/// `sides`, which more of it may come to meet: "power 4 or greater",
+/// "power greater than its base power", "toughness greater than its power".
+fn filter_rewards_sides(filter: &TargetFilter, negated: bool, sides: &[PtSide]) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => typed
+            .properties
+            .iter()
+            .any(|property| property_rewards_sides(property, negated, sides)),
+        TargetFilter::Not { filter } => filter_rewards_sides(filter, !negated, sides),
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => filters
+            .iter()
+            .any(|filter| filter_rewards_sides(filter, negated, sides)),
+        _ => false,
+    }
+}
+
+fn property_rewards_sides(property: &FilterProp, negated: bool, sides: &[PtSide]) -> bool {
+    let power = sides.contains(&PtSide::Power);
+    let toughness = sides.contains(&PtSide::Toughness);
+    match property {
+        FilterProp::Not { prop } => property_rewards_sides(prop, !negated, sides),
+        FilterProp::AnyOf { props } => props
+            .iter()
+            .any(|property| property_rewards_sides(property, negated, sides)),
+        FilterProp::PtComparison {
+            stat,
+            scope: PtValueScope::Current,
+            comparator,
+            ..
+        } => {
+            let bounded_below = if negated {
+                matches!(comparator, Comparator::LE | Comparator::LT | Comparator::NE)
+            } else {
+                matches!(comparator, Comparator::GE | Comparator::GT | Comparator::EQ)
+            };
+            bounded_below
+                && match stat {
+                    PtStat::Power => power,
+                    PtStat::Toughness => toughness,
+                    PtStat::TotalPowerToughness => power || toughness,
+                }
+        }
+        FilterProp::PowerExceedsBase | FilterProp::PowerGTSource => !negated && power,
+        FilterProp::ToughnessGTPower => {
+            if negated {
+                power
+            } else {
+                toughness
+            }
+        }
         _ => false,
     }
 }
@@ -7260,7 +7834,7 @@ mod cast_prohibition_tests {
     const DEFENESTRATE_ORACLE: &str = "Destroy target creature without flying.";
     const JUMP_ORACLE: &str = "Target creature gains flying until end of turn.";
 
-    /// CR 608.2b + CR 608.2c: a trick that takes the AI's creature out of a
+    /// CR 608.2b + CR 608.2h: a trick that takes the AI's creature out of a
     /// pending spell's filter answers it. More power leaves "power 2 or less"
     /// and "total power and toughness 5 or less", targeted or for every
     /// creature, and flying leaves "without flying"; more toughness leaves
@@ -7346,6 +7920,379 @@ mod cast_prohibition_tests {
             crowded.battlefield.push_back(bears);
         }
         assert!(meets_from(P1, rush, base_power, &crowded));
+    }
+
+    const POWER_OR_TOUGHNESS_ORACLE: &str =
+        "Destroy target creature with power or toughness 2 or less.";
+
+    /// CR 608.2b: a 2/2 leaves "power or toughness 2 or less" only with both
+    /// raised: more power alone leaves it a legal target. A 2/4 matches it by
+    /// power alone, so more power takes it out.
+    #[test]
+    fn a_trick_leaves_a_disjunction_only_by_every_part_its_creature_meets() {
+        let mut scenario = GameScenario::new();
+        let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let wall = scenario.add_creature(P0, "Tall Wall", 2, 4).id();
+        let [rush, growth] = [
+            ("Rush of Blood", RUSH_OF_BLOOD_ORACLE),
+            ("Giant Growth", GIANT_GROWTH_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let removal = scenario
+            .add_spell_to_hand_from_oracle(P1, "Narrow Cut", false, POWER_OR_TOUGHNESS_ORACLE)
+            .id();
+        let base = scenario.build().state().clone();
+        let effect_of = |id: ObjectId| (*base.objects[&id].abilities[0].effect).clone();
+        let meets = |trick: ObjectId, creature: ObjectId| {
+            let mut state = base.clone();
+            let targets = vec![TargetRef::Object(creature)];
+            push_ability(&mut state, P1, removal, effect_of(removal), targets);
+            let trick_effect = effect_of(trick);
+            let target = extract_target_filter(&trick_effect);
+            trick_meets_pending_removal(&state, P0, trick, &trick_effect, target)
+        };
+        assert!(!meets(rush, bears));
+        assert!(meets(growth, bears));
+        assert!(meets(rush, wall));
+    }
+
+    /// CR 608.2b + CR 608.2c: a target leaving its filter is spared only
+    /// what harms it. "Target creature without flying can't block this turn"
+    /// isn't harm, so flying answers nothing. A destroy whose own condition
+    /// is "if it has power 2 or less" is met by more power; a condition that
+    /// gates only a rider beside an unconditional destroy is not.
+    #[test]
+    fn a_trick_answers_a_filter_only_on_what_harms_its_creature() {
+        let mut scenario = GameScenario::new();
+        let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let [rush, jump] = [
+            ("Rush of Blood", RUSH_OF_BLOOD_ORACLE),
+            ("Jump", JUMP_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let [no_block, swat, murder] = [
+            (
+                "Seismic Stomp",
+                "Target creature without flying can't block this turn.",
+            ),
+            ("Swat", SWAT_ORACLE),
+            ("Murder", "Destroy target creature."),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P1, name, false, oracle)
+                .id()
+        });
+        let base = scenario.build().state().clone();
+        let effect_of = |id: ObjectId| (*base.objects[&id].abilities[0].effect).clone();
+        let meets_node = |trick: ObjectId, node: ResolvedAbility| {
+            let mut state = base.clone();
+            push_ability(
+                &mut state,
+                P1,
+                swat,
+                Effect::Draw {
+                    count: engine::types::ability::QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                },
+                Vec::new(),
+            );
+            let entry = state.stack.back_mut().expect("reach guard: an entry");
+            let StackEntryKind::TriggeredAbility { ability, .. } = &mut entry.kind else {
+                panic!("reach guard: a triggered ability");
+            };
+            **ability = node;
+            let trick_effect = effect_of(trick);
+            let target = extract_target_filter(&trick_effect);
+            trick_meets_pending_removal(&state, P0, trick, &trick_effect, target)
+        };
+        let node =
+            |effect: Effect| ResolvedAbility::new(effect, vec![TargetRef::Object(bears)], swat, P1);
+        assert!(!meets_node(jump, node(effect_of(no_block))));
+
+        let Effect::Destroy {
+            target: power_bound,
+            ..
+        } = effect_of(swat)
+        else {
+            panic!("reach guard: a destroy");
+        };
+        let condition: AbilityCondition = serde_json::from_value(serde_json::json!({
+            "type": "TargetMatchesFilter",
+            "filter": serde_json::to_value(&power_bound).expect("reach guard: a filter"),
+        }))
+        .expect("reach guard: a condition");
+        let mut gated = node(effect_of(murder));
+        gated.condition = Some(condition.clone());
+        assert!(meets_node(rush, gated));
+
+        let mut rider = node(Effect::Draw {
+            count: engine::types::ability::QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        });
+        rider.condition = Some(condition);
+        let mut destroy = node(effect_of(murder));
+        destroy.sub_ability = Some(Box::new(rider));
+        assert!(!meets_node(rush, destroy));
+    }
+
+    const MUSCLE_BURST_ORACLE: &str = "Target creature gets +X/+X until end of turn, where X is 3 plus the number of cards named Muscle Burst in all graveyards.";
+    const FLING_ORACLE: &str = "As an additional cost to cast this spell, sacrifice a creature.\nFling deals damage equal to the sacrificed creature's power to any target.";
+
+    /// CR 208.1: outside combat, with nothing on the stack, a pump is live
+    /// when something else the AI may use now reads the side it raises. In
+    /// the AI's postcombat main phase Fling, which deals damage equal to a
+    /// sacrificed creature's power, makes Muscle Burst live; a `+0/+4` pump
+    /// stays idle beside it, as Muscle Burst does beside Lightning Bolt or
+    /// Divination. A sorcery-speed fight makes it live in the AI's main phase
+    /// and not on an opponent's turn, and a Vehicle with crew 3 makes it live
+    /// (CR 702.122a). With no creature to pump, it stays idle.
+    #[test]
+    fn a_pump_feeding_a_noncombat_payoff_is_live() {
+        let idle_beside = |pump: &str, other: Option<(&str, bool, &str)>, opponent_turn: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+            let trick = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pump", true, pump)
+                .id();
+            if let Some((name, instant, oracle)) = other {
+                scenario.add_spell_to_hand_from_oracle(P0, name, instant, oracle);
+            }
+            let mut state = scenario.build().state().clone();
+            if opponent_turn {
+                state.active_player = P1;
+                state.priority_player = P0;
+                state.phase = Phase::End;
+            }
+            reactive_spell_is_idle(&state, P0, &state.objects[&trick])
+        };
+        let fling = Some(("Fling", true, FLING_ORACLE));
+        let fight = Some((
+            "Prey Upon",
+            false,
+            "Target creature you control fights target creature you don't control.",
+        ));
+        assert!(!idle_beside(MUSCLE_BURST_ORACLE, fling, false));
+        assert!(idle_beside(
+            "Target creature gets +0/+4 until end of turn.",
+            fling,
+            false
+        ));
+        assert!(idle_beside(
+            MUSCLE_BURST_ORACLE,
+            Some(("Lightning Bolt", true, BOLT_ORACLE)),
+            false
+        ));
+        assert!(idle_beside(
+            MUSCLE_BURST_ORACLE,
+            Some(("Divination", false, "Draw two cards.")),
+            false
+        ));
+        assert!(idle_beside(MUSCLE_BURST_ORACLE, None, false));
+        assert!(!idle_beside(MUSCLE_BURST_ORACLE, fight, false));
+        assert!(idle_beside(MUSCLE_BURST_ORACLE, fight, true));
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+        let trick = scenario
+            .add_spell_to_hand_from_oracle(P0, "Muscle Burst", true, MUSCLE_BURST_ORACLE)
+            .id();
+        scenario
+            .add_artifact_from_oracle(P0, "Test Vehicle", "Crew 3")
+            .with_keyword(Keyword::Crew {
+                power: 3,
+                once_per_turn: None,
+            });
+        let state = scenario.build().state().clone();
+        assert!(!reactive_spell_is_idle(&state, P0, &state.objects[&trick]));
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        let trick = scenario
+            .add_spell_to_hand_from_oracle(P0, "Muscle Burst", true, MUSCLE_BURST_ORACLE)
+            .id();
+        scenario.add_spell_to_hand_from_oracle(P0, "Fling", true, FLING_ORACLE);
+        let state = scenario.build().state().clone();
+        assert!(reactive_spell_is_idle(&state, P0, &state.objects[&trick]));
+    }
+
+    /// CR 608.2b + CR 608.2h: a compound filter read against the creature as
+    /// it stands. More power takes a 2/2 out of "a creature with power 2 or
+    /// less", though it stays a creature, and takes a 2/4 out of "power 2 or
+    /// less or toughness 2 or less", which it meets only by power. A 3/3
+    /// outside that filter has nothing to leave, and a creature that isn't
+    /// an artifact never enters "an artifact with power 3 or greater", so
+    /// more power doesn't take it out of "not an artifact with power 3 or
+    /// greater".
+    #[test]
+    fn a_trick_leaves_a_compound_filter_by_the_parts_its_creature_meets() {
+        use engine::types::ability::TypeFilter;
+        let mut scenario = GameScenario::new();
+        let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let wall = scenario.add_creature(P0, "Tall Wall", 2, 4).id();
+        let ogre = scenario.add_creature(P0, "Hill Ogre", 3, 3).id();
+        let [power_pump, growth] = [
+            (
+                "Brute Strength",
+                "Target creature gets +3/+0 until end of turn.",
+            ),
+            ("Giant Growth", GIANT_GROWTH_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let state = scenario.build().state().clone();
+        let pt = |types: Vec<TypeFilter>, stat: PtStat, comparator: Comparator, value: i32| {
+            TargetFilter::Typed(TypedFilter {
+                type_filters: types,
+                properties: vec![FilterProp::PtComparison {
+                    stat,
+                    scope: PtValueScope::Current,
+                    comparator,
+                    value: QuantityExpr::Fixed { value },
+                }],
+                ..TypedFilter::default()
+            })
+        };
+        let evades = |trick: ObjectId, creature: ObjectId, filter: &TargetFilter| {
+            let context = FilterContext::from_source(&state, creature);
+            let reading = FilterReading {
+                state: &state,
+                creature,
+                context: &context,
+            };
+            trick_evades_filter(
+                &reading,
+                &state.objects[&trick].abilities[0].effect,
+                filter,
+                false,
+            )
+        };
+        let small_creature = TargetFilter::And {
+            filters: vec![
+                TargetFilter::Typed(TypedFilter::creature()),
+                pt(Vec::new(), PtStat::Power, Comparator::LE, 2),
+            ],
+        };
+        let small_either_way = TargetFilter::Or {
+            filters: vec![
+                pt(Vec::new(), PtStat::Power, Comparator::LE, 2),
+                pt(Vec::new(), PtStat::Toughness, Comparator::LE, 2),
+            ],
+        };
+        let not_a_big_artifact = TargetFilter::Not {
+            filter: Box::new(pt(
+                vec![TypeFilter::Artifact],
+                PtStat::Power,
+                Comparator::GE,
+                3,
+            )),
+        };
+        assert!(evades(power_pump, bears, &small_creature));
+        assert!(evades(power_pump, wall, &small_either_way));
+        assert!(!evades(power_pump, bears, &small_either_way));
+        assert!(!evades(growth, ogre, &small_either_way));
+        assert!(!evades(power_pump, bears, &not_a_big_artifact));
+    }
+
+    /// CR 702.171a + CR 307.1: saddle is activated only as a sorcery, so a
+    /// Mount makes a pump live in the AI's main phase and not on an
+    /// opponent's turn. Creatures each dealing damage equal to their power
+    /// (CR 120.2b) and a draw for each creature with power 4 or greater read
+    /// more power. A flying grant raises no side, so a fight doesn't make it
+    /// live, and "destroy target creature with power 2 or less" rewards less
+    /// power, not more.
+    #[test]
+    fn a_pump_feeds_only_a_payoff_that_rewards_more_of_what_it_raises() {
+        let idle = |pump: &str, other: Option<(&str, &str)>, mount: bool, opponent_turn: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+            if mount {
+                scenario
+                    .add_creature(P0, "Test Mount", 3, 3)
+                    .with_keyword(Keyword::Saddle(3));
+            }
+            let trick = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pump", true, pump)
+                .id();
+            let other = other.map(|(name, oracle)| {
+                scenario
+                    .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                    .id()
+            });
+            let mut state = scenario.build().state().clone();
+            if opponent_turn {
+                state.active_player = P1;
+                state.priority_player = P0;
+                state.phase = Phase::End;
+            }
+            (
+                reactive_spell_is_idle(&state, P0, &state.objects[&trick]),
+                other.map(|id| (*state.objects[&id].abilities[0].effect).clone()),
+            )
+        };
+        assert!(!idle(MUSCLE_BURST_ORACLE, None, true, false).0);
+        assert!(idle(MUSCLE_BURST_ORACLE, None, true, true).0);
+        let (each_idle, each) = idle(
+            MUSCLE_BURST_ORACLE,
+            Some((
+                "Joint Strike",
+                "Any number of target creatures you control each deal damage equal to their power to target creature you don't control.",
+            )),
+            false,
+            false,
+        );
+        assert!(matches!(
+            each,
+            Some(Effect::EachDealsDamageEqualToPower { .. })
+        ));
+        assert!(!each_idle);
+        assert!(
+            !idle(
+                MUSCLE_BURST_ORACLE,
+                Some((
+                    "Strength Count",
+                    "Draw a card for each creature you control with power 4 or greater.",
+                )),
+                false,
+                false,
+            )
+            .0
+        );
+        assert!(
+            idle(
+                JUMP_ORACLE,
+                Some((
+                    "Quick Duel",
+                    "Target creature you control fights target creature you don't control.",
+                )),
+                false,
+                false,
+            )
+            .0
+        );
+        assert!(
+            idle(
+                MUSCLE_BURST_ORACLE,
+                Some(("Small Cut", "Destroy target creature with power 2 or less.")),
+                false,
+                false,
+            )
+            .0
+        );
     }
 
     /// Puts `count` triggered abilities of the opponent's that do `effect` on
