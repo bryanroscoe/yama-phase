@@ -335,7 +335,7 @@ use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
 use engine::types::card_type::{CardType, CoreType};
 use engine::types::counter::CounterMatch;
-use engine::types::game_state::{DelayedTrigger, GameState, SpellCastRecord};
+use engine::types::game_state::{GameState, SpellCastRecord};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{
     BuybackCost, DisguiseCost, FlashbackCost, Keyword, KeywordKind, MorphCost, ReplicateCost,
@@ -1470,6 +1470,8 @@ struct ActivationBoard {
     modifies_abilities: bool,
     /// CR 601.3: a static lets a player cast spells from a graveyard.
     graveyard_casts: bool,
+    /// CR 601.2f: a static raises spell costs, by a fixed amount or not.
+    raises_spell_costs: bool,
     /// The AI controls a creature (CR 702.6a: something to equip).
     controls_creature: bool,
     /// The creature cards in the AI's hand.
@@ -1520,6 +1522,7 @@ impl ActivationBoard {
         self.as_instant |= matches!(definition.mode, StaticMode::ActivateAsInstant { .. });
         self.modifies_abilities |= modifies_ability_costs(definition);
         self.graveyard_casts |= permits_graveyard_casts(definition);
+        self.raises_spell_costs |= raises_spell_costs(definition);
     }
 }
 
@@ -1629,6 +1632,18 @@ fn grants_haste(definition: &StaticDefinition) -> bool {
 /// graveyard.
 fn permits_graveyard_casts(definition: &StaticDefinition) -> bool {
     matches!(definition.mode, StaticMode::GraveyardCastPermission { .. })
+}
+
+/// CR 601.2f: whether `definition` raises spell costs, by a fixed amount or
+/// one that counts something.
+fn raises_spell_costs(definition: &StaticDefinition) -> bool {
+    matches!(
+        definition.mode,
+        StaticMode::ModifyCost {
+            mode: CostModifyMode::Raise,
+            ..
+        }
+    )
 }
 
 /// CR 118.7: whether `definition` changes the cost of activated abilities,
@@ -5424,7 +5439,8 @@ const MAX_FOLLOW_UP_CASTS: usize = 8;
 /// beside the ritual ([`cost_payments`]). An instant or sorcery cast from
 /// off its graveyard may then be used there by an ability of its own
 /// ([`graveyard_follow_ups`]), one more total after its cast, whose
-/// graveyard use is returned; an {X} one's total is not known. A
+/// graveyard use is returned; an {X} one's total spends the most X `reach`
+/// leaves, and one whose cost a modifier may change is not known. A
 /// follow-up's price comes from `pricing`, once the casts before it have
 /// been made ([`SurchargePricing::after_casts`]). At most [`MAX_FOLLOW_UP_CASTS`]
 /// casts are chained, and only totals within `reach` are kept; a chain cut
@@ -5476,9 +5492,21 @@ fn same_card_follow_ups(
         // from there by an ability of its own.
         if !in_graveyard {
             let used = graveyard_follow_ups(ctx, pricing.ritual, obj, Zone::Stack, main_phase);
+            if used.unknown {
+                push(None);
+            }
             for (price, use_) in used.prices {
                 graveyard = graveyard.merge(use_);
-                push((!price.has_x()).then(|| add_surcharge(cost, &price)));
+                // CR 107.3a: an {X} use takes the most X that `reach` leaves
+                // beside the cast at X = 0, so the lands must pay that much
+                // for it; one whose X = 0 total is out of reach isn't kept.
+                let total = add_surcharge(cost, &without_x(&price));
+                let spare = reach.saturating_sub(total.mana_value());
+                push(Some(if price.has_x() {
+                    add_surcharge(&total, &ManaCost::generic(spare))
+                } else {
+                    total
+                }));
             }
         }
         // From the graveyard, the first cast is the first retrace or escape.
@@ -6916,13 +6944,11 @@ struct OffBoardCastPayoffs {
 }
 
 /// CR 114.4 + CR 603.7a: the cast payoffs off the battlefield that casting
-/// `ritual` triggers: an object the AI controls in the command zone that is
-/// an emblem paying off casts ([`object_pays_off_casts`]), or has a cast
-/// payoff trigger stated to function there (CR 113.6b + CR 113.6p: a
-/// commander's or plane's that names the command zone), not a commander's
-/// that functions only on the battlefield, and each delayed trigger, of any
-/// player's, waiting for a spell cast that the ritual's cast matches
-/// ([`delayed_cast_trigger_matches`]).
+/// `ritual` triggers: an object the AI controls in the command zone that
+/// pays off casts there ([`command_zone_object_pays_off_casts`]), not a
+/// commander's that functions only on the battlefield, and each delayed
+/// trigger, of any player's, waiting for a spell cast that the ritual's
+/// cast matches ([`cast_trigger_matches`]).
 /// One that copies the spell copies the ritual; one of the AI's that does
 /// anything else as well pays off the cast.
 /// `None`, the ritual unassessed, past [`MAX_SINK_SCAN_OBJECTS`] objects in
@@ -6943,31 +6969,13 @@ fn off_battlefield_cast_payoffs(
             .iter()
             .filter_map(|id| ctx.state.objects.get(id))
             .filter(|obj| obj.controller == ctx.ai_player)
-            .any(|obj| {
-                let in_command_zone = obj
-                    .trigger_definitions
-                    .iter_unchecked()
-                    .map(|entry| &entry.definition)
-                    .filter(|definition| trigger_opts_in_to_command_zone(definition));
-                (obj.is_emblem && object_pays_off_casts(obj))
-                    || is_cast_payoff_parts(in_command_zone)
-            }),
+            .any(command_zone_object_pays_off_casts),
         copies: false,
     };
     for delayed in &ctx.state.delayed_triggers {
-        let triggers = match &delayed.condition {
-            DelayedTriggerCondition::WheneverEvent { trigger, .. } => [Some(trigger), None],
-            DelayedTriggerCondition::WhenNextEvent {
-                trigger,
-                or_trigger,
-                ..
-            } => [Some(trigger), or_trigger.as_ref()],
-            _ => continue,
-        };
-        let matches = triggers
-            .into_iter()
-            .flatten()
-            .any(|trigger| delayed_cast_trigger_matches(ctx, delayed, trigger, ritual));
+        let matches = delayed_event_triggers(&delayed.condition).any(|trigger| {
+            cast_trigger_matches(ctx, delayed.source_id, delayed.controller, trigger, ritual)
+        });
         if !matches {
             continue;
         }
@@ -6978,59 +6986,103 @@ fn off_battlefield_cast_payoffs(
     Some(payoffs)
 }
 
-/// CR 601.2i + CR 603.2: whether the AI casting `ritual` sets off
-/// `trigger`, a spell-cast trigger of `delayed`: the caster is one it
-/// names, read against the trigger's controller (any player when it names
-/// none), and `ritual` matches its card filter, as the engine evaluates it.
-/// A caster named any other way counts, the stand-down direction.
-fn delayed_cast_trigger_matches(
-    ctx: &PolicyContext<'_>,
-    delayed: &DelayedTrigger,
-    trigger: &TriggerDefinition,
-    ritual: &GameObject,
-) -> bool {
-    // CR 601.1a: playing a card includes casting it as a spell.
-    let casts = matches!(
-        trigger.mode,
+/// CR 114.4 + CR 113.6b: whether `obj`, in the command zone, pays off its
+/// controller's spell casts there: an emblem that does
+/// ([`object_pays_off_casts`]), or a cast payoff trigger stated to function
+/// there (CR 113.6p: a commander's or plane's that names the command zone).
+pub(super) fn command_zone_object_pays_off_casts(obj: &GameObject) -> bool {
+    let in_command_zone = obj
+        .trigger_definitions
+        .iter_unchecked()
+        .map(|entry| &entry.definition)
+        .filter(|definition| trigger_opts_in_to_command_zone(definition));
+    (obj.is_emblem && object_pays_off_casts(obj)) || is_cast_payoff_parts(in_command_zone)
+}
+
+/// CR 603.7a: the event triggers a delayed trigger waits for, "whenever"
+/// or "when next"; none for one that waits for a step, phase or turn, or
+/// for an object to move.
+pub(super) fn delayed_event_triggers(
+    condition: &DelayedTriggerCondition,
+) -> impl Iterator<Item = &TriggerDefinition> {
+    let triggers = match condition {
+        DelayedTriggerCondition::WheneverEvent { trigger, .. } => [Some(&**trigger), None],
+        DelayedTriggerCondition::WhenNextEvent {
+            trigger,
+            or_trigger,
+            ..
+        } => [Some(&**trigger), or_trigger.as_deref()],
+        DelayedTriggerCondition::AtNextPhase { .. }
+        | DelayedTriggerCondition::AtNextPhaseForPlayer { .. }
+        | DelayedTriggerCondition::AtBeginningOfAddedPhase { .. }
+        | DelayedTriggerCondition::AtBeginningOfGrantedTurn { .. }
+        | DelayedTriggerCondition::WhenLeavesPlay { .. }
+        | DelayedTriggerCondition::WhenDies { .. }
+        | DelayedTriggerCondition::WhenLeavesPlayFiltered { .. }
+        | DelayedTriggerCondition::WhenEntersBattlefield { .. }
+        | DelayedTriggerCondition::WhenDiesOrExiled { .. } => [None, None],
+    };
+    triggers.into_iter().flatten()
+}
+
+/// CR 601.1a: whether `mode` triggers on a spell being cast (playing a card
+/// includes casting it).
+pub(super) fn is_cast_trigger_mode(mode: &TriggerMode) -> bool {
+    matches!(
+        mode,
         TriggerMode::SpellCast
             | TriggerMode::SpellCastOrCopy
             | TriggerMode::SpellAbilityCast
             | TriggerMode::SpellAbilityCopy
             | TriggerMode::PlayCard
-    );
+    )
+}
+
+/// CR 601.2i + CR 603.2: whether the AI casting `spell` sets off `trigger`,
+/// a spell-cast trigger `controller` controls on `source`: the caster is
+/// one it names, read against `controller` (any player when it names
+/// none), and `spell` matches its card filter, as the engine evaluates it.
+/// A caster named any other way counts, the stand-down direction.
+pub(super) fn cast_trigger_matches(
+    ctx: &PolicyContext<'_>,
+    source: ObjectId,
+    controller: PlayerId,
+    trigger: &TriggerDefinition,
+    spell: &GameObject,
+) -> bool {
     let ai = ctx.ai_player;
     let caster_named = match &trigger.valid_target {
         None => true,
-        Some(TargetFilter::Controller) => delayed.controller == ai,
-        Some(TargetFilter::Opponent) => delayed.controller != ai,
+        Some(TargetFilter::Controller) => controller == ai,
+        Some(TargetFilter::Opponent) => controller != ai,
         Some(TargetFilter::SpecificPlayer { id }) => *id == ai,
         Some(_) => true,
     };
-    casts
+    is_cast_trigger_mode(&trigger.mode)
         && caster_named
         && trigger.valid_card.as_ref().is_none_or(|filter| {
             matches_target_filter(
                 ctx.state,
-                ritual.id,
+                spell.id,
                 filter,
-                &FilterContext::from_source_with_controller(delayed.source_id, delayed.controller),
+                &FilterContext::from_source_with_controller(source, controller),
             )
         })
 }
 
 /// What resolving a delayed trigger's ability does ([`DelayedResolution::read`]).
 #[derive(Debug, Clone, Copy, Default)]
-struct DelayedResolution {
+pub(super) struct DelayedResolution {
     /// An instruction may copy a spell (CR 707.10).
-    copies: bool,
+    pub(super) copies: bool,
     /// An instruction does something other than copy a spell.
-    does_more: bool,
+    pub(super) does_more: bool,
 }
 
 impl DelayedResolution {
     /// Reads `root` and each instruction after it. An ability with more than
     /// [`MAX_STACK_ENTRY_NODES`] instructions is taken to do both.
-    fn read(root: &ResolvedAbility) -> Self {
+    pub(super) fn read(root: &ResolvedAbility) -> Self {
         let mut resolution = Self::default();
         let mut pending = vec![root];
         let mut read = 0;
@@ -7313,6 +7365,8 @@ fn activation_sink(
         },
     };
     match graveyard_follow_up_demand(ctx, ritual, pass, obj, index, &mana, follow_ups) {
+        // A use that spends no mana sinks nothing without a follow-up.
+        FollowUpDemand::Absent if !spends_mana => return None,
         FollowUpDemand::Absent => {}
         FollowUpDemand::Priced { prices, graveyard } => {
             sink.extra_prices = prices;
@@ -7341,8 +7395,10 @@ const GRAVEYARD_FOLLOW_UP: &str = "ritual_sink_graveyard_follow_up";
 struct GraveyardFollowUps {
     /// The mana of each use, with how it uses the graveyard.
     prices: Vec<(ManaCost, GraveyardUse)>,
-    /// A cast from there that a cost modifier may change: its price is not
-    /// known without a copy of the state, so it takes any amount of mana.
+    /// A use from there whose cost a modifier may change
+    /// ([`graveyard_cast_cost_may_change`], or an activation-cost change,
+    /// CR 118.7): its price is not known without a copy of the state, so it
+    /// takes any amount of mana.
     unknown: bool,
 }
 
@@ -7359,12 +7415,15 @@ impl GraveyardFollowUps {
 /// (CR 608.2n). Nothing follows for a token (CR 111.7), or when a
 /// replacement may put it elsewhere ([`may_skip_the_graveyard`]).
 ///
-/// - Its printed abilities that function in a graveyard: embalm (CR
-///   702.128a), eternalize (CR 702.129a), unearth (CR 702.84a), encore (CR
-///   702.141a), scavenge (CR 702.97a) and any other. Each is a non-mana
+/// - Its printed abilities that function in a graveyard: embalm
+///   (CR 702.128a), eternalize (CR 702.129a), unearth (CR 702.84a), encore
+///   (CR 702.141a), scavenge (CR 702.97a) and any other. Each is a non-mana
 ///   ability whose timing allows it in this window
 ///   ([`activation_timing_allows`]) and whose non-mana costs are payable
-///   once the card is there ([`graveyard_cost_payable`]).
+///   once the card is there ([`graveyard_cost_payable`]). Its cost is read
+///   where the card is now, so one an activation-cost change may apply to
+///   (CR 118.7: on the board, the card, or a rider of the ability's own)
+///   is not known.
 /// - From its hand or the battlefield, its casts from there (CR 601.3):
 ///   flashback (CR 702.34a), harmonize (CR 702.180a), escape while other
 ///   cards there pay it (CR 702.138a, [`escape_payments`]), jump-start with
@@ -7373,8 +7432,8 @@ impl GraveyardFollowUps {
 ///   and a static letting a player cast spells from a graveyard, taken to
 ///   admit it ([`ActivationBoard::graveyard_casts`]), the stand-down
 ///   direction. Each is priced as printed when its face is castable in this
-///   window; a cost modifier that may apply ([`SurchargePricing::reduced`])
-///   leaves them not known. A card resolved from the stack has its casts
+///   window; a cost modification that may apply, an increase or otherwise
+///   ([`graveyard_cast_cost_may_change`]), leaves them not known. A card resolved from the stack has its casts
 ///   from there priced with its first cast ([`same_card_follow_ups`]).
 ///
 /// The card itself is no other card to discard or exile for these: it
@@ -7392,7 +7451,12 @@ fn graveyard_follow_ups(
         return follow_ups;
     }
     let board = ritual.activation_board(ctx);
-    let mut push = |price: ManaCost, graveyard: GraveyardUse| {
+    let abilities_modified = board.modifies_abilities
+        || obj
+            .static_definitions
+            .iter_all()
+            .any(modifies_ability_costs);
+    let push = |follow_ups: &mut GraveyardFollowUps, price: ManaCost, graveyard: GraveyardUse| {
         if (price.mana_value() > 0 || price.has_x())
             && !follow_ups.prices.iter().any(|(listed, _)| *listed == price)
         {
@@ -7415,9 +7479,17 @@ fn graveyard_follow_ups(
         let Some(mana) = activation_mana_cost(&cost) else {
             continue;
         };
-        if graveyard_cost_payable(ctx, obj, Some(ability), &cost, ritual.id) {
-            push(mana, graveyard_use_of(&cost));
+        if !graveyard_cost_payable(ctx, obj, Some(ability), &cost, ritual.id) {
+            continue;
         }
+        // CR 118.7: its cost is read where the card is now, so a change the
+        // board, the card or the ability's own rider makes to it may differ
+        // once the card is in the graveyard.
+        if abilities_modified || ability.cost_reduction.is_some() {
+            follow_ups.unknown = true;
+            continue;
+        }
+        push(&mut follow_ups, mana, graveyard_use_of(&cost));
     }
     if from == Zone::Stack || obj.card_types.core_types.contains(&CoreType::Land) {
         return follow_ups;
@@ -7474,14 +7546,37 @@ fn graveyard_follow_ups(
     if casts.is_empty() {
         return follow_ups;
     }
-    if SurchargePricing::for_card(ritual, obj).reduced(ctx) {
+    if graveyard_cast_cost_may_change(ctx, ritual, obj) {
         follow_ups.unknown = true;
         return follow_ups;
     }
     for (price, graveyard) in casts {
-        push(price, graveyard);
+        push(&mut follow_ups, price, graveyard);
     }
     follow_ups
+}
+
+/// CR 601.2f: whether a cost modification may change what casting `obj`
+/// from its graveyard costs, so its printed price there isn't its price: a
+/// reduction, floor or counting increase ([`SurchargePricing::reduced`]),
+/// or any increase, fixed ones included, from the board or the card
+/// itself, on either face.
+fn graveyard_cast_cost_may_change(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    obj: &GameObject,
+) -> bool {
+    ritual.activation_board(ctx).raises_spell_costs
+        || obj
+            .static_definitions
+            .iter_all()
+            .chain(
+                obj.back_face
+                    .iter()
+                    .flat_map(|back| back.static_definitions.iter_all()),
+            )
+            .any(raises_spell_costs)
+        || SurchargePricing::for_card(ritual, obj).reduced(ctx)
 }
 
 /// How a use of a card from its graveyard uses that graveyard: a cost that
@@ -8883,7 +8978,9 @@ mod tests {
     use engine::game::zones::create_object;
     use engine::types::ability::{ManaContribution, QuantityExpr, TargetFilter};
     use engine::types::counter::CounterType;
-    use engine::types::game_state::{CastPaymentMode, PendingSpellCostReduction, WaitingFor};
+    use engine::types::game_state::{
+        CastPaymentMode, DelayedTrigger, PendingSpellCostReduction, WaitingFor,
+    };
     use engine::types::identifiers::CardId;
     use engine::types::keywords::Keyword;
     use engine::types::mana::{ManaColor, ManaCost};
@@ -21393,5 +21490,158 @@ You can spend mana of any type to cast creature spells.";
             |_| {},
         );
         assert_rejected(verdict, "ritual_sink_unneeded");
+    }
+
+    /// CR 601.2f: a `{2}{B}` sorcery cycled for `{0}` is flashed back for
+    /// `{3}{B}`, paid by four Swamps, as is its cast from hand, so Dark
+    /// Ritual is rejected. With noncreature spells costing `{1}` more, or
+    /// with the card's own "this spell costs `{1}` more", the flashback's
+    /// printed price isn't its price, and the ritual is kept; the cast from
+    /// hand, at `{3}{B}`, is still paid by the Swamps.
+    #[test]
+    fn a_raised_graveyard_cast_after_a_cycle_takes_any_amount() {
+        let verdict = |raised: bool, rider: &str| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, 4)],
+                |scenario| {
+                    scenario
+                        .add_spell_to_hand_from_oracle(
+                            P0,
+                            "Recurring Study",
+                            false,
+                            &format!("{rider}Draw a card.\nCycling {{0}}\nFlashback {{3}}{{B}}"),
+                        )
+                        .with_mana_cost(cost(2, vec![ManaCostShard::Black]));
+                    if raised {
+                        scenario.add_enchantment_from_oracle(
+                            P1,
+                            "Taxing Shrine",
+                            "Noncreature spells cost {1} more to cast.",
+                        );
+                    }
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict(true, ""), "ritual_sink_graveyard_follow_up");
+        assert_rejected(verdict(false, ""), "ritual_sink_unneeded");
+        assert_neutral(
+            verdict(false, "This spell costs {1} more to cast.\n"),
+            "ritual_sink_graveyard_follow_up",
+        );
+    }
+
+    /// CR 118.7: with creatures' activated abilities costing `{2}` less, a
+    /// creature's unearth read on the battlefield costs `{B}`, but in the
+    /// graveyard the card is no creature the AI controls and it costs
+    /// `{2}{B}`. Its price there isn't known, so beside its `{1}` sacrifice
+    /// on three Swamps Dark Ritual is kept; without the reduction, the
+    /// sacrifice and unearth are paid by four Swamps and it is rejected.
+    #[test]
+    fn a_modified_graveyard_ability_after_a_sacrifice_takes_any_amount() {
+        let verdict = |swamps: usize, modified: bool| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, swamps)],
+                |scenario| {
+                    scenario.add_creature_from_oracle(
+                        P0,
+                        "Returning Creature",
+                        2,
+                        2,
+                        "{1}, Sacrifice this creature: You gain 2 life.\nUnearth {2}{B}",
+                    );
+                    if modified {
+                        scenario.add_enchantment_from_oracle(
+                            P0,
+                            "Easing Shrine",
+                            "Activated abilities of creatures you control cost {2} less to activate.",
+                        );
+                    }
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict(3, true), "ritual_sink_graveyard_follow_up");
+        assert_rejected(verdict(4, false), "ritual_sink_unneeded");
+    }
+
+    /// CR 107.3a + CR 608.2n: a `{1}{B}` sorcery resolves into the graveyard,
+    /// where an `{X}{B}` ability takes the most X Dark Ritual's reach on
+    /// four Swamps leaves, beyond the Swamps, so the ritual is kept. An
+    /// `{X}{4}{B}` ability is out of reach beside the cast even at X = 0,
+    /// and the ritual is rejected.
+    #[test]
+    fn a_resolved_spell_s_x_graveyard_ability_is_kept_only_within_reach() {
+        let verdict = |ability_cost: &str| {
+            let text = format!(
+                "Draw a card.\n{ability_cost}, Exile this card from your graveyard: Target creature gets -X/-X until end of turn."
+            );
+            engine_offered_verdict(
+                &[(ManaColor::Black, 4)],
+                |scenario| {
+                    scenario
+                        .add_spell_to_hand_from_oracle(P0, "Lingering Hex", false, &text)
+                        .with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict("{X}{B}"), "ritual_sink_present");
+        assert_rejected(verdict("{X}{4}{B}"), "ritual_sink_unneeded");
+    }
+
+    /// CR 118.7 + CR 608.2n: a `{1}{B}` sorcery and its `{2}{B}` graveyard
+    /// ability after it resolves cost five, paid by five Swamps, so Dark
+    /// Ritual is rejected. With activated abilities costing `{1}` less on
+    /// the board, the ability's cost read on the stack may not be its cost
+    /// in the graveyard, so the price isn't known and the ritual is kept.
+    #[test]
+    fn a_resolved_spell_s_modified_graveyard_ability_takes_any_amount() {
+        let verdict = |modified: bool| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, 5)],
+                |scenario| {
+                    scenario
+                        .add_spell_to_hand_from_oracle(
+                            P0,
+                            "Lingering Hex",
+                            false,
+                            "Draw a card.\n{2}{B}, Exile this card from your graveyard: You gain 3 life.",
+                        )
+                        .with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+                    if modified {
+                        scenario.add_enchantment_from_oracle(
+                            P0,
+                            "Easing Shrine",
+                            "Activated abilities of creatures you control cost {1} less to activate.",
+                        );
+                    }
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict(true), "ritual_sink_present");
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
+    }
+
+    /// A free self-sacrifice whose unearth, `{9}{B}`, is out of Dark Ritual's
+    /// reach on three Swamps sinks nothing: with nothing else, the ritual
+    /// has no sink.
+    #[test]
+    fn a_free_sacrifice_without_a_follow_up_in_reach_is_no_sink() {
+        let verdict = engine_offered_verdict(
+            &[(ManaColor::Black, 3)],
+            |scenario| {
+                scenario.add_creature_from_oracle(
+                    P0,
+                    "Returning Creature",
+                    2,
+                    2,
+                    "Sacrifice this creature: You gain 2 life.\nUnearth {9}{B}",
+                );
+            },
+            |_| {},
+        );
+        assert_rejected(verdict, "ritual_no_sink");
     }
 }

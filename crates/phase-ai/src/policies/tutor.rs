@@ -8,17 +8,20 @@ use engine::game::casting::{
     DisplayAlternativeSpellCast,
 };
 use engine::game::combat::attacker_declaration_pending_for;
+use engine::game::functioning_abilities::{
+    active_trigger_definitions, static_opts_in_to_command_zone,
+};
 use engine::game::game_object::GameObject;
 use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, CastingPermission, DamageKindFilter, DigSource, Effect,
-    LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation, ResolvedAbility,
-    TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
+    AbilityDefinition, AbilityKind, CastingPermission, DamageKindFilter, DelayedTriggerCondition,
+    DigSource, Effect, LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation,
+    ResolvedAbility, TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition, TurnGate,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::GameState;
+use engine::types::game_state::{DelayedTrigger, GameState};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{Keyword, KeywordKind};
 use engine::types::mana::ManaCost;
@@ -27,6 +30,7 @@ use engine::types::player::PlayerId;
 use engine::types::statics::StaticMode;
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
+use engine::types::StaticDefinition;
 
 use crate::ability_chain::{collect_chain_effects, collect_scoped_nodes, AbilityScope};
 use crate::deck_knowledge::remaining_deck_view;
@@ -37,7 +41,8 @@ use super::activation::turn_only;
 use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::ritual_sink::{
-    activation_mana_cost, activation_mana_payable_now, own_face_alternative_casts,
+    activation_mana_cost, activation_mana_payable_now, cast_trigger_matches,
+    delayed_event_triggers, is_cast_trigger_mode, own_face_alternative_casts,
     sacrifices_a_source_the_ai_does_not_control, spell_cost_now, sum_mana_costs, too_large_to_scan,
     CloneBudget, ProbeBudget,
 };
@@ -212,12 +217,21 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 /// * an activated ability on its battlefield that does either and can be
 ///   activated now (CR 602.2 + CR 118.3), its mana paid together with the
 ///   tutor's;
-/// * a triggered ability on its battlefield that does either and can still
-///   trigger later this turn ([`trigger_can_fire_later_this_turn`]);
+/// * a triggered ability that does either and can still trigger later this
+///   turn ([`trigger_can_fire_later_this_turn`]), on its battlefield or on
+///   an object of its in the command zone that functions there (CR 114.4:
+///   an emblem; CR 113.6b + CR 113.6p: a trigger stated to function there).
+///   A spell-cast trigger counts only for another spell the AI can cast
+///   now beside the tutor that sets it off: one the tutor's own cast sets
+///   off goes on the stack above it (CR 603.3) and resolves before the
+///   card is on top;
+/// * a delayed trigger (CR 603.7a), the AI's that does either or anyone's
+///   that draws the AI a card ([`resolved_reaches_top_card`]), that can
+///   still trigger later this turn ([`delayed_fires_later_this_turn`]);
 /// * a permission to cast the top card of its library (CR 601.2a: the card
 ///   moves from there to the stack), or, on the AI's own turn before its end
 ///   step, to plot it from there (CR 702.170a + CR 702.170f: a main-phase
-///   special action that exiles it).
+///   special action that exiles it), from its battlefield or an emblem.
 ///
 /// Every one is the stand-down direction: the tutor is cast as before. So is
 /// running out of time, a state too large to scan ([`too_large_to_scan`]),
@@ -227,22 +241,9 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         return true;
     }
     let stack_access = ctx.state.stack.iter().any(|entry| {
-        let Some(ability) = entry.ability() else {
-            return false;
-        };
-        let nodes = collect_resolved_abilities(ability);
-        nodes.iter().any(|node| node_draws_for(node, ctx.ai_player))
-            || (entry.controller == ctx.ai_player
-                && chain_reaches_top_card(
-                    &nodes
-                        .iter()
-                        .filter(|node| {
-                            scope_reaches_controller(node.player_scope.as_ref(), node.controller)
-                        })
-                        .map(|node| &node.effect)
-                        .collect::<Vec<_>>(),
-                    ctx.ai_player,
-                ))
+        entry.ability().is_some_and(|ability| {
+            resolved_reaches_top_card(ability, entry.controller, ctx.ai_player)
+        })
     });
     if stack_access {
         return true;
@@ -292,9 +293,8 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     // (`display_spell_cost`), and its non-mana costs must be payable too (CR
     // 118.3 + CR 119.4: flashback that pays 3 life needs 3 life), which the
     // engine's castability authority settles.
-    let own_face_draws = |card: &GameObject| {
+    let castable_now = |card: &GameObject| {
         (main_phase || card.card_types.core_types.contains(&CoreType::Instant) || has_flash(card))
-            && own_face_reaches(card)
             && if card.zone == Zone::Hand {
                 castable_beside_tutor(card, &spell_cost_now(ctx, card))
             } else {
@@ -304,6 +304,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                 })
             }
     };
+    let own_face_draws = |card: &GameObject| own_face_reaches(card) && castable_now(card);
     // CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b: an alternative cast of
     // an Adventure, an Omen, or the back face of a split or modal
     // double-faced card has that face's characteristics alone; any other
@@ -352,10 +353,13 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         scanned.get() > MAX_DRAW_SCAN_OBJECTS || ctx.deadline_expired()
     };
     let mut seen = HashSet::new();
-    let cast_draw = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+    let castable: Vec<&GameObject> = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
         .into_iter()
         .filter(|&id| id != tutor.id && seen.insert(id))
         .filter_map(|id| ctx.state.objects.get(&id))
+        .collect();
+    let cast_draw = castable
+        .iter()
         .any(|card| past_scan_limit() || own_face_draws(card) || alternative_draws(card));
     if cast_draw {
         return true;
@@ -393,13 +397,42 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
         ctx,
         any: OnceCell::new(),
     };
+    // CR 601.2i + CR 603.2: a spell-cast trigger of `controller`'s on
+    // `source` fires later this turn on another spell the AI casts now,
+    // beside the tutor, that sets it off.
+    let fires_later = |source: ObjectId, controller: PlayerId, trigger: &TriggerDefinition| {
+        if !is_cast_trigger_mode(&trigger.mode) {
+            return trigger_can_fire_later_this_turn(ctx, source, trigger, &attacks);
+        }
+        castable.iter().any(|card| {
+            past_scan_limit()
+                || (cast_trigger_matches(ctx, source, controller, trigger, card)
+                    && castable_now(card))
+        })
+    };
+    let triggered_draw = |obj: &GameObject, trigger: &TriggerDefinition| {
+        trigger
+            .execute
+            .as_deref()
+            .is_some_and(|ability| ability_reaches_top_card(ability, ctx.ai_player))
+            && fires_later(obj.id, obj.controller, trigger)
+    };
     let plots_this_turn = ctx.state.active_player == ctx.ai_player
         && !matches!(ctx.state.phase, Phase::End | Phase::Cleanup);
+    // CR 702.170a + CR 702.170f: plotting from the top of the library is a
+    // special action in the AI's own main phase, so it reaches the tutored
+    // card only on the AI's turn with a main phase left.
+    let casts_from_top = |definition: &StaticDefinition| match definition.mode {
+        StaticMode::TopOfLibraryCastPermission { .. } => true,
+        StaticMode::TopOfLibraryPlotPermission => plots_this_turn,
+        _ => false,
+    };
     // CR 602.2: another player's permanent counts when it lets the AI
     // activate one of its abilities; the AI then controls that ability
     // (CR 113.8), so a "you draw" draws for the AI. Its triggers and statics
     // stay its controller's.
-    ctx.state
+    let board_draw = ctx
+        .state
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
@@ -419,26 +452,115 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
             if obj.controller != ctx.ai_player {
                 return activated_draw;
             }
-            let triggered_draw = obj
-                .trigger_definitions
-                .iter_unchecked()
-                .map(|entry| &entry.definition)
-                .filter(|trigger| trigger_can_fire_later_this_turn(ctx, obj, trigger, &attacks))
-                .filter_map(|trigger| trigger.execute.as_deref())
-                .any(|ability| ability_reaches_top_card(ability, ctx.ai_player));
-            // CR 702.170a + CR 702.170f: plotting from the top of the library
-            // is a special action in the AI's own main phase, so it reaches
-            // the tutored card only on the AI's turn with a main phase left.
-            let casts_from_top =
-                obj.static_definitions
+            activated_draw
+                || obj
+                    .trigger_definitions
                     .iter_unchecked()
-                    .any(|definition| match definition.mode {
-                        StaticMode::TopOfLibraryCastPermission { .. } => true,
-                        StaticMode::TopOfLibraryPlotPermission => plots_this_turn,
-                        _ => false,
-                    });
-            activated_draw || triggered_draw || casts_from_top
-        })
+                    .any(|entry| triggered_draw(obj, &entry.definition))
+                || obj.static_definitions.iter_unchecked().any(casts_from_top)
+        });
+    if board_draw {
+        return true;
+    }
+    // CR 114.4 + CR 113.6b: in the command zone, an emblem's abilities
+    // function, and another object's only when stated to; the engine's
+    // functioning gate reads which triggers do.
+    let command_zone_draw = ctx
+        .state
+        .command_zone
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player)
+        .any(|obj| {
+            past_scan_limit()
+                || active_trigger_definitions(ctx.state, obj)
+                    .any(|active| triggered_draw(obj, active.definition))
+                || obj
+                    .static_definitions
+                    .iter_unchecked()
+                    .filter(|definition| {
+                        obj.is_emblem || static_opts_in_to_command_zone(definition)
+                    })
+                    .any(casts_from_top)
+        });
+    if command_zone_draw {
+        return true;
+    }
+    ctx.state.delayed_triggers.iter().any(|delayed| {
+        past_scan_limit()
+            || (resolved_reaches_top_card(&delayed.ability, delayed.controller, ctx.ai_player)
+                && delayed_fires_later_this_turn(ctx, delayed, &fires_later))
+    })
+}
+
+/// Whether resolving `ability`, controlled by `controller`, gets `player`
+/// the top card of their library: a node that draws them a card, anyone's
+/// ([`node_draws_for`]), or, when it is `player`'s own, a chain that
+/// reaches the top card otherwise ([`chain_reaches_top_card`]).
+fn resolved_reaches_top_card(
+    ability: &ResolvedAbility,
+    controller: PlayerId,
+    player: PlayerId,
+) -> bool {
+    let nodes = collect_resolved_abilities(ability);
+    nodes.iter().any(|node| node_draws_for(node, player))
+        || (controller == player
+            && chain_reaches_top_card(
+                &nodes
+                    .iter()
+                    .filter(|node| {
+                        scope_reaches_controller(node.player_scope.as_ref(), node.controller)
+                    })
+                    .map(|node| &node.effect)
+                    .collect::<Vec<_>>(),
+                player,
+            ))
+}
+
+/// CR 603.7a: whether `delayed` can still trigger later this turn:
+/// * at the next step or phase, anyone's or its player's, when that step
+///   is still ahead this turn (CR 500.1 order), on the turn it waits for
+///   and no earlier than a turn floor it has;
+/// * at an added phase, taken to come this turn, the stand-down direction;
+///   at a granted turn, never: that turn comes after this one (CR 500.7);
+/// * on an object leaving or entering the battlefield, taken to, the
+///   stand-down direction;
+/// * on an event, when `fires_later` says one of its triggers can.
+fn delayed_fires_later_this_turn(
+    ctx: &PolicyContext<'_>,
+    delayed: &DelayedTrigger,
+    fires_later: &impl Fn(ObjectId, PlayerId, &TriggerDefinition) -> bool,
+) -> bool {
+    let ahead = |phase: &Phase| *phase > ctx.state.phase;
+    match &delayed.condition {
+        DelayedTriggerCondition::AtNextPhase { phase } => ahead(phase),
+        DelayedTriggerCondition::AtNextPhaseForPlayer {
+            phase,
+            player,
+            gate,
+            ..
+        } => {
+            *player == ctx.state.active_player
+                && ahead(phase)
+                && match gate {
+                    TurnGate::None => true,
+                    TurnGate::After(turn) => ctx.state.turn_number > *turn,
+                    TurnGate::AfterCreationTurn => false,
+                }
+        }
+        DelayedTriggerCondition::AtBeginningOfAddedPhase { .. } => true,
+        DelayedTriggerCondition::AtBeginningOfGrantedTurn { .. } => false,
+        DelayedTriggerCondition::WhenLeavesPlay { .. }
+        | DelayedTriggerCondition::WhenDies { .. }
+        | DelayedTriggerCondition::WhenLeavesPlayFiltered { .. }
+        | DelayedTriggerCondition::WhenEntersBattlefield { .. }
+        | DelayedTriggerCondition::WhenDiesOrExiled { .. } => true,
+        DelayedTriggerCondition::WheneverEvent { .. }
+        | DelayedTriggerCondition::WhenNextEvent { .. } => {
+            delayed_event_triggers(&delayed.condition)
+                .any(|trigger| fires_later(delayed.source_id, delayed.controller, trigger))
+        }
+    }
 }
 
 /// CR 602.2 + CR 118.3: whether the AI can activate `obj`'s ability `index`
@@ -946,16 +1068,16 @@ impl AttackWindow<'_, '_> {
     }
 }
 
-/// Whether a triggered ability of the AI's permanent `obj` can still trigger
+/// Whether a triggered ability of the AI's, on `source`, can still trigger
 /// later in its own turn: not one that triggers only during an opponent's
 /// turn, not a step or phase trigger whose step has passed (CR 500.1 order),
 /// not a combat-damage trigger once combat damage is over (CR 510.2), and an
 /// attack trigger (CR 508.3a) only while a creature can still be declared
-/// as an attacker this turn ([`AttackWindow`]): `obj` itself for "whenever
-/// this creature attacks", else any creature of the AI's.
+/// as an attacker this turn ([`AttackWindow`]): `source` itself for
+/// "whenever this creature attacks", else any creature of the AI's.
 fn trigger_can_fire_later_this_turn(
     ctx: &PolicyContext<'_>,
-    obj: &GameObject,
+    source: ObjectId,
     trigger: &TriggerDefinition,
     attacks: &AttackWindow<'_, '_>,
 ) -> bool {
@@ -976,7 +1098,7 @@ fn trigger_can_fire_later_this_turn(
         return if trigger.mode == TriggerMode::Attacks
             && matches!(trigger.valid_card, Some(TargetFilter::SelfRef))
         {
-            attacks.can_attack(obj.id)
+            attacks.can_attack(source)
         } else {
             attacks.any_can_attack()
         };
@@ -3560,5 +3682,249 @@ mod tests {
             "filter": {"type": "Any"},
         }));
         assert!(!reaches(&chain(search, Some(take))));
+    }
+
+    const GLIMPSE_OF_NATURE_TEXT: &str =
+        "Whenever you cast a creature spell this turn, draw a card.";
+
+    /// The tutor verdict for Vampiric Tutor's shape, `{B}`, on one Swamp at
+    /// `phase` of the AI's turn, beside the cards `build` adds, once
+    /// `adjust` has changed the built state.
+    fn one_swamp_tutor_verdict(
+        phase: engine::types::phase::Phase,
+        build: impl FnOnce(&mut engine::game::scenario::GameScenario),
+        adjust: impl FnOnce(&mut GameState),
+    ) -> &'static str {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Vampiric Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        build(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        adjust(&mut state);
+        tutor_verdict_kind(&state, tutor)
+    }
+
+    /// Installs, as the AI's, a delayed trigger waiting on `condition` that
+    /// resolves `source`'s first ability, or, with no condition, the delayed
+    /// trigger that ability creates.
+    fn install_delayed_trigger(
+        state: &mut GameState,
+        source: ObjectId,
+        condition: Option<DelayedTriggerCondition>,
+    ) {
+        let ability = state.objects[&source].abilities[0].clone();
+        let (condition, effect) = match (condition, ability.effect.as_ref()) {
+            (Some(condition), _) => (condition, Box::new(ability)),
+            (
+                None,
+                Effect::CreateDelayedTrigger {
+                    condition, effect, ..
+                },
+            ) => (condition.clone(), effect.clone()),
+            (None, _) => panic!("reach guard: the spell creates a delayed trigger"),
+        };
+        let resolved =
+            engine::game::ability_utils::build_resolved_from_def(&effect, source, PlayerId(0));
+        state.delayed_triggers.push(DelayedTrigger::new(
+            condition,
+            Box::new(resolved),
+            PlayerId(0),
+            source,
+            false,
+        ));
+    }
+
+    /// The verdict with Glimpse of Nature's delayed trigger installed for
+    /// the AI, beside the creature cards `creatures` adds to its hand.
+    fn glimpse_verdict(
+        creatures: impl FnOnce(&mut engine::game::scenario::GameScenario),
+    ) -> &'static str {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        let glimpse = std::cell::Cell::new(None);
+        one_swamp_tutor_verdict(
+            Phase::PreCombatMain,
+            |scenario| {
+                glimpse.set(Some(
+                    scenario
+                        .add_spell_to_graveyard(P0, "Glimpse of Nature", false)
+                        .from_oracle_text(GLIMPSE_OF_NATURE_TEXT)
+                        .id(),
+                ));
+                creatures(scenario);
+            },
+            |state| install_delayed_trigger(state, glimpse.get().unwrap(), None),
+        )
+    }
+
+    /// CR 603.7a + CR 601.2i: Glimpse of Nature's delayed trigger draws on
+    /// each creature spell the AI casts this turn. Memnite, `{0}`, is cast
+    /// beside the tutor on one Swamp, so the tutored card is drawn and the
+    /// hold is released. With no creature spell, or only a `{1}` one the
+    /// Swamp can't pay beside the tutor, nothing sets it off and the tutor
+    /// waits; its own cast is no creature spell.
+    #[test]
+    fn a_delayed_cast_draw_releases_the_hold_only_with_a_castable_spell() {
+        use engine::game::scenario::P0;
+
+        assert_eq!(
+            glimpse_verdict(|scenario| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, "Memnite", 1, 1, "")
+                    .with_mana_cost(ManaCost::generic(0));
+            }),
+            "tutor_score"
+        );
+        assert_eq!(glimpse_verdict(|_| {}), "tutor_hold_for_next_draw");
+        assert_eq!(
+            glimpse_verdict(|scenario| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, "Bear Cub", 2, 2, "")
+                    .with_mana_cost(ManaCost::generic(1));
+            }),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 603.2 + CR 603.3: a creature-spell draw trigger on the battlefield
+    /// is set off the same way: by Memnite, and not by the tutor alone.
+    #[test]
+    fn a_cast_draw_trigger_needs_another_castable_spell() {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        let verdict = |memnite: bool| {
+            one_swamp_tutor_verdict(
+                Phase::PreCombatMain,
+                |scenario| {
+                    scenario.add_enchantment_from_oracle(
+                        P0,
+                        "Creature Drawer",
+                        "Whenever you cast a creature spell, draw a card.",
+                    );
+                    if memnite {
+                        scenario
+                            .add_creature_to_hand_from_oracle(P0, "Memnite", 1, 1, "")
+                            .with_mana_cost(ManaCost::generic(0));
+                    }
+                },
+                |_| {},
+            )
+        };
+        assert_eq!(verdict(true), "tutor_score");
+        assert_eq!(verdict(false), "tutor_hold_for_next_draw");
+    }
+
+    /// CR 603.7a + CR 500.1: a delayed draw at the next end step releases
+    /// the hold before the end step and not during it; a delayed life gain
+    /// there gets no card and keeps it.
+    #[test]
+    fn a_delayed_end_step_draw_releases_the_hold_before_the_end_step() {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        let verdict = |phase: Phase, text: &str| {
+            let drawer = std::cell::Cell::new(None);
+            one_swamp_tutor_verdict(
+                phase,
+                |scenario| {
+                    drawer.set(Some(
+                        scenario
+                            .add_spell_to_graveyard(P0, "Later Effect", false)
+                            .from_oracle_text(text)
+                            .id(),
+                    ));
+                },
+                |state| {
+                    install_delayed_trigger(
+                        state,
+                        drawer.get().unwrap(),
+                        Some(DelayedTriggerCondition::AtNextPhase { phase: Phase::End }),
+                    )
+                },
+            )
+        };
+        assert_eq!(verdict(Phase::PreCombatMain, "Draw a card."), "tutor_score");
+        assert_eq!(
+            verdict(Phase::End, "Draw a card."),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            verdict(Phase::PreCombatMain, "You gain 1 life."),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// The verdict with a permanent of `controller`'s with `text` moved to
+    /// the command zone, an emblem when `is_emblem`.
+    fn command_zone_verdict(controller: PlayerId, is_emblem: bool, text: &str) -> &'static str {
+        use engine::types::phase::Phase;
+
+        let moved = std::cell::Cell::new(None);
+        one_swamp_tutor_verdict(
+            Phase::PreCombatMain,
+            |scenario| {
+                moved.set(Some(
+                    scenario
+                        .add_enchantment_from_oracle(controller, "Lasting Boon", text)
+                        .id(),
+                ));
+            },
+            |state| {
+                let moved = moved.get().unwrap();
+                state.battlefield.retain(|id| *id != moved);
+                state.command_zone.push_back(moved);
+                let obj = state.objects.get_mut(&moved).unwrap();
+                obj.zone = Zone::Command;
+                obj.is_emblem = is_emblem;
+            },
+        )
+    }
+
+    /// CR 114.4: an emblem of the AI's with a draw trigger still to come
+    /// this turn, or a permission to cast from the top of the library,
+    /// releases the hold. Another player's emblem, or an object of the AI's
+    /// there that is no emblem and states no command-zone function
+    /// (CR 113.6b), doesn't.
+    #[test]
+    fn an_emblem_that_reaches_the_top_card_releases_the_hold() {
+        const END_STEP_DRAW: &str = "At the beginning of your end step, draw a card.";
+        const TOP_CASTS: &str = "You may cast spells from the top of your library.";
+        assert_eq!(
+            command_zone_verdict(PlayerId(0), true, END_STEP_DRAW),
+            "tutor_score"
+        );
+        assert_eq!(
+            command_zone_verdict(PlayerId(0), true, TOP_CASTS),
+            "tutor_score"
+        );
+        assert_eq!(
+            command_zone_verdict(PlayerId(1), true, END_STEP_DRAW),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            command_zone_verdict(PlayerId(0), false, END_STEP_DRAW),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            command_zone_verdict(PlayerId(0), false, TOP_CASTS),
+            "tutor_hold_for_next_draw"
+        );
     }
 }

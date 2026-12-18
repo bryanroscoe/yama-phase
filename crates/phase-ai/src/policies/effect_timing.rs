@@ -56,8 +56,10 @@ use super::registry::{
     DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy, STRONG_MAX,
 };
 use super::ritual_sink::{
-    activation_mana_value, sacrifices_a_source_the_ai_does_not_control,
-    too_large_to_scan_per_offer, ProbeBudget, MAX_SINK_SCAN_OBJECTS, MAX_STACK_SCAN,
+    activation_mana_value, cast_trigger_matches, command_zone_object_pays_off_casts,
+    delayed_event_triggers, sacrifices_a_source_the_ai_does_not_control,
+    too_large_to_scan_per_offer, DelayedResolution, ProbeBudget, MAX_SINK_SCAN_OBJECTS,
+    MAX_STACK_SCAN,
 };
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
@@ -265,12 +267,18 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 ///   untapped creatures that can attack: CR 302.6), counting only the payoffs
 ///   of the attack's [`CombatStage`] still ahead;
 /// * no cast payoff on the AI's battlefield; another player's permanent the
-///   AI may activate is no cast payoff of the AI's.
+///   AI may activate is no cast payoff of the AI's. Nor one off the
+///   battlefield: a delayed trigger of the AI's (CR 603.7a) that this cast
+///   sets off and that does more than copy the spell (CR 707.10: a copy of
+///   the prohibition stops nothing more), or an object of the AI's in the
+///   command zone that pays off casts there
+///   ([`command_zone_object_pays_off_casts`], CR 114.4 + CR 113.6b).
 ///
 /// Card-local class check first; then reads `mana_capacity`,
 /// `display_spell_cost`, and `display_alternative_spell_casts`, checks hand,
 /// command-zone, and castable other-zone follow-ups, and walks the AI's
-/// battlefield once (no target sweep). A state or decision too large to scan
+/// battlefield, the AI's delayed triggers and its command zone once (no
+/// target sweep). A state or decision too large to scan
 /// ([`too_large_to_scan_per_offer`]), or more than [`MAX_SINK_SCAN_OBJECTS`]
 /// objects across those scans, or running out of time, leaves the spell
 /// unassessed.
@@ -485,6 +493,32 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
             return neutral("cast_prohibition_cast_payoff");
         }
     }
+    for delayed in &ctx.state.delayed_triggers {
+        if !scans.take(ctx) {
+            return neutral("cast_prohibition_unassessed");
+        }
+        let set_off = delayed.controller == ctx.ai_player
+            && delayed_event_triggers(&delayed.condition).any(|trigger| {
+                cast_trigger_matches(ctx, delayed.source_id, delayed.controller, trigger, object)
+            });
+        if set_off && DelayedResolution::read(&delayed.ability).does_more {
+            return neutral("cast_prohibition_cast_payoff");
+        }
+    }
+    for payoff in ctx
+        .state
+        .command_zone
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|payoff| payoff.controller == ctx.ai_player)
+    {
+        if !scans.take(ctx) {
+            return neutral("cast_prohibition_unassessed");
+        }
+        if command_zone_object_pays_off_casts(payoff) {
+            return neutral("cast_prohibition_cast_payoff");
+        }
+    }
     Some(PolicyVerdict::reject(PolicyReason::new(
         "cast_prohibition_empty_turn",
     )))
@@ -667,9 +701,12 @@ fn is_meaningful_attack<'a>(
 /// damage's life loss: a keyword of its own ([`attacker_keyword_pays_off`]),
 /// lethal commander damage to the player it can still hit, Exalted on a
 /// permanent the AI controls before attackers are declared (CR 702.83a + CR
-/// 702.83b: it attacks alone), or a trigger the attack fires on a permanent
-/// the AI controls or on the attacker ([`trigger_pays_off_attack`], CR
-/// 603.2). One of `scans` per permanent read; `None` once it runs out.
+/// 702.83b: it attacks alone), or a trigger the attack fires
+/// ([`trigger_pays_off_attack`], CR 603.2) on a permanent the AI controls or
+/// on the attacker, a delayed trigger of the AI's (CR 603.7a) read from its
+/// source, or an object of the AI's in the command zone whose trigger
+/// functions there (CR 114.4 + CR 113.6b). One of `scans` per permanent,
+/// delayed trigger and command-zone object read; `None` once it runs out.
 fn lone_attack_pays_off(
     ctx: &PolicyContext<'_>,
     attacker: &GameObject,
@@ -698,6 +735,38 @@ fn lone_attack_pays_off(
         if active_trigger_definitions(ctx.state, source).any(|active| {
             !installed_by_a_weighed_keyword(source, active.definition)
                 && trigger_pays_off_attack(ctx, source, active.definition, attacker, stage, reach)
+        }) {
+            return Some(true);
+        }
+    }
+    for delayed in &ctx.state.delayed_triggers {
+        if !scans.take(ctx) {
+            return None;
+        }
+        // A delayed trigger's filters are read from the object that made it.
+        let Some(source) = ctx.state.objects.get(&delayed.source_id) else {
+            continue;
+        };
+        if delayed.controller == ctx.ai_player
+            && delayed_event_triggers(&delayed.condition).any(|trigger| {
+                trigger_pays_off_attack(ctx, source, trigger, attacker, stage, reach)
+            })
+        {
+            return Some(true);
+        }
+    }
+    for source in ctx
+        .state
+        .command_zone
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|source| source.controller == ctx.ai_player)
+    {
+        if !scans.take(ctx) {
+            return None;
+        }
+        if active_trigger_definitions(ctx.state, source).any(|active| {
+            trigger_pays_off_attack(ctx, source, active.definition, attacker, stage, reach)
         }) {
             return Some(true);
         }
@@ -8665,5 +8734,209 @@ mod cast_prohibition_tests {
                 "cast_prohibition_covers_attack"
             );
         }
+    }
+
+    /// Makes `payoff`'s first trigger a delayed trigger of its controller's
+    /// waiting for that event this turn (CR 603.7a), as a resolved spell's
+    /// "this turn" trigger would be, and puts `payoff` in the graveyard.
+    fn make_delayed(state: &mut GameState, payoff: ObjectId) {
+        use engine::types::ability::DelayedTriggerCondition;
+        use engine::types::game_state::DelayedTrigger;
+
+        state.battlefield.retain(|id| *id != payoff);
+        let obj = state.objects.get_mut(&payoff).unwrap();
+        obj.zone = Zone::Graveyard;
+        let controller = obj.controller;
+        let trigger = obj
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("parsed trigger")
+            .definition
+            .clone();
+        let resolved = engine::game::ability_utils::build_resolved_from_def(
+            trigger
+                .execute
+                .as_deref()
+                .expect("reach guard: the trigger does something"),
+            payoff,
+            controller,
+        );
+        state.delayed_triggers.push(DelayedTrigger::new(
+            DelayedTriggerCondition::WheneverEvent {
+                trigger: Box::new(trigger),
+                expiry: Default::default(),
+            },
+            Box::new(resolved),
+            controller,
+            payoff,
+            false,
+        ));
+    }
+
+    /// Moves `payoff` to the command zone, an emblem when `is_emblem`.
+    fn make_command_zone(state: &mut GameState, payoff: ObjectId, is_emblem: bool) {
+        state.battlefield.retain(|id| *id != payoff);
+        state.command_zone.push_back(payoff);
+        let obj = state.objects.get_mut(&payoff).unwrap();
+        obj.zone = Zone::Command;
+        obj.is_emblem = is_emblem;
+    }
+
+    /// Silence's verdict on one Plains beside an enchantment of
+    /// `controller`'s with `text`, moved off the battlefield by `place`.
+    fn moved_payoff_kind(
+        controller: engine::types::player::PlayerId,
+        text: &str,
+        place: impl FnOnce(&mut GameState, ObjectId),
+    ) -> &'static str {
+        let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        let payoff = create_payoff(&mut state, controller, text);
+        place(&mut state, payoff);
+        kind(&verdict(&state, silence))
+    }
+
+    /// Adds an enchantment of `controller`'s with `text` to `state`.
+    fn create_payoff(
+        state: &mut GameState,
+        controller: engine::types::player::PlayerId,
+        text: &str,
+    ) -> ObjectId {
+        let mut scenario = GameScenario::new();
+        let built_id = scenario
+            .add_enchantment_from_oracle(controller, "Lasting Boon", text)
+            .id();
+        let template = scenario.build().state().objects[&built_id].clone();
+        let id = ObjectId(
+            state
+                .objects
+                .keys()
+                .map(|id| id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        let mut obj = template;
+        obj.id = id;
+        state.objects.insert(id, obj);
+        state.battlefield.push_back(id);
+        id
+    }
+
+    const INSTANT_DRAW: &str = "Whenever you cast an instant spell, draw a card.";
+    const ANY_INSTANT_DRAW: &str = "Whenever a player casts an instant spell, you draw a card.";
+    const INSTANT_COPY: &str = "Whenever you cast an instant spell, copy that spell.";
+
+    /// CR 603.7a + CR 707.10: a delayed trigger of the AI's that draws a card
+    /// on each instant it casts this turn pays off casting Silence, so Silence
+    /// is kept. One that only copies the spell copies a prohibition that
+    /// stops nothing more, and one of an opponent's is theirs, even when the
+    /// AI's own cast sets it off: Silence is rejected into the empty turn.
+    #[test]
+    fn a_delayed_cast_payoff_keeps_the_prohibition() {
+        assert_eq!(
+            moved_payoff_kind(P0, INSTANT_DRAW, make_delayed),
+            "cast_prohibition_cast_payoff"
+        );
+        let (mut state, _) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        let copier = create_payoff(&mut state, P0, INSTANT_COPY);
+        make_delayed(&mut state, copier);
+        let resolution = DelayedResolution::read(&state.delayed_triggers[0].ability);
+        assert!(
+            resolution.copies && !resolution.does_more,
+            "reach guard: the trigger only copies the spell"
+        );
+        assert_eq!(
+            moved_payoff_kind(P0, INSTANT_COPY, make_delayed),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            moved_payoff_kind(P1, INSTANT_DRAW, make_delayed),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            moved_payoff_kind(P1, ANY_INSTANT_DRAW, make_delayed),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            moved_payoff_kind(P0, ANY_INSTANT_DRAW, make_delayed),
+            "cast_prohibition_cast_payoff"
+        );
+    }
+
+    /// CR 114.4: an emblem of the AI's that draws a card on each instant it
+    /// casts pays off casting Silence. Another player's emblem, or an object
+    /// of the AI's there that is no emblem and states no command-zone
+    /// function (CR 113.6b), doesn't.
+    #[test]
+    fn a_command_zone_cast_payoff_keeps_the_prohibition() {
+        let emblem = |state: &mut GameState, payoff| make_command_zone(state, payoff, true);
+        let not_emblem = |state: &mut GameState, payoff| make_command_zone(state, payoff, false);
+        assert_eq!(
+            moved_payoff_kind(P0, INSTANT_DRAW, emblem),
+            "cast_prohibition_cast_payoff"
+        );
+        assert_eq!(
+            moved_payoff_kind(P1, INSTANT_DRAW, emblem),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            moved_payoff_kind(P0, INSTANT_DRAW, not_emblem),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    const COMBAT_DAMAGE_DRAW: &str =
+        "Whenever a creature you control deals combat damage to a player, draw a card.";
+    const ANY_COMBAT_DAMAGE_DRAW: &str =
+        "Whenever a creature deals combat damage to a player, you draw a card.";
+
+    /// CR 603.7a + CR 510.1a: a lone one-power attacker is too small to cover
+    /// by its damage alone, but a delayed trigger of the AI's that draws on
+    /// its combat damage this turn, or an emblem of the AI's that does,
+    /// earns it Silence's cover. An opponent's delayed trigger or emblem
+    /// draws its controller a card, even on the AI's creature's damage, and
+    /// doesn't.
+    #[test]
+    fn a_delayed_or_emblem_combat_payoff_covers_a_lone_attack() {
+        let lone = |place: &dyn Fn(&mut GameState, ObjectId), controller, text: &str| {
+            let (mut state, silence, _) = lone_attacker_board(Phase::PreCombatMain, 0, |s| {
+                s.add_creature(P0, "Lone Scout", 1, 4).id()
+            });
+            let payoff = create_payoff(&mut state, controller, text);
+            place(&mut state, payoff);
+            kind(&verdict(&state, silence))
+        };
+        let emblem = |state: &mut GameState, payoff| make_command_zone(state, payoff, true);
+        assert_eq!(
+            lone(
+                &|state, payoff| state.battlefield.retain(|id| *id != payoff),
+                P0,
+                COMBAT_DAMAGE_DRAW,
+            ),
+            "cast_prohibition_empty_turn",
+            "reach guard: the lone attacker alone earns no cover"
+        );
+        assert_eq!(
+            lone(&make_delayed, P0, COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone(&emblem, P0, COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone(&make_delayed, P0, ANY_COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_covers_attack",
+            "reach guard: the AI's own trigger on any creature's damage"
+        );
+        assert_eq!(
+            lone(&make_delayed, P1, ANY_COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            lone(&emblem, P1, ANY_COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_empty_turn"
+        );
     }
 }
