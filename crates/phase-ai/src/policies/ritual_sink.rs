@@ -302,10 +302,11 @@ use engine::game::commander::commander_tax;
 use engine::game::effects::draw::can_draw_at_least_one;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::functioning_abilities::{
-    active_trigger_definitions, battlefield_active_statics, game_active_statics,
-    trigger_opts_in_to_command_zone,
+    active_static_definitions, active_trigger_definitions, battlefield_active_statics,
+    game_active_statics, trigger_opts_in_to_command_zone,
 };
 use engine::game::game_object::{BackFaceData, GameObject};
+use engine::game::haunt::haunted_creature;
 use engine::game::keywords::{
     effective_disturb_cost, effective_escape_data, effective_flashback_cost,
     effective_foretell_cost, effective_harmonize_cost, effective_keyword_instances, has_flash,
@@ -323,6 +324,7 @@ use engine::game::static_abilities::{
     prohibition_scope_matches_player_anchored, StaticCheckContext,
 };
 use engine::game::targeting::find_legal_targets;
+use engine::game::triggers::trigger_definition_functions_in_zone;
 use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     cost_has_component, extract_target_filter_from_effect, is_variable_remove_counter_cost_count,
@@ -330,11 +332,11 @@ use engine::types::ability::{
     CastingPermission, ContinuousModification, ControllerRef, CostCategory,
     DelayedTriggerCondition, DigSource, DoorLockOp, Duration, Effect, FilterProp, LibraryPosition,
     ManaProduction, ManaSpendPermission, ModalChoice, PlayerFilter, PlayerRelation,
-    PreventionAmount, PtValue, QuantityExpr, QuantityRef, ReplacementPlayerScope, ResolvedAbility,
-    SacrificeCost, SacrificeRequirement, SpellContext, StackAbilityKind, StaticCondition,
-    StaticDefinition, TapCreaturesRequirement, TapStateChange, TargetChoiceTiming, TargetFilter,
-    TargetRef, TriggerConstraint, TriggerDefinition, TriggerDefinitionRef, TriggerLimitSpend,
-    EXILE_COST_ANY_NUMBER, EXILE_COST_X,
+    PreventionAmount, PtValue, QuantityExpr, QuantityRef, ReplacementMode, ReplacementPlayerScope,
+    ResolvedAbility, SacrificeCost, SacrificeRequirement, SpellContext, StackAbilityKind,
+    StaticCondition, StaticDefinition, TapCreaturesRequirement, TapStateChange, TargetChoiceTiming,
+    TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition, TriggerDefinitionRef,
+    TriggerLimitSpend, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
@@ -3805,10 +3807,11 @@ struct PricedSink {
 }
 
 /// CR 400.7 + CR 302.6: whether `sink` keeps its permanent from also being
-/// bounced and cast again in one set. An activation whose cost moves the
-/// permanent ([`cost_moves_its_source`]) can't come before the bounce, and
-/// comes after the cast only when it needn't tap or untap a creature
-/// without haste, which the cast one is summoning sick for. Another
+/// bounced and cast again in one set. An activation that moves the
+/// permanent, by its cost ([`cost_moves_its_source`]) or its instructions
+/// ([`source_moved_by`]), can't come before the bounce, and comes after the
+/// cast only when it needn't tap or untap a creature without haste, which
+/// the cast one, with its own characteristics, is summoning sick for. Another
 /// activation comes first, and turning a permanent face up (CR 116.2b)
 /// leaves it there. A cast or another special action uses a card off the
 /// battlefield, which no bounce takes.
@@ -3827,11 +3830,11 @@ fn sink_blocks_bounce_recast(ctx: &PolicyContext<'_>, ritual: &RitualCast, sink:
             let categories = cost.categories();
             let taps = categories.contains(&CostCategory::TapsSelf)
                 || categories.contains(&CostCategory::UntapsSelf);
-            let summoning_sick_when_cast = obj.card_types.core_types.contains(&CoreType::Creature)
-                && !ritual.activation_board(ctx).haste
-                && !obj.has_keyword(&Keyword::Haste)
-                && !obj.static_definitions.iter_all().any(grants_haste);
-            cost_moves_its_source(cost) && taps && summoning_sick_when_cast
+            let (creature, hasty) = cast_creature_and_haste(obj);
+            let summoning_sick_when_cast =
+                creature && !hasty && !ritual.activation_board(ctx).haste;
+            let moves = cost_moves_its_source(cost) || source_moved_by(ability).is_some();
+            moves && taps && summoning_sick_when_cast
         }
         SinkSource::SpecialAction {
             action: SpecialActionSink::TurnFaceUp,
@@ -6270,7 +6273,7 @@ fn is_permanent_card(types: &CardType) -> bool {
     enters_as_permanent(types) || types.core_types.contains(&CoreType::Land)
 }
 
-/// Whether `ability`'s instructions give haste (CR 702.10b), as an
+/// Whether `ability`'s instructions give haste (CR 702.10c), as an
 /// instruction returning a card to the battlefield may give it.
 fn gives_haste(ability: &AbilityDefinition) -> bool {
     collect_chain_effects(ability).into_iter().any(|effect| {
@@ -6337,12 +6340,13 @@ fn face_activates(types: &CardType, abilities: &[AbilityDefinition]) -> bool {
 
 /// How a permanent arrives on the battlefield, for what it may pay for
 /// there in this window ([`post_entry_payments`]). A cast one arrives
-/// untapped and without haste of its own.
-#[derive(Clone, Copy, Default)]
+/// untapped and without haste of its own unless cast for its dash or blitz
+/// cost ([`keyword_arrival`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Arrival {
-    /// CR 614.1: it enters tapped.
+    /// CR 110.5b: it enters tapped.
     tapped: bool,
-    /// The instruction putting it there gives it haste (CR 702.10b).
+    /// The instruction putting it there gives it haste (CR 702.10c).
     hasty: bool,
 }
 
@@ -6392,18 +6396,15 @@ fn post_entry_payments(
     arrival: Arrival,
 ) -> Vec<EntryPayment> {
     let board = ritual.activation_board(ctx);
-    let creature = obj.card_types.core_types.contains(&CoreType::Creature);
-    let hasty = !creature
-        || arrival.hasty
-        || board.haste
-        || obj.has_keyword(&Keyword::Haste)
-        || obj.static_definitions.iter_all().any(grants_haste);
+    let (creature, own_haste) = cast_creature_and_haste(obj);
+    let hasty = !creature || arrival.hasty || board.haste || own_haste;
     let modified = board.modifies_abilities
         || obj
             .static_definitions
             .iter_all()
             .any(modifies_ability_costs);
     let main_phase = own_main_phase(ctx);
+    let tapped = arrival.tapped || enters_tapped_by_itself(obj);
     let mut payments: Vec<EntryPayment> = Vec::new();
     for ability in obj.abilities.iter() {
         let Some((cost, mana)) = battlefield_mana_activation(ability) else {
@@ -6418,7 +6419,7 @@ fn post_entry_payments(
         let taps = taps_self || categories.contains(&CostCategory::UntapsSelf);
         if (sorcery_speed && !main_phase && !board.as_instant)
             || (taps && !hasty)
-            || (taps_self && arrival.tapped)
+            || (taps_self && tapped)
             || (equips(ability) && !creature_to_equip(board, obj))
         {
             continue;
@@ -6441,7 +6442,10 @@ fn post_entry_payments(
             })
             .min()
             .unwrap_or(u32::MAX);
-        let uses = if cost_spends_source(cost) || !activation_scales_with_mana(ability) {
+        let uses = if cost_spends_source(cost)
+            || source_moved_by(ability).is_some()
+            || !activation_scales_with_mana(ability)
+        {
             1
         } else {
             turn_limit.min(MAX_REPEATED_ACTIVATION_PRICES)
@@ -6475,6 +6479,53 @@ fn post_entry_payments(
         }
     }
     payments
+}
+
+/// Whether `obj`, cast, is a creature and has haste of its own (a keyword or
+/// a static granting it). One on the battlefield now is cast again as a new
+/// object with its own characteristics, without what effects give it there
+/// (CR 400.7).
+fn cast_creature_and_haste(obj: &GameObject) -> (bool, bool) {
+    if obj.zone == Zone::Battlefield && obj.base_characteristics_initialized {
+        (
+            obj.base_card_types.core_types.contains(&CoreType::Creature),
+            obj.base_keywords.contains(&Keyword::Haste)
+                || obj.base_static_definitions.iter().any(grants_haste),
+        )
+    } else {
+        (
+            obj.card_types.core_types.contains(&CoreType::Creature),
+            obj.has_keyword(&Keyword::Haste) || obj.static_definitions.iter_all().any(grants_haste),
+        )
+    }
+}
+
+/// CR 614.1d + CR 614.12: whether `obj` has an "enters tapped" replacement
+/// of its own entry that always applies: no condition and no choice, such as
+/// paying life instead.
+fn enters_tapped_by_itself(obj: &GameObject) -> bool {
+    obj.replacement_definitions.iter_all().any(|replacement| {
+        replacement.condition.is_none()
+            && matches!(replacement.mode, ReplacementMode::Mandatory)
+            && matches!(
+                replacement.event,
+                ReplacementEvent::ChangeZone | ReplacementEvent::Moved
+            )
+            && replacement.valid_card == Some(TargetFilter::SelfRef)
+            && replacement.destination_zone == Some(Zone::Battlefield)
+            && replacement.execute.as_deref().is_some_and(|execute| {
+                collect_chain_effects(execute).into_iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::SetTapState {
+                            target: TargetFilter::SelfRef,
+                            state: TapStateChange::Tap,
+                            ..
+                        }
+                    )
+                })
+            })
+    })
 }
 
 /// The prices of casting permanent spell `obj` for `cast`, its price before
@@ -9287,7 +9338,7 @@ fn recoveries(ability: &AbilityDefinition) -> Vec<Recovery<'_>> {
                 .map(collect_chain_effects)
                 .unwrap_or_default()
         };
-        // CR 614.1: one put onto the battlefield may enter tapped.
+        // CR 110.5b: one put onto the battlefield may enter tapped.
         let moved_to = |destination: Zone, enter_tapped: &EtbTapState| match destination {
             Zone::Hand => Some(SearchDestination::Hand),
             Zone::Graveyard => Some(SearchDestination::Graveyard),
@@ -9715,17 +9766,31 @@ fn grant_adds_a_cast(
 /// whatever its condition, the direction that keeps the ritual. Emerge's
 /// cost less a sacrificed creature's mana value isn't fixed: its coloured
 /// mana with an {X} for the rest, any amount up to its printed generic mana.
-fn keyword_alternative_costs(card: &GameObject) -> Vec<ManaCost> {
-    let mut costs = Vec::new();
-    for cost in card.keywords.iter().filter_map(keyword_alternative_cost) {
-        if !costs.contains(&cost) {
-            costs.push(cost);
+/// Each comes with how the permanent it casts arrives ([`keyword_arrival`]).
+fn keyword_alternative_casts(card: &GameObject) -> Vec<(ManaCost, Arrival)> {
+    let mut casts = Vec::new();
+    for keyword in &card.keywords {
+        let Some(cost) = keyword_alternative_cost(keyword) else {
+            continue;
+        };
+        let cast = (cost, keyword_arrival(keyword));
+        if !casts.contains(&cast) {
+            casts.push(cast);
         }
     }
-    costs
+    casts
 }
 
-/// See [`keyword_alternative_costs`]: one keyword's fixed cost.
+/// How a permanent cast for `keyword`'s cost arrives: with haste for dash
+/// (CR 702.109a) and blitz (CR 702.152a).
+fn keyword_arrival(keyword: &Keyword) -> Arrival {
+    Arrival {
+        tapped: false,
+        hasty: matches!(keyword, Keyword::Dash(_) | Keyword::Blitz(_)),
+    }
+}
+
+/// See [`keyword_alternative_casts`]: one keyword's fixed cost.
 fn keyword_alternative_cost(keyword: &Keyword) -> Option<ManaCost> {
     let cost = match keyword {
         Keyword::Evoke(EvokeCost::Mana(mana))
@@ -9924,7 +9989,7 @@ enum CastRoute<'a> {
 /// - Its casts (CR 601.2f), when it is castable in this window and doesn't
 ///   only add mana: by `route`'s flashback, or else its own face at its
 ///   mana cost or at an alternative cost a keyword fixes
-///   ([`keyword_alternative_costs`]), face down ([`casts_face_down`]), and
+///   ([`keyword_alternative_casts`]), face down ([`casts_face_down`]), and
 ///   its other face ([`other_face_costs`]). Each cast of its own face up
 ///   adds each way of paying its additional costs, required and optional
 ///   ([`delivered_cast_surcharges`]), with how they use the graveyard, and
@@ -9955,14 +10020,15 @@ fn found_card_uses(
 ) -> FollowUps {
     let mut uses = FollowUps::default();
     // Its own face cast face up, then the rest.
-    let mut face_up: Vec<(ManaCost, GraveyardUse)> = Vec::new();
+    let mut face_up: Vec<(ManaCost, GraveyardUse, Arrival)> = Vec::new();
     let mut casts: Vec<(ManaCost, GraveyardUse)> = Vec::new();
     if castable_in_window(card, main_phase) && !is_mana_producer_spell(card) {
-        let own_face: Vec<ManaCost> = match route {
-            CastRoute::Flashback(ManaCost::SelfManaCost) => vec![card.mana_cost.clone()],
-            CastRoute::Flashback(cost) => vec![cost.clone()],
-            CastRoute::AnyWay => std::iter::once(card.mana_cost.clone())
-                .chain(keyword_alternative_costs(card))
+        let printed = Arrival::default();
+        let own_face: Vec<(ManaCost, Arrival)> = match route {
+            CastRoute::Flashback(ManaCost::SelfManaCost) => vec![(card.mana_cost.clone(), printed)],
+            CastRoute::Flashback(cost) => vec![(cost.clone(), printed)],
+            CastRoute::AnyWay => std::iter::once((card.mana_cost.clone(), printed))
+                .chain(keyword_alternative_casts(card))
                 .collect(),
             CastRoute::Keyword(kind) => {
                 let required = || {
@@ -9970,8 +10036,12 @@ fn found_card_uses(
                         .iter()
                         .filter(|keyword| keyword.kind() == kind)
                 };
-                let costs: Vec<ManaCost> =
-                    required().filter_map(keyword_alternative_cost).collect();
+                let costs: Vec<(ManaCost, Arrival)> = required()
+                    .filter_map(|keyword| {
+                        keyword_alternative_cost(keyword)
+                            .map(|cost| (cost, keyword_arrival(keyword)))
+                    })
+                    .collect();
                 // A required keyword whose cost isn't fixed here is not known;
                 // a face-down cast is read below.
                 if costs.is_empty() && required().next().is_some() && !face_down_kind(kind) {
@@ -9980,18 +10050,17 @@ fn found_card_uses(
                 costs
             }
         };
-        let own_face: Vec<ManaCost> = own_face
+        let own_face: Vec<(ManaCost, Arrival)> = own_face
             .into_iter()
-            .filter(|cost| matches!(cost, ManaCost::Cost { .. }))
+            .filter(|(cost, _)| matches!(cost, ManaCost::Cost { .. }))
             .collect();
         if !own_face.is_empty() {
             match delivered_cast_surcharges(ctx, ritual, card) {
                 Some(ways) => {
-                    for cost in &own_face {
-                        face_up.extend(
-                            ways.iter()
-                                .map(|(way, graveyard)| (add_surcharge(cost, way), *graveyard)),
-                        );
+                    for (cost, arrival) in &own_face {
+                        face_up.extend(ways.iter().map(|(way, graveyard)| {
+                            (add_surcharge(cost, way), *graveyard, *arrival)
+                        }));
                     }
                 }
                 None => uses.unknown = true,
@@ -10032,13 +10101,21 @@ fn found_card_uses(
         if graveyard_cast_cost_may_change(ctx, ritual, card) {
             uses.unknown = true;
         } else {
-            let payments = if !face_up.is_empty() && enters_as_permanent(&card.card_types) {
-                post_entry_payments(ctx, ritual, card, Arrival::default())
-            } else {
-                Vec::new()
-            };
-            for (cast, graveyard) in face_up {
-                uses.push_then_payments(&cast, graveyard, &payments);
+            let permanent = enters_as_permanent(&card.card_types);
+            let mut payments: Vec<(Arrival, Vec<EntryPayment>)> = Vec::new();
+            for (cast, graveyard, arrival) in face_up {
+                if !permanent {
+                    uses.push(cast, graveyard);
+                    continue;
+                }
+                if !payments.iter().any(|(known, _)| *known == arrival) {
+                    payments.push((arrival, post_entry_payments(ctx, ritual, card, arrival)));
+                }
+                let then = payments
+                    .iter()
+                    .find(|(known, _)| *known == arrival)
+                    .map_or(&[][..], |(_, then)| then.as_slice());
+                uses.push_then_payments(&cast, graveyard, then);
             }
             for (cast, graveyard) in casts {
                 uses.push(cast, graveyard);
@@ -10708,7 +10785,9 @@ fn activation_has_x(ability: &AbilityDefinition) -> bool {
 
 /// CR 400.7: where `ability`'s instructions move its own source from the
 /// zone it is activated in, and whether it arrives on the battlefield
-/// tapped (CR 614.1).
+/// tapped (CR 110.5b): a zone change, a return to its owner's hand or
+/// another zone, putting it into its owner's library, or sacrificing or
+/// destroying it on the battlefield (CR 701.21a + CR 701.8a).
 fn source_moved_by(ability: &AbilityDefinition) -> Option<(Zone, bool)> {
     let from = ability.activation_zone.unwrap_or(Zone::Battlefield);
     collect_chain_effects(ability)
@@ -10723,6 +10802,26 @@ fn source_moved_by(ability: &AbilityDefinition) -> Option<(Zone, bool)> {
             } if origin.is_none_or(|origin| origin == from) && *destination != from => {
                 Some((*destination, *enter_tapped == EtbTapState::Tapped))
             }
+            Effect::Bounce {
+                target: TargetFilter::SelfRef,
+                destination,
+                ..
+            } => {
+                let destination = destination.unwrap_or(Zone::Hand);
+                (destination != from).then_some((destination, false))
+            }
+            Effect::Sacrifice {
+                target: TargetFilter::SelfRef,
+                ..
+            }
+            | Effect::Destroy {
+                target: TargetFilter::SelfRef,
+                ..
+            } if from == Zone::Battlefield => Some((Zone::Graveyard, false)),
+            Effect::PutAtLibraryPosition {
+                target: TargetFilter::SelfRef,
+                ..
+            } if from != Zone::Library => Some((Zone::Library, false)),
             _ => None,
         })
 }
@@ -11237,25 +11336,53 @@ fn additional_cost_pays_off(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> boo
         }
         Some(AdditionalCost::Choice(costs) | AdditionalCost::Kicker { costs, .. }) => costs,
     };
-    let triggers = ai_event_triggers(ctx.state, ctx.ai_player);
+    let triggers = ai_event_triggers(ctx.state, ctx.ai_player, ritual.id);
     costs
         .iter()
         .any(|cost| cost_part_pays_off(ctx, ritual, cost, &triggers))
 }
 
-/// The triggers of `ai`'s that may answer an event, each with its source:
-/// its permanents' and its objects' in the command zone that function there
-/// (CR 113.6b + CR 114.4), and its delayed triggers' (CR 603.7a).
-fn ai_event_triggers(state: &GameState, ai: PlayerId) -> Vec<(ObjectId, &TriggerDefinition)> {
+/// The triggers of `ai`'s that may answer an event, each with its source,
+/// where they function (CR 113.6 + CR 113.6b): its permanents' on the
+/// battlefield, its objects' in the command zone (an emblem's, CR 114.4),
+/// the cards it owns (CR 109.5) in its graveyard, in exile (CR 702.55c) and
+/// in its hand other than `ritual`, which is on the stack as its costs are
+/// paid (CR 601.2a), and its delayed triggers (CR 603.7a).
+fn ai_event_triggers(
+    state: &GameState,
+    ai: PlayerId,
+    ritual: ObjectId,
+) -> Vec<(ObjectId, &TriggerDefinition)> {
     let mut triggers = Vec::new();
-    for id in state.battlefield.iter().chain(&state.command_zone) {
-        let Some(obj) = state.objects.get(id) else {
-            continue;
-        };
+    let object = |id: &ObjectId| state.objects.get(id);
+    for obj in state.battlefield.iter().filter_map(object) {
+        if obj.controller == ai {
+            triggers.extend(triggers_functioning_in(state, obj, &[Zone::Battlefield]));
+        }
+    }
+    // The command zone's own gate holds for each of its objects.
+    for obj in state.command_zone.iter().filter_map(object) {
         if obj.controller == ai {
             triggers.extend(
                 active_trigger_definitions(state, obj).map(|active| (obj.id, active.definition)),
             );
+        }
+    }
+    let owned = state
+        .players
+        .iter()
+        .filter(|player| player.id == ai)
+        .flat_map(|player| {
+            let graveyard = player.graveyard.iter().map(|id| (id, Zone::Graveyard));
+            graveyard.chain(player.hand.iter().map(|id| (id, Zone::Hand)))
+        })
+        .chain(state.exile.iter().map(|id| (id, Zone::Exile)));
+    for (id, zone) in owned {
+        let Some(obj) = object(id) else {
+            continue;
+        };
+        if obj.owner == ai && obj.id != ritual {
+            triggers.extend(triggers_functioning_in(state, obj, &[zone]));
         }
     }
     for delayed in &state.delayed_triggers {
@@ -11269,22 +11396,62 @@ fn ai_event_triggers(state: &GameState, ai: PlayerId) -> Vec<(ObjectId, &Trigger
     triggers
 }
 
+/// `obj`'s functioning triggers that function in any of `zones` (CR 113.6b),
+/// each with `obj` as its source.
+fn triggers_functioning_in<'a>(
+    state: &'a GameState,
+    obj: &'a GameObject,
+    zones: &[Zone],
+) -> Vec<(ObjectId, &'a TriggerDefinition)> {
+    active_trigger_definitions(state, obj)
+        .filter(|active| {
+            zones
+                .iter()
+                .any(|zone| trigger_definition_functions_in_zone(active.definition, *zone))
+        })
+        .map(|active| (obj.id, active.definition))
+        .collect()
+}
+
+/// CR 603.6c + CR 113.6b: the triggers of a card moving to `to` (`None`:
+/// wherever a replacement may put it) that function where it arrives, such
+/// as "when you discard this card" or "when this card is put into a
+/// graveyard from anywhere".
+fn arrival_triggers<'a>(
+    state: &'a GameState,
+    card: &'a GameObject,
+    to: Option<Zone>,
+) -> Vec<(ObjectId, &'a TriggerDefinition)> {
+    match to {
+        Some(zone) => triggers_functioning_in(state, card, &[zone]),
+        None => triggers_functioning_in(
+            state,
+            card,
+            &[Zone::Graveyard, Zone::Exile, Zone::Library, Zone::Hand],
+        ),
+    }
+}
+
 /// CR 603.2 + CR 603.10a: whether paying `cost`, a part of `ritual`'s
-/// additional cost, pays off by itself: every part of a composite, and any
-/// arm of a choice.
+/// additional cost, pays off by itself: any part of a composite or arm of a
+/// choice.
 ///
 /// - A sacrifice (CR 701.21a): a permanent of the AI's it may take, the
 ///   sacrificed one's own leaves-the-battlefield triggers among them,
 ///   answered by a sacrifice, dies, leaves-the-battlefield or zone-change
-///   trigger to wherever it goes, or with uses from the graveyard
-///   ([`graveyard_follow_ups`]) when nothing may put it elsewhere
-///   ([`may_skip_the_graveyard`]).
+///   trigger to wherever it goes, its own triggers that function there
+///   ([`arrival_triggers`]), its leaving ([`permanent_leaving_pays_off`]),
+///   or with uses from the graveyard ([`graveyard_follow_ups`]) when nothing
+///   may put it elsewhere ([`may_skip_the_graveyard`]).
 /// - A discard (CR 701.9a): another card in hand it may take, answered by a
-///   discard or zone-change trigger, with madness (CR 702.35a), or with uses
-///   from the graveyard.
+///   discard or zone-change trigger or its own triggers in the graveyard,
+///   with madness (CR 702.35a), or with uses from the graveyard.
 /// - Exiling cards, paying life (CR 119.4), tapping creatures, returning
 ///   permanents to hand, removing counters, milling or revealing: a
-///   trigger for that event, whichever card or player it names.
+///   trigger for that event, whichever card or player it names. Exiling or
+///   returning a permanent also pays off by its leaving.
+/// - Out of time, a sacrifice, discard or permanent leaving is taken to
+///   pay off, the stand-down direction.
 /// - Any other non-mana part is taken to pay off, the stand-down direction.
 fn cost_part_pays_off(
     ctx: &PolicyContext<'_>,
@@ -11304,28 +11471,44 @@ fn cost_part_pays_off(
             .any(|(_, trigger)| zone_change_admits(trigger, from, to).is_some())
     };
     let filter_context = FilterContext::from_source(ctx.state, ritual.id);
+    let ai_permanents = || {
+        ctx.state
+            .battlefield
+            .iter()
+            .filter_map(|id| ctx.state.objects.get(id))
+            .filter(|permanent| permanent.controller == ctx.ai_player)
+    };
+    // A permanent of the AI's that `filter` admits (any, with none) whose
+    // leaving the battlefield pays off by itself.
+    let leaving_pays_off = |filter: Option<&TargetFilter>| {
+        ai_permanents()
+            .filter(|permanent| {
+                filter.is_none_or(|filter| {
+                    matches_target_filter(ctx.state, permanent.id, filter, &filter_context)
+                })
+            })
+            .any(|permanent| ctx.deadline_expired() || permanent_leaving_pays_off(ctx, permanent))
+    };
     match cost {
         AbilityCost::Mana { .. } | AbilityCost::ManaDynamic { .. } => false,
         AbilityCost::Composite { costs } | AbilityCost::OneOf { costs } => costs
             .iter()
             .any(|part| cost_part_pays_off(ctx, ritual, part, triggers)),
         AbilityCost::PerCounter { base, .. } => cost_part_pays_off(ctx, ritual, base, triggers),
-        AbilityCost::Sacrifice(sacrifice) => ctx
-            .state
-            .battlefield
-            .iter()
-            .filter_map(|id| ctx.state.objects.get(id))
-            .filter(|permanent| permanent.controller == ctx.ai_player)
+        AbilityCost::Sacrifice(sacrifice) => ai_permanents()
             .filter(|permanent| {
                 matches_target_filter(ctx.state, permanent.id, &sacrifice.target, &filter_context)
             })
             .any(|permanent| {
+                if ctx.deadline_expired() {
+                    return true;
+                }
                 let skips = may_skip_the_graveyard(ctx, permanent, Zone::Battlefield);
                 let to = (!skips).then_some(Zone::Graveyard);
-                move_answered(
+                moved_card_answered(
                     ctx,
                     triggers,
-                    permanent.id,
+                    permanent,
                     (Zone::Battlefield, to),
                     &[
                         TriggerMode::Sacrificed,
@@ -11334,8 +11517,9 @@ fn cost_part_pays_off(
                         TriggerMode::HauntedCreatureDies,
                         TriggerMode::EntersOrHauntedCreatureDies,
                     ],
-                ) || !graveyard_follow_ups(ctx, ritual, permanent, Zone::Battlefield, main_phase)
-                    .is_empty()
+                ) || permanent_leaving_pays_off(ctx, permanent)
+                    || !graveyard_follow_ups(ctx, ritual, permanent, Zone::Battlefield, main_phase)
+                        .is_empty()
             }),
         AbilityCost::Discard {
             filter, self_scope, ..
@@ -11357,12 +11541,15 @@ fn cost_part_pays_off(
                     })
                 })
                 .any(|card| {
+                    if ctx.deadline_expired() {
+                        return true;
+                    }
                     let skips = may_skip_the_graveyard(ctx, card, Zone::Hand);
                     let to = (!skips).then_some(Zone::Graveyard);
-                    move_answered(
+                    moved_card_answered(
                         ctx,
                         triggers,
-                        card.id,
+                        card,
                         (Zone::Hand, to),
                         &[
                             TriggerMode::Discarded,
@@ -11374,7 +11561,7 @@ fn cost_part_pays_off(
                             .is_empty()
                 })
         }
-        AbilityCost::Exile { zone, .. } => {
+        AbilityCost::Exile { zone, filter, .. } => {
             answered(&[TriggerMode::Exiled])
                 || match zone {
                     Some(zone) => moved_away(*zone, Some(Zone::Exile)),
@@ -11382,14 +11569,19 @@ fn cost_part_pays_off(
                         .into_iter()
                         .any(|from| moved_away(from, Some(Zone::Exile))),
                 }
+                || (zone.is_none_or(|zone| zone == Zone::Battlefield)
+                    && leaving_pays_off(filter.as_ref()))
         }
-        AbilityCost::ExileWithAggregate { zone, .. } => {
-            answered(&[TriggerMode::Exiled]) || moved_away(*zone, Some(Zone::Exile))
+        AbilityCost::ExileWithAggregate { zone, filter, .. } => {
+            answered(&[TriggerMode::Exiled])
+                || moved_away(*zone, Some(Zone::Exile))
+                || (*zone == Zone::Battlefield && leaving_pays_off(Some(filter)))
         }
-        AbilityCost::ExileMaterials { .. } => {
+        AbilityCost::ExileMaterials { materials, .. } => {
             answered(&[TriggerMode::Exiled])
                 || moved_away(Zone::Battlefield, Some(Zone::Exile))
                 || moved_away(Zone::Graveyard, Some(Zone::Exile))
+                || leaving_pays_off(Some(materials))
         }
         AbilityCost::CollectEvidence { .. } => {
             answered(&[TriggerMode::Exiled, TriggerMode::CollectEvidence])
@@ -11402,9 +11594,13 @@ fn cost_part_pays_off(
             TriggerMode::LifeChanged,
         ]),
         AbilityCost::TapCreatures { .. } => answered(&[TriggerMode::Taps, TriggerMode::TapAll]),
-        AbilityCost::ReturnToHand { from_zone, .. } => {
+        AbilityCost::ReturnToHand {
+            from_zone, filter, ..
+        } => {
             let from = from_zone.unwrap_or(Zone::Battlefield);
-            (from == Zone::Battlefield && answered(&[TriggerMode::LeavesBattlefield]))
+            (from == Zone::Battlefield
+                && (answered(&[TriggerMode::LeavesBattlefield])
+                    || leaving_pays_off(filter.as_ref())))
                 || moved_away(from, Some(Zone::Hand))
         }
         AbilityCost::RemoveCounter { .. } => {
@@ -11450,6 +11646,14 @@ fn move_answered(
     modes: &[TriggerMode],
 ) -> bool {
     triggers.iter().any(|(source, trigger)| {
+        // CR 702.55c: a haunting card's trigger names the creature it haunts.
+        let haunts = matches!(
+            trigger.mode,
+            TriggerMode::HauntedCreatureDies | TriggerMode::EntersOrHauntedCreatureDies
+        );
+        if haunts && haunted_creature(ctx.state, *source) != Some(card) {
+            return false;
+        }
         let filter = if modes.contains(&trigger.mode) {
             Some(trigger.valid_card.as_ref())
         } else {
@@ -11462,6 +11666,52 @@ fn move_answered(
             })
         })
     })
+}
+
+/// [`move_answered`] for `card`'s move, by `triggers` or by its own triggers
+/// that function where it arrives ([`arrival_triggers`]).
+fn moved_card_answered(
+    ctx: &PolicyContext<'_>,
+    triggers: &[(ObjectId, &TriggerDefinition)],
+    card: &GameObject,
+    (from, to): (Zone, Option<Zone>),
+    modes: &[TriggerMode],
+) -> bool {
+    move_answered(ctx, triggers, card.id, (from, to), modes)
+        || move_answered(
+            ctx,
+            &arrival_triggers(ctx.state, card, to),
+            card.id,
+            (from, to),
+            modes,
+        )
+}
+
+/// Whether `permanent` leaving the battlefield pays off by itself: a static
+/// ability of its that reaches beyond it stops applying (CR 611.3b), such as
+/// "you can't win the game" or a limit on what players may cast, or it goes
+/// to another player's zone, the owner's (CR 108.3 + CR 400.3).
+fn permanent_leaving_pays_off(ctx: &PolicyContext<'_>, permanent: &GameObject) -> bool {
+    permanent.owner != ctx.ai_player
+        || active_static_definitions(ctx.state, permanent).any(|def| !static_is_self_only(def))
+}
+
+/// Whether `def` affects only its own source: one whose affected objects
+/// are the source, or a prohibition on activating the source's abilities.
+/// A static with no affected objects otherwise reaches players or the
+/// board (a cast or draw limit, a prohibition, a cost change).
+fn static_is_self_only(def: &StaticDefinition) -> bool {
+    match &def.affected {
+        Some(TargetFilter::SelfRef) => true,
+        Some(_) => false,
+        None => matches!(
+            &def.mode,
+            StaticMode::CantBeActivated {
+                source_filter: TargetFilter::SelfRef,
+                ..
+            }
+        ),
+    }
 }
 
 /// CR 603.6 + CR 603.10a: whether `trigger` is a zone-change trigger whose
@@ -24499,8 +24749,8 @@ You can spend mana of any type to cast creature spells.";
     /// graveyard the card is no creature the AI controls and it costs
     /// `{2}{B}`. Its price there isn't known, so beside its `{1}` sacrifice
     /// on three Swamps Dark Ritual is kept; without the reduction, the
-    /// sacrifice, unearth and the unearthed creature's sacrifice are paid by
-    /// five Swamps and it is rejected.
+    /// sacrifice, unearth and the unearthed creature's sacrifice are five:
+    /// it is kept on four Swamps and rejected on five.
     #[test]
     fn a_modified_graveyard_ability_after_a_sacrifice_takes_any_amount() {
         let verdict = |swamps: usize, modified: bool| {
@@ -24526,6 +24776,7 @@ You can spend mana of any type to cast creature spells.";
             )
         };
         assert_neutral(verdict(3, true), "ritual_sink_graveyard_follow_up");
+        assert_neutral(verdict(4, false), "ritual_sink_graveyard_follow_up");
         assert_rejected(verdict(5, false), "ritual_sink_unneeded");
     }
 
@@ -26866,12 +27117,13 @@ You can spend mana of any type to cast creature spells.";
     /// "`{1}`, sacrifice this creature" are four, which only Dark Ritual
     /// pays on three Swamps, so it is kept; with a `{T}` in that cost the
     /// three Swamps pay any set the cards allow, and it is rejected, unless
-    /// the creature has haste.
+    /// the creature has haste. Two Swamps don't pay the bounce and the cast,
+    /// and it is kept.
     #[test]
     fn a_bounced_permanent_is_sacrificed_to_its_own_ability_after_it_is_cast() {
-        let verdict = |text: &'static str| {
+        let verdict_on = |swamps: usize, text: &'static str| {
             search_verdict(
-                3,
+                swamps,
                 (
                     true,
                     "Return target creature you control to its owner's hand.",
@@ -26886,8 +27138,14 @@ You can spend mana of any type to cast creature spells.";
                 |_| {},
             )
         };
+        let verdict = |text: &'static str| verdict_on(3, text);
         assert_neutral(
             verdict("{1}, Sacrifice this creature: You gain 2 life."),
+            "ritual_sink_present",
+        );
+        // Two Swamps don't pay the bounce and the cast.
+        assert_neutral(
+            verdict_on(2, "{1}, Sacrifice this creature: You gain 2 life."),
             "ritual_sink_present",
         );
         assert_rejected(
@@ -26897,6 +27155,11 @@ You can spend mana of any type to cast creature spells.";
         assert_neutral(
             verdict("Haste\n{1}, {T}, Sacrifice this creature: You gain 2 life."),
             "ritual_sink_present",
+        );
+        // Its instructions sacrificing it move it as its cost would.
+        assert_rejected(
+            verdict("{1}, {T}: You gain 2 life. Sacrifice this creature."),
+            "ritual_sink_unneeded",
         );
     }
 
@@ -27352,7 +27615,7 @@ You can spend mana of any type to cast creature spells.";
         assert_rejected(verdict(4), "ritual_sink_unneeded");
     }
 
-    /// CR 702.84a + CR 702.10b: an unearthed creature has haste, so its
+    /// CR 702.84a + CR 702.10c: an unearthed creature has haste, so its
     /// "`{1}`, `{T}`" ability follows. A `{B}` instant putting the card it
     /// finds into the graveyard, its unearth `{B}` and the ability are
     /// three: Dark Ritual is kept on two Swamps and rejected on three.
@@ -27462,6 +27725,24 @@ You can spend mana of any type to cast creature spells.";
     /// the ritual. Its sacrifice still pays off through a trigger the AI
     /// controls that the sacrifice sets off.
     fn cost_payoff_verdict(build: impl FnOnce(&mut GameScenario)) -> PolicyVerdict {
+        cost_payoff_verdict_of(
+            CULLING_TEXT,
+            |scenario| {
+                build(scenario);
+                Vec::new()
+            },
+            |_, _| {},
+        )
+    }
+
+    /// [`cost_payoff_verdict`] for a `{B}` instant ritual with `ritual_text`
+    /// (an additional cost, then its mana), with the objects `build` returns
+    /// passed to `adjust` on the built state.
+    fn cost_payoff_verdict_of(
+        ritual_text: &str,
+        build: impl FnOnce(&mut GameScenario) -> Vec<ObjectId>,
+        adjust: impl FnOnce(&mut GameState, &[ObjectId]),
+    ) -> PolicyVerdict {
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
         scenario.with_life(P1, 1);
@@ -27469,19 +27750,17 @@ You can spend mana of any type to cast creature spells.";
             scenario.add_basic_land(P0, ManaColor::Black);
         }
         let ritual = scenario
-            .add_spell_to_hand_from_oracle(P0, "Culling the Weak", true, CULLING_TEXT)
+            .add_spell_to_hand_from_oracle(P0, "Culling the Weak", true, ritual_text)
             .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
             .id();
         let duress = add_duress(&mut scenario);
-        build(&mut scenario);
-        let state = scenario.build().state().clone();
+        let staged = build(&mut scenario);
+        let mut state = scenario.build().state().clone();
         assert!(
-            matches!(
-                state.objects[&ritual].additional_cost,
-                Some(AdditionalCost::Required(AbilityCost::Sacrifice(_)))
-            ),
-            "reach guard: the sacrifice parses as an additional cost"
+            state.objects[&ritual].additional_cost.is_some(),
+            "reach guard: the additional cost parses"
         );
+        adjust(&mut state, &staged);
         verdict_offering(&state, ritual, &[offer_cast(&state, duress)])
     }
 
@@ -27489,8 +27768,9 @@ You can spend mana of any type to cast creature spells.";
     /// trigger the AI controls keeps it though the lands pay for every spell.
     /// A vanilla creature in its place, the same trigger under an opponent's
     /// control, or a trigger for artifacts with only nonartifact creatures to
-    /// sacrifice leaves the ritual unneeded. A creature with unearth pays
-    /// off from the graveyard.
+    /// sacrifice leaves the ritual unneeded. The trigger answers another
+    /// creature sacrificed beside it, and its own death. A creature with
+    /// unearth pays off from the graveyard.
     #[test]
     fn a_ritual_s_sacrifice_that_sets_off_a_trigger_is_kept() {
         let kept = cost_payoff_verdict(|scenario| {
@@ -27500,6 +27780,25 @@ You can spend mana of any type to cast creature spells.";
                 .as_artifact_creature();
         });
         assert_neutral(kept, "ritual_sink_cost_payoff");
+        // Another creature's death sets the trigger off: a ritual that
+        // sacrifices only an artifact takes the artifact creature beside it.
+        let bystander = cost_payoff_verdict_of(
+            "As an additional cost to cast this spell, sacrifice an artifact.\nAdd {B}{B}{B}{B}.",
+            |scenario| {
+                scenario.add_creature_from_oracle(P0, "Blood Artist", 0, 1, BLOOD_ARTIST_TEXT);
+                scenario
+                    .add_creature(P0, "Memnite", 1, 1)
+                    .as_artifact_creature();
+                Vec::new()
+            },
+            |_, _| {},
+        );
+        assert_neutral(bystander, "ritual_sink_cost_payoff");
+        // So does its own death, with nothing else to sacrifice.
+        let itself = cost_payoff_verdict(|scenario| {
+            scenario.add_creature_from_oracle(P0, "Blood Artist", 0, 1, BLOOD_ARTIST_TEXT);
+        });
+        assert_neutral(itself, "ritual_sink_cost_payoff");
 
         let vanilla = cost_payoff_verdict(|scenario| {
             scenario.add_creature(P0, "Wall", 0, 1);
@@ -27759,5 +28058,639 @@ You can spend mana of any type to cast creature spells.";
             |_| {},
         );
         assert_neutral(verdict, "ritual_sink_present");
+    }
+
+    const PERSECUTOR_TEXT: &str =
+        "Flying, trample\nYou can't win the game and your opponents can't lose the game.";
+    const DIES_DRAIN_TEXT: &str = "Whenever a creature dies, each opponent loses 1 life.";
+
+    /// Moves `id` from the battlefield to `zone`, its owner's when that is
+    /// the graveyard.
+    fn move_off_the_battlefield(state: &mut GameState, id: ObjectId, zone: Zone) {
+        state.battlefield.retain(|other| *other != id);
+        let owner = state.objects[&id].owner;
+        match zone {
+            Zone::Graveyard => state.players[owner.0 as usize].graveyard.push_back(id),
+            Zone::Exile => state.exile.push_back(id),
+            Zone::Command => state.command_zone.push_back(id),
+            _ => unreachable!("not staged"),
+        }
+        state.objects.get_mut(&id).unwrap().zone = zone;
+    }
+
+    /// Sets the zones `id`'s first trigger functions in.
+    fn set_trigger_zones(state: &mut GameState, id: ObjectId, zones: Vec<Zone>) {
+        let obj = state.objects.get_mut(&id).unwrap();
+        obj.trigger_definitions
+            .get_mut(0)
+            .expect("reach guard: the trigger parses")
+            .definition
+            .trigger_zones = zones;
+    }
+
+    /// CR 611.3b + CR 104.3b: sacrificing a permanent whose static ability
+    /// keeps the AI from winning, or limits what players cast, ends it, so
+    /// the ritual's sacrifice pays off by itself: Culling the Weak is kept
+    /// beside Duress on two Swamps with the opponent at 0 life. So is one
+    /// sacrificing a creature the AI controls but doesn't own, which goes to
+    /// its owner's graveyard (CR 400.3). A creature whose only static is
+    /// "this creature can't attack" leaves it unneeded.
+    #[test]
+    fn a_sacrifice_ending_a_static_ability_or_taking_another_s_card_is_kept() {
+        let persecutor = cost_payoff_verdict_of(
+            CULLING_TEXT,
+            |scenario| {
+                scenario.add_creature_from_oracle(P0, "Abyssal Persecutor", 6, 6, PERSECUTOR_TEXT);
+                scenario.add_creature_to_hand(P1, "Held Card", 2, 2);
+                Vec::new()
+            },
+            |state, _| state.players[1].life = 0,
+        );
+        assert_neutral(persecutor, "ritual_sink_cost_payoff");
+        let cast_limit = cost_payoff_verdict(|scenario| {
+            scenario.add_creature_from_oracle(
+                P0,
+                "Law Keeper",
+                2,
+                2,
+                "Each player can't cast more than one spell each turn.",
+            );
+        });
+        assert_neutral(cast_limit, "ritual_sink_cost_payoff");
+        let stolen = cost_payoff_verdict_of(
+            CULLING_TEXT,
+            |scenario| vec![scenario.add_creature(P0, "Borrowed Knight", 2, 2).id()],
+            |state, staged| state.objects.get_mut(&staged[0]).unwrap().owner = P1,
+        );
+        assert_neutral(stolen, "ritual_sink_cost_payoff");
+        let self_only = cost_payoff_verdict_of(
+            CULLING_TEXT,
+            |scenario| {
+                vec![scenario
+                    .add_creature_from_oracle(P0, "Wall", 0, 4, "This creature can't attack.")
+                    .id()]
+            },
+            |state, staged| {
+                let statics = &state.objects[&staged[0]].static_definitions;
+                assert!(
+                    !statics.is_empty() && statics.iter_all().all(static_is_self_only),
+                    "reach guard: the static is its own"
+                );
+            },
+        );
+        assert_rejected(self_only, "ritual_sink_unneeded");
+    }
+
+    /// CR 611.3b: exiling or returning to hand a permanent whose static
+    /// keeps the AI from winning pays off as a sacrifice does, and a vanilla
+    /// creature in its place leaves the ritual unneeded. So does exiling
+    /// creatures with a total power, or as materials.
+    #[test]
+    fn an_exile_or_return_ending_a_static_ability_is_kept() {
+        for ritual_text in [
+            "As an additional cost to cast this spell, exile a creature you control.\nAdd {B}{B}{B}{B}.",
+            "As an additional cost to cast this spell, return a creature you control to its owner's hand.\nAdd {B}{B}{B}{B}.",
+        ] {
+            let verdict = |text: &'static str| {
+                cost_payoff_verdict_of(
+                    ritual_text,
+                    |scenario| {
+                        scenario.add_creature_from_oracle(P0, "Persecutor", 6, 6, text);
+                        Vec::new()
+                    },
+                    |_, _| {},
+                )
+            };
+            assert_neutral(verdict(PERSECUTOR_TEXT), "ritual_sink_cost_payoff");
+            assert_rejected(verdict(""), "ritual_sink_unneeded");
+        }
+        use engine::types::ability::{
+            AggregateFunction, Comparator, CostObjectCount, ObjectProperty, TypedFilter,
+        };
+        let creature_you_control =
+            || TargetFilter::Typed(TypedFilter::creature().controller(ControllerRef::You));
+        let costs = [
+            AbilityCost::ExileWithAggregate {
+                filter: creature_you_control(),
+                function: AggregateFunction::Sum,
+                property: ObjectProperty::Power,
+                comparator: Comparator::GE,
+                value: 1,
+                zone: Zone::Battlefield,
+            },
+            AbilityCost::ExileMaterials {
+                materials: creature_you_control(),
+                count: CostObjectCount::default(),
+            },
+        ];
+        for exile in costs {
+            let verdict = |text: &'static str| {
+                let exile = exile.clone();
+                cost_payoff_verdict_of(
+                    CULLING_TEXT,
+                    |scenario| {
+                        scenario.add_creature_from_oracle(P0, "Persecutor", 6, 6, text);
+                        Vec::new()
+                    },
+                    move |state, _| {
+                        let ritual = *state.players[0]
+                            .hand
+                            .iter()
+                            .find(|id| state.objects[id].additional_cost.is_some())
+                            .unwrap();
+                        state.objects.get_mut(&ritual).unwrap().additional_cost =
+                            Some(AdditionalCost::Required(exile));
+                    },
+                )
+            };
+            assert_neutral(verdict(PERSECUTOR_TEXT), "ritual_sink_cost_payoff");
+            assert_rejected(verdict(""), "ritual_sink_unneeded");
+        }
+    }
+
+    /// CR 113.6b: a dies trigger stated to function in the graveyard answers
+    /// a sacrifice from there, and not from the battlefield; one that
+    /// functions on the battlefield answers it only from there.
+    #[test]
+    fn a_dies_trigger_answers_a_sacrifice_only_where_it_functions() {
+        let verdict = |zone: Zone, trigger_zones: Vec<Zone>| {
+            cost_payoff_verdict_of(
+                CULLING_TEXT,
+                |scenario| {
+                    scenario.add_creature(P0, "Fodder", 1, 1);
+                    vec![scenario
+                        .add_enchantment_from_oracle(P0, "Watching Grave", DIES_DRAIN_TEXT)
+                        .id()]
+                },
+                |state, staged| {
+                    set_trigger_zones(state, staged[0], trigger_zones);
+                    if zone != Zone::Battlefield {
+                        move_off_the_battlefield(state, staged[0], zone);
+                    }
+                },
+            )
+        };
+        assert_neutral(
+            verdict(Zone::Graveyard, vec![Zone::Graveyard]),
+            "ritual_sink_cost_payoff",
+        );
+        assert_rejected(
+            verdict(Zone::Graveyard, vec![Zone::Battlefield]),
+            "ritual_sink_unneeded",
+        );
+        assert_rejected(
+            verdict(Zone::Battlefield, vec![Zone::Graveyard]),
+            "ritual_sink_unneeded",
+        );
+        assert_neutral(
+            verdict(Zone::Battlefield, vec![Zone::Battlefield]),
+            "ritual_sink_cost_payoff",
+        );
+    }
+
+    /// CR 702.55c: a haunting card's trigger in exile answers the death of
+    /// the creature it haunts: sacrificing that creature is kept, and
+    /// sacrificing another, with the haunted one an opponent's, isn't, nor
+    /// is sacrificing the haunted creature to an opponent's haunting card.
+    #[test]
+    fn a_haunt_trigger_answers_only_its_haunted_creature() {
+        let verdict = |haunted_is_ai_s: bool, haunting_owner: PlayerId| {
+            cost_payoff_verdict_of(
+                CULLING_TEXT,
+                |scenario| {
+                    let haunting = scenario
+                        .add_enchantment_from_oracle(
+                            haunting_owner,
+                            "Haunting Spirit",
+                            DIES_DRAIN_TEXT,
+                        )
+                        .id();
+                    let haunted = if haunted_is_ai_s {
+                        scenario.add_creature(P0, "Haunted Knight", 2, 2).id()
+                    } else {
+                        scenario.add_creature(P0, "Plain Knight", 2, 2);
+                        scenario.add_creature(P1, "Haunted Foe", 2, 2).id()
+                    };
+                    vec![haunting, haunted]
+                },
+                |state, staged| {
+                    let (haunting, haunted) = (staged[0], staged[1]);
+                    set_trigger_zones(state, haunting, vec![Zone::Exile]);
+                    let trigger = &mut state
+                        .objects
+                        .get_mut(&haunting)
+                        .unwrap()
+                        .trigger_definitions
+                        .get_mut(0)
+                        .unwrap()
+                        .definition;
+                    trigger.mode = TriggerMode::HauntedCreatureDies;
+                    trigger.valid_card = None;
+                    move_off_the_battlefield(state, haunting, Zone::Exile);
+                    state
+                        .exile_links
+                        .push(engine::types::game_state::ExileLink {
+                            exiled_id: haunting,
+                            source_id: haunted,
+                            kind: engine::types::game_state::ExileLinkKind::Haunt,
+                            supplier: None,
+                        });
+                },
+            )
+        };
+        assert_neutral(verdict(true, P0), "ritual_sink_cost_payoff");
+        assert_rejected(verdict(false, P0), "ritual_sink_unneeded");
+        // CR 109.5: an opponent's haunting card is no trigger of the AI's.
+        assert_rejected(verdict(true, P1), "ritual_sink_unneeded");
+    }
+
+    /// CR 114.4 + CR 603.7a: an emblem's trigger in the command zone, and a
+    /// delayed trigger of the AI's, answer the ritual's sacrifice.
+    #[test]
+    fn an_emblem_or_delayed_trigger_answers_a_sacrifice() {
+        let emblem = cost_payoff_verdict_of(
+            CULLING_TEXT,
+            |scenario| {
+                scenario.add_creature(P0, "Fodder", 1, 1);
+                vec![scenario
+                    .add_enchantment_from_oracle(P0, "Emblem", DIES_DRAIN_TEXT)
+                    .id()]
+            },
+            |state, staged| {
+                set_trigger_zones(state, staged[0], Vec::new());
+                move_off_the_battlefield(state, staged[0], Zone::Command);
+                state.objects.get_mut(&staged[0]).unwrap().is_emblem = true;
+            },
+        );
+        assert_neutral(emblem, "ritual_sink_cost_payoff");
+        let delayed = cost_payoff_verdict_of(
+            CULLING_TEXT,
+            |scenario| {
+                scenario.add_creature(P0, "Fodder", 1, 1);
+                vec![scenario
+                    .add_enchantment_from_oracle(P0, "Spent Curse", DIES_DRAIN_TEXT)
+                    .id()]
+            },
+            |state, staged| {
+                let source = staged[0];
+                let trigger = state.objects[&source]
+                    .trigger_definitions
+                    .get(0)
+                    .unwrap()
+                    .definition
+                    .clone();
+                let execute = trigger.execute.as_deref().unwrap().clone();
+                let resolved =
+                    engine::game::ability_utils::build_resolved_from_def(&execute, source, P0);
+                state.delayed_triggers.push(DelayedTrigger::new(
+                    DelayedTriggerCondition::WheneverEvent {
+                        trigger: Box::new(trigger),
+                        expiry: Default::default(),
+                    },
+                    Box::new(resolved),
+                    P0,
+                    source,
+                    false,
+                ));
+                state
+                    .objects
+                    .get_mut(&source)
+                    .unwrap()
+                    .trigger_definitions
+                    .clear();
+            },
+        );
+        assert_neutral(delayed, "ritual_sink_cost_payoff");
+    }
+
+    /// CR 603.6c + CR 113.6b: a card's own "when you discard this card"
+    /// trigger functions in the graveyard it is discarded to, so a ritual
+    /// that discards it is kept; a card in hand whose discard trigger
+    /// functions only on the battlefield answers nothing.
+    #[test]
+    fn a_discarded_card_s_own_trigger_answers_its_discard() {
+        let verdict = |text: &str| {
+            cost_payoff_verdict_of(
+                "As an additional cost to cast this spell, discard a card.\nAdd {B}{B}{B}{B}.",
+                |scenario| {
+                    scenario
+                        .add_creature_to_hand_from_oracle(P0, "Loose Thought", 6, 6, text)
+                        .with_mana_cost(cost(6, vec![ManaCostShard::Black]));
+                    Vec::new()
+                },
+                |_, _| {},
+            )
+        };
+        assert_neutral(
+            verdict("When you discard this card, draw a card."),
+            "ritual_sink_cost_payoff",
+        );
+        assert_rejected(
+            verdict("Whenever you discard a card, draw a card."),
+            "ritual_sink_unneeded",
+        );
+        // CR 601.2a: the ritual is on the stack as its cost is paid, so a
+        // trigger of its own stated to function in the hand doesn't answer.
+        let own_trigger = cost_payoff_verdict_of(
+            "As an additional cost to cast this spell, discard a card.\nAdd {B}{B}{B}{B}.",
+            |scenario| {
+                scenario
+                    .add_creature_to_hand(P0, "Bear", 6, 6)
+                    .with_mana_cost(cost(6, vec![ManaCostShard::Black]));
+                vec![scenario
+                    .add_enchantment_from_oracle(
+                        P0,
+                        "Watcher",
+                        "Whenever you discard a card, draw a card.",
+                    )
+                    .id()]
+            },
+            |state, staged| {
+                let mut trigger = state.objects[&staged[0]]
+                    .trigger_definitions
+                    .get(0)
+                    .unwrap()
+                    .definition
+                    .clone();
+                trigger.trigger_zones = vec![Zone::Hand];
+                let ritual = *state.players[0]
+                    .hand
+                    .iter()
+                    .find(|id| state.objects[id].additional_cost.is_some())
+                    .unwrap();
+                state
+                    .objects
+                    .get_mut(&ritual)
+                    .unwrap()
+                    .trigger_definitions
+                    .push(trigger);
+                state
+                    .objects
+                    .get_mut(&staged[0])
+                    .unwrap()
+                    .trigger_definitions
+                    .clear();
+            },
+        );
+        assert_rejected(own_trigger, "ritual_sink_unneeded");
+    }
+
+    /// CR 601.2h + CR 603.2: each other kind of additional cost pays off
+    /// through a trigger of the AI's for its event, and not without one:
+    /// paying life (CR 119.4), tapping a creature, removing a counter,
+    /// milling, revealing, an optional cost and a kicker. A cost part that
+    /// isn't modelled, such as energy, is taken to pay off.
+    #[test]
+    fn each_additional_cost_pays_off_through_its_own_trigger() {
+        let verdict = |ritual_text: &str, watcher: Option<(&str, Option<TriggerMode>)>| {
+            let (watcher, mode) = match watcher {
+                Some((text, mode)) => (Some(text), mode),
+                None => (None, None),
+            };
+            cost_payoff_verdict_of(
+                &format!("{ritual_text}\nAdd {{B}}{{B}}{{B}}{{B}}."),
+                |scenario| {
+                    scenario.add_creature(P0, "Fodder", 1, 1);
+                    watcher
+                        .map(|text| {
+                            scenario
+                                .add_enchantment_from_oracle(P0, "Watcher", text)
+                                .id()
+                        })
+                        .into_iter()
+                        .collect()
+                },
+                |state, staged| {
+                    let Some(mode) = mode else {
+                        return;
+                    };
+                    state
+                        .objects
+                        .get_mut(&staged[0])
+                        .unwrap()
+                        .trigger_definitions
+                        .get_mut(0)
+                        .unwrap()
+                        .definition
+                        .mode = mode;
+                },
+            )
+        };
+        let cases: [(&str, &str, Option<TriggerMode>); 7] = [
+            (
+                "As an additional cost to cast this spell, pay 2 life.",
+                "Whenever you lose life, each opponent loses 1 life.",
+                None,
+            ),
+            (
+                "As an additional cost to cast this spell, tap an untapped creature you control.",
+                "Whenever a creature you control becomes tapped, each opponent loses 1 life.",
+                None,
+            ),
+            (
+                "As an additional cost to cast this spell, remove a +1/+1 counter from a creature you control.",
+                "Whenever one or more +1/+1 counters are removed from a creature you control, each opponent loses 1 life.",
+                None,
+            ),
+            (
+                "As an additional cost to cast this spell, mill two cards.",
+                "Whenever one or more cards are put into your graveyard from your library, each opponent loses 1 life.",
+                None,
+            ),
+            (
+                "As an additional cost to cast this spell, reveal a creature card from your hand.",
+                "Whenever you lose life, each opponent loses 1 life.",
+                Some(TriggerMode::Revealed),
+            ),
+            (
+                "As an additional cost to cast this spell, you may pay 2 life.",
+                "Whenever you lose life, each opponent loses 1 life.",
+                None,
+            ),
+            ("Kicker—Sacrifice a creature.", DIES_DRAIN_TEXT, None),
+        ];
+        for (ritual_text, watcher_text, mode) in cases {
+            assert_neutral(
+                verdict(ritual_text, Some((watcher_text, mode))),
+                "ritual_sink_cost_payoff",
+            );
+            assert_rejected(verdict(ritual_text, None), "ritual_sink_unneeded");
+        }
+        assert_neutral(
+            verdict(
+                "As an additional cost to cast this spell, pay {E}{E}.",
+                None,
+            ),
+            "ritual_sink_cost_payoff",
+        );
+    }
+
+    /// CR 400.7: an activation whose instructions sacrifice, bounce or put
+    /// into its library its own source is had once, though its effect adds up: two Swamps pay it, and
+    /// Dark Ritual is rejected.
+    #[test]
+    fn an_activation_moving_its_own_source_is_priced_once() {
+        for text in [
+            "{B}: Each opponent loses 1 life. Sacrifice this creature.",
+            "{B}: Each opponent loses 1 life. Return this creature to its owner's hand.",
+            "{B}: Each opponent loses 1 life. Put this creature on the bottom of its owner's library.",
+        ] {
+            let verdict = engine_offered_verdict(
+                &[(ManaColor::Black, 2)],
+                |scenario| {
+                    scenario.add_creature_from_oracle(P0, "Martyr", 1, 1, text);
+                },
+                |_| {},
+            );
+            assert_rejected(verdict, "ritual_sink_unneeded");
+        }
+    }
+
+    /// CR 400.7 + CR 302.6: a bounced creature is cast again with its own
+    /// characteristics. Haste an effect gives it now doesn't follow it, so
+    /// its "`{1}`, `{T}`, sacrifice" ability still can't join the recast on
+    /// three Swamps and Dark Ritual is rejected; an artifact an effect makes
+    /// a creature is cast again as a noncreature artifact, whose ability may
+    /// be paid after the recast, and the ritual is kept.
+    #[test]
+    fn a_bounced_permanent_is_cast_again_with_its_own_characteristics() {
+        let verdict = |artifact: bool| {
+            let knight = std::cell::Cell::new(None);
+            search_verdict(
+                3,
+                (
+                    true,
+                    "Return target creature you control to its owner's hand.",
+                    cost(0, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    let mut card = scenario.add_creature(P0, "Martyr Knight", 2, 2);
+                    card.from_oracle_text("{1}, {T}, Sacrifice this creature: You gain 2 life.")
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black; 2]));
+                    knight.set(Some(card.id()));
+                },
+                |state| {
+                    let obj = state.objects.get_mut(&knight.get().unwrap()).unwrap();
+                    assert!(
+                        obj.base_characteristics_initialized,
+                        "reach guard: base read"
+                    );
+                    if artifact {
+                        obj.base_card_types.core_types = vec![CoreType::Artifact];
+                    } else {
+                        obj.keywords.push(Keyword::Haste);
+                        assert!(!obj.base_keywords.contains(&Keyword::Haste));
+                    }
+                },
+            )
+        };
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
+        assert_neutral(verdict(true), "ritual_sink_present");
+    }
+
+    /// CR 702.109a: a found creature cast for its dash cost has haste, so
+    /// its "`{1}`, `{T}`" ability follows: Demonic Tutor, the `{2}{U}` dash
+    /// and the ability are six, and Dark Ritual is kept on a Swamp and four
+    /// Islands. CR 614.1d: a found artifact that enters tapped can't pay its
+    /// "`{2}`, `{T}`" ability, and it is rejected there; one that enters
+    /// tapped only under a condition may pay it, and it is kept.
+    #[test]
+    fn a_found_permanent_s_arrival_decides_its_tap_ability() {
+        let tutor = (
+            false,
+            DEMONIC_TUTOR_TEXT,
+            cost(1, vec![ManaCostShard::Black]),
+        );
+        let lands = [(ManaColor::Black, 1), (ManaColor::Blue, 4)];
+        let dasher = search_verdict_on(
+            &lands,
+            tutor.clone(),
+            |scenario| {
+                scenario
+                    .add_creature_to_library_top(P0, "Captain of Umbar", 2, 2)
+                    .from_oracle_text("Dash {2}{U}\n{1}, {T}: Draw a card, then discard a card.")
+                    .with_mana_cost(cost(2, vec![ManaCostShard::Blue]));
+            },
+            |_| {},
+        );
+        assert_neutral(dasher, "ritual_sink_present");
+        let tapped_tome = staged_card_verdict(
+            &lands,
+            tutor,
+            |scenario| {
+                scenario
+                    .add_spell_to_library_top(P0, "Jalum Tome", false)
+                    .from_oracle_text(&format!("This artifact enters tapped.\n{JALUM_TOME_TEXT}"))
+                    .with_mana_cost(cost(3, Vec::new()))
+                    .id()
+            },
+            |state, tome| {
+                let obj = state.objects.get_mut(&tome).unwrap();
+                obj.card_types.core_types = vec![CoreType::Artifact];
+                assert!(
+                    enters_tapped_by_itself(obj),
+                    "reach guard: it enters tapped"
+                );
+            },
+        );
+        assert_rejected(tapped_tome, "ritual_sink_unneeded");
+        // A condition may let it enter untapped, and it is kept.
+        let maybe_tapped_tome = staged_card_verdict(
+            &lands,
+            (
+                false,
+                DEMONIC_TUTOR_TEXT,
+                cost(1, vec![ManaCostShard::Black]),
+            ),
+            |scenario| {
+                scenario
+                    .add_spell_to_library_top(P0, "Jalum Tome", false)
+                    .from_oracle_text(&format!(
+                        "This artifact enters tapped unless you control two or more other artifacts.\n{JALUM_TOME_TEXT}"
+                    ))
+                    .with_mana_cost(cost(3, Vec::new()))
+                    .id()
+            },
+            |state, tome| {
+                let obj = state.objects.get_mut(&tome).unwrap();
+                obj.card_types.core_types = vec![CoreType::Artifact];
+                assert!(
+                    obj.replacement_definitions
+                        .iter_all()
+                        .any(|replacement| replacement.condition.is_some()),
+                    "reach guard: the condition parses"
+                );
+            },
+        );
+        assert_neutral(maybe_tapped_tome, "ritual_sink_present");
+    }
+
+    /// CR 702.109a: a creature in hand the engine lets the AI cast for its
+    /// dash cost has haste there, and an alternative cast of a permanent is
+    /// priced without its abilities, so its "`{1}`, `{T}`" ability leaves the
+    /// cast not known and Dark Ritual is kept on a Swamp and two Islands.
+    /// Without dash the creature is summoning sick and it is rejected.
+    #[test]
+    fn an_offered_dash_cast_leaves_its_tap_ability_not_known() {
+        let verdict = |dash: bool| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, 1), (ManaColor::Blue, 2)],
+                |scenario| {
+                    let dash = if dash { "Dash {2}{U}\n" } else { "" };
+                    scenario
+                        .add_creature_to_hand_from_oracle(
+                            P0,
+                            "Raiding Scout",
+                            2,
+                            2,
+                            &format!("{dash}{{1}}, {{T}}: Draw a card, then discard a card."),
+                        )
+                        .with_mana_cost(cost(2, vec![ManaCostShard::Blue]));
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict(true), "ritual_sink_present");
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
     }
 }
