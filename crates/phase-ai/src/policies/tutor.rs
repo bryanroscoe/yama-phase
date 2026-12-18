@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use engine::game::casting::{
     activation_cost_before_target_selection, can_activate_ability_now, can_cast_object_now,
     can_pay_cost_after_auto_tap, display_alternative_spell_casts, display_spell_cost,
-    spell_objects_available_to_cast, DisplayAlternativeSpellCast,
+    object_permits_non_controller_activation, spell_objects_available_to_cast,
+    DisplayAlternativeSpellCast,
 };
 use engine::game::combat::attacker_declaration_pending_for;
 use engine::game::game_object::GameObject;
@@ -36,8 +37,9 @@ use super::activation::turn_only;
 use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::ritual_sink::{
-    activation_mana_cost, activation_mana_payable_now, own_face_alternative_casts, spell_cost_now,
-    sum_mana_costs, too_large_to_scan, CloneBudget, ProbeBudget,
+    activation_mana_cost, activation_mana_payable_now, own_face_alternative_casts,
+    sacrifices_a_source_the_ai_does_not_control, spell_cost_now, sum_mana_costs, too_large_to_scan,
+    CloneBudget, ProbeBudget,
 };
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
@@ -393,11 +395,18 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     };
     let plots_this_turn = ctx.state.active_player == ctx.ai_player
         && !matches!(ctx.state.phase, Phase::End | Phase::Cleanup);
+    // CR 602.2: another player's permanent counts when it lets the AI
+    // activate one of its abilities; the AI then controls that ability
+    // (CR 113.8), so a "you draw" draws for the AI. Its triggers and statics
+    // stay its controller's.
     ctx.state
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|obj| obj.controller == ctx.ai_player)
+        .filter(|obj| {
+            obj.controller == ctx.ai_player
+                || object_permits_non_controller_activation(ctx.state, ctx.ai_player, obj)
+        })
         .any(|obj| {
             if past_scan_limit() {
                 return true;
@@ -407,6 +416,9 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                     && ability_reaches_top_card(ability, ctx.ai_player)
                     && activation_payable_beside(ctx, obj, index, &tutor_cost, &probes)
             });
+            if obj.controller != ctx.ai_player {
+                return activated_draw;
+            }
             let triggered_draw = obj
                 .trigger_definitions
                 .iter_unchecked()
@@ -430,8 +442,9 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
 }
 
 /// CR 602.2 + CR 118.3: whether the AI can activate `obj`'s ability `index`
-/// now (the engine's activation authority: timing, restrictions, life,
-/// taps), with any mana it costs paid together with the tutor's `tutor_cost`,
+/// now (the engine's activation authority: who may activate it, timing,
+/// restrictions, life, taps), but not by sacrificing another player's
+/// permanent (CR 701.21a), with any mana it costs paid together with the tutor's `tutor_cost`,
 /// never by `obj` tapping for it when the cost taps `obj`
 /// ([`activation_mana_payable_now`]). A probe `probes` has no budget for
 /// reads as payable: the stand-down direction.
@@ -445,9 +458,14 @@ fn activation_payable_beside(
     if !can_activate_ability_now(ctx.state, ctx.ai_player, obj.id, index) {
         return false;
     }
-    let mana = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
+    let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index);
+    if cost
         .as_ref()
-        .and_then(activation_mana_cost);
+        .is_some_and(|cost| sacrifices_a_source_the_ai_does_not_control(ctx, obj, cost))
+    {
+        return false;
+    }
+    let mana = cost.as_ref().and_then(activation_mana_cost);
     mana.is_none_or(|mana| {
         !probes.take(ctx)
             || activation_mana_payable_now(
@@ -2549,6 +2567,67 @@ mod tests {
         assert_eq!(
             with_stone(&[ManaColor::Black, ManaColor::Blue]),
             "tutor_score"
+        );
+    }
+
+    /// CR 602.2 + CR 113.8: a draw on an opponent's permanent that the AI may
+    /// activate draws for the AI, so beside a tutor both lands pay for it
+    /// releases the hold. One Swamp pays only the tutor; a draw only its
+    /// controller may activate, or one beside an ability the AI may activate
+    /// that draws nothing, isn't the AI's to use; and the AI can't sacrifice
+    /// an opponent's permanent to draw (CR 701.21a): each keeps the hold.
+    #[test]
+    fn an_opponent_s_draw_the_ai_may_activate_releases_the_hold() {
+        use engine::game::scenario::P1;
+        use engine::types::mana::ManaColor;
+
+        const GOAT: &str = "{1}: Draw a card. Gain control of this creature and put a -1/-1 counter on it. Only your opponents may activate this ability and only as a sorcery.";
+        let with_opposing = |lands: &[ManaColor], creature: bool, text: &'static str| {
+            top_access_verdict(
+                lands,
+                |scenario| {
+                    if creature {
+                        scenario.add_creature_from_oracle(P1, "Oft-Nabbed Goat", 1, 1, text);
+                    } else {
+                        scenario.add_artifact_from_oracle(P1, "Shared Relic", text);
+                    }
+                },
+                20,
+            )
+        };
+        let both = [ManaColor::Black, ManaColor::Red];
+        assert_eq!(with_opposing(&both, true, GOAT), "tutor_score");
+        assert_eq!(
+            with_opposing(&[ManaColor::Black], true, GOAT),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_opposing(&both, false, "{1}: Draw a card."),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_opposing(
+                &both,
+                false,
+                "{1}: Draw a card.\n{1}: You gain 1 life. Any player may activate this ability."
+            ),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_opposing(
+                &both,
+                false,
+                "{1}: You gain 1 life. Any player may activate this ability.\n{1}: Draw a card. Any player may activate this ability."
+            ),
+            "tutor_score"
+        );
+        assert_eq!(
+            with_opposing(
+                &both,
+                false,
+                "{1}, Sacrifice this artifact: Draw a card. Any player may activate this ability."
+            ),
+            "tutor_hold_for_next_draw"
         );
     }
 

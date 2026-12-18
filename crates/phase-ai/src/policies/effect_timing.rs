@@ -1,13 +1,17 @@
 use engine::ai_support::current_target_selection_targets;
+use engine::database::synthesis::KeywordTriggerInstaller;
 use engine::game::casting::{
-    activation_cost_before_target_selection, display_alternative_spell_casts, display_spell_cost,
-    spell_objects_available_to_cast,
+    activation_cost_before_target_selection,
+    activation_source_and_activator_are_structurally_eligible, display_alternative_spell_casts,
+    display_spell_cost, object_permits_non_controller_activation, spell_objects_available_to_cast,
 };
 use engine::game::combat::{
     attacker_blockability_in_maximum_free_declaration, attacker_declaration_pending_for,
     defending_player_for_attacker, is_on_attacking_team, MaximumBlockDeclarationBlockability,
 };
-use engine::game::combat::{has_summoning_sickness, AttackTarget};
+use engine::game::combat::{
+    defending_player_for_target, has_summoning_sickness, AttackTarget, AttackerInfo, CombatState,
+};
 use engine::game::commander::commander_tax;
 use engine::game::filter::{
     matches_target_filter, player_matches_target_filter_in_state, FilterContext,
@@ -16,12 +20,14 @@ use engine::game::functioning_abilities::active_trigger_definitions;
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
+use engine::game::restrictions::ability_confined_to_sorcery_timing;
 use engine::game::{players, turn_control};
 use engine::types::ability::{
     AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
     ContinuousModification, DamageKindFilter, DoublePTMode, Duration, Effect, FilterProp,
     GameRestriction, ProhibitedActivity, PtValue, ResolvedAbility, RestrictionExpiry,
-    RestrictionPlayerScope, StaticDefinition, TargetFilter, TargetRef, TriggerDefinition,
+    RestrictionPlayerScope, StaticDefinition, TargetFilter, TargetRef, TriggerCondition,
+    TriggerDefinition,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::{CardType, CoreType};
@@ -31,7 +37,7 @@ use engine::types::keywords::Keyword;
 use engine::types::mana::{ManaColor, ManaCost};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
-use engine::types::triggers::TriggerMode;
+use engine::types::triggers::{AttackTargetFilter, TriggerMode};
 use engine::types::zones::Zone;
 
 use crate::ability_chain::collect_chain_effects;
@@ -50,8 +56,8 @@ use super::registry::{
     DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy, STRONG_MAX,
 };
 use super::ritual_sink::{
-    activation_mana_value, too_large_to_scan_per_offer, ProbeBudget, MAX_SINK_SCAN_OBJECTS,
-    MAX_STACK_SCAN,
+    activation_mana_value, sacrifices_a_source_the_ai_does_not_control,
+    too_large_to_scan_per_offer, ProbeBudget, MAX_SINK_SCAN_OBJECTS, MAX_STACK_SCAN,
 };
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
@@ -250,13 +256,16 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 ///   Prototype, Evoke, Adventure/Omen, Split/MDFC back face) — whose effective
 ///   cost fits within what `mana_capacity` leaves after `display_spell_cost`
 ///   and whose timing is castable now (CR 307.1, CR 304.1, CR 702.8a), and no
-///   non-mana activated ability on the AI's battlefield whose mana cost fits;
+///   non-mana activated ability whose mana cost fits on the AI's battlefield
+///   or on another player's permanent that lets the AI activate it (CR 602.2,
+///   [`activation_fits`]);
 /// * no meaningful attack ([`is_meaningful_attack`]) in progress
 ///   (`DeclareAttackers` / `DeclareBlockers`, or `CombatDamage` before regular
 ///   combat damage is dealt: CR 510.4) or still to come before combat (from
 ///   untapped creatures that can attack: CR 302.6), counting only the payoffs
 ///   of the attack's [`CombatStage`] still ahead;
-/// * no cast payoff on the AI's battlefield.
+/// * no cast payoff on the AI's battlefield; another player's permanent the
+///   AI may activate is no cast payoff of the AI's.
 ///
 /// Card-local class check first; then reads `mana_capacity`,
 /// `display_spell_cost`, and `display_alternative_spell_casts`, checks hand,
@@ -409,15 +418,18 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
             ) || (ctx.state.phase == Phase::CombatDamage && !combat.regular_damage_done))
     });
     if let Some(combat) = attacking_now {
-        let attackers = combat
-            .attackers
-            .iter()
-            .filter_map(|attacker| ctx.state.objects.get(&attacker.object_id));
         let stage = if ctx.state.phase == Phase::DeclareAttackers {
             CombatStage::AttackersDeclared
         } else {
             CombatStage::BlockersDeclared
         };
+        let attackers = combat.attackers.iter().filter_map(|info| {
+            let attacker = ctx.state.objects.get(&info.object_id)?;
+            Some((
+                attacker,
+                DamageReach::in_combat(ctx.state, combat, info, attacker),
+            ))
+        });
         match is_meaningful_attack(ctx, attackers, stage, &scans) {
             None => return neutral("cast_prohibition_unassessed"),
             Some(true) => return neutral("cast_prohibition_covers_attack"),
@@ -440,7 +452,8 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
                 && !object.tapped
                 && object.card_types.core_types.contains(&CoreType::Creature)
                 && !has_summoning_sickness(object)
-        });
+        })
+        .map(|object| (object, DamageReach::before_attacks(object)));
     match is_meaningful_attack(ctx, potential_attackers, CombatStage::BeforeAttacks, &scans) {
         None => return neutral("cast_prohibition_unassessed"),
         Some(true) => return neutral("cast_prohibition_covers_attack"),
@@ -451,17 +464,24 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|object| object.controller == ctx.ai_player)
+        .filter(|object| {
+            object.controller == ctx.ai_player
+                || object_permits_non_controller_activation(ctx.state, ctx.ai_player, object)
+        })
     {
         if !scans.take(ctx) {
             return neutral("cast_prohibition_unassessed");
         }
-        if object.abilities.iter().enumerate().any(|(index, ability)| {
-            activation_fits(ctx, object.id, index, ability, reach, main_phase)
-        }) {
+        if object
+            .abilities
+            .iter()
+            .enumerate()
+            .any(|(index, ability)| activation_fits(ctx, object, index, ability, reach, main_phase))
+        {
             return neutral("cast_prohibition_follow_up");
         }
-        if object_pays_off_casts(object) {
+        // CR 603.2: a cast payoff's trigger is its controller's.
+        if object.controller == ctx.ai_player && object_pays_off_casts(object) {
             return neutral("cast_prohibition_cast_payoff");
         }
     }
@@ -507,29 +527,128 @@ enum CombatStage {
     BlockersDeclared,
 }
 
+/// Where an attacker's combat damage still to come can go (CR 510.1).
+struct DamageReach {
+    /// The combat damage it has left to deal ([`combat_damage_left`]).
+    dealt: i32,
+    /// How much of it a player is dealt: all of it while it is unblocked and
+    /// attacks a player; once blocked, only what trample carries past lethal
+    /// damage to its blockers (CR 702.19b), and otherwise none (CR 510.1c);
+    /// none when it attacks a planeswalker or battle.
+    to_player: i32,
+    /// What it attacks, once declared (CR 508.1b); before that, an opponent
+    /// of the AI's choosing.
+    attack_target: Option<AttackTarget>,
+    /// The permanents its damage reaches: its blockers still on the
+    /// battlefield once it is blocked, or the planeswalker or battle it
+    /// attacks while unblocked.
+    permanents: Vec<ObjectId>,
+}
+
+impl DamageReach {
+    /// Before attackers are declared: all of it, at an opponent.
+    fn before_attacks(attacker: &GameObject) -> Self {
+        let dealt = combat_damage_of(attacker);
+        Self {
+            dealt,
+            to_player: dealt,
+            attack_target: None,
+            permanents: Vec::new(),
+        }
+    }
+
+    /// For `info`, an attacker of the current combat: blocked or not (CR
+    /// 509.1h), and what it attacks.
+    fn in_combat(
+        state: &GameState,
+        combat: &CombatState,
+        info: &AttackerInfo,
+        attacker: &GameObject,
+    ) -> Self {
+        let dealt = combat_damage_left(attacker, combat.first_strike_done);
+        let blockers: Vec<&GameObject> = if info.blocked {
+            combat
+                .blocker_assignments
+                .get(&info.object_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| state.objects.get(id))
+                .filter(|blocker| blocker.zone == Zone::Battlefield)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let to_player = match info.attack_target {
+            AttackTarget::Player(_) if !info.blocked => dealt,
+            AttackTarget::Player(_) if attacker.has_keyword(&Keyword::Trample) => {
+                let deathtouch = attacker.has_keyword(&Keyword::Deathtouch);
+                let lethal = blockers.iter().fold(0i32, |sum, blocker| {
+                    sum.saturating_add(lethal_damage_to(blocker, deathtouch))
+                });
+                dealt.saturating_sub(lethal).max(0)
+            }
+            AttackTarget::Player(_) | AttackTarget::Planeswalker(_) | AttackTarget::Battle(_) => 0,
+        };
+        let permanents = match info.attack_target {
+            _ if info.blocked => blockers.iter().map(|blocker| blocker.id).collect(),
+            AttackTarget::Planeswalker(id) | AttackTarget::Battle(id) => vec![id],
+            AttackTarget::Player(_) => Vec::new(),
+        };
+        Self {
+            dealt,
+            to_player,
+            attack_target: Some(info.attack_target),
+            permanents,
+        }
+    }
+
+    /// The player it attacks, once declared.
+    fn defender(&self) -> Option<PlayerId> {
+        match self.attack_target {
+            Some(AttackTarget::Player(player)) => Some(player),
+            _ => None,
+        }
+    }
+}
+
+/// CR 702.19b + CR 702.2c: the damage `blocker` must be assigned before a
+/// trampler's excess goes on: what its toughness has left past damage
+/// already marked, or 1 from a deathtouch source.
+fn lethal_damage_to(blocker: &GameObject, deathtouch: bool) -> i32 {
+    let left = blocker
+        .toughness
+        .unwrap_or(0)
+        .saturating_sub(i32::try_from(blocker.damage_marked).unwrap_or(i32::MAX))
+        .max(0);
+    if deathtouch {
+        left.min(1)
+    } else {
+        left
+    }
+}
+
 /// Whether these attackers are pressure worth a prohibition's cover: two or
-/// more of them, at least [`MEANINGFUL_ATTACK_DAMAGE`] total combat damage,
-/// enough damage to take an opponent's last life (CR 119.6 + CR 704.5a), or a
-/// lone attacker whose attack still pays off at `stage`
+/// more of them, at least [`MEANINGFUL_ATTACK_DAMAGE`] total combat damage
+/// left to deal, enough to take an opponent's last life (CR 119.6 + CR
+/// 704.5a), or a lone attacker whose attack still pays off at `stage`
 /// ([`lone_attack_pays_off`]). A lone one-power creature with nothing riding
-/// on its attack is not; the card would be spent to protect almost nothing. A
-/// double striker counts its power twice (CR 702.4b: it deals damage in both
-/// combat damage steps). `None` once `scans` runs out.
+/// on its attack is not; the card would be spent to protect almost nothing.
+/// `None` once `scans` runs out.
 fn is_meaningful_attack<'a>(
     ctx: &PolicyContext<'_>,
-    attackers: impl Iterator<Item = &'a GameObject>,
+    attackers: impl Iterator<Item = (&'a GameObject, DamageReach)>,
     stage: CombatStage,
     scans: &ProbeBudget,
 ) -> Option<bool> {
     let mut count = 0usize;
     let mut damage = 0i32;
     let mut lone = None;
-    for attacker in attackers {
+    for (attacker, reach) in attackers {
         count += 1;
-        damage = damage.saturating_add(combat_damage_of(attacker));
-        lone = Some(attacker);
+        damage = damage.saturating_add(reach.dealt);
+        lone = Some((attacker, reach));
     }
-    let Some(attacker) = lone else {
+    let Some((attacker, reach)) = lone else {
         return Some(false);
     };
     if count >= 2
@@ -541,25 +660,25 @@ fn is_meaningful_attack<'a>(
     {
         return Some(true);
     }
-    lone_attack_pays_off(ctx, attacker, stage, scans)
+    lone_attack_pays_off(ctx, attacker, &reach, stage, scans)
 }
 
 /// Whether a lone `attacker` gains something at `stage` beyond its combat
 /// damage's life loss: a keyword of its own ([`attacker_keyword_pays_off`]),
-/// lethal commander damage, Exalted on a permanent the AI controls before
-/// attackers are declared (CR 702.83a + CR 702.83b: it attacks alone), or a
-/// trigger the attack fires on a permanent the AI controls or on the attacker
-/// ([`trigger_pays_off_attack`], CR 603.2). One of `scans` per permanent read;
-/// `None` once it runs out.
+/// lethal commander damage to the player it can still hit, Exalted on a
+/// permanent the AI controls before attackers are declared (CR 702.83a + CR
+/// 702.83b: it attacks alone), or a trigger the attack fires on a permanent
+/// the AI controls or on the attacker ([`trigger_pays_off_attack`], CR
+/// 603.2). One of `scans` per permanent read; `None` once it runs out.
 fn lone_attack_pays_off(
     ctx: &PolicyContext<'_>,
     attacker: &GameObject,
+    reach: &DamageReach,
     stage: CombatStage,
     scans: &ProbeBudget,
 ) -> Option<bool> {
-    let dealt = combat_damage_of(attacker);
-    if attacker_keyword_pays_off(ctx, attacker, stage, dealt)
-        || (dealt > 0 && commander_damage_is_lethal(ctx, attacker, dealt))
+    if attacker_keyword_pays_off(ctx, attacker, stage, reach)
+        || commander_damage_is_lethal(ctx, attacker, reach)
     {
         return Some(true);
     }
@@ -577,7 +696,8 @@ fn lone_attack_pays_off(
             return Some(true);
         }
         if active_trigger_definitions(ctx.state, source).any(|active| {
-            trigger_pays_off_attack(ctx, source, active.definition, attacker, stage, dealt)
+            !installed_by_a_weighed_keyword(source, active.definition)
+                && trigger_pays_off_attack(ctx, source, active.definition, attacker, stage, reach)
         }) {
             return Some(true);
         }
@@ -588,20 +708,28 @@ fn lone_attack_pays_off(
 /// Whether one of `attacker`'s own keywords pays off at `stage`:
 /// * before attackers are declared, a "whenever this creature attacks"
 ///   keyword: Annihilator (CR 702.86a), Melee (CR 702.121a), Mobilize
-///   (CR 702.181a), Dethrone against an opponent with the most life
-///   (CR 702.105a), and Myriad beside a second opponent (CR 702.116a);
+///   (CR 702.181a), Dethrone against an opponent with the most life, tied
+///   included (CR 702.105a), and Myriad beside a second opponent
+///   (CR 702.116a);
 /// * before blockers are declared, a block or unblocked keyword: Afflict
 ///   (CR 702.130a), Bushido (CR 702.45a), Flanking (CR 702.25a), and Frenzy
 ///   (CR 702.68a);
-/// * while it deals combat damage (CR 510.1a: none at zero power, so nothing
-///   triggers, CR 120.8), a keyword riding on that damage: infect
+/// * while it deals a player combat damage (CR 510.1a: none at zero power,
+///   so nothing triggers, CR 120.8), a keyword riding on that damage: infect
 ///   (CR 702.90b), toxic (CR 702.164c), Poisonous (CR 702.70a), Ingest
 ///   (CR 702.115a), and Renown before it is renowned (CR 702.112a).
+///
+/// Alone, Battle cry pumps no other attacker (CR 702.91a), Mentor has no
+/// other attacker with less power to target (CR 702.134a), Training no other
+/// attacker with greater power (CR 702.149a), Enlist no creature left
+/// untapped beside it that could attack (CR 702.154a), Provoke only forces a
+/// block (CR 702.39a), and Rampage pumps only past a first blocker
+/// (CR 702.23a): none of them pays off.
 fn attacker_keyword_pays_off(
     ctx: &PolicyContext<'_>,
     attacker: &GameObject,
     stage: CombatStage,
-    dealt: i32,
+    reach: &DamageReach,
 ) -> bool {
     let opponents = players::opponents(ctx.state, ctx.ai_player);
     let life = |player: PlayerId| ctx.state.players.get(player.0 as usize).map(|p| p.life);
@@ -610,6 +738,7 @@ fn attacker_keyword_pays_off(
         .chain(std::iter::once(&ctx.ai_player))
         .filter_map(|player| life(*player))
         .max();
+    let hits_player = reach.to_player > 0;
     attacker.keywords.iter().any(|keyword| match keyword {
         Keyword::Annihilator(_) | Keyword::Melee | Keyword::Mobilize(_) => {
             stage == CombatStage::BeforeAttacks
@@ -624,29 +753,83 @@ fn attacker_keyword_pays_off(
         Keyword::Afflict(_) | Keyword::Bushido(_) | Keyword::Flanking | Keyword::Frenzy(_) => {
             stage != CombatStage::BlockersDeclared
         }
-        Keyword::Infect | Keyword::Toxic(_) | Keyword::Poisonous(_) | Keyword::Ingest => dealt > 0,
-        Keyword::Renown(_) => dealt > 0 && !attacker.is_renowned,
+        Keyword::Infect | Keyword::Toxic(_) | Keyword::Poisonous(_) | Keyword::Ingest => {
+            hits_player
+        }
+        Keyword::Renown(_) => hits_player && !attacker.is_renowned,
+        Keyword::Battlecry
+        | Keyword::Mentor
+        | Keyword::Training
+        | Keyword::Enlist
+        | Keyword::Provoke
+        | Keyword::Rampage(_) => false,
         _ => false,
     })
 }
 
+/// Whether `trigger` is one a keyword of `source`'s installs whose payoff
+/// [`attacker_keyword_pays_off`] or the Exalted check already weighs, so it
+/// is not read again as a trigger (CR 702.86a, CR 702.91a and the others
+/// listed there are triggered abilities the engine installs from the
+/// keyword).
+fn installed_by_a_weighed_keyword(source: &GameObject, trigger: &TriggerDefinition) -> bool {
+    source
+        .keywords
+        .iter()
+        .filter(|keyword| {
+            matches!(
+                keyword,
+                Keyword::Annihilator(_)
+                    | Keyword::Melee
+                    | Keyword::Mobilize(_)
+                    | Keyword::Dethrone
+                    | Keyword::Myriad
+                    | Keyword::Afflict(_)
+                    | Keyword::Bushido(_)
+                    | Keyword::Flanking
+                    | Keyword::Frenzy(_)
+                    | Keyword::Poisonous(_)
+                    | Keyword::Ingest
+                    | Keyword::Renown(_)
+                    | Keyword::Exalted
+                    | Keyword::Battlecry
+                    | Keyword::Mentor
+                    | Keyword::Training
+                    | Keyword::Enlist
+                    | Keyword::Provoke
+                    | Keyword::Rampage(_)
+            )
+        })
+        .any(|keyword| KeywordTriggerInstaller::trigger_matches_keyword_kind(trigger, keyword))
+}
+
 /// Whether `trigger`, functioning on `source`, fires for a lone `attacker`'s
-/// attack at or after `stage`:
+/// attack at or after `stage`, and its condition holds for that attack
+/// ([`lone_attack_condition`]):
 /// * an attack trigger (CR 508.3a, CR 508.3b, CR 508.3d) only before
 ///   attackers are declared ([`attack_trigger_fires`]);
 /// * a blocked or unblocked trigger (CR 509.3c, CR 509.3d, CR 509.1h) only
 ///   before blockers are declared, for an attacker its filter admits — or
-///   with no filter, the source itself;
-/// * a combat-damage trigger only when the attacker deals damage (CR 510.1a +
-///   CR 120.8), from a source its filter admits, to an opponent.
+///   with no filter, the source itself — attacking a target its
+///   attack-target filter admits ([`attacked_target_fits`]);
+/// * a combat-damage trigger only when the attacker's damage reaches a
+///   recipient its filter admits, in an amount it admits
+///   ([`damage_trigger_fires`]), from a source its filter admits.
 fn trigger_pays_off_attack(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
     trigger: &TriggerDefinition,
     attacker: &GameObject,
     stage: CombatStage,
-    dealt: i32,
+    reach: &DamageReach,
 ) -> bool {
+    if trigger
+        .condition
+        .as_ref()
+        .is_some_and(|condition| lone_attack_condition(condition) != Some(true))
+    {
+        return false;
+    }
     let context = FilterContext::from_source(ctx.state, source.id);
     let admits_attacker =
         |filter: &TargetFilter| matches_target_filter(ctx.state, attacker.id, filter, &context);
@@ -660,8 +843,12 @@ fn trigger_pays_off_attack(
             stage == CombatStage::BeforeAttacks
                 && attack_trigger_fires(ctx, source, trigger, attacker)
         }
-        TriggerMode::YouAttackUnblocked
-        | TriggerMode::AttackerBlocked
+        TriggerMode::YouAttackUnblocked => {
+            stage != CombatStage::BlockersDeclared
+                && trigger.valid_card.as_ref().is_none_or(admits_attacker)
+                && attacked_target_fits(ctx, source, trigger, reach.attack_target, true)
+        }
+        TriggerMode::AttackerBlocked
         | TriggerMode::AttackerBlockedOnce
         | TriggerMode::AttackerBlockedByCreature
         | TriggerMode::AttackerUnblocked
@@ -669,21 +856,162 @@ fn trigger_pays_off_attack(
         | TriggerMode::BecomesBlocked
         | TriggerMode::BlocksOrBecomesBlocked => {
             stage != CombatStage::BlockersDeclared
-                && trigger.valid_card.as_ref().map_or(
-                    source.id == attacker.id || trigger.mode == TriggerMode::YouAttackUnblocked,
-                    admits_attacker,
-                )
-                && (trigger.mode != TriggerMode::YouAttackUnblocked
-                    || opponent_fits(ctx, source, trigger.valid_target.as_ref()))
+                && trigger
+                    .valid_card
+                    .as_ref()
+                    .map_or(source.id == attacker.id, admits_attacker)
+                && attacked_target_fits(ctx, source, trigger, reach.attack_target, false)
         }
         TriggerMode::DamageDone
         | TriggerMode::DamageDoneOnce
         | TriggerMode::DamageDealtOnce
         | TriggerMode::DamageDoneOnceByController => {
-            dealt > 0
-                && trigger.damage_kind != DamageKindFilter::NoncombatOnly
+            trigger.damage_kind != DamageKindFilter::NoncombatOnly
                 && trigger.valid_source.as_ref().is_none_or(admits_attacker)
-                && opponent_fits(ctx, source, trigger.valid_target.as_ref())
+                && damage_trigger_fires(ctx, source, trigger, reach, &context)
+        }
+        _ => false,
+    }
+}
+
+/// CR 603.4: whether `condition` holds when a creature attacks alone. A
+/// count of the other attackers reads the lone attack (CR 506.5: there are
+/// none), and "and", "or", "not" and an event-time reading combine such
+/// counts. Any other condition reads something the attack can't settle
+/// beforehand: `None`, and the trigger is not counted.
+fn lone_attack_condition(condition: &TriggerCondition) -> Option<bool> {
+    match condition {
+        TriggerCondition::MinCoAttackers { minimum, .. } => Some(*minimum == 0),
+        TriggerCondition::Not { condition } => lone_attack_condition(condition).map(|holds| !holds),
+        TriggerCondition::EventTime { condition } => lone_attack_condition(condition),
+        TriggerCondition::And { conditions } => {
+            let mut all = Some(true);
+            for holds in conditions.iter().map(lone_attack_condition) {
+                match holds {
+                    Some(false) => return Some(false),
+                    None => all = None,
+                    Some(true) => {}
+                }
+            }
+            all
+        }
+        TriggerCondition::Or { conditions } => {
+            let mut any = Some(false);
+            for holds in conditions.iter().map(lone_attack_condition) {
+                match holds {
+                    Some(true) => return Some(true),
+                    None => any = None,
+                    Some(false) => {}
+                }
+            }
+            any
+        }
+        _ => None,
+    }
+}
+
+/// CR 510.1a + CR 120.8: whether a combat-damage `trigger` on `source` fires
+/// for the damage in `reach`: a player it can still hit (an opponent before
+/// attackers are declared, then the player it attacks), dealt more than 0,
+/// or a permanent its damage reaches, each matching the trigger's recipient
+/// filter, in an amount its threshold admits (CR 120.1 + CR 603.2c).
+fn damage_trigger_fires(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    trigger: &TriggerDefinition,
+    reach: &DamageReach,
+    context: &FilterContext<'_>,
+) -> bool {
+    let amount_fits = |amount: i32| {
+        amount > 0
+            && trigger.damage_amount.as_ref().is_none_or(|amount_filter| {
+                amount_filter.comparator.evaluate(
+                    amount,
+                    i32::try_from(amount_filter.threshold).unwrap_or(i32::MAX),
+                )
+            })
+    };
+    let player_hit = amount_fits(reach.to_player)
+        && match reach.defender() {
+            Some(defender) => trigger.valid_target.as_ref().is_none_or(|filter| {
+                player_matches_target_filter_in_state(
+                    ctx.state,
+                    filter,
+                    defender,
+                    Some(source.controller),
+                    Some(source.id),
+                )
+            }),
+            None => opponent_fits(ctx, source, trigger.valid_target.as_ref()),
+        };
+    let permanent_hit = amount_fits(reach.dealt)
+        && reach.permanents.iter().any(|permanent| {
+            trigger
+                .valid_target
+                .as_ref()
+                .is_none_or(|filter| matches_target_filter(ctx.state, *permanent, filter, context))
+        });
+    player_hit || permanent_hit
+}
+
+/// CR 508.1b + CR 509.1h: whether a blocked or unblocked trigger's
+/// attack-target filter ("attacks a player and isn't blocked") admits what
+/// the attacker attacks: once declared, that target; before, an opponent.
+/// With `reads_defender`, for "attack [a player] and aren't blocked", the
+/// trigger's player filter must also admit the defending player.
+fn attacked_target_fits(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    trigger: &TriggerDefinition,
+    attack_target: Option<AttackTarget>,
+    reads_defender: bool,
+) -> bool {
+    let fits = |target: AttackTarget| {
+        trigger
+            .attack_target_filter
+            .as_ref()
+            .is_none_or(|filter| attack_target_admits(ctx, filter, target))
+            && (!reads_defender
+                || trigger.valid_target.as_ref().is_none_or(|filter| {
+                    defending_player_for_target(ctx.state, target).is_some_and(|defender| {
+                        player_matches_target_filter_in_state(
+                            ctx.state,
+                            filter,
+                            defender,
+                            Some(source.controller),
+                            Some(source.id),
+                        )
+                    })
+                }))
+    };
+    match attack_target {
+        Some(target) => fits(target),
+        None => players::opponents(ctx.state, ctx.ai_player)
+            .into_iter()
+            .any(|opponent| fits(AttackTarget::Player(opponent))),
+    }
+}
+
+/// CR 508.1b + CR 508.3a: whether a trigger's attack-target filter admits an
+/// attack on `target`, as the engine's attack matcher reads it: a player, a
+/// planeswalker, either, a battle (CR 310.5), or the monarch (CR 725.1).
+/// A filter naming a planeswalker subtype, or one that only restricts attacks,
+/// admits none.
+fn attack_target_admits(
+    ctx: &PolicyContext<'_>,
+    filter: &AttackTargetFilter,
+    target: AttackTarget,
+) -> bool {
+    match (filter, target) {
+        (AttackTargetFilter::Player, AttackTarget::Player(_))
+        | (AttackTargetFilter::Planeswalker { subtype: None }, AttackTarget::Planeswalker(_))
+        | (
+            AttackTargetFilter::PlayerOrPlaneswalker,
+            AttackTarget::Player(_) | AttackTarget::Planeswalker(_),
+        )
+        | (AttackTargetFilter::Battle, AttackTarget::Battle(_)) => true,
+        (AttackTargetFilter::Monarch, AttackTarget::Player(player)) => {
+            ctx.state.monarch == Some(player)
         }
         _ => false,
     }
@@ -693,8 +1021,9 @@ fn trigger_pays_off_attack(
 /// fires when the AI declares `attacker` alone against an opponent. "Whenever
 /// you attack" reads the attacking player against its player scope (CR 109.5:
 /// with none, the source's controller), "whenever [a player] is attacked"
-/// reads an opponent, and every other shape goes through the engine's
-/// per-attack matcher (`attack_trigger_matches_attack`).
+/// reads that opponent, each with the trigger's attack-target filter
+/// ([`attack_target_admits`]), and every other shape goes through the
+/// engine's per-attack matcher (`attack_trigger_matches_attack`).
 fn attack_trigger_fires(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
@@ -715,37 +1044,46 @@ fn attack_trigger_fires(
             Some(source.id),
         )
     };
-    if trigger.mode == TriggerMode::YouAttack {
-        return attacker_fits
-            && trigger
-                .valid_target
-                .as_ref()
-                .map_or(attacker.controller == source.controller, |scope| {
-                    player_fits(scope, attacker.controller)
-                });
-    }
-    if let Some(scope) = trigger
+    let player_scope = trigger
         .valid_source
         .as_ref()
-        .filter(|filter| filter.is_player_scope())
-    {
-        return attacker_fits && player_fits(scope, attacker.controller);
-    }
-    if trigger.valid_card.is_none() && trigger.valid_source.is_none() {
-        if let Some(attacked) = trigger.valid_target.as_ref() {
-            return opponent_fits(ctx, source, Some(attacked));
-        }
-    }
+        .filter(|filter| filter.is_player_scope());
+    let attacked_scope = trigger
+        .valid_target
+        .as_ref()
+        .filter(|_| trigger.valid_card.is_none() && trigger.valid_source.is_none());
     players::opponents(ctx.state, ctx.ai_player)
         .into_iter()
         .any(|opponent| {
-            engine::game::triggers::attack_trigger_matches_attack(
-                ctx.state,
-                source,
-                trigger,
-                attacker.id,
-                AttackTarget::Player(opponent),
-            )
+            let target = AttackTarget::Player(opponent);
+            let target_fits = || {
+                trigger
+                    .attack_target_filter
+                    .as_ref()
+                    .is_none_or(|filter| attack_target_admits(ctx, filter, target))
+            };
+            if trigger.mode == TriggerMode::YouAttack {
+                attacker_fits
+                    && target_fits()
+                    && trigger
+                        .valid_target
+                        .as_ref()
+                        .map_or(attacker.controller == source.controller, |scope| {
+                            player_fits(scope, attacker.controller)
+                        })
+            } else if let Some(scope) = player_scope {
+                attacker_fits && target_fits() && player_fits(scope, attacker.controller)
+            } else if let Some(attacked) = attacked_scope {
+                target_fits() && player_fits(attacked, opponent)
+            } else {
+                engine::game::triggers::attack_trigger_matches_attack(
+                    ctx.state,
+                    source,
+                    trigger,
+                    attacker.id,
+                    target,
+                )
+            }
         })
 }
 
@@ -771,12 +1109,23 @@ fn opponent_fits(
         })
 }
 
-/// CR 903.10a: whether `dealt` combat damage from commander `attacker` brings
-/// an opponent to 21 damage from it.
-fn commander_damage_is_lethal(ctx: &PolicyContext<'_>, attacker: &GameObject, dealt: i32) -> bool {
+/// CR 903.10a: whether the combat damage commander `attacker` can still deal
+/// a player brings the player it attacks (before attackers are declared, an
+/// opponent) to 21 damage from it.
+fn commander_damage_is_lethal(
+    ctx: &PolicyContext<'_>,
+    attacker: &GameObject,
+    reach: &DamageReach,
+) -> bool {
     attacker.is_commander
+        && reach.to_player > 0
         && players::opponents(ctx.state, ctx.ai_player)
             .into_iter()
+            .filter(|opponent| {
+                reach
+                    .defender()
+                    .is_none_or(|defender| defender == *opponent)
+            })
             .any(|opponent| {
                 let taken = ctx
                     .state
@@ -784,19 +1133,36 @@ fn commander_damage_is_lethal(ctx: &PolicyContext<'_>, attacker: &GameObject, de
                     .iter()
                     .filter(|entry| entry.player == opponent && entry.commander == attacker.id)
                     .fold(0u32, |sum, entry| sum.saturating_add(entry.damage));
-                taken.saturating_add(dealt.unsigned_abs()) >= COMMANDER_DAMAGE_TO_LOSE
+                taken.saturating_add(reach.to_player.unsigned_abs()) >= COMMANDER_DAMAGE_TO_LOSE
             })
 }
 
 /// CR 903.10a: combat damage from one commander that makes a player lose.
 const COMMANDER_DAMAGE_TO_LOSE: u32 = 21;
 
+/// All the combat damage `attacker` deals this combat: a double striker
+/// counts its power twice (CR 702.4b: it deals damage in both combat damage
+/// steps).
 fn combat_damage_of(attacker: &GameObject) -> i32 {
     let power = attacker.power.unwrap_or(0).max(0);
     if attacker.has_keyword(&Keyword::DoubleStrike) {
         power.saturating_mul(2)
     } else {
         power
+    }
+}
+
+/// The combat damage `attacker` has left to deal: once the first-strike
+/// combat damage step is done, a creature with first strike but not double
+/// strike deals none in the regular one (CR 702.7b + CR 510.4).
+fn combat_damage_left(attacker: &GameObject, first_strike_done: bool) -> i32 {
+    if first_strike_done
+        && attacker.has_keyword(&Keyword::FirstStrike)
+        && !attacker.has_keyword(&Keyword::DoubleStrike)
+    {
+        0
+    } else {
+        combat_damage_of(attacker)
     }
 }
 
@@ -1347,19 +1713,31 @@ fn filter_requires_color(filter: &TargetFilter) -> bool {
     }
 }
 
-/// A non-mana activated ability (CR 605.1a) whose effective mana cost from
+/// A non-mana activated ability (CR 605.1a) of `source` that the AI may
+/// activate (CR 602.2: the engine's check of who may activate it and from
+/// which zone), whose effective mana cost from
 /// `activation_cost_before_target_selection` (CR 601.2f + CR 602.2b) fits in
-/// `reach` and which may be activated in this window (CR 602.5d: "activate only
-/// as a sorcery" needs a main phase of the AI's own turn).
+/// `reach`, which may be activated in this window (CR 602.5d: "activate only
+/// as a sorcery" needs a main phase of the AI's own turn, unless the engine
+/// finds an effect lets the AI activate it as an instant), and which doesn't
+/// sacrifice another player's permanent (CR 701.21a).
 fn activation_fits(
     ctx: &PolicyContext<'_>,
-    source_id: ObjectId,
+    source: &GameObject,
     index: usize,
     ability: &AbilityDefinition,
     reach: u32,
     main_phase: bool,
 ) -> bool {
-    if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
+    if ability.kind != AbilityKind::Activated
+        || is_mana_ability(ability)
+        || !activation_source_and_activator_are_structurally_eligible(
+            ctx.state,
+            ctx.ai_player,
+            source.id,
+            ability,
+        )
+    {
         return false;
     }
     if !main_phase
@@ -1367,15 +1745,19 @@ fn activation_fits(
             .activation_restrictions
             .iter()
             .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery))
+        && ability_confined_to_sorcery_timing(ctx.state, ctx.ai_player, source.id, index)
     {
         return false;
     }
     let effective_mana = if ability.cost.is_some() {
         let Some(cost) =
-            activation_cost_before_target_selection(ctx.state, ctx.ai_player, source_id, index)
+            activation_cost_before_target_selection(ctx.state, ctx.ai_player, source.id, index)
         else {
             return false;
         };
+        if sacrifices_a_source_the_ai_does_not_control(ctx, source, &cost) {
+            return false;
+        }
         activation_mana_value(&cost).unwrap_or(0)
     } else {
         0
@@ -7690,5 +8072,598 @@ mod cast_prohibition_tests {
             kind(&verdict(&state, silence)),
             "cast_prohibition_unassessed"
         );
+    }
+
+    /// CR 602.2 + CR 113.8: an opponent's permanent whose draw the AI may
+    /// activate is a follow-up when the lands pay it beside the prohibition:
+    /// a Plains and a Mountain do, one Plains doesn't, and a sorcery-speed
+    /// one doesn't in the end step (CR 602.5d). A draw only its controller may
+    /// activate, even beside one the AI may, or one that sacrifices the
+    /// opponent's permanent (CR 701.21a), is no follow-up of the AI's; nor is
+    /// the opponent's cast payoff, whose trigger is its own (CR 603.2).
+    #[test]
+    fn an_opponent_s_activation_the_ai_may_use_is_a_follow_up() {
+        const GOAT: &str = "{1}: Draw a card. Gain control of this creature and put a -1/-1 counter on it. Only your opponents may activate this ability and only as a sorcery.";
+        let kind_in =
+            |phase: Phase, mountain: bool, creature: bool, owner: PlayerId, text: &'static str| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(phase);
+                scenario.add_basic_land(P0, ManaColor::White);
+                if mountain {
+                    scenario.add_basic_land(P0, ManaColor::Red);
+                }
+                let silence = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                    .with_mana_cost(white(0))
+                    .id();
+                if creature {
+                    scenario
+                        .add_creature_from_oracle(owner, "Oft-Nabbed Goat", 1, 1, text)
+                        .with_summoning_sickness();
+                } else {
+                    scenario.add_artifact_from_oracle(owner, "Shared Relic", text);
+                }
+                let state = scenario.build().state().clone();
+                kind(&verdict(&state, silence)).to_string()
+            };
+        let kind_with = |mountain: bool, creature: bool, text: &'static str| {
+            kind_in(Phase::PreCombatMain, mountain, creature, P1, text)
+        };
+        assert_eq!(kind_with(true, true, GOAT), "cast_prohibition_follow_up");
+        assert_eq!(kind_with(false, true, GOAT), "cast_prohibition_empty_turn");
+        assert_eq!(
+            kind_with(true, false, "{1}: Draw a card."),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            kind_with(
+                true,
+                false,
+                "{1}, Sacrifice this artifact: Draw a card. Any player may activate this ability."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            kind_with(
+                true,
+                false,
+                "{1}: Draw a card. Any player may activate this ability."
+            ),
+            "cast_prohibition_follow_up"
+        );
+        assert_eq!(
+            kind_in(Phase::End, true, true, P1, GOAT),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            kind_in(
+                Phase::End,
+                true,
+                false,
+                P1,
+                "{1}: Draw a card. Any player may activate this ability."
+            ),
+            "cast_prohibition_follow_up"
+        );
+        assert_eq!(
+            kind_with(
+                true,
+                false,
+                "{1}: Draw a card.\n{5}: You gain 1 life. Any player may activate this ability."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+        const PAYOFF: &str = "Whenever you cast a spell, draw a card.\n{5}: You gain 1 life. Any player may activate this ability.";
+        assert_eq!(
+            kind_in(Phase::PreCombatMain, true, false, P0, PAYOFF),
+            "cast_prohibition_cast_payoff",
+            "reach guard: the payoff is read on the AI's own permanent"
+        );
+        assert_eq!(
+            kind_with(true, false, PAYOFF),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// Silence and one Plains for P0 in its precombat main phase among
+    /// `players`, with a lone 1/1 attacker printed with `oracle`; `adjust`
+    /// then changes the state.
+    fn printed_lone_attack_kind(
+        players: u8,
+        oracle: &str,
+        adjust: impl FnOnce(&mut GameState),
+    ) -> String {
+        let mut scenario = GameScenario::new_n_player(players, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::White);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        scenario.add_creature(P1, "Their Bear", 2, 2);
+        let attacker = scenario
+            .add_creature_from_oracle(P0, "Lone Striker", 1, 1, oracle)
+            .id();
+        let mut state = scenario.build().state().clone();
+        assert!(
+            state.objects[&attacker]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.mode == TriggerMode::Attacks),
+            "reach guard: {oracle} installs an attack trigger"
+        );
+        adjust(&mut state);
+        kind(&verdict(&state, silence)).to_string()
+    }
+
+    /// CR 702.116a + CR 702.105a + CR 702.91a + CR 702.134a + CR 702.149a: a
+    /// printed keyword's own attack trigger is weighed by the keyword, not as
+    /// any attack trigger. Myriad pays off only beside a second opponent;
+    /// Dethrone only against an opponent with the most life, tied included;
+    /// Battle cry, Mentor and Training never for a lone attacker.
+    #[test]
+    fn a_lone_attacker_s_keyword_triggers_are_weighed_by_their_keyword() {
+        assert_eq!(
+            printed_lone_attack_kind(2, "Myriad", |_| {}),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            printed_lone_attack_kind(3, "Myriad", |_| {}),
+            "cast_prohibition_covers_attack"
+        );
+        let dethrone = |ai_life: i32, their_life: i32| {
+            printed_lone_attack_kind(2, "Dethrone", |state| {
+                state.players[0].life = ai_life;
+                state.players[1].life = their_life;
+            })
+        };
+        assert_eq!(dethrone(25, 20), "cast_prohibition_empty_turn");
+        assert_eq!(dethrone(20, 20), "cast_prohibition_covers_attack");
+        assert_eq!(dethrone(20, 25), "cast_prohibition_covers_attack");
+        for keyword in ["Battle cry", "Mentor", "Training"] {
+            assert_eq!(
+                printed_lone_attack_kind(2, keyword, |_| {}),
+                "cast_prohibition_empty_turn",
+                "{keyword}"
+            );
+        }
+    }
+
+    /// CR 603.4 + CR 506.5: a trigger's condition is read for the lone
+    /// attack. "Attacks alone" holds; "and at least two other creatures
+    /// attack" doesn't; a condition the attack can't settle beforehand
+    /// isn't counted.
+    #[test]
+    fn a_lone_attack_trigger_counts_only_when_its_condition_holds_alone() {
+        let with_text = |text: &'static str| {
+            lone_attack_kind(Phase::PreCombatMain, move |s: &mut GameScenario| {
+                s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 1, text)
+                    .id()
+            })
+        };
+        let (state, _, scout) =
+            lone_attacker_board(Phase::PreCombatMain, 0, |s: &mut GameScenario| {
+                s.add_creature_from_oracle(
+                    P0,
+                    "Sneaky Scout",
+                    1,
+                    1,
+                    "Whenever Sneaky Scout and at least two other creatures attack, draw a card.",
+                )
+                .id()
+            });
+        let trigger = state.objects[&scout]
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("parsed trigger")
+            .definition
+            .clone();
+        assert!(
+            matches!(
+                trigger.condition,
+                Some(TriggerCondition::MinCoAttackers { minimum: 2, .. })
+            ),
+            "reach guard: {:?}",
+            trigger.condition
+        );
+        assert_eq!(
+            with_text(
+                "Whenever Sneaky Scout and at least two other creatures attack, draw a card."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            with_text("Whenever Sneaky Scout attacks alone, draw a card."),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            with_text("Whenever Sneaky Scout attacks, if you have 30 or more life, draw a card."),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// The opposing creature on `state`'s battlefield.
+    fn their_creature(state: &GameState) -> ObjectId {
+        *state
+            .battlefield
+            .iter()
+            .find(|id| {
+                let object = &state.objects[id];
+                object.controller == P1
+                    && object.card_types.core_types.contains(&CoreType::Creature)
+            })
+            .expect("an opposing creature")
+    }
+
+    /// The lone attacker of `state`'s combat, blocked by the opposing
+    /// creature (CR 509.1h).
+    fn blocked_by_their_creature(state: &mut GameState, attacker: ObjectId) {
+        let blocker = their_creature(state);
+        let combat = state.combat.as_mut().expect("combat");
+        combat.attackers[0].blocked = true;
+        combat.blocker_assignments.insert(attacker, vec![blocker]);
+    }
+
+    /// `setup`'s lone attacker in the declare blockers step, unblocked and
+    /// then blocked by the opposing 2/2.
+    fn unblocked_then_blocked(
+        setup: impl Fn(&mut GameScenario) -> ObjectId,
+        adjust: impl Fn(&mut GameState, ObjectId),
+    ) -> (String, String) {
+        let (mut state, silence, attacker) = lone_attacker_board(Phase::DeclareBlockers, 0, setup);
+        adjust(&mut state, attacker);
+        let unblocked = kind(&verdict(&state, silence)).to_string();
+        blocked_by_their_creature(&mut state, attacker);
+        (unblocked, kind(&verdict(&state, silence)).to_string())
+    }
+
+    /// CR 510.1c + CR 509.1h: a blocked attacker deals a player no combat
+    /// damage, so toxic, Renown, a player combat-damage trigger and lethal
+    /// commander damage pay off only while it is unblocked; a trigger on its
+    /// combat damage to a creature pays off only once it is blocked.
+    #[test]
+    fn a_blocked_lone_attacker_earns_no_player_damage_cover() {
+        let keyworded = |keyword: Keyword| {
+            move |s: &mut GameScenario| {
+                s.add_creature(P0, "Ready Bear", 1, 1)
+                    .with_keyword(keyword.clone())
+                    .id()
+            }
+        };
+        let covered_then_not = (
+            "cast_prohibition_covers_attack".to_string(),
+            "cast_prohibition_empty_turn".to_string(),
+        );
+        assert_eq!(
+            unblocked_then_blocked(keyworded(Keyword::Toxic(1)), |_, _| {}),
+            covered_then_not
+        );
+        assert_eq!(
+            unblocked_then_blocked(keyworded(Keyword::Renown(1)), |_, _| {}),
+            covered_then_not
+        );
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| {
+                    s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 4, DAMAGING_SCOUT)
+                        .id()
+                },
+                |_, _| {}
+            ),
+            covered_then_not
+        );
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| s.add_creature(P0, "Ready Bear", 1, 1).id(),
+                |state, attacker| {
+                    state.objects.get_mut(&attacker).unwrap().is_commander = true;
+                    state
+                        .commander_damage
+                        .push(engine::types::game_state::CommanderDamageEntry {
+                            player: P1,
+                            commander: attacker,
+                            damage: 20,
+                        });
+                }
+            ),
+            covered_then_not
+        );
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| {
+                    s.add_creature_from_oracle(
+                        P0,
+                        "Sneaky Scout",
+                        1,
+                        4,
+                        "Whenever Sneaky Scout deals combat damage to a creature, draw a card.",
+                    )
+                    .id()
+                },
+                |_, _| {}
+            ),
+            (
+                "cast_prohibition_empty_turn".to_string(),
+                "cast_prohibition_covers_attack".to_string()
+            )
+        );
+        // CR 702.19b: trample carries damage past a blocker already dealt
+        // lethal damage to the player.
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| {
+                    s.add_creature(P0, "Ready Bear", 1, 1)
+                        .with_keyword(Keyword::Toxic(1))
+                        .with_keyword(Keyword::Trample)
+                        .id()
+                },
+                |state, _| {
+                    let blocker = their_creature(state);
+                    state.objects.get_mut(&blocker).unwrap().damage_marked = 2;
+                }
+            ),
+            (
+                "cast_prohibition_covers_attack".to_string(),
+                "cast_prohibition_covers_attack".to_string()
+            )
+        );
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| {
+                    s.add_creature(P0, "Ready Bear", 1, 1)
+                        .with_keyword(Keyword::Toxic(1))
+                        .with_keyword(Keyword::Trample)
+                        .id()
+                },
+                |_, _| {}
+            ),
+            covered_then_not
+        );
+    }
+
+    /// CR 508.1b + CR 510.1a: a lone attacker at a planeswalker deals no
+    /// player combat damage, so its toxic earns no cover there.
+    #[test]
+    fn a_lone_attacker_at_a_planeswalker_earns_no_player_damage_cover() {
+        let (mut state, silence, _) =
+            lone_attacker_board(Phase::DeclareBlockers, 0, |s: &mut GameScenario| {
+                s.add_planeswalker_from_oracle(
+                    P1,
+                    "Their Walker",
+                    "Ajani",
+                    3,
+                    "+1: You gain 1 life.",
+                );
+                s.add_creature(P0, "Ready Bear", 1, 1)
+                    .with_keyword(Keyword::Toxic(1))
+                    .id()
+            });
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack"
+        );
+        let walker = *state
+            .battlefield
+            .iter()
+            .find(|id| {
+                state.objects[id]
+                    .card_types
+                    .core_types
+                    .contains(&CoreType::Planeswalker)
+            })
+            .expect("planeswalker");
+        state.combat.as_mut().unwrap().attackers[0].attack_target =
+            AttackTarget::Planeswalker(walker);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// CR 702.7b + CR 510.4: once first-strike combat damage is dealt, a
+    /// first striker without double strike has no combat damage left, so
+    /// neither its power nor its toxic earns cover.
+    #[test]
+    fn a_first_striker_after_its_damage_earns_no_cover() {
+        for (power, toxic, double_strike) in [(2, false, false), (1, true, false), (1, true, true)]
+        {
+            let (mut state, silence, _) =
+                lone_attacker_board(Phase::CombatDamage, 0, |s: &mut GameScenario| {
+                    let mut bear = s.add_creature(P0, "Ready Bear", power, 1);
+                    bear.with_keyword(Keyword::FirstStrike);
+                    if toxic {
+                        bear.with_keyword(Keyword::Toxic(1));
+                    }
+                    if double_strike {
+                        bear.with_keyword(Keyword::DoubleStrike);
+                    }
+                    bear.id()
+                });
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_covers_attack"
+            );
+            state.combat.as_mut().unwrap().first_strike_done = true;
+            // CR 702.4d: double strike beside first strike still deals
+            // damage in the regular step.
+            let expected = if double_strike {
+                "cast_prohibition_covers_attack"
+            } else {
+                "cast_prohibition_empty_turn"
+            };
+            assert_eq!(kind(&verdict(&state, silence)), expected);
+        }
+    }
+
+    /// CR 120.1 + CR 603.2c: a damage trigger with an amount threshold needs
+    /// that much damage, so "3 or more" earns a one-power attacker no cover,
+    /// while the same trigger with no threshold does.
+    #[test]
+    fn a_damage_threshold_beyond_the_attack_earns_no_cover() {
+        const THRESHOLD: &str =
+            "Whenever Sneaky Scout deals 3 or more damage to an opponent, draw a card.";
+        let (state, silence, scout) =
+            lone_attacker_board(Phase::PreCombatMain, 0, |s: &mut GameScenario| {
+                s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 4, THRESHOLD)
+                    .id()
+            });
+        assert!(
+            state.objects[&scout]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.damage_amount.is_some()),
+            "reach guard: the threshold parses"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, |s: &mut GameScenario| {
+                s.add_creature_from_oracle(
+                    P0,
+                    "Sneaky Scout",
+                    1,
+                    4,
+                    "Whenever Sneaky Scout deals damage to an opponent, draw a card.",
+                )
+                .id()
+            }),
+            "cast_prohibition_covers_attack"
+        );
+    }
+
+    /// CR 508.1b + CR 508.3a: an attack trigger whose attack-target filter
+    /// names another kind of target doesn't fire for a lone attack on a
+    /// player: "whenever you attack" narrowed to planeswalkers, or "attacks a
+    /// battle". Once declared, "attacks a player and isn't blocked" pays off
+    /// for an attack on a player and not on a planeswalker.
+    #[test]
+    fn an_attack_trigger_on_another_attack_target_earns_no_cover() {
+        let you_attack = |filter: Option<AttackTargetFilter>| {
+            lone_attack_kind(Phase::PreCombatMain, move |s: &mut GameScenario| {
+                let mut trigger = TriggerDefinition::new(TriggerMode::YouAttack);
+                trigger.attack_target_filter = filter;
+                s.add_enchantment_from_oracle(P0, "Watcher", "")
+                    .with_trigger_definition(trigger);
+                s.add_creature(P0, "Ready Bear", 1, 1).id()
+            })
+        };
+        assert_eq!(you_attack(None), "cast_prohibition_covers_attack");
+        assert_eq!(
+            you_attack(Some(AttackTargetFilter::Player)),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            you_attack(Some(AttackTargetFilter::Planeswalker { subtype: None })),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, |s: &mut GameScenario| {
+                s.add_creature_from_oracle(
+                    P0,
+                    "Sneaky Scout",
+                    1,
+                    1,
+                    "Whenever Sneaky Scout attacks a battle, draw a card.",
+                )
+                .id()
+            }),
+            "cast_prohibition_empty_turn"
+        );
+
+        const AT_A_PLAYER: &str =
+            "Whenever Sneaky Scout attacks a player and isn't blocked, draw a card.";
+        let (mut state, silence, scout) =
+            lone_attacker_board(Phase::DeclareAttackers, 0, |s: &mut GameScenario| {
+                s.add_planeswalker_from_oracle(
+                    P1,
+                    "Their Walker",
+                    "Ajani",
+                    3,
+                    "+1: You gain 1 life.",
+                );
+                s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 1, AT_A_PLAYER)
+                    .id()
+            });
+        let parsed = state.objects[&scout]
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("reach guard: the trigger parses")
+            .definition
+            .clone();
+        assert!(
+            parsed.attack_target_filter == Some(AttackTargetFilter::Player),
+            "reach guard: {:?}",
+            parsed.attack_target_filter
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack"
+        );
+        let walker = *state
+            .battlefield
+            .iter()
+            .find(|id| {
+                state.objects[id]
+                    .card_types
+                    .core_types
+                    .contains(&CoreType::Planeswalker)
+            })
+            .expect("planeswalker");
+        state.combat.as_mut().unwrap().attackers[0].attack_target =
+            AttackTarget::Planeswalker(walker);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+
+        // The same unblocked trigger filtered to what the attacker attacks
+        // covers it: a planeswalker, then a battle.
+        let walker_of = |state: &GameState| {
+            *state
+                .battlefield
+                .iter()
+                .find(|id| {
+                    state.objects[id]
+                        .card_types
+                        .core_types
+                        .contains(&CoreType::Planeswalker)
+                })
+                .expect("planeswalker")
+        };
+        for filter in [
+            AttackTargetFilter::Planeswalker { subtype: None },
+            AttackTargetFilter::Battle,
+        ] {
+            let is_battle = filter == AttackTargetFilter::Battle;
+            let mut trigger = parsed.clone();
+            trigger.attack_target_filter = Some(filter);
+            let (mut filtered, silence, _) =
+                lone_attacker_board(Phase::DeclareAttackers, 0, |s: &mut GameScenario| {
+                    s.add_planeswalker_from_oracle(
+                        P1,
+                        "Their Walker",
+                        "Ajani",
+                        3,
+                        "+1: You gain 1 life.",
+                    );
+                    s.add_creature(P0, "Sneaky Scout", 1, 1)
+                        .with_trigger_definition(trigger)
+                        .id()
+                });
+            let attacked = walker_of(&filtered);
+            filtered.combat.as_mut().unwrap().attackers[0].attack_target = if is_battle {
+                AttackTarget::Battle(attacked)
+            } else {
+                AttackTarget::Planeswalker(attacked)
+            };
+            assert_eq!(
+                kind(&verdict(&filtered, silence)),
+                "cast_prohibition_covers_attack"
+            );
+        }
     }
 }

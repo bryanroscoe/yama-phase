@@ -7411,11 +7411,12 @@ fn attach_repeats(
 /// trigger once unless it has triggered already, one that triggers only the
 /// first N times each turn N less the times it has, a "do this only once each
 /// turn" one once unless `controller` has taken its action this turn
-/// (CR 603.2h), another
-/// held to one event once, and none on a turn or phase it doesn't
-/// trigger in (its controller's turn, an opponent's, or its controller's main
-/// phase, CR 505.1), for one only an opponent's spell or ability sets off, or
-/// for one only an opponent's life loss sets off. `None` when it isn't held:
+/// (CR 603.2h), another held to one event once, and none on a turn or phase
+/// it doesn't trigger in (`controller`'s turn, an opponent's of
+/// `controller`, or `controller`'s main phase, CR 505.1), for one only a
+/// source controlled by a player other than the one it names sets off when
+/// the AI acts (CR 109.5), or for one only an opponent's life loss sets off.
+/// `None` when it isn't held:
 /// a trigger on "one or more" objects becoming a target
 /// (`TriggerMode::BecomesTargetOnce`) triggers once for each spell or
 /// ability, as often as they target.
@@ -7455,17 +7456,25 @@ fn trigger_turn_cap(
         | TriggerConstraint::NthDrawThisTurn { .. }
         | TriggerConstraint::AtClassLevel { .. } => Some(1),
         TriggerConstraint::OncePerOpponentPerTurn => Some(0),
-        TriggerConstraint::EventSourceControlledBy { controller } => {
-            none_unless(*controller == ControllerRef::You)
+        // CR 109.5: "you" is the trigger's controller; what the AI does is
+        // set off by a source the AI controls.
+        TriggerConstraint::EventSourceControlledBy { controller: scope } => {
+            none_unless(match scope {
+                ControllerRef::You => controller == ctx.ai_player,
+                ControllerRef::Opponent => players::is_opponent(state, controller, ctx.ai_player),
+                // A player named by a target, choice or event isn't known
+                // before the AI acts.
+                _ => false,
+            })
         }
         TriggerConstraint::OnlyDuringOpponentsTurn => {
-            none_unless(players::is_opponents_turn(state, ctx.ai_player))
+            none_unless(players::is_opponents_turn(state, controller))
         }
         TriggerConstraint::OnlyDuringYourTurn => {
-            none_unless(players::is_turn_player(state, ctx.ai_player))
+            none_unless(players::is_turn_player(state, controller))
         }
         TriggerConstraint::OnlyDuringYourMainPhase => none_unless(
-            players::is_turn_player(state, ctx.ai_player)
+            players::is_turn_player(state, controller)
                 && matches!(state.phase, Phase::PreCombatMain | Phase::PostCombatMain),
         ),
     }
@@ -7702,12 +7711,7 @@ fn cost_payments(
     cost: &AbilityCost,
     ritual: ObjectId,
 ) -> u32 {
-    // CR 701.21a: a player can't sacrifice a permanent they don't control,
-    // so the AI can't pay to sacrifice another player's source.
-    if obj.zone == Zone::Battlefield
-        && obj.controller != ctx.ai_player
-        && cost_sacrifices_source(cost)
-    {
+    if sacrifices_a_source_the_ai_does_not_control(ctx, obj, cost) {
         return 0;
     }
     if cost_spends_source(cost) {
@@ -7923,6 +7927,17 @@ fn cost_payments(
         | AbilityCost::Unattach
         | AbilityCost::NinjutsuFamily { .. } => 1,
     }
+}
+
+/// CR 701.21a: a player can't sacrifice a permanent they don't control, so
+/// the AI can't pay a `cost` that sacrifices `obj`, another player's
+/// permanent, which it may otherwise activate.
+pub(super) fn sacrifices_a_source_the_ai_does_not_control(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    cost: &AbilityCost,
+) -> bool {
+    obj.zone == Zone::Battlefield && obj.controller != ctx.ai_player && cost_sacrifices_source(cost)
 }
 
 /// Whether every way of paying `cost` sacrifices its source (CR 701.21a).
@@ -19579,7 +19594,8 @@ You can spend mana of any type to cast creature spells.";
     /// trigger on one or more objects becoming a target isn't held to a
     /// number each turn. A once-each-turn trigger pays off once, and none
     /// once it has triggered this turn; one only an opponent's life loss
-    /// sets off pays off none.
+    /// sets off pays off none. Each turn and source limit is read for the
+    /// trigger's controller.
     #[test]
     fn a_main_phase_trigger_pays_off_only_in_its_controller_s_main_phase() {
         let mut scenario = GameScenario::new();
@@ -19602,32 +19618,39 @@ You can spend mana of any type to cast creature spells.";
         main_phase_only.constraint = Some(TriggerConstraint::OnlyDuringYourMainPhase);
         let mut one_or_more = entry.definition.clone();
         one_or_more.mode = TriggerMode::BecomesTargetOnce;
+        let cap_for = |from: &GameState,
+                       phase: Phase,
+                       active: PlayerId,
+                       trigger: &TriggerDefinition,
+                       controller: PlayerId| {
+            let mut state = from.clone();
+            state.phase = phase;
+            state.active_player = active;
+            let candidate = CandidateAction {
+                action: GameAction::PassPriority,
+                metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+            };
+            let decision = AiDecisionContext {
+                waiting_for: WaitingFor::Priority { player: AI },
+                candidates: Vec::new(),
+            };
+            let config = AiConfig::default();
+            let context = AiContext::empty(&config.weights);
+            let ctx = PolicyContext {
+                state: &state,
+                decision: &decision,
+                candidate: &candidate,
+                ai_player: AI,
+                config: &config,
+                context: &context,
+                cast_facts: None,
+                search_depth: crate::policies::context::SearchDepth::Root,
+            };
+            trigger_turn_cap(&ctx, trigger, &ledger, controller)
+        };
         let cap =
             |from: &GameState, phase: Phase, active: PlayerId, trigger: &TriggerDefinition| {
-                let mut state = from.clone();
-                state.phase = phase;
-                state.active_player = active;
-                let candidate = CandidateAction {
-                    action: GameAction::PassPriority,
-                    metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
-                };
-                let decision = AiDecisionContext {
-                    waiting_for: WaitingFor::Priority { player: AI },
-                    candidates: Vec::new(),
-                };
-                let config = AiConfig::default();
-                let context = AiContext::empty(&config.weights);
-                let ctx = PolicyContext {
-                    state: &state,
-                    decision: &decision,
-                    candidate: &candidate,
-                    ai_player: AI,
-                    config: &config,
-                    context: &context,
-                    cast_facts: None,
-                    search_depth: crate::policies::context::SearchDepth::Root,
-                };
-                trigger_turn_cap(&ctx, trigger, &ledger, AI)
+                cap_for(from, phase, active, trigger, AI)
             };
         assert_eq!(cap(&base, Phase::PreCombatMain, AI, &main_phase_only), None);
         assert_eq!(
@@ -19653,6 +19676,54 @@ You can spend mana of any type to cast creature spells.";
             cap(&base, Phase::PreCombatMain, AI, &opponent_life_loss),
             Some(0)
         );
+
+        // CR 109.5: "your" turn, main phase and an opponent's turn are the
+        // trigger's controller's, whoever that is.
+        let with_constraint = |constraint: TriggerConstraint| {
+            let mut trigger = entry.definition.clone();
+            trigger.constraint = Some(constraint);
+            trigger
+        };
+        let your_turn = with_constraint(TriggerConstraint::OnlyDuringYourTurn);
+        let their_turn = with_constraint(TriggerConstraint::OnlyDuringOpponentsTurn);
+        for (trigger, active, controller, expected) in [
+            (&main_phase_only, P1, OPPONENT, None),
+            (&main_phase_only, AI, OPPONENT, Some(0)),
+            (&your_turn, AI, AI, None),
+            (&your_turn, P1, OPPONENT, None),
+            (&your_turn, AI, OPPONENT, Some(0)),
+            (&their_turn, P1, AI, None),
+            (&their_turn, AI, OPPONENT, None),
+            (&their_turn, P1, OPPONENT, Some(0)),
+        ] {
+            assert_eq!(
+                cap_for(&base, Phase::PreCombatMain, active, trigger, controller),
+                expected,
+                "{:?} on {active:?}'s turn for {controller:?}",
+                trigger.constraint
+            );
+        }
+        let source_of = |scope: ControllerRef| {
+            with_constraint(TriggerConstraint::EventSourceControlledBy { controller: scope })
+        };
+        for (scope, controller, expected) in [
+            (ControllerRef::You, AI, None),
+            (ControllerRef::You, OPPONENT, Some(0)),
+            (ControllerRef::Opponent, OPPONENT, None),
+            (ControllerRef::Opponent, AI, Some(0)),
+        ] {
+            assert_eq!(
+                cap_for(
+                    &base,
+                    Phase::PreCombatMain,
+                    AI,
+                    &source_of(scope.clone()),
+                    controller
+                ),
+                expected,
+                "{scope:?} for {controller:?}"
+            );
+        }
     }
 
     /// CR 702.6a + CR 603.2: equips set off every trigger watching the host
