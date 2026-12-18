@@ -85,8 +85,9 @@
 //!   often as that is paid (CR 608.2n, CR 702.27a). A permission to cast a
 //!   card from the graveyard that is no keyword of its own recasts one card
 //!   at most, the one it nets the most more for. A card cast now from its
-//!   graveyard is taken to be cast by escape or retrace and recast after by
-//!   any way but a permission, or, without either, not at all, and a
+//!   graveyard is taken to be cast by escape or retrace when either can pay
+//!   for that cast, and recast after by any way but a permission, or,
+//!   otherwise, not at all, and a
 //!   replacement that applies as it would be put into the graveyard
 //!   ("exile it instead") leaves it none from there. The way that nets the
 //!   most is taken, at most eight recasts per card (nine casts counting the
@@ -285,7 +286,7 @@ use engine::game::combat::get_valid_attacker_ids;
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::functioning_abilities::{
-    battlefield_active_statics, trigger_opts_in_to_command_zone,
+    battlefield_active_statics, game_active_statics, trigger_opts_in_to_command_zone,
 };
 use engine::game::game_object::{BackFaceData, GameObject};
 use engine::game::keywords::{
@@ -306,11 +307,12 @@ use engine::game::turn_control::turn_decision_maker;
 use engine::types::ability::{
     cost_has_component, extract_target_filter_from_effect, is_variable_remove_counter_cost_count,
     AbilityCost, AbilityDefinition, AbilityKind, AbilityTag, ActivationRestriction, AdditionalCost,
-    CastingPermission, ContinuousModification, CostCategory, DelayedTriggerCondition, DoorLockOp,
-    Duration, Effect, FilterProp, ManaProduction, ManaSpendPermission, ModalChoice,
-    PreventionAmount, PtValue, QuantityExpr, ResolvedAbility, SacrificeCost, SacrificeRequirement,
-    SpellContext, StaticDefinition, TapCreaturesRequirement, TargetChoiceTiming, TargetFilter,
-    TargetRef, TriggerDefinition, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
+    CastingPermission, ContinuousModification, ControllerRef, CostCategory,
+    DelayedTriggerCondition, DoorLockOp, Duration, Effect, FilterProp, ManaProduction,
+    ManaSpendPermission, ModalChoice, PreventionAmount, PtValue, QuantityExpr, ResolvedAbility,
+    SacrificeCost, SacrificeRequirement, SpellContext, StackAbilityKind, StaticDefinition,
+    TapCreaturesRequirement, TargetChoiceTiming, TargetFilter, TargetRef, TriggerDefinition,
+    EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
@@ -322,7 +324,9 @@ use engine::types::keywords::{
     BuybackCost, DisguiseCost, FlashbackCost, Keyword, KeywordKind, MorphCost, ReplicateCost,
     WardCost,
 };
-use engine::types::mana::{ManaCost, ManaType, ManaTypeSet, ManaUnit, SpecialAction};
+use engine::types::mana::{
+    ManaColor, ManaCost, ManaExpiry, ManaType, ManaTypeSet, ManaUnit, SpecialAction,
+};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::proposed_event::ProposedEvent;
@@ -481,6 +485,11 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     };
     if output.total() == 0 {
         return RitualAssessment::OutputUnknown;
+    }
+    // CR 106.4 + CR 500.5: mana that outlasts this step may be spent in a
+    // later one, which no sink in this window answers for.
+    if ritual_mana_outlasts_the_step(ctx, ritual, &output) {
+        return RitualAssessment::Unassessed;
     }
 
     // 3. What the pool can reach once the ritual has been paid for and has
@@ -1201,9 +1210,9 @@ fn burst_recasts(
 /// (CR 702.81a). Cast with buyback, it returns to its owner's hand instead
 /// (CR 702.27a), to be bought back again as often as the buyback cost is
 /// paid. A card cast now from its graveyard is taken to be cast by escape
-/// or retrace when it has either, its cast now the first, and to return
-/// there to be cast again any of these ways but a permission; without
-/// either it is exiled and not cast again. The way that nets the most mana
+/// or retrace when either can pay for that cast, its cast now the first,
+/// and to return there to be cast again any of these ways but a
+/// permission; otherwise it is exiled and not cast again. The way that nets the most mana
 /// is taken, at most [`MAX_FOLLOW_UP_CASTS`] recasts, each at the price of
 /// the first ([`SurchargePricing`]). `unknown` is set when a way's price is
 /// not known, or a way that adds more than it costs has recasts left past
@@ -1217,9 +1226,17 @@ fn card_recasts<'a>(
 ) -> CardRecasts<'a> {
     let pricing = SurchargePricing::for_card(ritual, obj);
     let in_graveyard = usize::from(obj.zone == Zone::Graveyard);
-    let escape = effective_escape_data(resolved, obj.id);
-    let retrace = object_has_effective_keyword_kind(resolved, obj.id, KeywordKind::Retrace);
-    let returns = in_graveyard == 0 || escape.is_some() || retrace;
+    let escape = effective_escape_data(resolved, obj.id).map(|(mana, exile)| {
+        let payments = escape_payments(ctx, obj, &exile, ritual);
+        (mana, usize::try_from(payments).unwrap_or(usize::MAX))
+    });
+    let retrace_lands = object_has_effective_keyword_kind(resolved, obj.id, KeywordKind::Retrace)
+        .then(|| other_land_cards_in_hand(ctx, obj, ritual.id));
+    // A card cast now from its graveyard returns there only when escape or
+    // retrace can pay for this cast; any other way exiles it.
+    let returns = in_graveyard == 0
+        || escape.as_ref().is_some_and(|(_, payments)| *payments > 0)
+        || retrace_lands.is_some_and(|lands| lands > 0);
     let mut ways: Vec<(usize, Option<ManaCost>)> = Vec::new();
     let mut permission = None;
     if returns && !may_skip_the_graveyard(ctx, obj) {
@@ -1246,13 +1263,10 @@ fn card_recasts<'a>(
         {
             ways.push((1, from_graveyard(obj.mana_cost.clone())));
         }
-        if let Some((mana, exile)) = escape {
-            let payments =
-                usize::try_from(escape_payments(ctx, obj, &exile, ritual)).unwrap_or(usize::MAX);
+        if let Some((mana, payments)) = escape {
             ways.push((payments.saturating_sub(in_graveyard), from_graveyard(mana)));
         }
-        if retrace {
-            let lands = other_land_cards_in_hand(ctx, obj, ritual.id);
+        if let Some(lands) = retrace_lands {
             let printed = obj.mana_cost.clone();
             ways.push((lands.saturating_sub(in_graveyard), from_graveyard(printed)));
         }
@@ -1424,7 +1438,7 @@ struct RitualCast {
 /// What statics on the board, or effects granting them, may let a permanent's
 /// activated abilities do the turn it is cast, each taken to apply to it,
 /// the stand-down direction.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct ActivationBoard {
     /// CR 702.10c: haste, or "as though it had haste" (CR 602.5a).
     haste: bool,
@@ -1438,14 +1452,33 @@ struct ActivationBoard {
     controls_creature: bool,
     /// The creature cards in the AI's hand.
     creature_cards_in_hand: usize,
-    /// CR 115.1 + CR 603.2: a permanent of the AI's triggers when something
-    /// becomes the target of an ability, which an equip activated again
-    /// targets again even naming the creature it equips (CR 702.6a).
-    pays_off_targeting: bool,
-    /// CR 701.3a + CR 603.2: a permanent of the AI's triggers when something
-    /// other than itself becomes attached, which each move of an attachment
-    /// to another object is.
-    pays_off_attaching: bool,
+    /// CR 115.1 + CR 603.2: the triggers of the AI's permanents on something
+    /// becoming a target, which an equip activated again sets off again even
+    /// naming the creature it equips (CR 702.6a), but for those that only
+    /// sacrifice their source ([`only_sacrifices_its_source`]).
+    targeting_triggers: Vec<BoardTrigger>,
+    /// CR 701.3a + CR 603.2: the triggers of the AI's permanents on something
+    /// becoming attached, which each move of an attachment to another object
+    /// sets off, but for those that only sacrifice their source.
+    attaching_triggers: Vec<BoardTrigger>,
+}
+
+/// A trigger of a permanent of the AI's ([`ActivationBoard`]): the permanent
+/// and the trigger.
+#[derive(Debug, Clone)]
+struct BoardTrigger {
+    source: ObjectId,
+    trigger: TriggerDefinition,
+}
+
+impl BoardTrigger {
+    /// CR 603.2: whether the trigger's subject (`valid_card`, read from its
+    /// source) may be `object`; `None` when it names no object.
+    fn names(&self, state: &GameState, object: ObjectId) -> Option<bool> {
+        let filter = self.trigger.valid_card.as_ref()?;
+        let context = FilterContext::from_source(state, self.source);
+        Some(matches_target_filter(state, object, filter, &context))
+    }
 }
 
 impl ActivationBoard {
@@ -1453,6 +1486,74 @@ impl ActivationBoard {
         self.haste |= grants_haste(definition);
         self.as_instant |= matches!(definition.mode, StaticMode::ActivateAsInstant { .. });
         self.modifies_abilities |= modifies_ability_costs(definition);
+    }
+}
+
+/// CR 106.4 + CR 500.5: whether the mana `ritual` adds, `output`, may
+/// outlast the step it is cast in. Its own mana may last past the step
+/// ([`mana_expiry_outlasts_the_step`]), or a static of a permanent or
+/// emblem, or one an effect adds for the AI (CR 611.2a), may keep a player's
+/// unspent mana as steps and phases end or change it instead (CR 614.1a +
+/// CR 614.17), of every colour or of one the ritual adds. A static that
+/// names a player other than its controller or the AI by its own player
+/// filter is taken to apply to the AI, the stand-down direction.
+fn ritual_mana_outlasts_the_step(
+    ctx: &PolicyContext<'_>,
+    ritual: &GameObject,
+    output: &ManaSupply,
+) -> bool {
+    let phase = ctx.state.phase;
+    let own_mana_lasts = ritual
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .flat_map(collect_chain_effects)
+        .any(|effect| match effect {
+            Effect::Mana {
+                expiry: Some(expiry),
+                ..
+            } => mana_expiry_outlasts_the_step(*expiry, phase),
+            _ => false,
+        });
+    let keeps = |filter: &Option<ManaColor>| {
+        filter.is_none_or(|color| output.0[ManaType::from(color) as usize] > 0)
+    };
+    let kept_by_a_static = game_active_statics(ctx.state).any(|(source, definition)| {
+        let StaticMode::StepEndUnspentMana { filter, .. } = &definition.mode else {
+            return false;
+        };
+        let affects_the_ai = match &definition.affected {
+            Some(TargetFilter::Controller) => source.controller == ctx.ai_player,
+            Some(TargetFilter::SpecificPlayer { id }) => *id == ctx.ai_player,
+            _ => true,
+        };
+        affects_the_ai && keeps(filter)
+    });
+    let kept_by_an_effect = ctx
+        .state
+        .transient_continuous_effects
+        .iter()
+        .filter(|effect| effect.affected == TargetFilter::SpecificPlayer { id: ctx.ai_player })
+        .flat_map(|effect| &effect.modifications)
+        .any(|modification| match modification {
+            ContinuousModification::AddStaticMode {
+                mode: StaticMode::StepEndUnspentMana { filter, .. },
+            } => keeps(filter),
+            _ => false,
+        });
+    own_mana_lasts || kept_by_a_static || kept_by_an_effect
+}
+
+/// Whether mana that lasts until `expiry` survives the end of the current
+/// step, `phase`: until end of turn, until the cleanup step's "until end of
+/// turn" effects end (CR 514.2); until end of combat, through a combat step
+/// before the last (CR 506.1); until the end of its phase, through a step
+/// before its phase's last (CR 500.1).
+fn mana_expiry_outlasts_the_step(expiry: ManaExpiry, phase: Phase) -> bool {
+    match expiry {
+        ManaExpiry::EndOfTurn => phase != Phase::Cleanup,
+        ManaExpiry::EndOfCombat => phase.is_combat() && phase != Phase::EndCombat,
+        ManaExpiry::EndOfPhaseGroup => phase != phase.group().last_step(),
     }
 }
 
@@ -1576,8 +1677,8 @@ impl RitualCast {
     /// a permanent's activated abilities do, whether the AI has a creature to
     /// equip, and what its permanents' triggers pay off a move of an
     /// attachment for ([`ActivationBoard`]), read once per assessment.
-    fn activation_board(&self, ctx: &PolicyContext<'_>) -> ActivationBoard {
-        *self.activation_board.get_or_init(|| {
+    fn activation_board(&self, ctx: &PolicyContext<'_>) -> &ActivationBoard {
+        self.activation_board.get_or_init(|| {
             let mut board = ActivationBoard::default();
             for obj in ctx
                 .state
@@ -1626,25 +1727,28 @@ impl RitualCast {
                             .filter(is_creature)
                             .count()
                     });
-            for trigger in ctx
+            for card in ctx
                 .state
                 .battlefield
                 .iter()
                 .filter_map(|id| ctx.state.objects.get(id))
                 .filter(|card| card.controller == ctx.ai_player)
-                .flat_map(|card| card.trigger_definitions.iter_unchecked())
-                .map(|entry| &entry.definition)
             {
-                match trigger.mode {
-                    TriggerMode::BecomesTarget | TriggerMode::BecomesTargetOnce => {
-                        board.pays_off_targeting = true;
+                for entry in card.trigger_definitions.iter_unchecked() {
+                    let trigger = &entry.definition;
+                    let triggers = match trigger.mode {
+                        TriggerMode::BecomesTarget | TriggerMode::BecomesTargetOnce => {
+                            &mut board.targeting_triggers
+                        }
+                        TriggerMode::Attached => &mut board.attaching_triggers,
+                        _ => continue,
+                    };
+                    if !only_sacrifices_its_source(trigger) {
+                        triggers.push(BoardTrigger {
+                            source: card.id,
+                            trigger: trigger.clone(),
+                        });
                     }
-                    TriggerMode::Attached
-                        if !matches!(trigger.valid_card, Some(TargetFilter::SelfRef)) =>
-                    {
-                        board.pays_off_attaching = true;
-                    }
-                    _ => {}
                 }
             }
             board
@@ -4926,7 +5030,7 @@ fn post_cast_activation_totals(
             || categories.contains(&CostCategory::UntapsSelf);
         if (sorcery_speed && !main_phase && !board.as_instant)
             || (taps && !hasty)
-            || (equips(ability) && !creature_to_equip(&board, obj))
+            || (equips(ability) && !creature_to_equip(board, obj))
         {
             continue;
         }
@@ -6432,17 +6536,20 @@ fn activation_demand(
 }
 
 /// How many activations of `ability`, which attaches `obj` itself, pay off
-/// though a second attach adds nothing ([`repeat_adds_to`]). CR 702.6a: an
-/// equip targets a creature the AI controls each time it is activated, so a
-/// permanent of the AI's that triggers on becoming a target pays off every
-/// one, even naming the creature `obj` is attached to, where the attach does
-/// nothing (CR 701.3b). Otherwise each move to another object, counted among
-/// the objects the AI controls it may be attached to besides itself and its
-/// host, pays off when it is something to attach to (CR 701.3a):
+/// though a second attach adds nothing ([`repeat_adds_to`]), counted among
+/// the hosts it may name: the objects the AI controls the attach admits,
+/// besides `obj`. CR 702.6a: an equip targets a host each time it is
+/// activated, so a trigger of the AI's on one of them becoming the target of
+/// an ability like it ([`admits_own_activation`]) pays off every one, even
+/// naming the host `obj` is attached to, where the attach does nothing
+/// (CR 701.3b). Otherwise each move to a host other than its own pays off
+/// when it is something to attach to (CR 701.3a):
 ///
-/// - a permanent of the AI's triggers when something else becomes attached,
-///   which moves between any two objects pay off without end;
-/// - `obj` pays its host off by being attached ([`attachment_pays_off`]).
+/// - a trigger of `obj`'s on becoming attached or unattached, or of the AI's
+///   on something like `obj` becoming attached, pays off moves between any
+///   two hosts, its own among them, without end;
+/// - `obj` pays each host off once by being attached
+///   ([`attachment_pays_off`]).
 ///
 /// An ability activated only once (CR 602.5b) pays off at most once.
 fn attach_repeats(
@@ -6451,12 +6558,9 @@ fn attach_repeats(
     obj: &GameObject,
     ability: &AbilityDefinition,
 ) -> u32 {
-    let once = ability.activation_restrictions.iter().any(|restriction| {
-        matches!(
-            restriction,
-            ActivationRestriction::OnlyOnceEachTurn | ActivationRestriction::OnlyOnce
-        )
-    });
+    if activated_only_once(ability) {
+        return 0;
+    }
     let Some(host_filter) = collect_chain_effects(ability)
         .into_iter()
         .find_map(|effect| match effect {
@@ -6467,25 +6571,11 @@ fn attach_repeats(
             } => Some(target),
             _ => None,
         })
-        .filter(|_| !once)
     else {
         return 0;
     };
-    let board = ritual.activation_board(ctx);
-    if board.pays_off_targeting && ability.target_choice_timing == TargetChoiceTiming::Stack {
-        return u32::MAX;
-    }
-    if !board.pays_off_attaching && !attachment_pays_off(obj) {
-        return 0;
-    }
-    let host = obj
-        .attached_to
-        .as_ref()
-        .and_then(|target| target.as_object());
     let filter_context = FilterContext::from_source(ctx.state, obj.id);
-    let mut others = 0u32;
-    let mut host_stays_legal = false;
-    for candidate in ctx
+    let hosts: Vec<ObjectId> = ctx
         .state
         .battlefield
         .iter()
@@ -6495,25 +6585,123 @@ fn attach_repeats(
         .filter(|candidate| {
             matches_target_filter(ctx.state, candidate.id, host_filter, &filter_context)
         })
-    {
-        if Some(candidate.id) == host {
-            host_stays_legal = true;
-        } else {
-            others += 1;
-        }
-    }
-    if board.pays_off_attaching && others + u32::from(host_stays_legal) >= 2 {
+        .map(|candidate| candidate.id)
+        .collect();
+    let board = ritual.activation_board(ctx);
+    let targeted = ability.target_choice_timing == TargetChoiceTiming::Stack
+        && board.targeting_triggers.iter().any(|payoff| {
+            payoff
+                .trigger
+                .valid_source
+                .as_ref()
+                .is_none_or(|source| admits_own_activation(source, ability))
+                && hosts
+                    .iter()
+                    .any(|&host| payoff.names(ctx.state, host) == Some(true))
+        });
+    if targeted {
         return u32::MAX;
     }
-    others
+    let own_host = obj
+        .attached_to
+        .as_ref()
+        .and_then(|target| target.as_object());
+    let own_host_stays = own_host.is_some_and(|host| hosts.contains(&host));
+    let others = u32::try_from(hosts.len() - usize::from(own_host_stays)).unwrap_or(u32::MAX);
+    let moves_pay_off = triggers_on_its_own_moves(obj)
+        || board
+            .attaching_triggers
+            .iter()
+            .any(|payoff| payoff.names(ctx.state, obj.id) != Some(false));
+    if moves_pay_off && others + u32::from(own_host_stays) >= 2 {
+        return u32::MAX;
+    }
+    if moves_pay_off || attachment_pays_off(obj) {
+        others
+    } else {
+        0
+    }
+}
+
+/// CR 115.1 + CR 602.1: whether a "becomes the target of" trigger's
+/// `source` filter admits `ability`, an activated ability the trigger's
+/// controller controls: not a spell, and not an ability an opponent
+/// controls, of another kind, or with another tag. A filter it doesn't
+/// read is taken to admit it, the stand-down direction.
+fn admits_own_activation(source: &TargetFilter, ability: &AbilityDefinition) -> bool {
+    match source {
+        TargetFilter::StackAbility {
+            controller,
+            tag,
+            kind,
+        } => {
+            controller
+                .as_ref()
+                .is_none_or(|controller| *controller == ControllerRef::You)
+                && kind
+                    .as_ref()
+                    .is_none_or(|kind| *kind == StackAbilityKind::Activated)
+                && tag
+                    .as_ref()
+                    .is_none_or(|tag| ability.ability_tag.as_ref() == Some(tag))
+        }
+        TargetFilter::StackSpell => false,
+        TargetFilter::Typed(typed) => typed
+            .controller
+            .as_ref()
+            .is_none_or(|controller| *controller == ControllerRef::You),
+        TargetFilter::Or { filters } => filters
+            .iter()
+            .any(|filter| admits_own_activation(filter, ability)),
+        TargetFilter::And { filters } => filters
+            .iter()
+            .all(|filter| admits_own_activation(filter, ability)),
+        _ => true,
+    }
+}
+
+/// CR 701.21a: whether every instruction of `trigger` sacrifices its own
+/// source, a drawback rather than a payoff.
+fn only_sacrifices_its_source(trigger: &TriggerDefinition) -> bool {
+    trigger.execute.as_deref().is_some_and(|execute| {
+        let effects = collect_chain_effects(execute);
+        !effects.is_empty()
+            && effects.iter().all(|effect| {
+                matches!(
+                    effect,
+                    Effect::Sacrifice {
+                        target: TargetFilter::SelfRef,
+                        ..
+                    }
+                )
+            })
+    })
+}
+
+/// CR 701.3a + CR 603.2: whether `obj` triggers on its own becoming attached
+/// or unattached, which every move sets off, but for a trigger that only
+/// sacrifices it.
+fn triggers_on_its_own_moves(obj: &GameObject) -> bool {
+    obj.trigger_definitions
+        .iter_unchecked()
+        .map(|entry| &entry.definition)
+        .any(|trigger| {
+            let own = match trigger.mode {
+                TriggerMode::Attached => {
+                    matches!(trigger.valid_card, None | Some(TargetFilter::SelfRef))
+                }
+                TriggerMode::Unattach => true,
+                _ => false,
+            };
+            own && !only_sacrifices_its_source(trigger)
+        })
 }
 
 /// Whether attaching `obj` to an object pays that object off, each object
 /// once: a static of `obj`'s on what it is attached to that lowers its
 /// toughness (CR 704.5f: one left at 0 or less dies) or grants it an
-/// activated ability (CR 613.1f), or a trigger of `obj`'s on its becoming
-/// attached or unattached (CR 701.3a) or on what it is attached to leaving
-/// the battlefield.
+/// activated ability (CR 613.1f), or a trigger of `obj`'s on what it is
+/// attached to leaving the battlefield.
 fn attachment_pays_off(obj: &GameObject) -> bool {
     let names_its_host = |filter: &TargetFilter| match filter {
         TargetFilter::AttachedTo => true,
@@ -6542,14 +6730,24 @@ fn attachment_pays_off(obj: &GameObject) -> bool {
             .trigger_definitions
             .iter_unchecked()
             .map(|entry| &entry.definition)
-            .any(|trigger| match trigger.mode {
-                TriggerMode::Attached | TriggerMode::Unattach => true,
-                TriggerMode::ChangesZone | TriggerMode::LeavesBattlefield => {
-                    trigger.origin == Some(Zone::Battlefield)
-                        && trigger.valid_card.as_ref().is_some_and(names_its_host)
-                }
-                _ => false,
+            .any(|trigger| {
+                matches!(
+                    trigger.mode,
+                    TriggerMode::ChangesZone | TriggerMode::LeavesBattlefield
+                ) && trigger.origin == Some(Zone::Battlefield)
+                    && trigger.valid_card.as_ref().is_some_and(names_its_host)
             })
+}
+
+/// CR 602.5b: whether `ability` may be activated only once each turn, or
+/// only once.
+fn activated_only_once(ability: &AbilityDefinition) -> bool {
+    ability.activation_restrictions.iter().any(|restriction| {
+        matches!(
+            restriction,
+            ActivationRestriction::OnlyOnceEachTurn | ActivationRestriction::OnlyOnce
+        )
+    })
 }
 
 /// Whether the activation's cost has an {X} (CR 107.3a) or a dynamic amount.
@@ -6570,13 +6768,7 @@ fn activation_scales_with_mana(ability: &AbilityDefinition) -> bool {
     if activation_has_x(ability) {
         return true;
     }
-    let once = ability.activation_restrictions.iter().any(|restriction| {
-        matches!(
-            restriction,
-            ActivationRestriction::OnlyOnceEachTurn | ActivationRestriction::OnlyOnce
-        )
-    });
-    !once
+    !activated_only_once(ability)
         && collect_chain_effects(ability)
             .into_iter()
             .any(repeat_adds_to)
@@ -17231,7 +17423,7 @@ You can spend mana of any type to cast creature spells.";
     const SKULLCLAMP_TEXT: &str = "Equipped creature gets +1/-1.\nWhenever equipped creature dies, draw two cards.\nEquip {1}";
     const PLAIN_EQUIPMENT_TEXT: &str = "Equipped creature gets +2/+2.\nEquip {1}";
 
-    /// Dark Ritual on `swamps` Swamps beside `name`, an artifact with
+    /// Dark Ritual on `swamps` Swamps beside `name`, an Equipment with
     /// `equipment`, `creatures` vanilla 1/1 creatures of the AI's, and what
     /// `stage` adds, the engine offering the artifact's equip.
     fn equip_verdict(
@@ -17261,7 +17453,10 @@ You can spend mana of any type to cast creature spells.";
             .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
             .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
             .id();
-        let artifact = scenario.add_artifact_from_oracle(P0, name, equipment).id();
+        let artifact = scenario
+            .add_artifact_from_oracle(P0, name, equipment)
+            .with_subtypes(vec!["Equipment"])
+            .id();
         let memnites: Vec<ObjectId> = (0..creatures)
             .map(|_| scenario.add_creature(P0, "Memnite", 1, 1).id())
             .collect();
@@ -17429,5 +17624,297 @@ You can spend mana of any type to cast creature spells.";
             }),
             "ritual_sink_activation",
         );
+    }
+
+    /// CR 702.138a: Dark Ritual in the AI's graveyard with escape for three
+    /// other cards and only two there can't escape, so it is cast by
+    /// flashback, exiled, and not recast: a Swamp stays at three, short of a
+    /// `{3}{B}{B}` creature.
+    #[test]
+    fn a_ritual_whose_escape_cant_be_paid_is_not_recast_after() {
+        let (mut state, ritual, offers) =
+            granted_board(ESCAPE_GRANT_TEXT, &[(ManaColor::Black, 1)], |scenario| {
+                scenario.add_enchantment_from_oracle(P0, "Flashback Grant", FLASHBACK_GRANT_TEXT);
+                for _ in 0..2 {
+                    scenario.add_land_to_graveyard(P0, "Spent Land");
+                }
+                add_five_drop(scenario);
+                Vec::new()
+            });
+        put_into_graveyard(&mut state, ritual);
+        assert!(
+            effective_escape_data(&state, ritual).is_some()
+                && effective_flashback_cost(&state, ritual).is_some(),
+            "reach guard: the grants give the ritual escape and flashback"
+        );
+        assert_rejected_at(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_no_sink",
+            3,
+        );
+    }
+
+    /// Whether `card`'s statics include a step-end unspent-mana handler.
+    fn keeps_unspent_mana(state: &GameState, card: ObjectId) -> bool {
+        state.objects[&card]
+            .static_definitions
+            .iter_all()
+            .any(|definition| matches!(definition.mode, StaticMode::StepEndUnspentMana { .. }))
+    }
+
+    /// CR 106.4 + CR 614.1a: with an artifact of the AI's that turns its
+    /// unspent mana colorless instead of losing it, Dark Ritual's mana
+    /// outlasts the main phase, so beside Duress on a Swamp the ritual is
+    /// kept unassessed; without it, it is rejected.
+    #[test]
+    fn mana_kept_as_steps_end_keeps_the_ritual_unassessed() {
+        const STONE: &str = "If you would lose unspent mana, that mana becomes colorless instead.";
+        let verdict = |stone: bool| {
+            let mut kept = None;
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                if stone {
+                    kept = Some(scenario.add_artifact_from_oracle(P0, "Stone", STONE).id());
+                }
+                vec![add_duress(scenario)]
+            });
+            if let Some(stone) = kept {
+                assert!(
+                    keeps_unspent_mana(&state, stone),
+                    "reach guard: the static parses"
+                );
+            }
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(true), "ritual_sink_unassessed");
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
+    }
+
+    /// CR 106.4: a static that keeps only the AI's unspent green mana leaves
+    /// Dark Ritual's black mana to empty, so beside Duress on a Swamp it is
+    /// still rejected; a ritual adding `{G}{G}{G}` beside a `{G}` sorcery on
+    /// a Forest is kept unassessed.
+    #[test]
+    fn a_colour_kept_as_steps_end_keeps_only_a_ritual_of_that_colour() {
+        const GREEN: &str = "You don't lose unspent green mana as steps and phases end.";
+        let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            scenario.add_enchantment_from_oracle(P0, "Green Keeper", GREEN);
+            vec![add_duress(scenario)]
+        });
+        let keeper = state
+            .battlefield
+            .iter()
+            .copied()
+            .find(|id| keeps_unspent_mana(&state, *id))
+            .expect("reach guard: the static parses");
+        assert!(state.objects[&keeper]
+            .static_definitions
+            .iter_all()
+            .any(|definition| matches!(
+                definition.mode,
+                StaticMode::StepEndUnspentMana {
+                    filter: Some(ManaColor::Green),
+                    ..
+                }
+            )));
+        assert_rejected(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unneeded",
+        );
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Green);
+        scenario.add_enchantment_from_oracle(P0, "Green Keeper", GREEN);
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Green Ritual", true, "Add {G}{G}{G}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Green]))
+            .id();
+        let sorcery = scenario
+            .add_spell_to_hand_from_oracle(P0, "Green Sorcery", false, "Draw a card.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Green]))
+            .id();
+        let state = scenario.build().state().clone();
+        assert_neutral(
+            verdict_offering(&state, ritual, &[offer_cast(&state, sorcery)]),
+            "ritual_sink_unassessed",
+        );
+    }
+
+    /// CR 106.4 + CR 514.2: a ritual whose own mana lasts until end of turn
+    /// is kept unassessed beside Duress on a Swamp.
+    #[test]
+    fn a_ritual_whose_mana_lasts_until_end_of_turn_is_unassessed() {
+        let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            vec![add_duress(scenario)]
+        });
+        let mut lasting = 0;
+        let abilities = &mut state.objects.get_mut(&ritual).unwrap().abilities;
+        for ability in std::sync::Arc::make_mut(abilities).iter_mut() {
+            if let Effect::Mana { expiry, .. } = &mut *ability.effect {
+                *expiry = Some(ManaExpiry::EndOfTurn);
+                lasting += 1;
+            }
+        }
+        assert_eq!(lasting, 1, "reach guard: the ritual's mana effect");
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_unassessed",
+        );
+    }
+
+    /// CR 514.2 + CR 506.1 + CR 500.1: mana lasting until end of turn
+    /// survives every step but cleanup; until end of combat, a combat step
+    /// before end of combat; until the end of its phase, a step before its
+    /// phase's last.
+    #[test]
+    fn mana_expiry_outlasts_the_steps_before_it_ends() {
+        let cases = [
+            (ManaExpiry::EndOfTurn, Phase::End, true),
+            (ManaExpiry::EndOfTurn, Phase::Cleanup, false),
+            (ManaExpiry::EndOfCombat, Phase::DeclareAttackers, true),
+            (ManaExpiry::EndOfCombat, Phase::EndCombat, false),
+            (ManaExpiry::EndOfCombat, Phase::PreCombatMain, false),
+            (ManaExpiry::EndOfPhaseGroup, Phase::Upkeep, true),
+            (ManaExpiry::EndOfPhaseGroup, Phase::Draw, false),
+            (ManaExpiry::EndOfPhaseGroup, Phase::PreCombatMain, false),
+        ];
+        for (expiry, phase, outlasts) in cases {
+            assert_eq!(
+                mana_expiry_outlasts_the_step(expiry, phase),
+                outlasts,
+                "{expiry:?} in {phase:?}"
+            );
+        }
+    }
+
+    /// [`equip_verdict`] for a plain equipment beside a lone creature with
+    /// `text`, guarded to parse a trigger of `mode`.
+    fn lone_creature_equip_verdict(text: &str, mode: TriggerMode) -> PolicyVerdict {
+        let mut scenario = GameScenario::new();
+        let watcher = scenario
+            .add_creature_from_oracle(P0, "Watcher", 1, 1, text)
+            .id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&watcher]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.mode == mode),
+            "reach guard: the trigger parses: {text}"
+        );
+        equip_verdict(1, ("Blade", PLAIN_EQUIPMENT_TEXT), 0, |scenario| {
+            scenario.add_creature_from_oracle(P0, "Watcher", 1, 1, text);
+        })
+    }
+
+    /// CR 115.1 + CR 603.2: a trigger on becoming a target pays off an equip
+    /// only when an equip sets it off. Becoming the target of what an
+    /// opponent controls, of a spell, or of a backup ability doesn't, and a
+    /// trigger that only sacrifices the creature is a drawback: each leaves
+    /// one equip.
+    #[test]
+    fn a_targeting_trigger_an_equip_cant_pay_off_leaves_one_equip() {
+        for text in [
+            "Whenever Watcher becomes the target of a spell or ability an opponent controls, draw a card.",
+            "Whenever Watcher becomes the target of a spell, draw a card.",
+            "Whenever a creature you control becomes the target of a backup ability, draw a card.",
+            "When Watcher becomes the target of a spell or ability, sacrifice it.",
+        ] {
+            assert_rejected(
+                lone_creature_equip_verdict(text, TriggerMode::BecomesTarget),
+                "ritual_sink_unneeded",
+            );
+        }
+    }
+
+    /// CR 115.1 + CR 702.6a: an artifact of the AI's that draws when it
+    /// becomes a target is no creature an equip may name, so a plain
+    /// equipment beside it and a 1/1 on a Swamp is equipped once and
+    /// rejects the ritual.
+    #[test]
+    fn a_targeting_trigger_on_no_host_leaves_one_equip() {
+        const RELIC: &str =
+            "Whenever Relic becomes the target of a spell or ability you control, draw a card.";
+        let mut scenario = GameScenario::new();
+        let relic = scenario.add_artifact_from_oracle(P0, "Relic", RELIC).id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&relic]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.mode == TriggerMode::BecomesTarget),
+            "reach guard: the trigger parses"
+        );
+        assert_rejected(
+            equip_verdict(1, ("Blade", PLAIN_EQUIPMENT_TEXT), 1, |scenario| {
+                scenario.add_artifact_from_oracle(P0, "Relic", RELIC);
+            }),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 701.3a + CR 603.2: a trigger on an Aura becoming attached pays off
+    /// no move of an Equipment, so a plain one beside two 1/1s and that
+    /// creature on a Swamp is equipped twice either way and rejects the
+    /// ritual.
+    #[test]
+    fn an_aura_attaching_trigger_pays_off_no_equip() {
+        const AURA_WATCHER: &str = "Whenever an Aura becomes attached to Watcher, draw a card.";
+        let mut scenario = GameScenario::new();
+        let watcher = scenario
+            .add_creature_from_oracle(P0, "Watcher", 1, 1, AURA_WATCHER)
+            .id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&watcher]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.mode == TriggerMode::Attached),
+            "reach guard: the trigger parses"
+        );
+        assert_rejected(
+            equip_verdict(1, ("Blade", PLAIN_EQUIPMENT_TEXT), 1, |scenario| {
+                scenario.add_creature_from_oracle(P0, "Watcher", 1, 1, AURA_WATCHER);
+            }),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 701.3a + CR 603.2: an Equipment that triggers on its own becoming
+    /// attached or unattached pays off each move between two creatures, back to the one it
+    /// left included, so attached to one of two 1/1s on a Swamp it keeps the
+    /// ritual; with one 1/1 and attached to it, it has no move to make.
+    #[test]
+    fn an_equipment_triggering_on_its_own_attaching_moves_without_end() {
+        for (text, mode) in [
+            (
+                "Equipped creature gets +1/+1.\nWhenever Totem becomes attached to a creature, draw a card.\nEquip {1}",
+                TriggerMode::Attached,
+            ),
+            (
+                "Equipped creature gets +1/+1.\nWhenever Totem becomes unattached from a permanent, draw a card.\nEquip {1}",
+                TriggerMode::Unattach,
+            ),
+        ] {
+            let mut scenario = GameScenario::new();
+            let totem = scenario.add_artifact_from_oracle(P0, "Totem", text).id();
+            let state = scenario.build().state().clone();
+            assert!(
+                state.objects[&totem]
+                    .trigger_definitions
+                    .iter_unchecked()
+                    .any(|entry| entry.definition.mode == mode)
+                    && triggers_on_its_own_moves(&state.objects[&totem]),
+                "reach guard: the trigger parses: {text}"
+            );
+            assert_neutral(
+                equip_verdict_attached(1, ("Totem", text), 2, true, |_| {}),
+                "ritual_sink_activation",
+            );
+            assert_rejected(
+                equip_verdict_attached(1, ("Totem", text), 1, true, |_| {}),
+                "ritual_sink_unneeded",
+            );
+        }
     }
 }
