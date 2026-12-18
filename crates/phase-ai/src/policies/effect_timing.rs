@@ -2125,7 +2125,7 @@ fn definition_node_reads_sides(node: DefinitionNode<'_>, sides: &[PtSide]) -> bo
     }
 }
 
-/// CR 602.5b: an activation restriction that reads `sides`: a quantity of
+/// CR 602.1b: an activation restriction that reads `sides`: a quantity of
 /// power or toughness, the source's power at least a number, or the source
 /// matching a filter with a lower bound on one.
 fn parsed_condition_reads_sides(condition: &ParsedCondition, sides: &[PtSide]) -> bool {
@@ -2229,7 +2229,8 @@ fn effect_reads_sides(effect: &Effect, sides: &[PtSide]) -> bool {
 }
 
 /// Whether `filter` may admit a creature the AI controls: not one limited
-/// to an opponent's (CR 109.4).
+/// to an opponent's: a target is chosen from what its description admits
+/// (CR 601.2c).
 fn filter_admits_own_creature(filter: &TargetFilter) -> bool {
     match filter {
         TargetFilter::Typed(typed) => !matches!(
@@ -8377,7 +8378,7 @@ mod cast_prohibition_tests {
         reactive_spell_is_idle(&state, P0, &state.objects[&trick])
     }
 
-    /// CR 608.2b + CR 109.4: a lower bound in a target filter rewards more
+    /// CR 608.2b + CR 601.2c: a lower bound in a target filter rewards more
     /// power only on a target the spell doesn't harm and the AI's creature
     /// may be. Destroying a creature with power 4 or greater, or making an
     /// opponent's creature with power 4 or greater unable to block, doesn't
@@ -8414,7 +8415,7 @@ mod cast_prohibition_tests {
         ));
     }
 
-    /// CR 602.5b + CR 605.1a: an activation allowed only while its creature's
+    /// CR 602.1b + CR 605.1a: an activation allowed only while its creature's
     /// power is 4 or greater, and a mana ability adding mana equal to its
     /// power, each make a pump live; a plain activation doesn't.
     #[test]
@@ -8430,7 +8431,7 @@ mod cast_prohibition_tests {
         assert!(pump_idle_beside(None, Some("{T}: Draw a card.")));
     }
 
-    /// CR 109.4 + CR 602.5b: a filter of creatures an opponent controls,
+    /// CR 601.2c + CR 602.1b: a filter of creatures an opponent controls,
     /// alone or joined with another, can't take the AI's creature, and one
     /// for either side's controller can; an activation allowed only while
     /// its source matches a lower bound on power reads power.
