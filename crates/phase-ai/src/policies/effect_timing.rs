@@ -27,8 +27,9 @@ use engine::game::restrictions::{
 };
 use engine::game::{players, turn_control};
 use engine::types::ability::{
-    quantity_expr_grammar_any, FilterGrammarNode, ManaProduction, ObjectProperty, ParsedCondition,
-    QuantityExpr, QuantityRef, StaticCondition, TapCreaturesAggregateStat, TapCreaturesRequirement,
+    quantity_expr_grammar_any, ControllerRef, FilterGrammarNode, ManaProduction, ObjectProperty,
+    ParsedCondition, QuantityExpr, QuantityRef, StaticCondition, TapCreaturesAggregateStat,
+    TapCreaturesRequirement,
 };
 use engine::types::ability::{
     AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
@@ -40,6 +41,7 @@ use engine::types::ability::{
 use engine::types::ability_visit::{self, DefinitionNode};
 use engine::types::actions::GameAction;
 use engine::types::card_type::{CardType, CoreType};
+use engine::types::counter::CounterType;
 use engine::types::game_state::{GameState, StackEntry, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{Keyword, KeywordKind};
@@ -1684,14 +1686,18 @@ fn target_filters(node: &ResolvedAbility) -> impl Iterator<Item = &TargetFilter>
 
 /// Whether an effect harms the object it targets, so a target that leaves
 /// its filter is spared (CR 608.2b): destruction, a move off the
-/// battlefield, a change of control, damage, a fight, a power or toughness
-/// loss, tapping, phasing out, goading, or removing its counters. A rider
-/// such as "can't block" isn't harm.
+/// battlefield or into its owner's library, a change or exchange of
+/// control, damage, a fight, a power or toughness loss, -1/-1 counters,
+/// setting its base power and toughness (CR 613.4b), tapping, phasing
+/// out, goading, or removing its counters. A rider such as "can't block"
+/// isn't harm.
 fn targeted_harm(effect: &Effect) -> bool {
     match effect {
         Effect::Destroy { .. }
         | Effect::Bounce { .. }
         | Effect::GainControl { .. }
+        | Effect::ExchangeControl { .. }
+        | Effect::PutAtLibraryPosition { .. }
         | Effect::DealDamage { .. }
         | Effect::Fight { .. }
         | Effect::PhaseOut { .. }
@@ -1705,6 +1711,23 @@ fn targeted_harm(effect: &Effect) -> bool {
             state: TapStateChange::Tap,
             ..
         } => true,
+        Effect::PutCounter { counter_type, .. } => *counter_type == CounterType::Minus1Minus1,
+        Effect::Animate {
+            power, toughness, ..
+        } => power.is_some() || toughness.is_some(),
+        Effect::GenericEffect {
+            static_abilities, ..
+        } => static_abilities.iter().any(|definition| {
+            definition.modifications.iter().any(|modification| {
+                matches!(
+                    modification,
+                    ContinuousModification::SetPower { .. }
+                        | ContinuousModification::SetToughness { .. }
+                        | ContinuousModification::SetPowerDynamic { .. }
+                        | ContinuousModification::SetToughnessDynamic { .. }
+                )
+            })
+        }),
         _ => false,
     }
 }
@@ -1889,8 +1912,8 @@ fn trick_evades_property(
 /// Whether more power or toughness on a creature `player` controls, as
 /// `trick` gives it, feeds something else the AI may use outside combat in
 /// this window (CR 208.1): a spell it may cast, other than the trick, or an
-/// ability or keyword of a permanent it controls, that reads the side the
-/// trick raises ([`ability_reads_sides`]). Sorcery-speed spells and
+/// ability or keyword of a permanent it controls, read first, that reads
+/// the side the trick raises ([`ability_reads_sides`]). Sorcery-speed spells and
 /// abilities count only in a main phase of the AI's own turn (CR 307.1 +
 /// CR 602.5d). It needs a creature the trick can pump; a battlefield of more
 /// than [`MAX_BATTLEFIELD_SCAN`] permanents or more than
@@ -1925,11 +1948,22 @@ fn trick_feeds_noncombat_payoff(
     }
     let main_phase = turn_control::turn_decision_maker(state) == player
         && matches!(state.phase, Phase::PreCombatMain | Phase::PostCombatMain);
+    // The AI's permanents are read first: the castable list is only made
+    // when none of them pays the trick off.
+    let permanent_reads = state
+        .battlefield
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .filter(|permanent| permanent.controller == player)
+        .any(|permanent| permanent_reads_sides(state, player, permanent, main_phase, &sides));
+    if permanent_reads {
+        return true;
+    }
     let castable = spell_objects_available_to_cast(state, player);
     if castable.len() > MAX_SINK_SCAN_OBJECTS {
         return true;
     }
-    let spell_reads = castable
+    castable
         .iter()
         .filter(|&&id| id != source)
         .filter_map(|id| state.objects.get(id))
@@ -1940,20 +1974,14 @@ fn trick_feeds_noncombat_payoff(
                     .iter()
                     .filter(|ability| ability.kind == AbilityKind::Spell)
                     .any(|ability| ability_reads_sides(ability, &sides))
-        });
-    spell_reads
-        || state
-            .battlefield
-            .iter()
-            .filter_map(|id| state.objects.get(id))
-            .filter(|permanent| permanent.controller == player)
-            .any(|permanent| permanent_reads_sides(state, player, permanent, main_phase, &sides))
+        })
 }
 
 /// Whether a permanent the AI controls reads `sides` of a creature: crew,
 /// or saddle in the AI's main phase, which tap creatures with enough total
-/// power (CR 702.122a + CR 702.171a); a non-mana activated ability it may
-/// activate in this window; or a trigger or static ability.
+/// power (CR 702.122a + CR 702.171a); an activated ability it may
+/// activate in this window, a mana ability (CR 605.1a) included; or a
+/// trigger or static ability.
 fn permanent_reads_sides(
     state: &GameState,
     player: PlayerId,
@@ -1973,7 +2001,6 @@ fn permanent_reads_sides(
         .enumerate()
         .any(|(index, ability)| {
             ability.kind == AbilityKind::Activated
-                && !is_mana_ability(ability)
                 && (main_phase
                     || !ability
                         .activation_restrictions
@@ -1995,8 +2022,9 @@ fn permanent_reads_sides(
 /// Whether an ability, through any effect, cost or condition it carries,
 /// reads `sides` of a creature: a quantity of its current power or
 /// toughness ([`quantity_reads_sides`], not its base power, CR 208.4b), a
-/// fight (CR 701.14a), damage a creature deals as the source (CR 120.2b), or
-/// a lower bound on its current power or toughness ([`filter_rewards_sides`]).
+/// fight (CR 701.14a), creatures dealing damage equal to their power (CR
+/// 120.2b), or a lower bound on its current power or toughness
+/// ([`filter_rewards_sides`], [`effect_reads_sides`]).
 fn ability_reads_sides(ability: &AbilityDefinition, sides: &[PtSide]) -> bool {
     let effect_reads = ability_visit::visit_ability_def(ability, &mut |effect| {
         if effect_reads_sides(effect, sides) {
@@ -2070,14 +2098,15 @@ fn definition_node_reads_sides(node: DefinitionNode<'_>, sides: &[PtSide]) -> bo
                     .condition
                     .as_ref()
                     .is_some_and(|condition| ability_condition_reads_sides(condition, sides))
-                || ability.activation_restrictions.iter().any(|restriction| {
-                    matches!(
-                        restriction,
+                || ability
+                    .activation_restrictions
+                    .iter()
+                    .any(|restriction| match restriction {
                         ActivationRestriction::RequiresCondition {
-                            condition: Some(ParsedCondition::QuantityComparison { lhs, rhs, .. }),
-                        } if quantity_reads_sides(lhs, sides) || quantity_reads_sides(rhs, sides)
-                    )
-                })
+                            condition: Some(condition),
+                        } => parsed_condition_reads_sides(condition, sides),
+                        _ => false,
+                    })
         }
         DefinitionNode::Trigger(trigger) => trigger.condition.as_ref().is_some_and(|condition| {
             condition.any_leaf(|leaf| trigger_condition_leaf_reads_sides(leaf, sides))
@@ -2093,6 +2122,22 @@ fn definition_node_reads_sides(node: DefinitionNode<'_>, sides: &[PtSide]) -> bo
                     .is_some_and(|condition| static_condition_reads_sides(condition, sides))
         }
         DefinitionNode::Replacement(_) => false,
+    }
+}
+
+/// CR 602.5b: an activation restriction that reads `sides`: a quantity of
+/// power or toughness, the source's power at least a number, or the source
+/// matching a filter with a lower bound on one.
+fn parsed_condition_reads_sides(condition: &ParsedCondition, sides: &[PtSide]) -> bool {
+    match condition {
+        ParsedCondition::QuantityComparison { lhs, rhs, .. } => {
+            quantity_reads_sides(lhs, sides) || quantity_reads_sides(rhs, sides)
+        }
+        ParsedCondition::SourcePowerAtLeast { .. } => sides.contains(&PtSide::Power),
+        ParsedCondition::SourceMatchesFilter { filter } => {
+            filter_rewards_sides(filter, false, sides)
+        }
+        _ => false,
     }
 }
 
@@ -2161,27 +2206,40 @@ fn trigger_condition_leaf_reads_sides(leaf: &TriggerCondition, sides: &[PtSide])
     }
 }
 
-/// Whether one effect reads `sides`: a fight (CR 701.14a), damage dealt by
-/// a creature as its source (CR 120.2b), a quantity it resolves with
-/// ([`effect_quantities`]), or its target filter's lower bound.
+/// Whether one effect reads `sides`: a fight (CR 701.14a), creatures each
+/// dealing damage equal to their power (CR 120.2b), a quantity it resolves
+/// with ([`effect_quantities`]), such as damage a creature deals equal to
+/// its power, or a lower bound in the filter of a target it doesn't harm
+/// ([`targeted_harm`]) that the AI's creature may be
+/// ([`filter_admits_own_creature`]).
 fn effect_reads_sides(effect: &Effect, sides: &[PtSide]) -> bool {
-    let power = sides.contains(&PtSide::Power);
-    let deals_as_source = match effect {
+    let deals_power = match effect {
         Effect::Fight { .. } => true,
-        Effect::DealDamage {
-            damage_source: Some(_),
-            ..
-        }
-        | Effect::EachSourceDealsDamage { .. }
-        | Effect::EachDealsDamageEqualToPower { .. } => power,
+        Effect::EachDealsDamageEqualToPower { .. } => sides.contains(&PtSide::Power),
         _ => false,
     };
-    deals_as_source
+    deals_power
         || effect_quantities(effect)
             .into_iter()
             .any(|quantity| quantity_reads_sides(quantity, sides))
-        || extract_target_filter(effect)
-            .is_some_and(|filter| filter_rewards_sides(filter, false, sides))
+        || (!targeted_harm(effect)
+            && extract_target_filter(effect).is_some_and(|filter| {
+                filter_admits_own_creature(filter) && filter_rewards_sides(filter, false, sides)
+            }))
+}
+
+/// Whether `filter` may admit a creature the AI controls: not one limited
+/// to an opponent's (CR 109.4).
+fn filter_admits_own_creature(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => !matches!(
+            typed.controller,
+            Some(ControllerRef::Opponent | ControllerRef::TargetOpponent)
+        ),
+        TargetFilter::And { filters } => filters.iter().all(filter_admits_own_creature),
+        TargetFilter::Or { filters } => filters.iter().any(filter_admits_own_creature),
+        _ => true,
+    }
 }
 
 /// The quantities an effect resolves with (CR 608.2h), for the effects
@@ -8293,6 +8351,161 @@ mod cast_prohibition_tests {
             )
             .0
         );
+    }
+
+    const PLUS_TWO_ORACLE: &str = "Target creature gets +2/+2 until end of turn.";
+
+    /// Whether a `+2/+2` instant is idle in the AI's postcombat main phase
+    /// beside its 2/2, an instant in hand with `spell`, and a creature of its
+    /// with `permanent`.
+    fn pump_idle_beside(spell: Option<&str>, permanent: Option<&str>) -> bool {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+        let trick = scenario
+            .add_spell_to_hand_from_oracle(P0, "Pump", true, PLUS_TWO_ORACLE)
+            .id();
+        if let Some(oracle) = spell {
+            scenario.add_spell_to_hand_from_oracle(P0, "Other", true, oracle);
+        }
+        if let Some(oracle) = permanent {
+            scenario
+                .add_creature(P0, "Test Creature", 1, 1)
+                .from_oracle_text(oracle);
+        }
+        let state = scenario.build().state().clone();
+        reactive_spell_is_idle(&state, P0, &state.objects[&trick])
+    }
+
+    /// CR 608.2b + CR 109.4: a lower bound in a target filter rewards more
+    /// power only on a target the spell doesn't harm and the AI's creature
+    /// may be. Destroying a creature with power 4 or greater, or making an
+    /// opponent's creature with power 4 or greater unable to block, doesn't
+    /// make the pump live; giving trample to a creature with power 4 or
+    /// greater does.
+    #[test]
+    fn a_target_filter_feeds_a_pump_only_on_what_the_ai_s_creature_gains() {
+        assert!(pump_idle_beside(
+            Some("Destroy target creature with power 4 or greater."),
+            None
+        ));
+        assert!(pump_idle_beside(
+            Some("Target creature an opponent controls with power 4 or greater can't block this turn."),
+            None
+        ));
+        assert!(!pump_idle_beside(
+            Some("Target creature with power 4 or greater gains trample until end of turn."),
+            None
+        ));
+    }
+
+    /// CR 120.2b: damage a creature deals feeds more power only when its
+    /// amount reads power. Each creature dealing 1 damage doesn't make the
+    /// pump live; a creature dealing damage equal to its power does.
+    #[test]
+    fn damage_a_creature_deals_feeds_a_pump_only_when_it_reads_power() {
+        assert!(pump_idle_beside(
+            Some("Each creature you control deals 1 damage to target opponent."),
+            None
+        ));
+        assert!(!pump_idle_beside(
+            Some("Target creature you control deals damage equal to its power to target creature you don't control."),
+            None
+        ));
+    }
+
+    /// CR 602.5b + CR 605.1a: an activation allowed only while its creature's
+    /// power is 4 or greater, and a mana ability adding mana equal to its
+    /// power, each make a pump live; a plain activation doesn't.
+    #[test]
+    fn an_activation_reading_power_feeds_a_pump() {
+        assert!(!pump_idle_beside(
+            None,
+            Some("{T}: Draw a card. Activate only if this creature's power is 4 or greater.")
+        ));
+        assert!(!pump_idle_beside(
+            None,
+            Some("{T}: Add an amount of {G} equal to this creature's power.")
+        ));
+        assert!(pump_idle_beside(None, Some("{T}: Draw a card.")));
+    }
+
+    /// CR 109.4 + CR 602.5b: a filter of creatures an opponent controls,
+    /// alone or joined with another, can't take the AI's creature, and one
+    /// for either side's controller can; an activation allowed only while
+    /// its source matches a lower bound on power reads power.
+    #[test]
+    fn a_filter_s_controller_and_a_source_filter_restriction_are_read() {
+        let big = TargetFilter::Typed(TypedFilter {
+            properties: vec![FilterProp::PtComparison {
+                stat: PtStat::Power,
+                scope: PtValueScope::Current,
+                comparator: Comparator::GE,
+                value: QuantityExpr::Fixed { value: 4 },
+            }],
+            ..TypedFilter::default()
+        });
+        let joined = |controller: ControllerRef| TargetFilter::And {
+            filters: vec![
+                TargetFilter::Typed(TypedFilter::creature().controller(controller)),
+                big.clone(),
+            ],
+        };
+        assert!(!filter_admits_own_creature(&joined(
+            ControllerRef::Opponent
+        )));
+        assert!(filter_admits_own_creature(&joined(ControllerRef::You)));
+        assert!(filter_admits_own_creature(&TargetFilter::Or {
+            filters: vec![joined(ControllerRef::Opponent), big.clone()],
+        }));
+        let restriction = |filter| ParsedCondition::SourceMatchesFilter { filter };
+        assert!(parsed_condition_reads_sides(
+            &restriction(big.clone()),
+            &[PtSide::Power]
+        ));
+        assert!(!parsed_condition_reads_sides(
+            &restriction(big),
+            &[PtSide::Toughness]
+        ));
+        assert!(!parsed_condition_reads_sides(
+            &restriction(TargetFilter::Typed(TypedFilter::creature())),
+            &[PtSide::Power]
+        ));
+    }
+
+    /// CR 608.2b: putting a creature into its owner's library, -1/-1
+    /// counters, setting its base power and toughness (CR 613.4b), whether
+    /// by a continuous effect or by animating a permanent, and an exchange of
+    /// control harm the creature they target; a "can't block" rider doesn't.
+    #[test]
+    fn more_targeted_effects_harm_their_creature() {
+        let mut scenario = GameScenario::new();
+        let texts = [
+            "Put target creature on top of its owner's library.",
+            "Put two -1/-1 counters on target creature.",
+            "Until end of turn, target creature loses all abilities and becomes a blue Frog with base power and toughness 1/1.",
+            "Exchange control of target creature you control and target creature an opponent controls.",
+            "Earthbend 3",
+            "Target creature can't block this turn.",
+        ];
+        let ids: Vec<ObjectId> = texts
+            .iter()
+            .map(|text| {
+                scenario
+                    .add_spell_to_hand_from_oracle(P1, "Removal", false, text)
+                    .id()
+            })
+            .collect();
+        let state = scenario.build().state().clone();
+        let harms: Vec<bool> = ids
+            .iter()
+            .map(|id| targeted_harm(&state.objects[id].abilities[0].effect))
+            .collect();
+        assert!(matches!(
+            *state.objects[&ids[4]].abilities[0].effect,
+            Effect::Animate { .. }
+        ));
+        assert_eq!(harms, [true, true, true, true, true, false]);
     }
 
     /// Puts `count` triggered abilities of the opponent's that do `effect` on
