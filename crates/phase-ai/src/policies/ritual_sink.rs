@@ -3090,7 +3090,10 @@ fn untappers_of<'u>(
         .copied()
         .filter(|untapper| !(untapper.spends_source && untapper.source == obj.id))
         .filter(|untapper| {
-            let context = FilterContext::from_source(ctx.state, untapper.source);
+            // CR 113.8 + CR 109.5: the AI activates the untapper, so its
+            // "you" is the AI, even on another player's permanent.
+            let context =
+                FilterContext::from_source_with_controller(untapper.source, ctx.ai_player);
             let filter = if obj.tapped {
                 Cow::Borrowed(&untapper.filter)
             } else {
@@ -7351,7 +7354,7 @@ fn attach_repeats(
                     .collect();
                 (
                     watched,
-                    trigger_turn_cap(ctx, &payoff.trigger, &payoff.ledger),
+                    trigger_turn_cap(ctx, &payoff.trigger, &payoff.ledger, ctx.ai_player),
                 )
             })
             .collect();
@@ -7375,7 +7378,13 @@ fn attach_repeats(
     };
     // Every move sets off all of them together, so the one that may go on
     // longest sets the count.
-    let move_triggers = own_move_triggers(obj).chain(
+    // CR 113.8: `obj`'s own triggers are its controller's, so they pay the
+    // AI off only on a permanent it controls.
+    let own = (obj.controller == ctx.ai_player)
+        .then(|| own_move_triggers(obj))
+        .into_iter()
+        .flatten();
+    let move_triggers = own.chain(
         board
             .attaching_triggers
             .iter()
@@ -7383,7 +7392,12 @@ fn attach_repeats(
             .map(|payoff| (&payoff.trigger, payoff.ledger.clone())),
     );
     for (trigger, ledger) in move_triggers {
-        repeats = repeats.max(moves(trigger_turn_cap(ctx, trigger, &ledger)));
+        repeats = repeats.max(moves(trigger_turn_cap(
+            ctx,
+            trigger,
+            &ledger,
+            ctx.ai_player,
+        )));
     }
     if attachment_pays_off(obj) {
         repeats = repeats.max(others);
@@ -7391,12 +7405,13 @@ fn attach_repeats(
     repeats
 }
 
-/// How many more times `trigger`, a trigger of the AI's whose limit is spent
-/// under `ledger`, may trigger this turn on what the AI does, when it is held
-/// to a number (CR 603.2): a once-each-turn or once-each-game trigger once
-/// unless it has triggered already, one that triggers only the first N times
-/// each turn N less the times it has, a "do this only once each turn" one
-/// once unless the AI has taken its action this turn (CR 603.2h), another
+/// How many more times `trigger`, a trigger `controller` controls whose
+/// limit is spent under `ledger`, may trigger this turn on what the AI does,
+/// when it is held to a number (CR 603.2): a once-each-turn or once-each-game
+/// trigger once unless it has triggered already, one that triggers only the
+/// first N times each turn N less the times it has, a "do this only once each
+/// turn" one once unless `controller` has taken its action this turn
+/// (CR 603.2h), another
 /// held to one event once, and none on a turn or phase it doesn't
 /// trigger in (its controller's turn, an opponent's, or its controller's main
 /// phase, CR 505.1), for one only an opponent's spell or ability sets off, or
@@ -7408,6 +7423,7 @@ fn trigger_turn_cap(
     ctx: &PolicyContext<'_>,
     trigger: &TriggerDefinition,
     ledger: &TriggerDefinitionRef,
+    controller: PlayerId,
 ) -> Option<u32> {
     let state = ctx.state;
     let unless_spent = |spent: &HashSet<TriggerDefinitionRef>| u32::from(!spent.contains(ledger));
@@ -7426,14 +7442,14 @@ fn trigger_turn_cap(
                     .unwrap_or(0),
             ),
         ),
-        // CR 603.2h: it triggers only while its controller, the AI, hasn't
-        // taken the indicated action this turn.
+        // CR 603.2h: it triggers only while its controller hasn't taken the
+        // indicated action this turn.
         TriggerConstraint::OncePerTurn {
             spent_by: TriggerLimitSpend::IndicatedAction,
         } => Some(u32::from(
             !state
                 .trigger_indicated_actions_this_turn
-                .contains(&(ledger.clone(), ctx.ai_player)),
+                .contains(&(ledger.clone(), controller)),
         )),
         TriggerConstraint::NthSpellThisTurn { .. }
         | TriggerConstraint::NthDrawThisTurn { .. }
@@ -19219,6 +19235,45 @@ You can spend mana of any type to cast creature spells.";
         assert_rejected_at(verdict(3, None), "ritual_no_sink", 5);
     }
 
+    /// CR 113.8 + CR 109.5 + CR 602.2: an untapper any player may activate
+    /// on an opponent's permanent is the AI's to activate, so its "you" is
+    /// the AI. One that untaps a permanent "you control" lets the AI's
+    /// tapped `{3}, {T}` pinger be activated for four, which three Mountains
+    /// make only with the ritual, so it is kept; one that untaps a permanent
+    /// "an opponent controls" can't reach the pinger, which leaves only its
+    /// own `{1}` to pay, so it is rejected.
+    #[test]
+    fn an_opponent_s_untapper_reads_you_as_the_ai() {
+        let verdict = |text: &'static str| {
+            let rod = Noted::default();
+            song_verdict(
+                3,
+                |scenario| {
+                    rod.note(scenario.add_artifact_from_oracle(P0, "Rod", ROD_TEXT).id());
+                    let key = scenario
+                        .add_artifact_from_oracle(P1, "Shared Key", text)
+                        .id();
+                    vec![(key, Some(0))]
+                },
+                |state| {
+                    state.objects.get_mut(&rod.id()).unwrap().tapped = true;
+                },
+            )
+        };
+        assert_neutral(
+            verdict(
+                "{1}, {T}: Untap target permanent you control. Any player may activate this ability.",
+            ),
+            "ritual_sink_untap_repeat",
+        );
+        assert_rejected(
+            verdict(
+                "{1}, {T}: Untap target permanent an opponent controls. Any player may activate this ability.",
+            ),
+            "ritual_sink_unneeded",
+        );
+    }
+
     /// CR 701.21a + CR 701.9a: a `{T}` pinger that also sacrifices itself, or
     /// discards the only other card in hand, is activated once whatever
     /// untaps it, so an untapped one on five Mountains rejects the ritual. A
@@ -19572,7 +19627,7 @@ You can spend mana of any type to cast creature spells.";
                     cast_facts: None,
                     search_depth: crate::policies::context::SearchDepth::Root,
                 };
-                trigger_turn_cap(&ctx, trigger, &ledger)
+                trigger_turn_cap(&ctx, trigger, &ledger, AI)
             };
         assert_eq!(cap(&base, Phase::PreCombatMain, AI, &main_phase_only), None);
         assert_eq!(
@@ -20275,7 +20330,7 @@ You can spend mana of any type to cast creature spells.";
         indicated.constraint = Some(TriggerConstraint::OncePerTurn {
             spent_by: TriggerLimitSpend::IndicatedAction,
         });
-        let cap = |state: &GameState| {
+        let cap = |state: &GameState, controller: PlayerId| {
             let candidate = CandidateAction {
                 action: GameAction::PassPriority,
                 metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
@@ -20296,19 +20351,21 @@ You can spend mana of any type to cast creature spells.";
                 cast_facts: None,
                 search_depth: crate::policies::context::SearchDepth::Root,
             };
-            trigger_turn_cap(&ctx, &indicated, &ledger)
+            trigger_turn_cap(&ctx, &indicated, &ledger, controller)
         };
-        assert_eq!(cap(&base), Some(1));
+        assert_eq!(cap(&base, AI), Some(1));
         let mut taken = base.clone();
         taken
             .trigger_indicated_actions_this_turn
             .insert((ledger.clone(), AI));
-        assert_eq!(cap(&taken), Some(0));
+        assert_eq!(cap(&taken, AI), Some(0));
         let mut by_another = base.clone();
         by_another
             .trigger_indicated_actions_this_turn
             .insert((ledger.clone(), P1));
-        assert_eq!(cap(&by_another), Some(1));
+        assert_eq!(cap(&by_another, AI), Some(1));
+        // CR 603.2h: the action is the trigger's controller's to take.
+        assert_eq!(cap(&by_another, P1), Some(0));
     }
 
     /// CR 106.1a + CR 701.26b: with the ritual's red mana all that is left, a

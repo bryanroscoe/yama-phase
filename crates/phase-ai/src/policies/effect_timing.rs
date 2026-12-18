@@ -3,13 +3,16 @@ use engine::game::casting::{
     activation_cost_before_target_selection, display_alternative_spell_casts, display_spell_cost,
     spell_objects_available_to_cast,
 };
-use engine::game::combat::has_summoning_sickness;
 use engine::game::combat::{
     attacker_blockability_in_maximum_free_declaration, attacker_declaration_pending_for,
     defending_player_for_attacker, is_on_attacking_team, MaximumBlockDeclarationBlockability,
 };
+use engine::game::combat::{has_summoning_sickness, AttackTarget};
 use engine::game::commander::commander_tax;
-use engine::game::filter::{matches_target_filter, FilterContext};
+use engine::game::filter::{
+    matches_target_filter, player_matches_target_filter_in_state, FilterContext,
+};
+use engine::game::functioning_abilities::active_trigger_definitions;
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
@@ -18,7 +21,7 @@ use engine::types::ability::{
     AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
     ContinuousModification, DamageKindFilter, DoublePTMode, Duration, Effect, FilterProp,
     GameRestriction, ProhibitedActivity, PtValue, ResolvedAbility, RestrictionExpiry,
-    RestrictionPlayerScope, StaticDefinition, TargetFilter, TargetRef,
+    RestrictionPlayerScope, StaticDefinition, TargetFilter, TargetRef, TriggerDefinition,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::{CardType, CoreType};
@@ -251,7 +254,8 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 /// * no meaningful attack ([`is_meaningful_attack`]) in progress
 ///   (`DeclareAttackers` / `DeclareBlockers`, or `CombatDamage` before regular
 ///   combat damage is dealt: CR 510.4) or still to come before combat (from
-///   untapped creatures that can attack: CR 302.6);
+///   untapped creatures that can attack: CR 302.6), counting only the payoffs
+///   of the attack's [`CombatStage`] still ahead;
 /// * no cast payoff on the AI's battlefield.
 ///
 /// Card-local class check first; then reads `mana_capacity`,
@@ -409,8 +413,15 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
             .attackers
             .iter()
             .filter_map(|attacker| ctx.state.objects.get(&attacker.object_id));
-        if is_meaningful_attack(ctx, attackers) {
-            return neutral("cast_prohibition_covers_attack");
+        let stage = if ctx.state.phase == Phase::DeclareAttackers {
+            CombatStage::AttackersDeclared
+        } else {
+            CombatStage::BlockersDeclared
+        };
+        match is_meaningful_attack(ctx, attackers, stage, &scans) {
+            None => return neutral("cast_prohibition_unassessed"),
+            Some(true) => return neutral("cast_prohibition_covers_attack"),
+            Some(false) => {}
         }
     }
     let before_combat = matches!(
@@ -430,8 +441,10 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
                 && object.card_types.core_types.contains(&CoreType::Creature)
                 && !has_summoning_sickness(object)
         });
-    if is_meaningful_attack(ctx, potential_attackers) {
-        return neutral("cast_prohibition_covers_attack");
+    match is_meaningful_attack(ctx, potential_attackers, CombatStage::BeforeAttacks, &scans) {
+        None => return neutral("cast_prohibition_unassessed"),
+        Some(true) => return neutral("cast_prohibition_covers_attack"),
+        Some(false) => {}
     }
     for object in ctx
         .state
@@ -480,65 +493,287 @@ fn any_within(
 /// single creature.
 const MEANINGFUL_ATTACK_DAMAGE: i32 = 2;
 
+/// How far combat has gone for the attack a prohibition would cover, and so
+/// which of its payoffs are still ahead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CombatStage {
+    /// CR 508.1: attackers are not declared yet; attack, block, and damage
+    /// payoffs are all ahead.
+    BeforeAttacks,
+    /// CR 508.3a: attack triggers have fired; block and damage payoffs remain.
+    AttackersDeclared,
+    /// CR 509.1h: blocks are settled and their triggers have fired; only
+    /// combat damage remains.
+    BlockersDeclared,
+}
+
 /// Whether these attackers are pressure worth a prohibition's cover: two or
-/// more of them, at least [`MEANINGFUL_ATTACK_DAMAGE`] total combat damage, an
-/// attacker whose damage does more than lower a life total
-/// ([`attacker_has_damage_rider`]), or enough damage to take an opponent's
-/// last life (CR 119.6 + CR 704.5a). A lone one-power creature is not; the
-/// card would be spent to protect almost nothing. A double striker counts its
-/// power twice (CR 702.4b: it deals damage in both combat damage steps).
+/// more of them, at least [`MEANINGFUL_ATTACK_DAMAGE`] total combat damage,
+/// enough damage to take an opponent's last life (CR 119.6 + CR 704.5a), or a
+/// lone attacker whose attack still pays off at `stage`
+/// ([`lone_attack_pays_off`]). A lone one-power creature with nothing riding
+/// on its attack is not; the card would be spent to protect almost nothing. A
+/// double striker counts its power twice (CR 702.4b: it deals damage in both
+/// combat damage steps). `None` once `scans` runs out.
 fn is_meaningful_attack<'a>(
     ctx: &PolicyContext<'_>,
     attackers: impl Iterator<Item = &'a GameObject>,
-) -> bool {
+    stage: CombatStage,
+    scans: &ProbeBudget,
+) -> Option<bool> {
     let mut count = 0usize;
     let mut damage = 0i32;
-    let mut rider = false;
+    let mut lone = None;
     for attacker in attackers {
         count += 1;
-        let dealt = combat_damage_of(attacker);
-        damage = damage.saturating_add(dealt);
-        rider = rider || (dealt > 0 && attacker_has_damage_rider(ctx, attacker, dealt));
+        damage = damage.saturating_add(combat_damage_of(attacker));
+        lone = Some(attacker);
     }
-    if count == 0 {
-        return false;
-    }
-    count >= 2
-        || rider
+    let Some(attacker) = lone else {
+        return Some(false);
+    };
+    if count >= 2
         || damage >= MEANINGFUL_ATTACK_DAMAGE
         || players::opponents(ctx.state, ctx.ai_player)
             .into_iter()
             .filter_map(|opponent| ctx.state.players.get(opponent.0 as usize))
             .any(|opponent| damage >= opponent.life)
+    {
+        return Some(true);
+    }
+    lone_attack_pays_off(ctx, attacker, stage, scans)
 }
 
-/// Whether `dealt` combat damage from `attacker` does more than lower a life
-/// total: it gives poison counters (CR 702.90b infect, CR 702.164c toxic), it
-/// triggers an ability of the attacker's own on dealing combat damage, or it
-/// brings an opponent to 21 damage from this commander (CR 903.10a).
-fn attacker_has_damage_rider(ctx: &PolicyContext<'_>, attacker: &GameObject, dealt: i32) -> bool {
-    if attacker.has_keyword(&Keyword::Infect)
-        || attacker
-            .keywords
-            .iter()
-            .any(|keyword| matches!(keyword, Keyword::Toxic(_)))
+/// Whether a lone `attacker` gains something at `stage` beyond its combat
+/// damage's life loss: a keyword of its own ([`attacker_keyword_pays_off`]),
+/// lethal commander damage, Exalted on a permanent the AI controls before
+/// attackers are declared (CR 702.83a + CR 702.83b: it attacks alone), or a
+/// trigger the attack fires on a permanent the AI controls or on the attacker
+/// ([`trigger_pays_off_attack`], CR 603.2). One of `scans` per permanent read;
+/// `None` once it runs out.
+fn lone_attack_pays_off(
+    ctx: &PolicyContext<'_>,
+    attacker: &GameObject,
+    stage: CombatStage,
+    scans: &ProbeBudget,
+) -> Option<bool> {
+    let dealt = combat_damage_of(attacker);
+    if attacker_keyword_pays_off(ctx, attacker, stage, dealt)
+        || (dealt > 0 && commander_damage_is_lethal(ctx, attacker, dealt))
     {
-        return true;
+        return Some(true);
     }
-    let combat_damage_trigger = attacker
-        .trigger_definitions
-        .iter_unchecked()
-        .map(|entry| &entry.definition)
-        .any(|trigger| {
-            matches!(
-                trigger.mode,
-                TriggerMode::DamageDone | TriggerMode::DamageDoneOnce
-            ) && trigger.damage_kind != DamageKindFilter::NoncombatOnly
-                && matches!(trigger.valid_source, Some(TargetFilter::SelfRef))
-        });
-    if combat_damage_trigger {
-        return true;
+    for source in ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|source| source.controller == ctx.ai_player || source.id == attacker.id)
+    {
+        if !scans.take(ctx) {
+            return None;
+        }
+        if stage == CombatStage::BeforeAttacks && source.has_keyword(&Keyword::Exalted) {
+            return Some(true);
+        }
+        if active_trigger_definitions(ctx.state, source).any(|active| {
+            trigger_pays_off_attack(ctx, source, active.definition, attacker, stage, dealt)
+        }) {
+            return Some(true);
+        }
     }
+    Some(false)
+}
+
+/// Whether one of `attacker`'s own keywords pays off at `stage`:
+/// * before attackers are declared, a "whenever this creature attacks"
+///   keyword: Annihilator (CR 702.86a), Melee (CR 702.121a), Mobilize
+///   (CR 702.181a), Dethrone against an opponent with the most life
+///   (CR 702.105a), and Myriad beside a second opponent (CR 702.116a);
+/// * before blockers are declared, a block or unblocked keyword: Afflict
+///   (CR 702.130a), Bushido (CR 702.45a), Flanking (CR 702.25a), and Frenzy
+///   (CR 702.68a);
+/// * while it deals combat damage (CR 510.1a: none at zero power, so nothing
+///   triggers, CR 120.8), a keyword riding on that damage: infect
+///   (CR 702.90b), toxic (CR 702.164c), Poisonous (CR 702.70a), Ingest
+///   (CR 702.115a), and Renown before it is renowned (CR 702.112a).
+fn attacker_keyword_pays_off(
+    ctx: &PolicyContext<'_>,
+    attacker: &GameObject,
+    stage: CombatStage,
+    dealt: i32,
+) -> bool {
+    let opponents = players::opponents(ctx.state, ctx.ai_player);
+    let life = |player: PlayerId| ctx.state.players.get(player.0 as usize).map(|p| p.life);
+    let most_life = opponents
+        .iter()
+        .chain(std::iter::once(&ctx.ai_player))
+        .filter_map(|player| life(*player))
+        .max();
+    attacker.keywords.iter().any(|keyword| match keyword {
+        Keyword::Annihilator(_) | Keyword::Melee | Keyword::Mobilize(_) => {
+            stage == CombatStage::BeforeAttacks
+        }
+        Keyword::Dethrone => {
+            stage == CombatStage::BeforeAttacks
+                && opponents
+                    .iter()
+                    .any(|opponent| life(*opponent).is_some() && life(*opponent) == most_life)
+        }
+        Keyword::Myriad => stage == CombatStage::BeforeAttacks && opponents.len() >= 2,
+        Keyword::Afflict(_) | Keyword::Bushido(_) | Keyword::Flanking | Keyword::Frenzy(_) => {
+            stage != CombatStage::BlockersDeclared
+        }
+        Keyword::Infect | Keyword::Toxic(_) | Keyword::Poisonous(_) | Keyword::Ingest => dealt > 0,
+        Keyword::Renown(_) => dealt > 0 && !attacker.is_renowned,
+        _ => false,
+    })
+}
+
+/// Whether `trigger`, functioning on `source`, fires for a lone `attacker`'s
+/// attack at or after `stage`:
+/// * an attack trigger (CR 508.3a, CR 508.3b, CR 508.3d) only before
+///   attackers are declared ([`attack_trigger_fires`]);
+/// * a blocked or unblocked trigger (CR 509.3c, CR 509.3d, CR 509.1h) only
+///   before blockers are declared, for an attacker its filter admits — or
+///   with no filter, the source itself;
+/// * a combat-damage trigger only when the attacker deals damage (CR 510.1a +
+///   CR 120.8), from a source its filter admits, to an opponent.
+fn trigger_pays_off_attack(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    trigger: &TriggerDefinition,
+    attacker: &GameObject,
+    stage: CombatStage,
+    dealt: i32,
+) -> bool {
+    let context = FilterContext::from_source(ctx.state, source.id);
+    let admits_attacker =
+        |filter: &TargetFilter| matches_target_filter(ctx.state, attacker.id, filter, &context);
+    match trigger.mode {
+        TriggerMode::Attacks
+        | TriggerMode::EntersOrAttacks
+        | TriggerMode::AttacksOrBlocks
+        | TriggerMode::AttackersDeclared
+        | TriggerMode::AttackersDeclaredOneTarget
+        | TriggerMode::YouAttack => {
+            stage == CombatStage::BeforeAttacks
+                && attack_trigger_fires(ctx, source, trigger, attacker)
+        }
+        TriggerMode::YouAttackUnblocked
+        | TriggerMode::AttackerBlocked
+        | TriggerMode::AttackerBlockedOnce
+        | TriggerMode::AttackerBlockedByCreature
+        | TriggerMode::AttackerUnblocked
+        | TriggerMode::AttackerUnblockedOnce
+        | TriggerMode::BecomesBlocked
+        | TriggerMode::BlocksOrBecomesBlocked => {
+            stage != CombatStage::BlockersDeclared
+                && trigger.valid_card.as_ref().map_or(
+                    source.id == attacker.id || trigger.mode == TriggerMode::YouAttackUnblocked,
+                    admits_attacker,
+                )
+                && (trigger.mode != TriggerMode::YouAttackUnblocked
+                    || opponent_fits(ctx, source, trigger.valid_target.as_ref()))
+        }
+        TriggerMode::DamageDone
+        | TriggerMode::DamageDoneOnce
+        | TriggerMode::DamageDealtOnce
+        | TriggerMode::DamageDoneOnceByController => {
+            dealt > 0
+                && trigger.damage_kind != DamageKindFilter::NoncombatOnly
+                && trigger.valid_source.as_ref().is_none_or(admits_attacker)
+                && opponent_fits(ctx, source, trigger.valid_target.as_ref())
+        }
+        _ => false,
+    }
+}
+
+/// CR 508.3a + CR 508.3b + CR 508.3d: whether an attack trigger on `source`
+/// fires when the AI declares `attacker` alone against an opponent. "Whenever
+/// you attack" reads the attacking player against its player scope (CR 109.5:
+/// with none, the source's controller), "whenever [a player] is attacked"
+/// reads an opponent, and every other shape goes through the engine's
+/// per-attack matcher (`attack_trigger_matches_attack`).
+fn attack_trigger_fires(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    trigger: &TriggerDefinition,
+    attacker: &GameObject,
+) -> bool {
+    let context = FilterContext::from_source(ctx.state, source.id);
+    let attacker_fits = trigger
+        .valid_card
+        .as_ref()
+        .is_none_or(|filter| matches_target_filter(ctx.state, attacker.id, filter, &context));
+    let player_fits = |filter: &TargetFilter, player: PlayerId| {
+        player_matches_target_filter_in_state(
+            ctx.state,
+            filter,
+            player,
+            Some(source.controller),
+            Some(source.id),
+        )
+    };
+    if trigger.mode == TriggerMode::YouAttack {
+        return attacker_fits
+            && trigger
+                .valid_target
+                .as_ref()
+                .map_or(attacker.controller == source.controller, |scope| {
+                    player_fits(scope, attacker.controller)
+                });
+    }
+    if let Some(scope) = trigger
+        .valid_source
+        .as_ref()
+        .filter(|filter| filter.is_player_scope())
+    {
+        return attacker_fits && player_fits(scope, attacker.controller);
+    }
+    if trigger.valid_card.is_none() && trigger.valid_source.is_none() {
+        if let Some(attacked) = trigger.valid_target.as_ref() {
+            return opponent_fits(ctx, source, Some(attacked));
+        }
+    }
+    players::opponents(ctx.state, ctx.ai_player)
+        .into_iter()
+        .any(|opponent| {
+            engine::game::triggers::attack_trigger_matches_attack(
+                ctx.state,
+                source,
+                trigger,
+                attacker.id,
+                AttackTarget::Player(opponent),
+            )
+        })
+}
+
+/// Whether some opponent of the AI fits `scope`, a trigger's player filter
+/// read from `source` (CR 109.5); no filter admits any opponent.
+fn opponent_fits(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    scope: Option<&TargetFilter>,
+) -> bool {
+    players::opponents(ctx.state, ctx.ai_player)
+        .into_iter()
+        .any(|opponent| {
+            scope.is_none_or(|filter| {
+                player_matches_target_filter_in_state(
+                    ctx.state,
+                    filter,
+                    opponent,
+                    Some(source.controller),
+                    Some(source.id),
+                )
+            })
+        })
+}
+
+/// CR 903.10a: whether `dealt` combat damage from commander `attacker` brings
+/// an opponent to 21 damage from it.
+fn commander_damage_is_lethal(ctx: &PolicyContext<'_>, attacker: &GameObject, dealt: i32) -> bool {
     attacker.is_commander
         && players::opponents(ctx.state, ctx.ai_player)
             .into_iter()
@@ -7104,6 +7339,356 @@ mod cast_prohibition_tests {
             kind(&verdict(&state, silence)),
             "cast_prohibition_covers_attack",
             "the 21st point of commander damage (CR 903.10a)"
+        );
+    }
+
+    /// Silence and one Plains for P0 at `phase` beside an opposing 2/2, with
+    /// what `setup` adds; `setup` returns the AI's lone attacker. In a combat
+    /// step that attacker is tapped and attacking P1.
+    fn lone_attacker_board(
+        phase: Phase,
+        lands_in_hand: usize,
+        setup: impl FnOnce(&mut GameScenario) -> ObjectId,
+    ) -> (GameState, ObjectId, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_basic_land(P0, ManaColor::White);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        for _ in 0..lands_in_hand {
+            scenario.add_land_to_hand(P0, "Plains");
+        }
+        scenario.add_creature(P1, "Their Bear", 2, 2);
+        let attacker = setup(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        if matches!(
+            phase,
+            Phase::DeclareAttackers | Phase::DeclareBlockers | Phase::CombatDamage
+        ) {
+            state.objects.get_mut(&attacker).unwrap().tapped = true;
+            state.combat = Some(engine::game::combat::CombatState {
+                attackers: vec![engine::game::combat::AttackerInfo::attacking_player(
+                    attacker, P1,
+                )],
+                ..Default::default()
+            });
+        }
+        (state, silence, attacker)
+    }
+
+    fn lone_attack_kind(phase: Phase, setup: impl FnOnce(&mut GameScenario) -> ObjectId) -> String {
+        let (state, silence, _) = lone_attacker_board(phase, 0, setup);
+        kind(&verdict(&state, silence)).to_string()
+    }
+
+    fn first_trigger_mode(state: &GameState, id: ObjectId) -> TriggerMode {
+        state.objects[&id]
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("parsed trigger")
+            .definition
+            .mode
+            .clone()
+    }
+
+    const UNBLOCKED_SCOUT: &str = "Whenever Sneaky Scout attacks and isn't blocked, draw a card.";
+    const ATTACKING_SCOUT: &str = "Whenever Sneaky Scout attacks, you gain 1 life.";
+    const DAMAGING_SCOUT: &str =
+        "Whenever Sneaky Scout deals combat damage to a player, draw a card.";
+
+    /// CR 508.3a + CR 509.1h: a lone attacker too small to matter by damage
+    /// still earns Silence's cover when its attack or its going unblocked
+    /// pays off, even at zero power, until those triggers have fired.
+    #[test]
+    fn a_lone_attack_or_unblocked_payoff_earns_cover_before_it_fires() {
+        let unblocked = |s: &mut GameScenario| {
+            s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 4, UNBLOCKED_SCOUT)
+                .id()
+        };
+        let (state, _, scout) = lone_attacker_board(Phase::PreCombatMain, 0, unblocked);
+        assert_eq!(
+            first_trigger_mode(&state, scout),
+            TriggerMode::AttackerUnblocked
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, unblocked),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, unblocked),
+            "cast_prohibition_covers_attack",
+            "declared but not yet blocked: the unblocked trigger is still ahead"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareBlockers, unblocked),
+            "cast_prohibition_empty_turn",
+            "once blockers are declared the unblocked trigger has fired"
+        );
+
+        let attacking = |s: &mut GameScenario| {
+            s.add_creature_from_oracle(P0, "Sneaky Scout", 0, 4, ATTACKING_SCOUT)
+                .id()
+        };
+        let (state, _, scout) = lone_attacker_board(Phase::PreCombatMain, 0, attacking);
+        assert_eq!(first_trigger_mode(&state, scout), TriggerMode::Attacks);
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, attacking),
+            "cast_prohibition_covers_attack",
+            "an attack trigger pays off at zero power"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, attacking),
+            "cast_prohibition_empty_turn",
+            "the attack trigger fired at declaration"
+        );
+        let one_power_attacking = |s: &mut GameScenario| {
+            s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 1, ATTACKING_SCOUT)
+                .id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareBlockers, one_power_attacking),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// CR 510.1a + CR 120.8: a combat-damage payoff needs damage to be dealt,
+    /// so a zero-power attacker's damage trigger or infect (CR 702.90b) earns
+    /// no cover, while a one-power attacker's does until regular combat
+    /// damage. A board trigger counts only when its source filter admits the
+    /// attacker.
+    #[test]
+    fn a_lone_damage_payoff_earns_cover_only_with_damage_to_deal() {
+        let damaging = |power: i32| {
+            move |s: &mut GameScenario| {
+                s.add_creature_from_oracle(P0, "Sneaky Scout", power, 4, DAMAGING_SCOUT)
+                    .id()
+            }
+        };
+        let (state, _, scout) = lone_attacker_board(Phase::PreCombatMain, 0, damaging(1));
+        assert_eq!(first_trigger_mode(&state, scout), TriggerMode::DamageDone);
+        for phase in [
+            Phase::PreCombatMain,
+            Phase::DeclareAttackers,
+            Phase::DeclareBlockers,
+        ] {
+            assert_eq!(
+                lone_attack_kind(phase, damaging(1)),
+                "cast_prohibition_covers_attack",
+                "{phase:?}"
+            );
+            assert_eq!(
+                lone_attack_kind(phase, damaging(0)),
+                "cast_prohibition_empty_turn",
+                "{phase:?}"
+            );
+        }
+        let infect = |power: i32| {
+            move |s: &mut GameScenario| {
+                s.add_creature(P0, "Ready Bear", power, 1)
+                    .with_keyword(Keyword::Infect)
+                    .id()
+            }
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, infect(1)),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, infect(0)),
+            "cast_prohibition_empty_turn"
+        );
+        let watched_by = |text: &'static str| {
+            lone_attack_kind(Phase::PreCombatMain, move |s: &mut GameScenario| {
+                s.add_enchantment_from_oracle(P0, "Watcher", text);
+                s.add_creature(P0, "Ready Bear", 1, 1).id()
+            })
+        };
+        assert_eq!(
+            watched_by(
+                "Whenever a creature you control deals combat damage to a player, draw a card."
+            ),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            watched_by(
+                "Whenever a Dragon you control deals combat damage to a player, draw a card."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// CR 702.86a + CR 702.83a + CR 702.83b + CR 702.130a: attack-payoff
+    /// keywords count before attackers are declared — the attacker's own
+    /// Annihilator, or Exalted on another permanent the AI controls, since the
+    /// lone attacker attacks alone — and a block keyword until blockers are.
+    #[test]
+    fn a_lone_attack_keyword_payoff_earns_cover() {
+        let annihilator = |s: &mut GameScenario| {
+            s.add_creature(P0, "Ready Bear", 1, 1)
+                .with_keyword(Keyword::Annihilator(1))
+                .id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, annihilator),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, annihilator),
+            "cast_prohibition_empty_turn"
+        );
+
+        let exalted_beside = |s: &mut GameScenario| {
+            s.add_creature(P0, "Sleepy Exemplar", 1, 1)
+                .with_keyword(Keyword::Exalted)
+                .with_summoning_sickness();
+            s.add_creature(P0, "Ready Bear", 1, 1).id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, exalted_beside),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, exalted_beside),
+            "cast_prohibition_empty_turn",
+            "Exalted triggered when the lone attacker was declared"
+        );
+        let exalted_opponent = |s: &mut GameScenario| {
+            s.add_creature(P1, "Their Exemplar", 1, 1)
+                .with_keyword(Keyword::Exalted);
+            s.add_creature(P0, "Ready Bear", 1, 1).id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, exalted_opponent),
+            "cast_prohibition_empty_turn",
+            "an opponent's Exalted pays the AI nothing"
+        );
+
+        let afflict = |s: &mut GameScenario| {
+            s.add_creature(P0, "Ready Bear", 1, 1)
+                .with_keyword(Keyword::Afflict(2))
+                .id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, afflict),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareBlockers, afflict),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// CR 603.2: an Equipment's or Aura's trigger on the AI's battlefield that
+    /// watches the creature it is attached to pays off that creature's lone
+    /// attack.
+    #[test]
+    fn an_attached_payoff_earns_a_lone_attacker_cover() {
+        let attached = |text: &'static str, aura: bool| {
+            let (mut state, silence, bear) =
+                lone_attacker_board(Phase::PreCombatMain, 0, |s: &mut GameScenario| {
+                    s.add_creature(P0, "Ready Bear", 1, 1).id()
+                });
+            let mut scenario = GameScenario::new();
+            let attachment = if aura {
+                scenario.add_enchantment_from_oracle(P0, "Aura", text).id()
+            } else {
+                scenario.add_artifact_from_oracle(P0, "Gear", text).id()
+            };
+            let built = scenario.build().state().clone();
+            let mut object = built.objects[&attachment].clone();
+            let id = ObjectId(state.next_object_id);
+            state.next_object_id += 1;
+            object.id = id;
+            state.objects.insert(id, object);
+            state.battlefield.push_back(id);
+            engine::game::effects::attach::attach_to(&mut state, id, bear);
+            kind(&verdict(&state, silence)).to_string()
+        };
+        assert_eq!(
+            attached(
+                "Whenever equipped creature deals combat damage to a player, draw a card.\nEquip {2}",
+                false
+            ),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            attached(
+                "Enchant creature\nWhenever enchanted creature attacks, draw a card.",
+                true
+            ),
+            "cast_prohibition_covers_attack"
+        );
+    }
+
+    /// A lone vanilla one-power attacker earns no cover, and neither does a
+    /// board trigger whose filter refuses the attacker or that the AI does
+    /// not control.
+    #[test]
+    fn a_lone_attack_without_a_payoff_of_the_ais_earns_no_cover() {
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, |s: &mut GameScenario| {
+                s.add_creature(P0, "Ready Bear", 1, 1).id()
+            }),
+            "cast_prohibition_empty_turn"
+        );
+        let with_watcher = |owner: PlayerId, text: &'static str| {
+            lone_attack_kind(Phase::PreCombatMain, move |s: &mut GameScenario| {
+                s.add_enchantment_from_oracle(owner, "Watcher", text);
+                s.add_creature(P0, "Ready Bear", 1, 1).id()
+            })
+        };
+        const ANY_ATTACKER: &str = "Whenever a creature attacks, you gain 1 life.";
+        assert_eq!(
+            with_watcher(P0, ANY_ATTACKER),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            with_watcher(P0, "Whenever a creature you control attacks, draw a card."),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            with_watcher(P1, ANY_ATTACKER),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            with_watcher(P0, "Whenever a Dragon you control attacks, draw a card."),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            with_watcher(
+                P0,
+                "Whenever a creature an opponent controls attacks, draw a card."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// The lone attacker's board walk spends the shared scan budget: run out
+    /// before reaching a payoff and the prohibition is left unassessed.
+    #[test]
+    fn a_lone_attack_walk_past_the_scan_budget_is_left_unassessed() {
+        let watched = |s: &mut GameScenario| {
+            let bear = s.add_creature(P0, "Ready Bear", 1, 1).id();
+            s.add_enchantment_from_oracle(
+                P0,
+                "Watcher",
+                "Whenever a creature you control attacks, draw a card.",
+            );
+            bear
+        };
+        let (state, silence, _) = lone_attacker_board(Phase::PreCombatMain, 0, watched);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack"
+        );
+        // Silence and 126 lands fill 127 of the 128 scans before the walk.
+        let (state, silence, _) = lone_attacker_board(Phase::PreCombatMain, 126, watched);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_unassessed"
         );
     }
 }
