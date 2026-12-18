@@ -76,17 +76,21 @@
 //!   hand for mana may be left out of the chain to be cast instead. One whose
 //!   output the card doesn't fix keeps the ritual unassessed while something
 //!   else is live.
-//! * The ritual, and the first four other fixed-output rituals, may be cast
-//!   again once they resolve, and each recast is burst mana chained after
-//!   its card's cast, never a sink (`burst_recasts`): from the graveyard
-//!   with flashback, harmonize, jump-start or a permission to cast it from
-//!   there once, with escape once for each payment its graveyard makes, with
+//! * The ritual, and the cheapest four castable other fixed-output rituals,
+//!   chosen before any is chained, may be cast again once they resolve, and
+//!   each recast is burst mana chained after its card's cast, never a sink
+//!   (`burst_recasts`): from the graveyard with flashback, harmonize or
+//!   jump-start, with escape once for each payment its graveyard makes, with
 //!   retrace once for each land card in hand, and from hand after buyback as
-//!   often as that is paid (CR 608.2n, CR 702.27a). A card cast now from its
-//!   graveyard is recast only by escape or retrace, and a replacement that
-//!   may keep it out of the graveyard ("exile it instead") leaves it none
-//!   from there. The way that nets the most is taken, at most eight casts a
-//!   card; one that nets mana past that, or that the state once the ritual
+//!   often as that is paid (CR 608.2n, CR 702.27a). A permission to cast a
+//!   card from the graveyard that is no keyword of its own recasts one card
+//!   at most, the one it nets the most more for. A card cast now from its
+//!   graveyard is taken to be cast by escape or retrace and recast after by
+//!   any way but a permission, or, without either, not at all, and a
+//!   replacement that applies as it would be put into the graveyard
+//!   ("exile it instead") leaves it none from there. The way that nets the
+//!   most is taken, at most eight recasts per card (nine casts counting the
+//!   first); one that nets mana past that, or that the state once the ritual
 //!   resolves is not known for, keeps the ritual unassessed while something
 //!   else is live.
 //! * A payment the stack may still ask the AI for as it resolves (a counter
@@ -166,7 +170,11 @@
 //! the ritual's own cast is one more copy), for an open-ended sink (an {X}
 //! cost the AI pays), for an activation whose effect adds up when repeated —
 //! counters, damage, cards, tokens, power and toughness, not an equip, an
-//! animation, or a keyword grant — when the ritual buys one more activation
+//! animation, or a keyword grant — or for an equip or other attach whose
+//! moves pay off (CR 701.3a): one per creature it may move to when it kills
+//! or arms what it equips (CR 704.5f) or triggers on it, and any number when
+//! a permanent of the AI's triggers on becoming a target or on an
+//! attachment — when the ritual buys one more activation
 //! than the sources and its non-mana costs (life, energy, counters, cards
 //! to discard, permanents to sacrifice; never a {T} or the source itself)
 //! allow — no limit when the activation or a trigger of the AI's gives the
@@ -277,7 +285,7 @@ use engine::game::combat::get_valid_attacker_ids;
 use engine::game::commander::commander_tax;
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::functioning_abilities::{
-    active_replacements, battlefield_active_statics, trigger_opts_in_to_command_zone,
+    battlefield_active_statics, trigger_opts_in_to_command_zone,
 };
 use engine::game::game_object::{BackFaceData, GameObject};
 use engine::game::keywords::{
@@ -289,6 +297,7 @@ use engine::game::keywords::{
 use engine::game::mana_abilities::is_mana_ability;
 use engine::game::planechase::planar_die_roll_cost;
 use engine::game::players;
+use engine::game::replacement::{find_applicable_replacements, replacement_registry};
 use engine::game::restrictions::ability_usage_key;
 use engine::game::room::eligible_doors;
 use engine::game::static_abilities::player_mana_spend_permission_for_spell_object;
@@ -298,10 +307,10 @@ use engine::types::ability::{
     cost_has_component, extract_target_filter_from_effect, is_variable_remove_counter_cost_count,
     AbilityCost, AbilityDefinition, AbilityKind, AbilityTag, ActivationRestriction, AdditionalCost,
     CastingPermission, ContinuousModification, CostCategory, DelayedTriggerCondition, DoorLockOp,
-    Duration, Effect, ManaProduction, ManaSpendPermission, ModalChoice, PreventionAmount, PtValue,
-    QuantityExpr, ReplacementDefinition, ResolvedAbility, SacrificeCost, SacrificeRequirement,
-    SpellContext, StaticDefinition, TapCreaturesRequirement, TargetFilter, TargetRef,
-    TriggerDefinition, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
+    Duration, Effect, FilterProp, ManaProduction, ManaSpendPermission, ModalChoice,
+    PreventionAmount, PtValue, QuantityExpr, ResolvedAbility, SacrificeCost, SacrificeRequirement,
+    SpellContext, StaticDefinition, TapCreaturesRequirement, TargetChoiceTiming, TargetFilter,
+    TargetRef, TriggerDefinition, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
@@ -316,7 +325,7 @@ use engine::types::keywords::{
 use engine::types::mana::{ManaCost, ManaType, ManaTypeSet, ManaUnit, SpecialAction};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
-use engine::types::replacements::ReplacementEvent;
+use engine::types::proposed_event::ProposedEvent;
 use engine::types::statics::{CostModifyMode, CostReductionReach, StaticMode};
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
@@ -735,16 +744,25 @@ fn cost_spends_mana(cost: &AbilityCost) -> bool {
 }
 
 /// Burst mana the AI may make in this window besides the ritual: the card,
-/// what it costs, what it adds when that is known card-locally, whether it
-/// is a card exiled from hand for mana (CR 113.6m), which may be cast
-/// instead, and whether it is the card cast again once its cast has resolved
-/// ([`burst_recasts`]).
+/// what it costs, what it adds when that is known card-locally, and how it
+/// makes it ([`BurstKind`]).
 struct OtherBurst {
     id: ObjectId,
     cost: ManaCost,
     output: Option<ManaSupply>,
-    is_hand_exile: bool,
-    recast: bool,
+    kind: BurstKind,
+}
+
+/// How an [`OtherBurst`] makes its mana.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BurstKind {
+    /// A ritual cast from where it is.
+    Spell,
+    /// A ritual cast again once its cast has resolved ([`burst_recasts`]).
+    Recast,
+    /// A card exiled from hand for mana (CR 113.6m), which may be cast
+    /// instead.
+    HandExile,
 }
 
 /// The bursts [`other_burst_mana`] finds beside the ritual, and whether a
@@ -795,7 +813,7 @@ fn assess_chained_bursts(
             .filter(|&&id| {
                 bursts
                     .iter()
-                    .any(|burst| burst.id == id && burst.is_hand_exile)
+                    .any(|burst| burst.id == id && burst.kind == BurstKind::HandExile)
             })
             .take(MAX_LEFT_OUT_BURSTS);
         for &left_out in chained_hand_exiles {
@@ -878,7 +896,10 @@ fn chain_bursts(
         let chained_before = chained;
         for (burst, taken) in bursts.iter().zip(taken.iter_mut()) {
             let cast_before = burst.id == ritual.id || chain.spent.contains(&burst.id);
-            if *taken || left_out == Some(burst.id) || (burst.recast && !cast_before) {
+            if *taken
+                || left_out == Some(burst.id)
+                || (burst.kind == BurstKind::Recast && !cast_before)
+            {
                 continue;
             }
             let Some(adds) = burst.output else {
@@ -1017,8 +1038,7 @@ fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> Bursts {
             id,
             cost,
             output,
-            is_hand_exile: false,
-            recast: false,
+            kind: BurstKind::Spell,
         });
     }
     let hand = ctx
@@ -1042,8 +1062,7 @@ fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> Bursts {
                 .and_then(activation_mana_cost)
                 .unwrap_or(NO_SURCHARGE),
             output: fixed_mana_output_of_chain(ability).filter(|supply| supply.total() > 0),
-            is_hand_exile: true,
-            recast: false,
+            kind: BurstKind::HandExile,
         });
     }
     bursts.sort_by_key(|burst| burst.cost.mana_value());
@@ -1056,27 +1075,43 @@ fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> Bursts {
     }
 }
 
-/// The most other rituals whose recasts [`burst_recasts`] reads.
+/// The most other rituals whose recasts [`burst_recasts`] reads: the
+/// cheapest the AI may cast now, chosen before any is chained.
 const MAX_RECAST_RITUALS: usize = 4;
 
+/// How a card [`card_recasts`] reads may be cast again: its way that nets
+/// the most besides a permission with no keyword of its own, as the mana it
+/// nets, its casts and their price each, and that permission's one cast, as
+/// the mana it nets and its price.
+struct CardRecasts<'a> {
+    obj: &'a GameObject,
+    output: ManaSupply,
+    best: Option<(u32, usize, ManaCost)>,
+    permission: Option<(u32, ManaCost)>,
+}
+
 /// CR 608.2n: the casts again in this window of the ritual and of the
-/// cheapest [`MAX_RECAST_RITUALS`] other rituals among `bursts` that add a
-/// known amount, once each has resolved ([`card_recasts`]), and whether a
-/// recast may add mana they leave out. The ritual's are read on the state
-/// once it has resolved ([`RitualCast::after_ritual`]), the others' on one
-/// more copy of that state, made at the expense of the ritual's copies, with
-/// them in their owners' graveyards too. A state not known leaves the
-/// recasts it is read for out.
+/// cheapest [`MAX_RECAST_RITUALS`] other rituals among `bursts`, the ones
+/// the AI may cast now that add a known amount, chosen before any is
+/// chained, once each has resolved ([`card_recasts`]), and whether a recast
+/// may add mana they leave out. The ritual's are read on the state once it
+/// has resolved ([`RitualCast::after_ritual`]), the others' on one more copy
+/// of that state, made at the expense of the ritual's copies, with them in
+/// their owners' graveyards too. A state not known leaves the recasts it is
+/// read for out. A permission to cast a card from the graveyard that is no
+/// keyword of the card's (CR 601.3) may allow one cast a turn, and which
+/// cards it allows is read only one card at a time, so it recasts one card
+/// at most: the one it nets the most for over that card's own best way.
 fn burst_recasts(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
     bursts: &[OtherBurst],
 ) -> (Vec<OtherBurst>, bool) {
-    let mut recasts = Vec::new();
     let Some(resolved) = ritual.after_ritual(ctx) else {
-        return (recasts, true);
+        return (Vec::new(), true);
     };
     let mut unknown = false;
+    let mut cards = Vec::new();
     // A spell that grants mana abilities adds nothing more cast again once
     // the sources it grants to are tapped.
     if let Some(obj) = ctx
@@ -1085,17 +1120,12 @@ fn burst_recasts(
         .get(&ritual.id)
         .filter(|obj| is_ritual_parts(&obj.card_types.core_types, &obj.abilities))
     {
-        unknown |= card_recasts(
-            ctx,
-            ritual,
-            (obj, &ritual.cost, ritual.output),
-            resolved,
-            &mut recasts,
-        );
+        let card = (obj, &ritual.cost, ritual.output);
+        cards.push(card_recasts(ctx, ritual, card, resolved, &mut unknown));
     }
     let others: Vec<(&GameObject, &ManaCost, ManaSupply)> = bursts
         .iter()
-        .filter(|burst| !burst.is_hand_exile)
+        .filter(|burst| burst.kind == BurstKind::Spell)
         .filter_map(|burst| {
             Some((
                 ctx.state.objects.get(&burst.id)?,
@@ -1105,84 +1135,123 @@ fn burst_recasts(
         })
         .take(MAX_RECAST_RITUALS)
         .collect();
-    if others.is_empty() {
-        return (recasts, unknown);
-    }
-    let Some(mut copy) = ritual.clones.copy(resolved) else {
-        return (recasts, true);
-    };
-    for &(obj, _, _) in &others {
-        if obj.zone != Zone::Graveyard
-            && move_scratch_card(&mut copy, obj.id, obj.owner, obj.zone, Zone::Graveyard).is_none()
-        {
-            unknown = true;
+    if !others.is_empty() {
+        match ritual.clones.copy(resolved) {
+            Some(mut copy) => {
+                for &(obj, _, _) in &others {
+                    if obj.zone != Zone::Graveyard
+                        && move_scratch_card(
+                            &mut copy,
+                            obj.id,
+                            obj.owner,
+                            obj.zone,
+                            Zone::Graveyard,
+                        )
+                        .is_none()
+                    {
+                        unknown = true;
+                    }
+                }
+                for card in others {
+                    cards.push(card_recasts(ctx, ritual, card, &copy, &mut unknown));
+                }
+            }
+            None => unknown = true,
         }
     }
-    for card in others {
-        unknown |= card_recasts(ctx, ritual, card, &copy, &mut recasts);
+    let permitted = cards
+        .iter()
+        .enumerate()
+        .filter_map(|(index, card)| {
+            let (gain, _) = card.permission.as_ref()?;
+            let best = card.best.as_ref().map_or(0, |(most, _, _)| *most);
+            gain.checked_sub(best)
+                .filter(|&more| more > 0)
+                .map(|more| (more, index))
+        })
+        .max_by(|(more, index), (other, other_index)| more.cmp(other).then(other_index.cmp(index)))
+        .map(|(_, index)| index);
+    let mut recasts = Vec::new();
+    for (index, card) in cards.into_iter().enumerate() {
+        let (casts, price) = match (card.permission, card.best) {
+            (Some((_, price)), _) if permitted == Some(index) => (1, price),
+            (_, Some((_, casts, price))) => (casts, price),
+            _ => continue,
+        };
+        recasts.extend((0..casts).map(|_| OtherBurst {
+            id: card.obj.id,
+            cost: price.clone(),
+            output: Some(card.output),
+            kind: BurstKind::Recast,
+        }));
     }
     (recasts, unknown)
 }
 
-/// CR 608.2n: the casts again in this window of `card`, a ritual of the AI's
-/// cast for a cost that adds a known amount, once it has resolved into its
-/// owner's graveyard, each a burst pushed onto `recasts`, read on
-/// `resolved`, a state with it there. A replacement that may put it
-/// elsewhere ([`may_skip_the_graveyard`]) leaves it no recast from there.
-/// From there it is cast once more with flashback (CR 702.34a), harmonize
+/// CR 608.2n: how `card`, a ritual of the AI's cast for a cost that adds a
+/// known amount, may be cast again in this window once it has resolved into
+/// its owner's graveyard ([`CardRecasts`]), read on `resolved`, a state with
+/// it there. A replacement that may put it elsewhere
+/// ([`may_skip_the_graveyard`]) leaves it no recast from there. From there
+/// it is cast once more with flashback (CR 702.34a), harmonize
 /// (CR 702.180a), jump-start (CR 702.133a: discarding another card), or a
-/// permission to cast it from there (CR 601.3), and once for each payment
-/// of escape (CR 702.138a, [`escape_payments`]) or each land card in hand
-/// to discard for retrace (CR 702.81a). Cast with buyback, it returns to
-/// its owner's hand instead (CR 702.27a), to be bought back again as often
-/// as the buyback cost is paid. A card cast now from its graveyard stays
-/// there only for escape or retrace, its cast now the first. The way that
-/// nets the most mana is taken, at most [`MAX_FOLLOW_UP_CASTS`] casts, each
-/// at the price of the first ([`SurchargePricing`]). Whether a way's price
-/// is not known, or a way that adds more than it costs has casts left past
+/// permission to cast it from there that is no keyword of its own
+/// (CR 601.3), and once for each payment of escape (CR 702.138a,
+/// [`escape_payments`]) or each land card in hand to discard for retrace
+/// (CR 702.81a). Cast with buyback, it returns to its owner's hand instead
+/// (CR 702.27a), to be bought back again as often as the buyback cost is
+/// paid. A card cast now from its graveyard is taken to be cast by escape
+/// or retrace when it has either, its cast now the first, and to return
+/// there to be cast again any of these ways but a permission; without
+/// either it is exiled and not cast again. The way that nets the most mana
+/// is taken, at most [`MAX_FOLLOW_UP_CASTS`] recasts, each at the price of
+/// the first ([`SurchargePricing`]). `unknown` is set when a way's price is
+/// not known, or a way that adds more than it costs has recasts left past
 /// that cap.
-fn card_recasts(
+fn card_recasts<'a>(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
-    (obj, cost, output): (&GameObject, &ManaCost, ManaSupply),
+    (obj, cost, output): (&'a GameObject, &ManaCost, ManaSupply),
     resolved: &GameState,
-    recasts: &mut Vec<OtherBurst>,
-) -> bool {
+    unknown: &mut bool,
+) -> CardRecasts<'a> {
     let pricing = SurchargePricing::for_card(ritual, obj);
     let in_graveyard = usize::from(obj.zone == Zone::Graveyard);
+    let escape = effective_escape_data(resolved, obj.id);
+    let retrace = object_has_effective_keyword_kind(resolved, obj.id, KeywordKind::Retrace);
+    let returns = in_graveyard == 0 || escape.is_some() || retrace;
     let mut ways: Vec<(usize, Option<ManaCost>)> = Vec::new();
-    if !may_skip_the_graveyard(ctx, obj) {
+    let mut permission = None;
+    if returns && !may_skip_the_graveyard(ctx, obj) {
         let own_cast = spell_cast_record(obj, None, obj.zone);
         let from_graveyard = |printed: ManaCost| {
             let prior = std::slice::from_ref(&own_cast);
             pricing.cost_from(ctx, Zone::Graveyard, cost, printed, &NO_SURCHARGE, prior)
         };
-        if in_graveyard == 0 {
-            match effective_flashback_cost(resolved, obj.id) {
-                Some(FlashbackCost::Mana(mana)) => ways.push((1, from_graveyard(mana))),
-                Some(FlashbackCost::NonMana(other))
-                    if cost_payments(ctx, obj, None, &other, ritual.id) > 0 =>
-                {
-                    let mana = activation_mana_cost(&other).unwrap_or(NO_SURCHARGE);
-                    ways.push((1, from_graveyard(mana)));
-                }
-                Some(FlashbackCost::NonMana(_)) | None => {}
-            }
-            if let Some(mana) = effective_harmonize_cost(resolved, obj.id) {
+        match effective_flashback_cost(resolved, obj.id) {
+            Some(FlashbackCost::Mana(mana)) => ways.push((1, from_graveyard(mana))),
+            Some(FlashbackCost::NonMana(other))
+                if cost_payments(ctx, obj, None, &other, ritual.id) > 0 =>
+            {
+                let mana = activation_mana_cost(&other).unwrap_or(NO_SURCHARGE);
                 ways.push((1, from_graveyard(mana)));
             }
-            if object_has_effective_keyword_kind(resolved, obj.id, KeywordKind::JumpStart)
-                && other_hand_cards(ctx, obj, ritual.id).next().is_some()
-            {
-                ways.push((1, from_graveyard(obj.mana_cost.clone())));
-            }
+            Some(FlashbackCost::NonMana(_)) | None => {}
         }
-        if let Some((mana, exile)) = effective_escape_data(resolved, obj.id) {
+        if let Some(mana) = effective_harmonize_cost(resolved, obj.id) {
+            ways.push((1, from_graveyard(mana)));
+        }
+        if object_has_effective_keyword_kind(resolved, obj.id, KeywordKind::JumpStart)
+            && other_hand_cards(ctx, obj, ritual.id).next().is_some()
+        {
+            ways.push((1, from_graveyard(obj.mana_cost.clone())));
+        }
+        if let Some((mana, exile)) = escape {
             let payments =
                 usize::try_from(escape_payments(ctx, obj, &exile, ritual)).unwrap_or(usize::MAX);
             ways.push((payments.saturating_sub(in_graveyard), from_graveyard(mana)));
         }
-        if object_has_effective_keyword_kind(resolved, obj.id, KeywordKind::Retrace) {
+        if retrace {
             let lands = other_land_cards_in_hand(ctx, obj, ritual.id);
             let printed = obj.mana_cost.clone();
             ways.push((lands.saturating_sub(in_graveyard), from_graveyard(printed)));
@@ -1191,10 +1260,10 @@ fn card_recasts(
             && in_graveyard == 0
             && spell_objects_available_to_cast(resolved, ctx.ai_player).contains(&obj.id)
         {
-            ways.push((1, from_graveyard(obj.mana_cost.clone())));
+            permission = Some(from_graveyard(obj.mana_cost.clone()));
         }
     }
-    if in_graveyard == 0 {
+    if returns {
         for keyword in effective_keyword_instances(ctx.state, obj.id, KeywordKind::Unknown) {
             let Keyword::Buyback(buyback) = keyword else {
                 continue;
@@ -1211,65 +1280,47 @@ fn card_recasts(
         }
     }
     let adds = output.total();
-    let mut unknown = false;
+    let net_of = |price: &ManaCost| adds.checked_sub(price.mana_value()).filter(|&net| net > 0);
     let mut best: Option<(u32, usize, ManaCost)> = None;
     for (casts, price) in ways {
         let Some(price) = price else {
-            unknown = true;
+            *unknown = true;
             continue;
         };
-        let Some(net) = adds.checked_sub(price.mana_value()).filter(|&net| net > 0) else {
+        let Some(net) = net_of(&price) else {
             continue;
         };
-        unknown |= casts > MAX_FOLLOW_UP_CASTS;
+        *unknown |= casts > MAX_FOLLOW_UP_CASTS;
         let casts = casts.min(MAX_FOLLOW_UP_CASTS);
         let gain = net.saturating_mul(u32::try_from(casts).unwrap_or(u32::MAX));
         if best.as_ref().is_none_or(|(most, _, _)| gain > *most) {
             best = Some((gain, casts, price));
         }
     }
-    if let Some((_, casts, price)) = best {
-        recasts.extend((0..casts).map(|_| OtherBurst {
-            id: obj.id,
-            cost: price.clone(),
-            output: Some(output),
-            is_hand_exile: false,
-            recast: true,
-        }));
+    let permission = match permission {
+        Some(Some(price)) => net_of(&price).map(|net| (net, price)),
+        Some(None) => {
+            *unknown = true;
+            None
+        }
+        None => None,
+    };
+    CardRecasts {
+        obj,
+        output,
+        best,
+        permission,
     }
-    unknown
 }
 
-/// CR 614.1a + CR 616.1: whether a replacement effect may put `obj`
-/// somewhere other than its owner's graveyard as it would be put there
-/// ("exile it instead"): its own, a permanent's, one in the command zone,
-/// or one a resolved spell or ability created, that applies to it.
+/// CR 614.1a + CR 616.1: whether a replacement effect applies as `obj`
+/// would be put into its owner's graveyard from the stack (CR 608.2n), as
+/// the engine finds them ([`find_applicable_replacements`]). Most put it
+/// elsewhere ("exile it instead"), and any that applies is taken to, the
+/// direction that leaves its recasts from there out.
 fn may_skip_the_graveyard(ctx: &PolicyContext<'_>, obj: &GameObject) -> bool {
-    let redirects = |host: ObjectId, definition: &ReplacementDefinition| {
-        matches!(
-            definition.event,
-            ReplacementEvent::Moved | ReplacementEvent::ChangeZone
-        ) && definition.destination_zone == Some(Zone::Graveyard)
-            && definition.valid_card.as_ref().is_none_or(|filter| {
-                matches_target_filter(
-                    ctx.state,
-                    obj.id,
-                    filter,
-                    &FilterContext::from_source(ctx.state, host),
-                )
-            })
-    };
-    let hosted = active_replacements(ctx.state).any(|(_, host, definition)| {
-        (host.id == obj.id || matches!(host.zone, Zone::Battlefield | Zone::Command))
-            && redirects(host.id, definition)
-    });
-    hosted
-        || ctx
-            .state
-            .pending_damage_replacements
-            .iter()
-            .filter(|definition| !definition.is_consumed)
-            .any(|definition| redirects(definition.source_object.unwrap_or(obj.id), definition))
+    let event = ProposedEvent::zone_change(obj.id, Zone::Stack, Zone::Graveyard, None);
+    !find_applicable_replacements(ctx.state, &event, replacement_registry()).is_empty()
 }
 
 /// Whether the AI may now cast something other than `ritual` that is no pure
@@ -1387,6 +1438,14 @@ struct ActivationBoard {
     controls_creature: bool,
     /// The creature cards in the AI's hand.
     creature_cards_in_hand: usize,
+    /// CR 115.1 + CR 603.2: a permanent of the AI's triggers when something
+    /// becomes the target of an ability, which an equip activated again
+    /// targets again even naming the creature it equips (CR 702.6a).
+    pays_off_targeting: bool,
+    /// CR 701.3a + CR 603.2: a permanent of the AI's triggers when something
+    /// other than itself becomes attached, which each move of an attachment
+    /// to another object is.
+    pays_off_attaching: bool,
 }
 
 impl ActivationBoard {
@@ -1514,8 +1573,9 @@ impl RitualCast {
 
     /// What every static on the battlefield or in the command zone, and every
     /// effect granting one or haste (CR 611.2a, [`transient_statics`]), lets
-    /// a permanent's activated abilities do, and whether the AI has a
-    /// creature to equip ([`ActivationBoard`]), read once per assessment.
+    /// a permanent's activated abilities do, whether the AI has a creature to
+    /// equip, and what its permanents' triggers pay off a move of an
+    /// attachment for ([`ActivationBoard`]), read once per assessment.
     fn activation_board(&self, ctx: &PolicyContext<'_>) -> ActivationBoard {
         *self.activation_board.get_or_init(|| {
             let mut board = ActivationBoard::default();
@@ -1566,6 +1626,27 @@ impl RitualCast {
                             .filter(is_creature)
                             .count()
                     });
+            for trigger in ctx
+                .state
+                .battlefield
+                .iter()
+                .filter_map(|id| ctx.state.objects.get(id))
+                .filter(|card| card.controller == ctx.ai_player)
+                .flat_map(|card| card.trigger_definitions.iter_unchecked())
+                .map(|entry| &entry.definition)
+            {
+                match trigger.mode {
+                    TriggerMode::BecomesTarget | TriggerMode::BecomesTargetOnce => {
+                        board.pays_off_targeting = true;
+                    }
+                    TriggerMode::Attached
+                        if !matches!(trigger.valid_card, Some(TargetFilter::SelfRef)) =>
+                    {
+                        board.pays_off_attaching = true;
+                    }
+                    _ => {}
+                }
+            }
             board
         })
     }
@@ -2036,7 +2117,7 @@ fn assess_sinks_in(
     let mut sinks = Vec::new();
     collect_castable_spell_sinks(ctx, ritual, &castable, reach, colors, &mut sinks);
     collect_commander_sinks(ctx, ritual, reach, colors, &mut sinks);
-    collect_activation_sinks(ctx, ritual.id, reach, &activation_sources, &mut sinks);
+    collect_activation_sinks(ctx, ritual, reach, &activation_sources, &mut sinks);
     if collect_special_action_sinks(ctx, ritual, reach, colors, excluded, &mut sinks).is_none() {
         return RitualAssessment::Unassessed;
     }
@@ -5801,7 +5882,7 @@ fn collect_commander_sinks(
 /// sorcery-speed cards.
 fn collect_activation_sinks(
     ctx: &PolicyContext<'_>,
-    ritual: ObjectId,
+    ritual: &RitualCast,
     reach: u32,
     off_battlefield: &[ActivationSource<'_>],
     sinks: &mut Vec<Sink>,
@@ -6282,7 +6363,7 @@ fn activation_sink(
     obj: &GameObject,
     index: usize,
     ability: &AbilityDefinition,
-    ritual: ObjectId,
+    ritual: &RitualCast,
     reach: u32,
     main_phase: bool,
 ) -> Option<Sink> {
@@ -6301,7 +6382,7 @@ fn activation_sink(
     let mana_value = mana.mana_value();
     if (mana_value == 0 && !mana.has_x())
         || mana_value > reach
-        || cost_payments(ctx, obj, Some(ability), &cost, ritual) == 0
+        || cost_payments(ctx, obj, Some(ability), &cost, ritual.id) == 0
     {
         return None;
     }
@@ -6322,26 +6403,153 @@ fn activation_sink(
 }
 
 /// How much of the ritual's mana `obj`'s activation `index` can use: any
-/// amount for an {X} cost, a repeatable amount when more activations add up
-/// and [`repeat_limit`] allows at least two with `ritual` cast, else its cost
+/// amount for an {X} cost, a repeatable amount when more activations add up,
+/// or more moves of an attachment pay off ([`attach_repeats`]), and
+/// [`repeat_limit`] allows at least two with `ritual` cast, else its cost
 /// once.
 fn activation_demand(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     index: usize,
     ability: &AbilityDefinition,
-    ritual: ObjectId,
+    ritual: &RitualCast,
 ) -> SinkDemand {
-    if !activation_scales_with_mana(ability) {
+    let repeats = if activation_scales_with_mana(ability) {
+        if activation_has_x(ability) {
+            return SinkDemand::OpenEnded;
+        }
+        u32::MAX
+    } else {
+        attach_repeats(ctx, ritual, obj, ability)
+    };
+    if repeats < 2 {
         return SinkDemand::Fixed;
     }
-    if activation_has_x(ability) {
-        return SinkDemand::OpenEnded;
-    }
-    match repeat_limit(ctx, obj, index, ability, ritual) {
+    match repeat_limit(ctx, obj, index, ability, ritual.id).min(repeats) {
         limit @ 2.. => SinkDemand::Repeatable { limit },
         _ => SinkDemand::Fixed,
     }
+}
+
+/// How many activations of `ability`, which attaches `obj` itself, pay off
+/// though a second attach adds nothing ([`repeat_adds_to`]). CR 702.6a: an
+/// equip targets a creature the AI controls each time it is activated, so a
+/// permanent of the AI's that triggers on becoming a target pays off every
+/// one, even naming the creature `obj` is attached to, where the attach does
+/// nothing (CR 701.3b). Otherwise each move to another object, counted among
+/// the objects the AI controls it may be attached to besides itself and its
+/// host, pays off when it is something to attach to (CR 701.3a):
+///
+/// - a permanent of the AI's triggers when something else becomes attached,
+///   which moves between any two objects pay off without end;
+/// - `obj` pays its host off by being attached ([`attachment_pays_off`]).
+///
+/// An ability activated only once (CR 602.5b) pays off at most once.
+fn attach_repeats(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    obj: &GameObject,
+    ability: &AbilityDefinition,
+) -> u32 {
+    let once = ability.activation_restrictions.iter().any(|restriction| {
+        matches!(
+            restriction,
+            ActivationRestriction::OnlyOnceEachTurn | ActivationRestriction::OnlyOnce
+        )
+    });
+    let Some(host_filter) = collect_chain_effects(ability)
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Attach {
+                attachment: TargetFilter::SelfRef,
+                target,
+                ..
+            } => Some(target),
+            _ => None,
+        })
+        .filter(|_| !once)
+    else {
+        return 0;
+    };
+    let board = ritual.activation_board(ctx);
+    if board.pays_off_targeting && ability.target_choice_timing == TargetChoiceTiming::Stack {
+        return u32::MAX;
+    }
+    if !board.pays_off_attaching && !attachment_pays_off(obj) {
+        return 0;
+    }
+    let host = obj
+        .attached_to
+        .as_ref()
+        .and_then(|target| target.as_object());
+    let filter_context = FilterContext::from_source(ctx.state, obj.id);
+    let mut others = 0u32;
+    let mut host_stays_legal = false;
+    for candidate in ctx
+        .state
+        .battlefield
+        .iter()
+        .filter(|&&id| id != obj.id)
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|candidate| candidate.controller == ctx.ai_player)
+        .filter(|candidate| {
+            matches_target_filter(ctx.state, candidate.id, host_filter, &filter_context)
+        })
+    {
+        if Some(candidate.id) == host {
+            host_stays_legal = true;
+        } else {
+            others += 1;
+        }
+    }
+    if board.pays_off_attaching && others + u32::from(host_stays_legal) >= 2 {
+        return u32::MAX;
+    }
+    others
+}
+
+/// Whether attaching `obj` to an object pays that object off, each object
+/// once: a static of `obj`'s on what it is attached to that lowers its
+/// toughness (CR 704.5f: one left at 0 or less dies) or grants it an
+/// activated ability (CR 613.1f), or a trigger of `obj`'s on its becoming
+/// attached or unattached (CR 701.3a) or on what it is attached to leaving
+/// the battlefield.
+fn attachment_pays_off(obj: &GameObject) -> bool {
+    let names_its_host = |filter: &TargetFilter| match filter {
+        TargetFilter::AttachedTo => true,
+        TargetFilter::Typed(typed) => typed
+            .properties
+            .iter()
+            .any(|property| matches!(property, FilterProp::EquippedBy | FilterProp::EnchantedBy)),
+        _ => false,
+    };
+    let static_pays_off = obj.static_definitions.iter_all().any(|definition| {
+        definition.affected.as_ref().is_some_and(names_its_host)
+            && definition
+                .modifications
+                .iter()
+                .any(|modification| match modification {
+                    ContinuousModification::AddToughness { value } => *value < 0,
+                    ContinuousModification::SetToughness { value } => *value <= 0,
+                    ContinuousModification::GrantAbility { definition } => {
+                        definition.kind == AbilityKind::Activated
+                    }
+                    _ => false,
+                })
+    });
+    static_pays_off
+        || obj
+            .trigger_definitions
+            .iter_unchecked()
+            .map(|entry| &entry.definition)
+            .any(|trigger| match trigger.mode {
+                TriggerMode::Attached | TriggerMode::Unattach => true,
+                TriggerMode::ChangesZone | TriggerMode::LeavesBattlefield => {
+                    trigger.origin == Some(Zone::Battlefield)
+                        && trigger.valid_card.as_ref().is_some_and(names_its_host)
+                }
+                _ => false,
+            })
 }
 
 /// Whether the activation's cost has an {X} (CR 107.3a) or a dynamic amount.
@@ -6926,7 +7134,8 @@ fn cost_exiles_from_graveyard(cost: &AbilityCost) -> bool {
 /// stickers, attractions and contraptions, piles, and choices.
 ///
 /// Others are had once whatever they name: an equip or other attach
-/// (CR 301.5c: an Equipment equips one creature), mana, shuffles and reveals,
+/// (CR 301.5c: an Equipment equips one creature), whose moves may still pay
+/// off ([`attach_repeats`]), mana, shuffles and reveals,
 /// the monarchy, the day or night, winning or losing the game, ending the
 /// turn or combat, solving a case, a class level, and monstrosity, adapt,
 /// renown, harness and specialize on the permanent itself.
@@ -16967,5 +17176,258 @@ You can spend mana of any type to cast creature spells.";
         };
         assert_neutral(verdict(false), "ritual_sink_present");
         assert_rejected_at(verdict(true), "ritual_no_sink", 4);
+    }
+
+    /// CR 601.3 + CR 608.2n: a permission to cast an instant from the AI's
+    /// graveyard once each turn recasts one ritual, not each. Two Dark
+    /// Rituals on a Swamp reach five, and one recast for `{B}` seven: a
+    /// `{5}{B}{B}` creature keeps the ritual, and a `{6}{B}{B}` one, which a
+    /// recast of each would reach, does not.
+    #[test]
+    fn a_graveyard_cast_permission_recasts_one_ritual_of_many() {
+        let verdict = |generic: u32| {
+            two_ritual_verdict(1, |scenario| {
+                scenario.add_creature_from_oracle(P0, "Permitter", 1, 1, ONCE_FROM_GRAVEYARD_TEXT);
+                scenario
+                    .add_creature_to_hand(P0, "Big Drop", 7, 7)
+                    .with_mana_cost(cost(
+                        generic,
+                        vec![ManaCostShard::Black, ManaCostShard::Black],
+                    ));
+                Vec::new()
+            })
+        };
+        assert_neutral(verdict(5), "ritual_sink_present");
+        assert_rejected_at(verdict(6), "ritual_no_sink", 7);
+    }
+
+    /// CR 702.138a + CR 702.34a: Dark Ritual cast now from the AI's
+    /// graveyard by escape, beside three land cards there, has none left to
+    /// escape again, but returns there to be cast with flashback for `{B}`,
+    /// so a Swamp reaches five and a `{3}{B}{B}` creature keeps it.
+    #[test]
+    fn a_ritual_cast_by_escape_is_recast_with_flashback() {
+        let (mut state, ritual, offers) =
+            granted_board(ESCAPE_GRANT_TEXT, &[(ManaColor::Black, 1)], |scenario| {
+                scenario.add_enchantment_from_oracle(P0, "Flashback Grant", FLASHBACK_GRANT_TEXT);
+                for _ in 0..3 {
+                    scenario.add_land_to_graveyard(P0, "Spent Land");
+                }
+                add_five_drop(scenario);
+                Vec::new()
+            });
+        put_into_graveyard(&mut state, ritual);
+        assert!(
+            effective_escape_data(&state, ritual).is_some()
+                && effective_flashback_cost(&state, ritual).is_some(),
+            "reach guard: the grants give the ritual escape and flashback"
+        );
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_present",
+        );
+    }
+
+    const SKULLCLAMP_TEXT: &str = "Equipped creature gets +1/-1.\nWhenever equipped creature dies, draw two cards.\nEquip {1}";
+    const PLAIN_EQUIPMENT_TEXT: &str = "Equipped creature gets +2/+2.\nEquip {1}";
+
+    /// Dark Ritual on `swamps` Swamps beside `name`, an artifact with
+    /// `equipment`, `creatures` vanilla 1/1 creatures of the AI's, and what
+    /// `stage` adds, the engine offering the artifact's equip.
+    fn equip_verdict(
+        swamps: usize,
+        equipment: (&str, &str),
+        creatures: usize,
+        stage: impl FnOnce(&mut GameScenario),
+    ) -> PolicyVerdict {
+        equip_verdict_attached(swamps, equipment, creatures, false, stage)
+    }
+
+    /// [`equip_verdict`], the artifact attached to the first 1/1 when
+    /// `attached`.
+    fn equip_verdict_attached(
+        swamps: usize,
+        (name, equipment): (&str, &str),
+        creatures: usize,
+        attached: bool,
+        stage: impl FnOnce(&mut GameScenario),
+    ) -> PolicyVerdict {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..swamps {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        let ritual = scenario
+            .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+            .id();
+        let artifact = scenario.add_artifact_from_oracle(P0, name, equipment).id();
+        let memnites: Vec<ObjectId> = (0..creatures)
+            .map(|_| scenario.add_creature(P0, "Memnite", 1, 1).id())
+            .collect();
+        stage(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        if attached {
+            let host = memnites[0];
+            state.objects.get_mut(&artifact).unwrap().attached_to =
+                Some(engine::game::game_object::AttachTarget::Object(host));
+        }
+        let index = state.objects[&artifact]
+            .abilities
+            .iter()
+            .position(equips)
+            .expect("reach guard: equip parses");
+        verdict_offering(&state, ritual, &[offer_activation(artifact, index)])
+    }
+
+    /// CR 702.6a + CR 704.5f: an equipment that makes what it equips a 1/0
+    /// and draws when it dies pays off once for each 1/1 the AI may move it
+    /// to. Two 1/1s on a Swamp are equipped once without Dark Ritual and
+    /// twice with it, so the ritual is kept; on two Swamps both are equipped
+    /// either way, and with one 1/1 there is one equip to make: each rejects
+    /// it.
+    #[test]
+    fn an_equipment_that_kills_what_it_equips_is_moved_once_per_creature() {
+        let skullclamp = ("Skullclamp", SKULLCLAMP_TEXT);
+        assert_neutral(
+            equip_verdict(1, skullclamp, 2, |_| {}),
+            "ritual_sink_activation",
+        );
+        assert_rejected(
+            equip_verdict(2, skullclamp, 2, |_| {}),
+            "ritual_sink_unneeded",
+        );
+        assert_rejected(
+            equip_verdict(1, skullclamp, 1, |_| {}),
+            "ritual_sink_unneeded",
+        );
+        // CR 701.3b: attached to one of the two, it moves only to the other.
+        assert_rejected(
+            equip_verdict_attached(1, skullclamp, 2, true, |_| {}),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 602.5b: an equip activated only once each turn is made once, even
+    /// when each move would pay off, so two 1/1s on a Swamp reject the
+    /// ritual.
+    #[test]
+    fn an_equip_activated_only_once_each_turn_is_made_once() {
+        const ONCE: &str = "Equipped creature gets +1/-1.\nWhenever equipped creature dies, draw two cards.\nEquip {1}. Activate only once each turn.";
+        let mut scenario = GameScenario::new();
+        let clamp = scenario.add_artifact_from_oracle(P0, "Clamp", ONCE).id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&clamp]
+                .abilities
+                .iter()
+                .any(|ability| equips(ability)
+                    && ability
+                        .activation_restrictions
+                        .contains(&ActivationRestriction::OnlyOnceEachTurn)),
+            "reach guard: the once-each-turn equip parses"
+        );
+        assert_rejected(
+            equip_verdict(1, ("Clamp", ONCE), 2, |_| {}),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 701.3a + CR 603.2: with a permanent of the AI's that draws when an
+    /// Equipment becomes attached to its creature, a plain equipment moved
+    /// back and forth between two 1/1s pays off each move, so a Swamp keeps
+    /// the ritual, already attached to one of them or not. With one 1/1 it
+    /// moves there once, which rejects the ritual.
+    #[test]
+    fn a_trigger_on_attaching_pays_off_moves_between_two_creatures() {
+        const ARMORY: &str = "Whenever an Equipment you control becomes attached to a creature you control, draw a card.";
+        let mut scenario = GameScenario::new();
+        let armory = scenario
+            .add_enchantment_from_oracle(P0, "Armory", ARMORY)
+            .id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&armory]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.mode == TriggerMode::Attached
+                    && !matches!(entry.definition.valid_card, Some(TargetFilter::SelfRef))),
+            "reach guard: the trigger parses"
+        );
+        let verdict = |creatures: usize, attached: bool| {
+            equip_verdict_attached(
+                1,
+                ("Blade", PLAIN_EQUIPMENT_TEXT),
+                creatures,
+                attached,
+                |scenario| {
+                    scenario.add_enchantment_from_oracle(P0, "Armory", ARMORY);
+                },
+            )
+        };
+        assert_neutral(verdict(2, false), "ritual_sink_activation");
+        assert_neutral(verdict(2, true), "ritual_sink_activation");
+        assert_rejected(verdict(1, false), "ritual_sink_unneeded");
+    }
+
+    /// CR 301.5c: an equipment that only pumps equips one creature, so a
+    /// second equip pays nothing off and two 1/1s on a Swamp reject the
+    /// ritual.
+    #[test]
+    fn a_plain_equipment_is_equipped_once() {
+        assert_rejected(
+            equip_verdict(1, ("Blade", PLAIN_EQUIPMENT_TEXT), 2, |_| {}),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 613.1f: an equipment that grants what it equips a `{T}` ability
+    /// arms each creature it moves to, so two 1/1s on a Swamp keep the
+    /// ritual.
+    #[test]
+    fn an_equipment_that_grants_an_activated_ability_is_moved_once_per_creature() {
+        const LONGBOW: &str =
+            "Equipped creature has \"{T}: This creature deals 1 damage to any target.\"\nEquip {1}";
+        let mut scenario = GameScenario::new();
+        let longbow = scenario
+            .add_artifact_from_oracle(P0, "Longbow", LONGBOW)
+            .id();
+        let state = scenario.build().state().clone();
+        assert!(
+            attachment_pays_off(&state.objects[&longbow]),
+            "reach guard: the grant parses as an activated ability"
+        );
+        assert_neutral(
+            equip_verdict(1, ("Longbow", LONGBOW), 2, |_| {}),
+            "ritual_sink_activation",
+        );
+    }
+
+    /// CR 115.1 + CR 702.6a: a creature of the AI's that draws when it
+    /// becomes a target pays off every equip naming it, even the one it
+    /// already has (CR 701.3b), so a plain equipment and that creature
+    /// alone on a Swamp keep the ritual.
+    #[test]
+    fn an_equip_that_targets_a_creature_paying_off_targeting_repeats() {
+        const WATCHER: &str =
+            "Whenever Watcher becomes the target of a spell or ability you control, draw a card.";
+        let mut scenario = GameScenario::new();
+        let watcher = scenario
+            .add_creature_from_oracle(P0, "Watcher", 1, 1, WATCHER)
+            .id();
+        let state = scenario.build().state().clone();
+        assert!(
+            state.objects[&watcher]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.mode == TriggerMode::BecomesTarget),
+            "reach guard: the trigger parses"
+        );
+        assert_neutral(
+            equip_verdict(1, ("Blade", PLAIN_EQUIPMENT_TEXT), 0, |scenario| {
+                scenario.add_creature_from_oracle(P0, "Watcher", 1, 1, WATCHER);
+            }),
+            "ritual_sink_activation",
+        );
     }
 }
