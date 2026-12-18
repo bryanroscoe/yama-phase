@@ -133,10 +133,12 @@
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
 //!   the mana buys. That is the last stand-down. One the AI controls off the
 //!   battlefield, an emblem (CR 114.4) or a delayed trigger left by a spell
-//!   (CR 603.7a) that casting the ritual triggers, keeps it at once. A
-//!   delayed trigger that copies the spell cast (CR 707.10) copies the ritual
-//!   too, whoever controls it, so its mana is not known: no veto stands
-//!   while something else the AI may cast or activate is live. A ritual with
+//!   (CR 603.7a) that casting the ritual triggers, keeps it at once; a
+//!   commander in the command zone is no emblem. A delayed trigger that
+//!   copies the spell cast (CR 707.10) copies the ritual too, whoever
+//!   controls it, so its mana is not known: no veto stands while something
+//!   else the AI may cast or activate is live. One of the AI's that also does
+//!   something else pays off the cast all the same. A ritual with
 //!   storm cast after another spell this turn is copied for it (CR 702.40a),
 //!   so its output is not known either, and one with cascade casts another
 //!   card (CR 702.85a), so it is no pure ritual.
@@ -174,9 +176,10 @@
 //! `fixed_mana_output`, or `temporary_mana_grant_parts`) runs first and exits
 //! every non-ritual `CastSpell` candidate before any state read beyond the
 //! candidate's own object. The scan gate (`too_large_to_scan_per_offer`: out
-//! of time, more than 256 permanents, 1024 objects or 256 objects on the
-//! stack, or more than 256 offers) follows at once and leaves the ritual kept, before
-//! `granted_mana_output`, `available_mana`, `display_spell_cost`,
+//! of time, more than 256 permanents, 256 transient continuous effects, 1024
+//! objects or 256 objects on the stack, or more than 256 offers) follows at
+//! once and leaves the ritual kept, before its effective cascade and storm
+//! keywords, `granted_mana_output`, `available_mana`, `display_spell_cost`,
 //! `combat_trick_window`, `mana_capacity` and `assess_sinks` read anything.
 //! Past it, the command zone and the delayed triggers, at most 128 each or
 //! the ritual is kept, are read once for cast payoffs, each delayed trigger's
@@ -235,8 +238,8 @@
 //! live-sink check behind an unknown burst reads the castable list, the AI's
 //! permanents, the same 256 cards off the battlefield and the special
 //! actions, and so does a delayed copy of the ritual before a veto. A veto then
-//! reads the AI's permanents and at most 256 continuous effects for a special
-//! action it can't price, and then the stack, at most 256 entries and 64
+//! reads the AI's permanents and the transient continuous effects the gate
+//! bounds for a special action it can't price, and then the stack, at most 256 entries and 64
 //! instructions an entry.
 
 use engine::game::ability_utils::{
@@ -412,6 +415,13 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     } else {
         return RitualAssessment::NotRitual;
     };
+    // Out of time, a state too large to scan, or more cast and activation
+    // offers than one assessment weighs: the ritual is kept before anything
+    // reads the board, its own effective keywords included, which sort the
+    // continuous effects that may grant them (CR 613.8).
+    if too_large_to_scan_per_offer(ctx) {
+        return RitualAssessment::Unassessed;
+    }
     // CR 702.85a: cascade casts another card for the ritual's cast.
     if object_has_effective_keyword_kind(ctx.state, ritual.id, KeywordKind::Cascade) {
         return RitualAssessment::NotRitual;
@@ -424,12 +434,6 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
             .any(|keyword| matches!(keyword, Keyword::Storm))
     {
         return RitualAssessment::OutputUnknown;
-    }
-    // Out of time, a state too large to scan, or more cast and activation
-    // offers than one assessment weighs: the ritual is kept before anything
-    // reads the board.
-    if too_large_to_scan_per_offer(ctx) {
-        return RitualAssessment::Unassessed;
     }
     // CR 114.4 + CR 603.7a: a cast payoff of the AI's off the battlefield
     // pays off the ritual's cast itself.
@@ -2859,12 +2863,12 @@ fn max_set_total(sinks: &[PricedSink], reach: u32) -> u32 {
 /// it for a combo, so it is not activated for what the ritual makes.
 fn activation_spends_a_held_card(ctx: &PolicyContext<'_>, obj: &GameObject, index: usize) -> bool {
     obj.zone != Zone::Battlefield
-        && activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
-            .is_some_and(|cost| cost_spends_source(&cost))
         && ctx
             .context
             .pursuit
             .holds(ctx.state, ctx.ai_player, &obj.name)
+        && activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index)
+            .is_some_and(|cost| cost_spends_source(&cost))
 }
 
 /// See [`sink_needing_the_ritual`]: a spell is live unless it is reactive
@@ -3567,13 +3571,22 @@ pub(super) const MAX_BATTLEFIELD_SCAN: usize = 256;
 /// ([`too_large_to_scan`]).
 pub(super) const MAX_STACK_SCAN: usize = 256;
 
+/// The most transient continuous effects in the game a policy reads for one
+/// verdict ([`too_large_to_scan`]).
+pub(super) const MAX_CONTINUOUS_EFFECT_SCAN: usize = 256;
+
 /// Whether a policy stands down rather than scan this state: out of time,
 /// more than [`MAX_BATTLEFIELD_SCAN`] permanents, more than
+/// [`MAX_CONTINUOUS_EFFECT_SCAN`] transient continuous effects, more than
 /// [`MAX_STACK_SCAN`] objects on the stack, or more than
-/// [`MAX_CLONE_STATE_OBJECTS`] objects.
+/// [`MAX_CLONE_STATE_OBJECTS`] objects. Each check is a length, so it runs
+/// before any read of an object's effective keywords, whose continuous
+/// effects, the permanents' statics and the transient effects, are sorted
+/// for dependencies on every read (CR 613.8).
 pub(super) fn too_large_to_scan(ctx: &PolicyContext<'_>) -> bool {
     ctx.deadline_expired()
         || ctx.state.battlefield.len() > MAX_BATTLEFIELD_SCAN
+        || ctx.state.transient_continuous_effects.len() > MAX_CONTINUOUS_EFFECT_SCAN
         || ctx.state.stack.len() > MAX_STACK_SCAN
         || ctx.state.objects.len() > MAX_CLONE_STATE_OBJECTS
 }
@@ -5655,7 +5668,8 @@ fn collect_special_action_sinks(
 #[derive(Debug, Clone, Copy, Default)]
 struct OffBoardCastPayoffs {
     /// A cast payoff of the AI's: an emblem's (CR 114.4) or a delayed
-    /// trigger's (CR 603.7a) that does something other than copy the spell.
+    /// trigger's (CR 603.7a) that does something other than copy the spell,
+    /// whether or not it copies it too.
     pays_off: bool,
     /// A delayed trigger, anyone's, that copies the spell (CR 707.10).
     copies: bool,
@@ -5663,10 +5677,11 @@ struct OffBoardCastPayoffs {
 
 /// CR 114.4 + CR 603.7a: the cast payoffs off the battlefield that casting
 /// `ritual` triggers: an emblem the AI controls in the command zone that
-/// pays off casts ([`object_pays_off_casts`]), and each delayed trigger, of
-/// any player's, waiting for a spell cast that the ritual's cast matches
-/// ([`delayed_cast_trigger_matches`]). One that copies the spell copies the
-/// ritual; one of the AI's that does anything else pays off the cast.
+/// pays off casts ([`object_pays_off_casts`]), not a commander or other card
+/// there, and each delayed trigger, of any player's, waiting for a spell
+/// cast that the ritual's cast matches ([`delayed_cast_trigger_matches`]).
+/// One that copies the spell copies the ritual; one of the AI's that does
+/// anything else as well pays off the cast.
 /// `None`, the ritual unassessed, past [`MAX_SINK_SCAN_OBJECTS`] objects in
 /// the command zone or delayed triggers.
 fn off_battlefield_cast_payoffs(
@@ -5684,7 +5699,9 @@ fn off_battlefield_cast_payoffs(
             .command_zone
             .iter()
             .filter_map(|id| ctx.state.objects.get(id))
-            .any(|obj| obj.controller == ctx.ai_player && object_pays_off_casts(obj)),
+            .any(|obj| {
+                obj.is_emblem && obj.controller == ctx.ai_player && object_pays_off_casts(obj)
+            }),
         copies: false,
     };
     for delayed in &ctx.state.delayed_triggers {
@@ -5704,11 +5721,9 @@ fn off_battlefield_cast_payoffs(
         if !matches {
             continue;
         }
-        if resolution_may_copy_a_spell(&delayed.ability) {
-            payoffs.copies = true;
-        } else if delayed.controller == ctx.ai_player {
-            payoffs.pays_off = true;
-        }
+        let resolution = DelayedResolution::read(&delayed.ability);
+        payoffs.copies |= resolution.copies;
+        payoffs.pays_off |= resolution.does_more && delayed.controller == ctx.ai_player;
     }
     Some(payoffs)
 }
@@ -5724,12 +5739,14 @@ fn delayed_cast_trigger_matches(
     trigger: &TriggerDefinition,
     ritual: &GameObject,
 ) -> bool {
+    // CR 601.1a: playing a card includes casting it as a spell.
     let casts = matches!(
         trigger.mode,
         TriggerMode::SpellCast
             | TriggerMode::SpellCastOrCopy
             | TriggerMode::SpellAbilityCast
             | TriggerMode::SpellAbilityCopy
+            | TriggerMode::PlayCard
     );
     let ai = ctx.ai_player;
     let caster_named = match &trigger.valid_target {
@@ -5751,29 +5768,45 @@ fn delayed_cast_trigger_matches(
         })
 }
 
-/// CR 707.10: whether resolving `root` or an instruction after it may copy
-/// a spell. An ability with more than [`MAX_STACK_ENTRY_NODES`]
-/// instructions is taken to.
-fn resolution_may_copy_a_spell(root: &ResolvedAbility) -> bool {
-    let mut pending = vec![root];
-    let mut read = 0;
-    while let Some(node) = pending.pop() {
-        read += 1;
-        if read > MAX_STACK_ENTRY_NODES || matches!(node.effect, Effect::CopySpell { .. }) {
-            return true;
-        }
-        pending.extend(
-            [&node.sub_ability, &node.else_ability]
-                .into_iter()
-                .flatten()
-                .map(|next| &**next),
-        );
-    }
-    false
+/// What resolving a delayed trigger's ability does ([`DelayedResolution::read`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct DelayedResolution {
+    /// An instruction may copy a spell (CR 707.10).
+    copies: bool,
+    /// An instruction does something other than copy a spell.
+    does_more: bool,
 }
 
-/// The most continuous effects [`unpriced_special_action_may_be_taken`] reads.
-const MAX_CONTINUOUS_EFFECT_SCAN: usize = 256;
+impl DelayedResolution {
+    /// Reads `root` and each instruction after it. An ability with more than
+    /// [`MAX_STACK_ENTRY_NODES`] instructions is taken to do both.
+    fn read(root: &ResolvedAbility) -> Self {
+        let mut resolution = Self::default();
+        let mut pending = vec![root];
+        let mut read = 0;
+        while let Some(node) = pending.pop() {
+            read += 1;
+            if read > MAX_STACK_ENTRY_NODES {
+                return Self {
+                    copies: true,
+                    does_more: true,
+                };
+            }
+            if matches!(node.effect, Effect::CopySpell { .. }) {
+                resolution.copies = true;
+            } else {
+                resolution.does_more = true;
+            }
+            pending.extend(
+                [&node.sub_ability, &node.else_ability]
+                    .into_iter()
+                    .flatten()
+                    .map(|next| &**next),
+            );
+        }
+        resolution
+    }
+}
 
 /// CR 116.2h + CR 702.143a: what foretelling a card costs.
 const FORETELL_ACTION_COST: u32 = 2;
@@ -5858,16 +5891,15 @@ impl ActionCostChanges {
 /// the top of its library (CR 702.170f). In any window: paying to end an
 /// effect it controls (CR 116.2c), or casting the copy of the prepare spell
 /// of a permanent it controls that is prepared (CR 722.3c), a cast whose
-/// timing is that spell's own. Reads the AI's permanents, which
-/// [`too_large_to_scan`] bounds, and the game's continuous effects; more
-/// than [`MAX_CONTINUOUS_EFFECT_SCAN`] of those counts as one it may end.
+/// timing is that spell's own. Reads the AI's permanents and the game's
+/// transient continuous effects, both of which [`too_large_to_scan`]
+/// bounds.
 fn unpriced_special_action_may_be_taken(ctx: &PolicyContext<'_>) -> bool {
     let main_phase = own_main_phase(ctx);
     let effects = &ctx.state.transient_continuous_effects;
-    let ends_an_effect = effects.len() > MAX_CONTINUOUS_EFFECT_SCAN
-        || effects
-            .iter()
-            .any(|effect| effect.controller == ctx.ai_player && effect.end_permission.is_some());
+    let ends_an_effect = effects
+        .iter()
+        .any(|effect| effect.controller == ctx.ai_player && effect.end_permission.is_some());
     let companion_waits = main_phase
         && ctx
             .state
@@ -15727,30 +15759,184 @@ You can spend mana of any type to cast creature spells.";
     /// doesn't.
     #[test]
     fn the_ais_cast_payoff_emblem_keeps_the_ritual() {
+        let verdict = |controller: PlayerId| command_zone_payoff_verdict(controller, true);
+        assert_neutral(verdict(AI), "ritual_sink_cast_payoff");
+        assert_rejected_at(verdict(OPPONENT), "ritual_no_sink", 3);
+    }
+
+    /// Dark Ritual on a Swamp beside an object of `controller`'s in the
+    /// command zone that draws a card for each instant it casts, an emblem
+    /// when `is_emblem`.
+    fn command_zone_payoff_verdict(controller: PlayerId, is_emblem: bool) -> PolicyVerdict {
+        let mut payoff = None;
+        let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            payoff = Some(
+                scenario
+                    .add_creature_from_oracle(
+                        controller,
+                        "Payoff",
+                        2,
+                        2,
+                        "Whenever you cast an instant or sorcery spell, draw a card.",
+                    )
+                    .id(),
+            );
+            Vec::new()
+        });
+        let payoff = payoff.unwrap();
+        state.battlefield.retain(|id| *id != payoff);
+        state.command_zone.push_back(payoff);
+        let obj = state.objects.get_mut(&payoff).unwrap();
+        obj.zone = Zone::Command;
+        obj.is_emblem = is_emblem;
+        verdict_offering(&state, ritual, &offers)
+    }
+
+    /// CR 114.4 + CR 113.6: a commander of the AI's waiting in the command
+    /// zone with a cast trigger is no emblem, and its trigger functions only
+    /// on the battlefield, so Dark Ritual on a Swamp has no sink.
+    #[test]
+    fn a_commander_in_the_command_zone_is_no_cast_payoff() {
+        assert_rejected_at(command_zone_payoff_verdict(AI, false), "ritual_no_sink", 3);
+    }
+
+    /// Past [`MAX_SINK_SCAN_OBJECTS`] objects in the command zone, none read,
+    /// Dark Ritual is left unassessed.
+    #[test]
+    fn a_crowded_command_zone_leaves_the_ritual_unassessed() {
+        let verdict = |count: u64| {
+            lone_ritual_verdict(|state| {
+                for index in 0..count {
+                    create_object(
+                        state,
+                        CardId(20_000 + index),
+                        OPPONENT,
+                        format!("Commander {index}"),
+                        Zone::Command,
+                    );
+                }
+            })
+        };
+        assert_rejected_at(verdict(MAX_SINK_SCAN_OBJECTS as u64), "ritual_no_sink", 3);
+        assert_neutral(
+            verdict(MAX_SINK_SCAN_OBJECTS as u64 + 1),
+            "ritual_sink_unassessed",
+        );
+    }
+
+    /// CR 603.7a + CR 707.10: the AI's delayed trigger that copies each
+    /// instant it casts and draws a card too pays off Dark Ritual's cast with
+    /// nothing else to buy, so it is kept; an opponent's copies it to no end.
+    #[test]
+    fn the_ais_delayed_copy_that_also_draws_keeps_the_ritual() {
         let verdict = |controller: PlayerId| {
-            let mut emblem = None;
-            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
-                emblem = Some(
-                    scenario
-                        .add_enchantment_from_oracle(
-                            controller,
-                            "Emblem",
-                            "Whenever you cast an instant or sorcery spell, draw a card.",
-                        )
-                        .id(),
-                );
-                Vec::new()
-            });
-            let emblem = emblem.unwrap();
-            state.battlefield.retain(|id| *id != emblem);
-            state.command_zone.push_back(emblem);
-            let obj = state.objects.get_mut(&emblem).unwrap();
-            obj.zone = Zone::Command;
-            obj.is_emblem = true;
+            let (mut state, ritual, offers) = delayed_trigger_board(
+                &[(ManaColor::Black, 1)],
+                BONUS_ROUND_TEXT,
+                &[controller],
+                |_| Vec::new(),
+            );
+            let ability = &mut state.delayed_triggers[0].ability;
+            ability.sub_ability = Some(Box::new(ResolvedAbility::new(
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                },
+                Vec::new(),
+                ability.source_id,
+                controller,
+            )));
             verdict_offering(&state, ritual, &offers)
         };
         assert_neutral(verdict(AI), "ritual_sink_cast_payoff");
         assert_rejected_at(verdict(OPPONENT), "ritual_no_sink", 3);
+    }
+
+    /// CR 601.1a: a delayed trigger waiting for the AI to play a card sees
+    /// Dark Ritual's cast, so one that copies it leaves the ritual
+    /// unassessed beside Grave Titan.
+    #[test]
+    fn a_delayed_play_trigger_sees_the_ritual_cast() {
+        assert_neutral(
+            changed_copy_trigger_verdict(AI, |delayed| {
+                change_cast_trigger(delayed, |trigger| trigger.mode = TriggerMode::PlayCard);
+            }),
+            "ritual_sink_unassessed",
+        );
+    }
+
+    /// Dream Devourer's static, granting foretell to each nonland card in its
+    /// controller's hand.
+    const FORETELL_GRANT_TEXT: &str = "Each nonland card in your hand without foretell has foretell. Its foretell cost is equal to its mana cost reduced by {2}.";
+
+    /// CR 613.8: an effective keyword is read by sorting every continuous
+    /// effect that may grant it. Past [`MAX_BATTLEFIELD_SCAN`] permanents
+    /// granting foretell, or past [`MAX_CONTINUOUS_EFFECT_SCAN`] transient
+    /// effects, Dark Ritual with cascade is left unassessed before its
+    /// keywords are read; at the bound they are read, and cascade leaves it
+    /// unweighed (CR 702.85a).
+    #[test]
+    fn a_board_too_large_for_keyword_reads_leaves_the_ritual_unassessed() {
+        let with_cascade = |state: &mut GameState, ritual: ObjectId| {
+            let obj = state.objects.get_mut(&ritual).unwrap();
+            obj.base_keywords.push(Keyword::Cascade);
+            obj.keywords.push(Keyword::Cascade);
+        };
+        let granting_board = |granters: usize| {
+            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                for index in 0..granters {
+                    scenario.add_creature_from_oracle(
+                        P0,
+                        &format!("Devourer {index}"),
+                        0,
+                        3,
+                        FORETELL_GRANT_TEXT,
+                    );
+                }
+                Vec::new()
+            });
+            with_cascade(&mut state, ritual);
+            (state, ritual, offers)
+        };
+        let (state, ritual, _) = granting_board(1);
+        assert!(
+            effective_foretell_cost(&state, ritual).is_some(),
+            "reach guard: the static grants foretell"
+        );
+        let verdict = |granters: usize| {
+            let (state, ritual, offers) = granting_board(granters);
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(MAX_BATTLEFIELD_SCAN - 1), "ritual_sink_na");
+        assert_neutral(verdict(MAX_BATTLEFIELD_SCAN), "ritual_sink_unassessed");
+
+        let transient = |effects: usize| {
+            let mut creature = None;
+            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                creature = Some(scenario.add_creature(P1, "Bear", 2, 2).id());
+                Vec::new()
+            });
+            with_cascade(&mut state, ritual);
+            let creature = creature.unwrap();
+            for _ in 0..effects {
+                state
+                    .add_transient_continuous_effect(
+                        creature,
+                        OPPONENT,
+                        Duration::UntilEndOfTurn,
+                        TargetFilter::SpecificObject { id: creature },
+                        vec![ContinuousModification::AddPower { value: 1 }],
+                        None,
+                    )
+                    .expect("reach guard: the effect begins");
+            }
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(transient(MAX_CONTINUOUS_EFFECT_SCAN), "ritual_sink_na");
+        assert_neutral(
+            transient(MAX_CONTINUOUS_EFFECT_SCAN + 1),
+            "ritual_sink_unassessed",
+        );
     }
 
     /// CR 702.40a: a storm ritual cast after another spell this turn is

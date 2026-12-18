@@ -597,11 +597,14 @@ fn ability_reaches_top_card(ability: &AbilityDefinition, controller: PlayerId) -
         || chain_reaches_top_card(&effects, controller)
 }
 
-/// The effects of `ability`'s chain done for its `controller`: a node whose
-/// "each player" scope leaves the controller out (CR 608.2c: "each
-/// opponent") acts for other players only ([`scope_reaches_controller`]).
+/// The effects of `ability`'s chain done for its `controller`, in every
+/// branch it may take: its sub-abilities, an "otherwise" branch (CR 608.2c)
+/// and each mode (CR 700.2), so a top card reached in either branch of a
+/// reveal counts. A node whose "each player" scope leaves the controller
+/// out (CR 608.2c: "each opponent") acts for other players only
+/// ([`scope_reaches_controller`]).
 fn effects_for_controller(ability: &AbilityDefinition, controller: PlayerId) -> Vec<&Effect> {
-    collect_scoped_nodes(ability, AbilityScope::Unconditional)
+    collect_scoped_nodes(ability, AbilityScope::Potential)
         .into_iter()
         .filter(|node| scope_reaches_controller(node.player_scope.as_ref(), controller))
         .map(|node| &*node.effect)
@@ -623,31 +626,76 @@ fn scope_reaches_controller(scope: Option<&PlayerFilter>, controller: PlayerId) 
 ///   (`Dig`), or a reveal until a card that does (`RevealUntil`);
 /// * discover (CR 701.57a: the card is cast or put into hand), cascade (CR
 ///   702.85a), or a free cast from among cards in the library;
+/// * manifesting (CR 701.40a), manifesting dread (CR 701.62a) or cloaking
+///   (CR 701.58a) the top card: it is put onto the battlefield face down;
+/// * a reveal of the top card (CR 701.20a), or a look that keeps cards
+///   where they are for the chain to move (`Dig` with no destination: the
+///   engine leaves the kept cards in place for the instructions after it),
+///   that the chain then gets ([`moves_shown_top_card`]);
+/// * a move from the library to hand or battlefield in a chain that doesn't
+///   search it (a search's move is a tutor's, not the top card's);
 /// * an exile of the top card (`ExileTop`, `ExileFromTopUntil`) that the
 ///   chain then gets back ([`recovers_from_exile`]). An exile that nothing
 ///   returns, or of another player's library, is not.
 ///
-/// Its callers leave out the effects done for other players only
-/// ([`effects_for_controller`]).
+/// A look that keeps no card gets none. Its callers leave out the effects
+/// done for other players only ([`effects_for_controller`]).
 fn chain_reaches_top_card(effects: &[&Effect], controller: PlayerId) -> bool {
-    let kept = |zone: &Zone| matches!(zone, Zone::Hand | Zone::Battlefield);
     let reaches_directly = effects.iter().any(|effect| match effect {
         Effect::Dig {
             player,
             destination: Some(destination),
             source: DigSource::Library,
+            keep_count,
             ..
-        } => own_library(player) && kept(destination),
+        } => own_library(player) && kept(destination) && *keep_count != Some(0),
         Effect::RevealUntil {
             player,
             kept_destination,
             ..
         } => own_library(player) && kept(kept_destination),
         Effect::Discover { player, .. } => own_library(player),
-        Effect::Cascade => true,
+        Effect::Cascade | Effect::ManifestDread => true,
         Effect::FreeCastFromZones { zones, .. } => zones.contains(&Zone::Library),
+        Effect::Manifest {
+            target,
+            object_source: None,
+            ..
+        }
+        | Effect::Cloak {
+            target,
+            object_source: None,
+            ..
+        } => own_library(target),
         _ => false,
     });
+    let shows_top = effects.iter().any(|effect| match effect {
+        Effect::RevealTop { player, .. } => own_library(player),
+        Effect::Dig {
+            player,
+            destination: None,
+            source: DigSource::Library,
+            keep_count,
+            ..
+        } => own_library(player) && *keep_count != Some(0),
+        _ => false,
+    });
+    let searches = effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::SearchLibrary { .. }));
+    let moves_from_library = |effect: &&Effect| match effect {
+        Effect::ChangeZone {
+            origin: Some(Zone::Library),
+            destination,
+            ..
+        }
+        | Effect::ChangeZoneAll {
+            origin: Some(Zone::Library),
+            destination,
+            ..
+        } => kept(destination),
+        _ => false,
+    };
     let exiles_top = effects.iter().any(|effect| match effect {
         Effect::ExileTop {
             player,
@@ -658,10 +706,76 @@ fn chain_reaches_top_card(effects: &[&Effect], controller: PlayerId) -> bool {
         _ => false,
     });
     reaches_directly
+        || shows_top && effects.iter().any(|effect| moves_shown_top_card(effect))
+        || !searches && effects.iter().any(moves_from_library)
         || exiles_top
             && effects
                 .iter()
                 .any(|effect| recovers_from_exile(effect, controller))
+}
+
+/// Whether a card put here is the AI's to use: its hand or the battlefield.
+fn kept(zone: &Zone) -> bool {
+    matches!(zone, Zone::Hand | Zone::Battlefield)
+}
+
+/// Whether an effect gets a card a reveal or look left on the library for
+/// the AI: a move of it to hand or battlefield (CR 608.2c: "if it's a land
+/// card, put it onto the battlefield; otherwise, put it into your hand"), a
+/// cast of it or of a copy of it while the ability resolves, or a
+/// permission to play it ([`permission_plays_the_card`]).
+fn moves_shown_top_card(effect: &Effect) -> bool {
+    match effect {
+        Effect::ChangeZone {
+            origin: None | Some(Zone::Library),
+            destination,
+            ..
+        }
+        | Effect::ChangeZoneAll {
+            origin: None | Some(Zone::Library),
+            destination,
+            ..
+        } => kept(destination),
+        // A cast of the source itself, or of a card in another zone, does
+        // not cast the card shown.
+        Effect::CastFromZone { target, .. } => {
+            !matches!(target, TargetFilter::SelfRef)
+                && target
+                    .extract_in_zone()
+                    .is_none_or(|zone| zone == Zone::Library)
+        }
+        Effect::CastCopyOfCard { .. } => true,
+        Effect::GrantCastingPermission {
+            permission,
+            grantee,
+            ..
+        } => permission_plays_the_card(permission, grantee),
+        _ => false,
+    }
+}
+
+/// Whether a permission lets the AI play the card it names from where it
+/// is now. Warp, plot and foretell cast on a later turn (CR 702.185a,
+/// CR 702.170d, CR 702.143d); an Adventure's permission is for the creature
+/// exiled from the stack.
+fn permission_plays_the_card(permission: &CastingPermission, grantee: &PermissionGrantee) -> bool {
+    let plays_now = match permission {
+        CastingPermission::PlayFromExile { .. }
+        | CastingPermission::ExileWithAltCost { .. }
+        | CastingPermission::ExileWithAltAbilityCost { .. } => true,
+        CastingPermission::AdventureCreature
+        | CastingPermission::WarpExile { .. }
+        | CastingPermission::Plotted { .. }
+        | CastingPermission::Foretold { .. } => false,
+    };
+    let to_the_ai = match grantee {
+        PermissionGrantee::AbilityController
+        | PermissionGrantee::ObjectOwner
+        | PermissionGrantee::ObjectExiler => true,
+        PermissionGrantee::ParentTargetController
+        | PermissionGrantee::TriggeringSourceController => false,
+    };
+    plays_now && to_the_ai
 }
 
 /// Whether `player` names the library of the ability's controller.
@@ -700,28 +814,7 @@ fn recovers_from_exile(effect: &Effect, controller: PlayerId) -> bool {
             permission,
             grantee,
             ..
-        } => {
-            // Warp, plot and foretell cast on a later turn (CR 702.185a,
-            // CR 702.170d, CR 702.143d); an Adventure's permission is for the
-            // creature exiled from the stack.
-            let plays_from_exile = match permission {
-                CastingPermission::PlayFromExile { .. }
-                | CastingPermission::ExileWithAltCost { .. }
-                | CastingPermission::ExileWithAltAbilityCost { .. } => true,
-                CastingPermission::AdventureCreature
-                | CastingPermission::WarpExile { .. }
-                | CastingPermission::Plotted { .. }
-                | CastingPermission::Foretold { .. } => false,
-            };
-            let to_the_ai = match grantee {
-                PermissionGrantee::AbilityController
-                | PermissionGrantee::ObjectOwner
-                | PermissionGrantee::ObjectExiler => true,
-                PermissionGrantee::ParentTargetController
-                | PermissionGrantee::TriggeringSourceController => false,
-            };
-            plays_from_exile && to_the_ai
-        }
+        } => permission_plays_the_card(permission, grantee),
         _ => false,
     }
 }
@@ -3212,5 +3305,178 @@ mod tests {
             crowded_hand_verdict(morphs(2, GAIN), MAX_TUTOR_HOLD_CANDIDATES + 1),
             ("tutor_score", 0)
         );
+    }
+
+    /// CR 603.6a + CR 701.20a: a `{G}{U}` creature with "When this creature
+    /// enters, reveal the top card of your library. If it's a land card, put
+    /// it onto the battlefield. Otherwise, put that card into your hand."
+    /// gets the top card either way. On a Swamp, a Forest and an Island it is
+    /// paid beside the tutor, so the hold is released; on a Swamp and a
+    /// Forest it isn't, so the tutor waits.
+    #[test]
+    fn a_castable_creature_that_reveals_and_keeps_the_top_card_releases_the_hold() {
+        use engine::types::mana::ManaColor::{Black, Blue, Green};
+        use engine::types::mana::ManaCostShard;
+
+        const REVEALS: &str = "When this creature enters, reveal the top card of your library. If it's a land card, put it onto the battlefield. Otherwise, put that card into your hand.";
+        let verdict = |lands: &[engine::types::mana::ManaColor]| {
+            let cost = ManaCost::Cost {
+                shards: vec![ManaCostShard::Green, ManaCostShard::Blue],
+                generic: 0,
+            };
+            creature_card_verdict(lands, cost, REVEALS).0
+        };
+        assert_eq!(verdict(&[Black, Green, Blue]), "tutor_score");
+        assert_eq!(verdict(&[Black, Green]), "tutor_hold_for_next_draw");
+    }
+
+    /// An effect from its JSON form, as the card data writes it.
+    fn effect(json: serde_json::Value) -> Effect {
+        serde_json::from_value(json).expect("reach guard: an effect")
+    }
+
+    /// A spell ability doing `first`, then `then` in its chain.
+    fn chain(first: Effect, then: Option<AbilityDefinition>) -> AbilityDefinition {
+        let mut ability = AbilityDefinition::new(AbilityKind::Spell, first);
+        ability.sub_ability = then.map(Box::new);
+        ability
+    }
+
+    fn reveal_top(player: &str) -> Effect {
+        effect(serde_json::json!({"type": "RevealTop", "player": {"type": player}, "count": 1}))
+    }
+
+    fn move_shown_card(origin: Option<&str>, destination: &str) -> AbilityDefinition {
+        AbilityDefinition::new(
+            AbilityKind::Spell,
+            effect(serde_json::json!({
+                "type": "ChangeZone",
+                "origin": origin,
+                "destination": destination,
+                "target": {"type": "ParentTarget"},
+            })),
+        )
+    }
+
+    fn reaches(ability: &AbilityDefinition) -> bool {
+        ability_reaches_top_card(ability, PlayerId(0))
+    }
+
+    /// CR 701.20a + CR 608.2c: a reveal of the AI's top card that a later
+    /// instruction, or its "otherwise" branch, puts into hand or onto the
+    /// battlefield reaches it. A reveal alone, one the chain puts on the
+    /// bottom or that mills a card, and a reveal of another player's library
+    /// don't.
+    #[test]
+    fn a_reveal_reaches_the_top_card_only_when_the_chain_keeps_it() {
+        assert!(reaches(&chain(
+            reveal_top("Controller"),
+            Some(move_shown_card(None, "Hand"))
+        )));
+        let mut branches = move_shown_card(None, "Graveyard");
+        branches.else_ability = Some(Box::new(move_shown_card(None, "Hand")));
+        assert!(reaches(&chain(reveal_top("Controller"), Some(branches))));
+
+        assert!(!reaches(&chain(reveal_top("Controller"), None)));
+        assert!(!reaches(&chain(
+            reveal_top("Controller"),
+            Some(move_shown_card(Some("Library"), "Library"))
+        )));
+        let mill = AbilityDefinition::new(
+            AbilityKind::Spell,
+            effect(serde_json::json!({
+                "type": "Mill",
+                "count": {"type": "Fixed", "value": 1},
+                "target": {"type": "Controller"},
+                "destination": "Graveyard",
+            })),
+        );
+        assert!(!reaches(&chain(reveal_top("Controller"), Some(mill))));
+        assert!(!reaches(&chain(
+            reveal_top("Opponent"),
+            Some(move_shown_card(None, "Hand"))
+        )));
+    }
+
+    fn dig(destination: Option<&str>, keep: u32) -> Effect {
+        effect(serde_json::json!({
+            "type": "Dig",
+            "player": {"type": "Controller"},
+            "count": {"type": "Fixed", "value": 2},
+            "destination": destination,
+            "keep_count": keep,
+        }))
+    }
+
+    /// A look at the top cards that keeps some in place for the chain to move
+    /// reaches the top card when the chain puts them into hand or onto the
+    /// battlefield. The engine leaves kept cards with no destination where
+    /// they are, so a look alone doesn't, and neither does one that keeps
+    /// none.
+    #[test]
+    fn a_look_reaches_the_top_card_when_its_kept_cards_are_moved() {
+        assert!(reaches(&chain(
+            dig(None, 1),
+            Some(move_shown_card(None, "Battlefield"))
+        )));
+        assert!(!reaches(&chain(dig(None, 1), None)));
+        assert!(!reaches(&chain(
+            dig(None, 0),
+            Some(move_shown_card(None, "Hand"))
+        )));
+        assert!(reaches(&chain(dig(Some("Hand"), 1), None)));
+        assert!(!reaches(&chain(dig(Some("Hand"), 0), None)));
+    }
+
+    /// CR 701.40a + CR 701.62a + CR 701.58a: manifesting, manifesting dread
+    /// or cloaking the top card of the AI's library puts it onto the
+    /// battlefield. Manifesting another card, or another player's top card,
+    /// doesn't reach the AI's.
+    #[test]
+    fn manifesting_or_cloaking_the_top_card_reaches_it() {
+        let face_down = |kind: &str, target: &str, object_source: Option<serde_json::Value>| {
+            chain(
+                effect(serde_json::json!({
+                    "type": kind,
+                    "target": {"type": target},
+                    "count": {"type": "Fixed", "value": 1},
+                    "object_source": object_source,
+                })),
+                None,
+            )
+        };
+        assert!(reaches(&face_down("Manifest", "Controller", None)));
+        assert!(reaches(&face_down("Cloak", "Controller", None)));
+        assert!(reaches(&chain(
+            effect(serde_json::json!({"type": "ManifestDread"})),
+            None
+        )));
+        assert!(!reaches(&face_down("Manifest", "Opponent", None)));
+        assert!(!reaches(&face_down(
+            "Cloak",
+            "Controller",
+            Some(serde_json::json!({"type": "SelfRef"}))
+        )));
+    }
+
+    /// A move from the AI's library into its hand reaches the top card; the
+    /// same move after a search of the library is a tutor's and doesn't.
+    #[test]
+    fn a_move_from_the_library_reaches_the_top_card_unless_it_follows_a_search() {
+        let take = move_shown_card(Some("Library"), "Hand");
+        assert!(reaches(&chain(
+            effect(serde_json::json!({
+                "type": "ChangeZone",
+                "origin": "Library",
+                "destination": "Hand",
+                "target": {"type": "Any"},
+            })),
+            None
+        )));
+        let search = effect(serde_json::json!({
+            "type": "SearchLibrary",
+            "filter": {"type": "Any"},
+        }));
+        assert!(!reaches(&chain(search, Some(take))));
     }
 }
