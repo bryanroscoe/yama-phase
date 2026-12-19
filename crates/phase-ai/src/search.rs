@@ -6251,7 +6251,13 @@ fn plan_aware_bottom_cards(
                     }
                 } else if kept_fast_mana.contains(&id) {
                     (BottomTier::FastMana, intrinsic_value(state, id))
-                } else if fast_mana.contains(&id) || unusable.contains(&id) {
+                } else if unusable.contains(&id)
+                    // Fast mana past the budget, and a cheap mana source the
+                    // rest of the hand leaves without mana (CR 602.1b: an
+                    // activation condition that fails there): neither is a
+                    // spell kept for how soon it is cast.
+                    || crate::policies::mulligan::is_cheap_mana_source_candidate(obj)
+                {
                     (BottomTier::Ranked, SURPLUS_MANA_KEEP_VALUE)
                 } else {
                     (BottomTier::Ranked, opening_hand_keep_value(obj, mana))
@@ -16580,6 +16586,47 @@ mod tests {
             bottoms.iter().all(|id| land_set.contains(id)),
             "bottoming should cut surplus lands before real threats"
         );
+    }
+
+    /// P1's opening hand of the real cards `names`, then the cards
+    /// [`plan_aware_bottom_cards`] puts on the bottom when it owes `count`.
+    fn bottomed_names(names: &[&str], count: usize) -> Vec<String> {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        for name in names {
+            scenario.add_real_card(PlayerId(1), name, Zone::Hand, db);
+        }
+        let state = scenario.build().state().clone();
+        plan_aware_bottom_cards(
+            &state,
+            PlayerId(1),
+            count,
+            &DeckFeatures::default(),
+            &PlanSnapshot::default(),
+            None,
+            None,
+        )
+        .into_iter()
+        .map(|id| state.objects[&id].name.clone())
+        .collect()
+    }
+
+    /// CR 602.1b: Mox Opal makes mana only with metalcraft. With no other
+    /// artifact in the hand it is a rock with no mana, worth less than Fierce
+    /// Guardianship, which is bottomed after it; with two more artifacts it is
+    /// fast mana, and kept.
+    #[test]
+    fn a_rock_the_hand_leaves_without_mana_is_bottomed_before_a_spell() {
+        let spells = ["Fierce Guardianship", "Ponder", "Counterspell"];
+        let mut hand = vec!["Island", "Island", "Island", "Mox Opal"];
+        hand.extend(spells);
+        assert_eq!(bottomed_names(&hand, 1), ["Mox Opal"]);
+
+        let mut metalcraft = vec!["Island", "Island", "Island", "Mox Opal"];
+        metalcraft.extend(["Ornithopter", "Memnite", "Fierce Guardianship"]);
+        assert!(!bottomed_names(&metalcraft, 1).contains(&"Mox Opal".to_string()));
     }
 
     #[test]
