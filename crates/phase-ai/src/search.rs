@@ -16626,7 +16626,9 @@ mod tests {
 
         let mut metalcraft = vec!["Island", "Island", "Island", "Mox Opal"];
         metalcraft.extend(["Ornithopter", "Memnite", "Fierce Guardianship"]);
-        assert!(!bottomed_names(&metalcraft, 1).contains(&"Mox Opal".to_string()));
+        assert!(!bottomed_names(&metalcraft, 1)
+            .iter()
+            .any(|name| name == "Mox Opal"));
     }
 
     #[test]
