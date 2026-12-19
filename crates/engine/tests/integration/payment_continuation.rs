@@ -9,7 +9,7 @@ use engine::ai_support::{
     PAYMENT_CONTINUATION_MAX_REDUCER_ATTEMPTS,
 };
 use engine::game::engine::apply_as_current_for_simulation;
-use engine::game::scenario::{GameScenario, P0};
+use engine::game::scenario::{GameScenario, P0, P1};
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, Effect, ManaProduction, QuantityExpr,
 };
@@ -416,5 +416,214 @@ fn payment_batch_reserves_continuation_budget_after_a_full_root_wave() {
     assert!(
         counters.total_attempts <= PAYMENT_CONTINUATION_MAX_REDUCER_ATTEMPTS,
         "all root and continuation work remains under the single decision bound"
+    );
+}
+
+const TREASURE: &str = "{T}, Sacrifice this artifact: Add one mana of any color.";
+const LION_EYE_DIAMOND: &str = "Discard your hand, Sacrifice Lion's Eye Diamond: Add three mana of any one color. Activate only as an instant.";
+const CULLING_THE_WEAK: &str =
+    "As an additional cost to cast this spell, sacrifice a creature.\nAdd {B}{B}{B}{B}.";
+const MAGUS_OF_THE_MOON: &str = "Nonbasic lands are Mountains.";
+
+fn add_dual(
+    scenario: &mut GameScenario,
+    name: &str,
+    subtypes: [&str; 2],
+    reminder: &str,
+) -> engine::types::identifiers::ObjectId {
+    scenario
+        .add_land(P0, name)
+        .with_subtypes(subtypes.to_vec())
+        .from_oracle_text(reminder)
+        .id()
+}
+
+fn cast_manually(
+    mut runner: engine::game::scenario::GameRunner,
+    spell: engine::types::identifiers::ObjectId,
+) -> engine::types::game_state::GameState {
+    let card_id = runner.state().objects[&spell].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: spell,
+            card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Manual,
+        })
+        .expect("manual cast reaches the live mana-payment carrier");
+    runner.state().clone()
+}
+
+/// CR 601.2g–h: `{B}` with two Treasures, Lion's Eye Diamond, and two duals
+/// that can't make black.
+fn culling_the_weak_payment_state() -> engine::types::game_state::GameState {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let spell = scenario
+        .add_spell_to_hand_from_oracle(P0, "Culling the Weak", true, CULLING_THE_WEAK)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Black],
+            generic: 0,
+        })
+        .id();
+    add_dual(
+        &mut scenario,
+        "Volcanic Island",
+        ["Island", "Mountain"],
+        "({T}: Add {U} or {R}.)",
+    );
+    add_dual(
+        &mut scenario,
+        "Plateau",
+        ["Mountain", "Plains"],
+        "({T}: Add {R} or {W}.)",
+    );
+    scenario.add_artifact_from_oracle(P0, "Treasure", TREASURE);
+    scenario.add_artifact_from_oracle(P0, "Treasure", TREASURE);
+    scenario.add_artifact_from_oracle(P0, "Lion's Eye Diamond", LION_EYE_DIAMOND);
+    let fodder = scenario.add_creature(P0, "Fodder", 1, 1).id();
+    let mut runner = scenario.build();
+    let card_id = runner.state().objects[&spell].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: spell,
+            card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Manual,
+        })
+        .expect("the announcement asks for the creature to sacrifice");
+    runner
+        .act(GameAction::SelectCards {
+            cards: vec![fodder],
+        })
+        .expect("CR 601.2b: the sacrifice is chosen before the mana window");
+    runner.state().clone()
+}
+
+/// CR 601.2g–h + CR 305.7: `{W}{W}` under a "nonbasic lands are Mountains"
+/// effect, with six lands that tap only for red, a green mana creature, and two
+/// Treasures.
+fn grand_abolisher_payment_state() -> engine::types::game_state::GameState {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let spell = scenario
+        .add_spell_to_hand_from_oracle(P0, "Grand Abolisher", false, DRAW_ORACLE)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::White],
+            generic: 0,
+        })
+        .id();
+    for _ in 0..3 {
+        scenario.add_basic_land(P0, ManaColor::Red);
+    }
+    add_dual(
+        &mut scenario,
+        "Scrubland",
+        ["Plains", "Swamp"],
+        "({T}: Add {W} or {B}.)",
+    );
+    add_dual(
+        &mut scenario,
+        "Savannah",
+        ["Forest", "Plains"],
+        "({T}: Add {G} or {W}.)",
+    );
+    add_dual(
+        &mut scenario,
+        "Badlands",
+        ["Swamp", "Mountain"],
+        "({T}: Add {B} or {R}.)",
+    );
+    scenario.add_creature_from_oracle(P0, "Llanowar Elves", 1, 1, "{T}: Add {G}.");
+    scenario.add_creature_from_oracle(P1, "Magus of the Moon", 2, 2, MAGUS_OF_THE_MOON);
+    scenario.add_artifact_from_oracle(P0, "Treasure", TREASURE);
+    scenario.add_artifact_from_oracle(P0, "Treasure", TREASURE);
+    cast_manually(scenario.build(), spell)
+}
+
+fn source_name(
+    state: &engine::types::game_state::GameState,
+    action: &GameAction,
+) -> Option<String> {
+    match action {
+        GameAction::TapLandForMana { selection } => {
+            Some(state.objects[&selection.source.object_id].name.clone())
+        }
+        GameAction::ActivateAbility { source_id, .. } => {
+            Some(state.objects[source_id].name.clone())
+        }
+        _ => None,
+    }
+}
+
+fn witness_every_candidate(
+    state: &engine::types::game_state::GameState,
+) -> (
+    Vec<GameAction>,
+    engine::ai_support::PaymentContinuationBatch,
+    PaymentContinuationWitnessCounters,
+) {
+    let actions: Vec<_> = candidate_actions(state)
+        .into_iter()
+        .map(|candidate| candidate.action)
+        .collect();
+    let mut counters = PaymentContinuationWitnessCounters::default();
+    let batch = witness_payment_continuations_with_counters(state, &actions, &mut counters);
+    (actions, batch, counters)
+}
+
+/// CR 601.2g–h: with `{B}` owed, the witness reaches Treasure → black → pass
+/// inside its bound, so every mana activation keeps a real certificate and the
+/// decision isn't left with cancellation alone.
+#[test]
+fn black_from_a_treasure_is_certified_within_the_bound() {
+    let state = culling_the_weak_payment_state();
+    let (actions, batch, counters) = witness_every_candidate(&state);
+    assert_eq!(batch.status, PaymentContinuationBatchStatus::Complete);
+    assert!(counters.total_attempts < 4 * (actions.len() - 1));
+    for (action, accepted) in actions.iter().zip(&batch.successors) {
+        let certified = accepted.is_some();
+        match source_name(&state, action) {
+            Some(name) => assert!(certified, "{name} keeps its certificate"),
+            None => assert!(
+                !certified,
+                "{action:?}: neither the empty-pool pass nor cancellation pays"
+            ),
+        }
+    }
+    let treasure = actions
+        .iter()
+        .zip(&batch.successors)
+        .find(|(action, _)| source_name(&state, action).as_deref() == Some("Treasure"))
+        .and_then(|(_, accepted)| accepted.as_ref())
+        .expect("a Treasure root is certified");
+    assert_eq!(treasure.step, PaymentContinuationStep::Continues);
+    assert!(matches!(
+        treasure.state.waiting_for,
+        WaitingFor::ChooseManaColor { .. }
+    ));
+}
+
+/// CR 601.2g–h + CR 305.7: with `{W}{W}` owed and the nonbasic lands turned
+/// into Mountains, the red lands and the green creature can pay nothing. Their
+/// lanes aren't searched: each is certified by replaying a certified path from
+/// its own successor, and the search finishes well inside its bound.
+#[test]
+fn sources_that_cannot_pay_are_certified_by_replay_without_their_own_search() {
+    let state = grand_abolisher_payment_state();
+    let (actions, batch, counters) = witness_every_candidate(&state);
+    assert_eq!(batch.status, PaymentContinuationBatchStatus::Complete);
+    for (action, accepted) in actions.iter().zip(&batch.successors) {
+        assert_eq!(
+            accepted.is_some(),
+            !matches!(action, GameAction::CancelCast),
+            "{action:?}"
+        );
+    }
+    let roots = actions.len() - 1;
+    assert_eq!(counters.root_applies, roots);
+    assert!(
+        counters.total_attempts <= 3 * roots,
+        "{counters:?}: the reducer steps stay near one per root beyond the root wave"
     );
 }
