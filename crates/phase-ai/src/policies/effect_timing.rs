@@ -325,9 +325,16 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         .map_or_else(|| object.mana_cost.mana_value(), |cost| cost.mana_value());
     let reach = crate::reach::mana_capacity(ctx.state, ctx.ai_player).saturating_sub(self_cost);
     let player = ctx.state.players.get(ctx.ai_player.0 as usize)?;
+    // A card a live combo holds for its line is not cast this turn on its own.
+    let held = |card: &GameObject| {
+        ctx.context
+            .pursuit
+            .holds(ctx.state, ctx.ai_player, &card.name)
+    };
     let follow_up_card = |card: &GameObject| {
         !card.card_types.core_types.contains(&CoreType::Land)
             && !is_cast_prohibition_only(card)
+            && !held(card)
             && !reactive_spell_is_idle(ctx.state, ctx.ai_player, card)
             && (main_phase
                 || card.card_types.core_types.contains(&CoreType::Instant)
@@ -335,6 +342,7 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     };
     let alternative_follow_up_fits = |card: &GameObject| {
         !is_cast_prohibition_only(card)
+            && !held(card)
             && display_alternative_spell_casts(ctx.state, ctx.ai_player, card.id)
                 .into_iter()
                 .any(|alt| {
@@ -374,11 +382,17 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     }
     // CR 903.8: a commander in the command zone is cast from there for its
     // mana cost plus {2} per earlier cast from there, and is not in the hand.
+    // Cast alone it is no turn worth the prohibition: it is a follow-up only
+    // as a card of a live combo the seat is putting together.
     let Some(commander_follow_up) =
         any_within(ctx, &scans, ctx.state.command_zone.iter().copied(), |id| {
             ctx.state.objects.get(&id).is_some_and(|card| {
                 card.owner == ctx.ai_player
                     && card.is_commander
+                    && ctx
+                        .context
+                        .pursuit
+                        .names(ctx.state, ctx.ai_player, &card.name)
                     && follow_up_fits(
                         card,
                         card.mana_cost
@@ -6894,32 +6908,107 @@ mod cast_prohibition_tests {
         id
     }
 
+    /// A context in which P0 pursues a two-card combo of `piece` and a card
+    /// left in its library, won by a line that cast `cast`.
+    fn pursuing(state: &mut GameState, piece: &str, cast: &[&str]) -> AiContext {
+        use crate::combo::plan::PursuitView;
+        use crate::combo::{CatalogCombo, Rehearsal};
+        use crate::session::AiSession;
+        use std::sync::Arc;
+
+        engine::game::zones::create_object(
+            state,
+            engine::types::identifiers::CardId(900),
+            P0,
+            "Other Piece".to_string(),
+            Zone::Library,
+        );
+        crate::test_support::register_deck_lists(state, None);
+        let session = AiSession::from_game(state)
+            .with_combos(
+                P0,
+                vec![CatalogCombo {
+                    id: "loop".to_string(),
+                    cards: vec![piece.to_string(), "Other Piece".to_string()],
+                }],
+            )
+            .with_rehearsals(
+                P0,
+                [(
+                    "loop".to_string(),
+                    Rehearsal::Wins {
+                        with: Vec::new(),
+                        cast: cast.iter().map(|card| card.to_string()).collect(),
+                        setup: Vec::new(),
+                        makes: Vec::new(),
+                        finish: Vec::new(),
+                    },
+                )],
+            );
+        let config = AiConfig::default();
+        let mut context = AiContext::empty(&config.weights);
+        context.pursuit = Arc::new(PursuitView::of(&session, P0));
+        context
+    }
+
     /// CR 903.8: a commander the AI can cast from the command zone after the
-    /// prohibition is a follow-up; one priced out by its tax is not.
+    /// prohibition is a follow-up only as a card of a live combo it pursues
+    /// that the combo's line does not cast; cast alone, or priced out by its
+    /// tax, it is not.
     #[test]
-    fn affordable_commander_is_a_follow_up() {
+    fn affordable_commander_is_a_follow_up_only_for_a_combo() {
         let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 3, false, false);
         add_commander(&mut state, 0);
-        assert_eq!(kind(&verdict(&state, spell)), "cast_prohibition_follow_up");
-        let config = crate::config::create_config(
-            crate::config::AiDifficulty::VeryHard,
-            crate::config::Platform::Wasm,
-        );
-        assert!(
-            crate::search::score_candidates(&state, P0, &config)
-                .iter()
-                .any(|(action, score)| matches!(
-                    action,
-                    GameAction::CastSpell { object_id, .. } if *object_id == spell
-                ) && score.is_finite()),
-            "Silence before the commander stays in the scored pool"
-        );
-        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 3, false, false);
-        add_commander(&mut state, 1);
         assert_eq!(
             kind(&verdict(&state, spell)),
             "cast_prohibition_empty_turn",
+            "a lone commander is no turn worth the prohibition"
+        );
+        let context = pursuing(&mut state, "Commander", &[]);
+        assert_eq!(
+            kind(&verdict_in(&state, spell, &context)),
+            "cast_prohibition_follow_up",
+            "a commander that puts a live combo together"
+        );
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 3, false, false);
+        add_commander(&mut state, 0);
+        let context = pursuing(&mut state, "Commander", &["Commander"]);
+        assert_eq!(
+            kind(&verdict_in(&state, spell, &context)),
+            "cast_prohibition_empty_turn",
+            "a commander the combo's line casts is held for the line"
+        );
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 3, false, false);
+        add_commander(&mut state, 1);
+        let context = pursuing(&mut state, "Commander", &[]);
+        assert_eq!(
+            kind(&verdict_in(&state, spell, &context)),
+            "cast_prohibition_empty_turn",
             "{{2}} of tax puts the commander out of reach"
+        );
+    }
+
+    /// A card in hand that a live combo holds for its line is not cast this
+    /// turn on its own, so it is no follow-up for the prohibition.
+    #[test]
+    fn a_card_held_for_a_combo_line_is_no_follow_up() {
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 2, true, false);
+        assert_eq!(
+            kind(&verdict(&state, spell)),
+            "cast_prohibition_follow_up",
+            "reach guard: the cantrip is a follow-up"
+        );
+        let named = pursuing(&mut state, "Cantrip", &[]);
+        assert_eq!(
+            kind(&verdict_in(&state, spell, &named)),
+            "cast_prohibition_follow_up",
+            "a combo card the line does not cast stays a follow-up"
+        );
+        let (mut state, spell) = prohibition_board("Silence", SILENCE_ORACLE, 2, true, false);
+        let held = pursuing(&mut state, "Cantrip", &["Cantrip"]);
+        assert_eq!(
+            kind(&verdict_in(&state, spell, &held)),
+            "cast_prohibition_empty_turn"
         );
     }
 
@@ -7404,8 +7493,9 @@ mod cast_prohibition_tests {
             Some(2),
             "reach guard: Ragemonger reduces Minotaur commander from 3 to 2"
         );
+        let context = pursuing(&mut state, "Minotaur Commander", &[]);
         assert_eq!(
-            kind(&verdict(&state, silence)),
+            kind(&verdict_in(&state, silence, &context)),
             "cast_prohibition_follow_up"
         );
 
