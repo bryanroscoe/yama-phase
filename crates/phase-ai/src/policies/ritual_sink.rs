@@ -8494,9 +8494,9 @@ struct DeliveredBurst {
     output: BurstOutput,
     /// The card making it, when one card does ([`FollowUps::of_card`]).
     card: Option<ObjectId>,
-    /// How many of the AI's cards making it puts into its graveyard, at
-    /// most ([`DeliveredBurst::putting_into_graveyard`]).
-    graveyard_cards: u32,
+    /// How many more of the AI's cards are in its graveyard once it is made,
+    /// fewer when its own card leaves it ([`DeliveredBurst::with_graveyard_delta`]).
+    graveyard_delta: i32,
 }
 
 /// What a burst of mana adds (CR 106.1).
@@ -8573,7 +8573,7 @@ impl DeliveredBurst {
             cost,
             output,
             card: None,
-            graveyard_cards: 0,
+            graveyard_delta: 0,
         })
     }
 
@@ -8583,16 +8583,18 @@ impl DeliveredBurst {
             cost,
             output: BurstOutput::Unknown,
             card: None,
-            graveyard_cards: 0,
+            graveyard_delta: 0,
         }
     }
 
-    /// This burst, making which puts `cards` of the AI's cards into its
-    /// graveyard: a mana spell resolving (CR 608.2n), a permanent sacrificed
-    /// to its own mana ability (CR 701.21a), and those a required additional
-    /// cost sacrifices or discards (CR 701.9a).
-    fn putting_into_graveyard(mut self, cards: u32) -> Self {
-        self.graveyard_cards = cards;
+    /// This burst, making which changes how many of the AI's cards are in
+    /// its graveyard by `delta`: its own card resolving into it (CR 608.2n)
+    /// or sacrificed to its own mana ability (CR 701.21a), or leaving it
+    /// when cast or activated from there ([`own_card_graveyard_delta`]), and
+    /// the cards a required additional cost sacrifices or discards
+    /// (CR 701.9a).
+    fn with_graveyard_delta(mut self, delta: i32) -> Self {
+        self.graveyard_delta = delta;
         self
     }
 }
@@ -8621,21 +8623,20 @@ impl FollowUps {
             .find(|listed| stands_for_all(listed) || listed.cost == burst.cost)
         {
             listed.output = listed.output.either(burst.output);
-            listed.graveyard_cards = listed.graveyard_cards.max(burst.graveyard_cards);
+            listed.graveyard_delta = listed.graveyard_delta.max(burst.graveyard_delta);
             if listed.card != burst.card {
                 listed.card = None;
             }
             return;
         }
         if self.mana_bursts.len() == MAX_FOLLOW_UP_PRICES {
-            let graveyard_cards = self
+            let graveyard_delta = self
                 .mana_bursts
                 .iter()
-                .map(|listed| listed.graveyard_cards)
-                .fold(burst.graveyard_cards, u32::max);
-            self.mana_bursts = vec![
-                DeliveredBurst::not_known(NO_SURCHARGE).putting_into_graveyard(graveyard_cards)
-            ];
+                .map(|listed| listed.graveyard_delta)
+                .fold(burst.graveyard_delta, i32::max);
+            self.mana_bursts =
+                vec![DeliveredBurst::not_known(NO_SURCHARGE).with_graveyard_delta(graveyard_delta)];
             return;
         }
         self.mana_bursts.push(burst);
@@ -8847,16 +8848,20 @@ fn graveyard_follow_ups(
             ritual,
             obj,
             &own_face_prices,
-            CastRoute::AnyWay,
+            (CastRoute::AnyWay, Zone::Graveyard),
             &mut follow_ups,
         );
     }
     if other_face_only_adds_mana(obj) {
+        let delta =
+            own_card_graveyard_delta(ctx, obj, other_face_resolves_into_graveyard(ctx, obj));
         follow_ups.extend_bursts(
             casts
                 .iter()
                 .filter(|(_, _, face)| matches!(face, CastFace::Other))
-                .map(|(price, _, _)| DeliveredBurst::not_known(price.clone())),
+                .map(|(price, _, _)| {
+                    DeliveredBurst::not_known(price.clone()).with_graveyard_delta(delta)
+                }),
         );
     }
     let permanent_bursts = own_face_cast && enters_as_permanent(&obj.card_types);
@@ -10507,21 +10512,18 @@ fn push_spell_bursts(
     ritual: &RitualCast,
     card: &GameObject,
     casts: &[ManaCost],
-    route: CastRoute<'_>,
+    (route, from): (CastRoute<'_>, Zone),
     uses: &mut FollowUps,
 ) {
     if casts.is_empty() {
         return;
     }
-    // CR 608.2n: a spell cast from the graveyard was there already, and a
-    // flashback one is exiled instead (CR 702.34a).
-    let resolves_there = card.zone != Zone::Graveyard
-        && !matches!(route, CastRoute::Flashback(_))
-        && card.owner == ctx.ai_player
-        && !card.is_token
-        && !may_skip_the_graveyard(ctx, card, Zone::Stack);
-    let graveyard_cards =
-        u32::from(resolves_there).saturating_add(required_cost_graveyard_cards(ctx, card));
+    let graveyard_delta = own_card_graveyard_delta(
+        ctx,
+        card,
+        cast_resolves_into_graveyard(ctx, ritual, card, (route, from)),
+    )
+    .saturating_add(cards_delta(required_cost_graveyard_cards(ctx, card)));
     let ways = if graveyard_cast_cost_may_change(ctx, ritual, card) {
         None
     } else {
@@ -10529,7 +10531,7 @@ fn push_spell_bursts(
     };
     let Some(ways) = ways else {
         uses.push_burst(
-            DeliveredBurst::not_known(NO_SURCHARGE).putting_into_graveyard(graveyard_cards),
+            DeliveredBurst::not_known(NO_SURCHARGE).with_graveyard_delta(graveyard_delta),
         );
         return;
     };
@@ -10537,7 +10539,7 @@ fn push_spell_bursts(
     for cast in casts {
         for (way, _) in &ways {
             if let Some(burst) = DeliveredBurst::adding(add_surcharge(cast, way), output) {
-                uses.push_burst(burst.putting_into_graveyard(graveyard_cards));
+                uses.push_burst(burst.with_graveyard_delta(graveyard_delta));
             }
         }
     }
@@ -10554,6 +10556,86 @@ fn required_cost_graveyard_cards(ctx: &PolicyContext<'_>, card: &GameObject) -> 
     } else {
         required_cost_cards_into_graveyard(ctx, card)
     }
+}
+
+/// `cards` more in a graveyard, as a change in how many are there.
+fn cards_delta(cards: u32) -> i32 {
+    i32::try_from(cards).unwrap_or(i32::MAX)
+}
+
+/// How using `card` changes how many of the AI's cards are in its
+/// graveyard, `card` ending there or not: one more when it comes from
+/// elsewhere, one fewer when it leaves, and none for a token (CR 111.7) or
+/// another player's card.
+fn own_card_graveyard_delta(ctx: &PolicyContext<'_>, card: &GameObject, ends_there: bool) -> i32 {
+    if card.owner != ctx.ai_player || card.is_token {
+        return 0;
+    }
+    match (card.zone == Zone::Graveyard, ends_there) {
+        (true, true) | (false, false) => 0,
+        (true, false) => -1,
+        (false, true) => 1,
+    }
+}
+
+/// CR 608.2n + CR 608.3a: whether `card`, cast by `route` from the zone
+/// `from`, is put into its owner's graveyard as it resolves: an instant or
+/// sorcery, unless the route exiles it instead (flashback, CR 702.34a;
+/// jump-start, CR 702.133a; harmonize, CR 702.180a) or a replacement effect
+/// may put it elsewhere ([`may_skip_the_graveyard`]). Cast from its
+/// graveyard by any way, it is when a way that doesn't exile it may cast it
+/// ([`graveyard_cast_returns`]).
+fn cast_resolves_into_graveyard(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    card: &GameObject,
+    (route, from): (CastRoute<'_>, Zone),
+) -> bool {
+    let types = &card.card_types.core_types;
+    let instant_or_sorcery =
+        types.contains(&CoreType::Instant) || types.contains(&CoreType::Sorcery);
+    let exiled = match route {
+        CastRoute::Flashback(_) => true,
+        CastRoute::Keyword(kind) => matches!(
+            kind,
+            KeywordKind::Flashback | KeywordKind::JumpStart | KeywordKind::Harmonize
+        ),
+        CastRoute::AnyWay => from == Zone::Graveyard && !graveyard_cast_returns(ctx, ritual, card),
+    };
+    instant_or_sorcery && !exiled && !may_skip_the_graveyard(ctx, card, Zone::Stack)
+}
+
+/// CR 702.81a + CR 702.138a + CR 601.3: whether `card`, in its graveyard,
+/// may be cast from there by a way that doesn't exile it as it resolves:
+/// retrace with a land card in hand, escape its graveyard pays, or a static
+/// letting it be cast from there.
+fn graveyard_cast_returns(ctx: &PolicyContext<'_>, ritual: &RitualCast, card: &GameObject) -> bool {
+    let retraced = object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::Retrace)
+        && other_land_cards_in_hand(ctx, card, ritual.id) > 0;
+    let escaped = effective_escape_data(ctx.state, card.id)
+        .is_some_and(|(_, exile)| escape_payments(ctx, card, &exile, ritual) > 0);
+    retraced
+        || escaped
+        || ritual.activation_board(ctx).graveyard_casts
+        || card
+            .static_definitions
+            .iter_all()
+            .any(permits_graveyard_casts)
+}
+
+/// CR 608.2n: whether `card`'s other face, cast as a spell that only adds
+/// mana, is put into its owner's graveyard as it resolves: a split card's
+/// half or a modal double-faced card's back face, but not an aftermath half
+/// (CR 702.127a), an Adventure (CR 715.3d) or an Omen (CR 720.3d), unless a
+/// replacement effect may put it elsewhere ([`may_skip_the_graveyard`]).
+fn other_face_resolves_into_graveyard(ctx: &PolicyContext<'_>, card: &GameObject) -> bool {
+    card.back_face.as_ref().is_some_and(|back| {
+        matches!(
+            back.layout_kind,
+            Some(LayoutKind::Split | LayoutKind::Modal)
+        ) && !back.keywords.contains(&Keyword::Aftermath)
+            && !may_skip_the_graveyard(ctx, card, Zone::Stack)
+    })
 }
 
 /// CR 605.1a + CR 605.3a: the bursts of mana `card`'s mana abilities make
@@ -10574,18 +10656,17 @@ fn push_permanent_bursts(
     arrival: Arrival,
     uses: &mut FollowUps,
 ) {
+    let cast_delta = cards_delta(cast_graveyard_cards);
     let Some(printed) = recast_characteristics(card) else {
-        uses.push_burst(
-            DeliveredBurst::not_known(price.clone()).putting_into_graveyard(cast_graveyard_cards),
-        );
+        uses.push_burst(DeliveredBurst::not_known(price.clone()).with_graveyard_delta(cast_delta));
         return;
     };
     // CR 701.21a: sacrificed to its own mana ability, the AI's card goes to
-    // its graveyard, back where it was when it was cast from there.
-    let sacrificed_into_graveyard = card.owner == ctx.ai_player
-        && card.zone != Zone::Graveyard
-        && !card.is_token
-        && !may_skip_the_graveyard(ctx, card, Zone::Battlefield);
+    // its graveyard; otherwise it stays on the battlefield.
+    let ability_delta = |sacrificed: bool| {
+        let ends_there = sacrificed && !may_skip_the_graveyard(ctx, card, Zone::Battlefield);
+        own_card_graveyard_delta(ctx, card, ends_there).saturating_add(cast_delta)
+    };
     let board = ritual.activation_board(ctx);
     let main_phase = own_main_phase(ctx);
     let (creature, own_haste) = printed.creature_and_haste();
@@ -10596,7 +10677,7 @@ fn push_permanent_bursts(
         if let Some(output) = basic_land_type_output(printed.card_types) {
             uses.extend_bursts(
                 DeliveredBurst::adding(price.clone(), output)
-                    .map(|burst| burst.putting_into_graveyard(cast_graveyard_cards)),
+                    .map(|burst| burst.with_graveyard_delta(ability_delta(false))),
             );
         }
     }
@@ -10634,15 +10715,13 @@ fn push_permanent_bursts(
             .as_ref()
             .and_then(activation_mana_cost)
             .unwrap_or(NO_SURCHARGE);
-        let sacrificed = sacrificed_into_graveyard
-            && ability
-                .cost
-                .as_ref()
-                .is_some_and(cost_puts_source_into_graveyard);
-        let graveyard_cards = cast_graveyard_cards.saturating_add(u32::from(sacrificed));
+        let sacrificed = ability
+            .cost
+            .as_ref()
+            .is_some_and(cost_puts_source_into_graveyard);
         uses.extend_bursts(
             DeliveredBurst::adding(add_surcharge(price, &mana), mana_added_by(ability))
-                .map(|burst| burst.putting_into_graveyard(graveyard_cards)),
+                .map(|burst| burst.with_graveyard_delta(ability_delta(sacrificed))),
         );
     }
 }
@@ -10784,7 +10863,7 @@ fn found_card_uses(
             .collect();
         if producer {
             let costs: Vec<ManaCost> = own_face.into_iter().map(|(cost, _)| cost).collect();
-            push_spell_bursts(ctx, ritual, card, &costs, route, &mut uses);
+            push_spell_bursts(ctx, ritual, card, &costs, (route, zone), &mut uses);
         } else if !own_face.is_empty() {
             match delivered_cast_surcharges(ctx, ritual, card) {
                 Some(ways) => {
@@ -10827,7 +10906,17 @@ fn found_card_uses(
             uses.unknown = true;
         } else {
             if other_face_only_adds_mana(card) {
-                uses.extend_bursts(other_face.iter().cloned().map(DeliveredBurst::not_known));
+                let delta = own_card_graveyard_delta(
+                    ctx,
+                    card,
+                    other_face_resolves_into_graveyard(ctx, card),
+                );
+                uses.extend_bursts(
+                    other_face
+                        .iter()
+                        .cloned()
+                        .map(|cost| DeliveredBurst::not_known(cost).with_graveyard_delta(delta)),
+                );
             }
             casts.extend(
                 other_face
@@ -10908,7 +10997,12 @@ fn found_card_uses(
                 .as_ref()
                 .and_then(activation_mana_cost)
                 .unwrap_or(NO_SURCHARGE);
-            uses.extend_bursts(DeliveredBurst::adding(mana, mana_added_by(ability)));
+            // Exiled, it is in no graveyard.
+            let delta = own_card_graveyard_delta(ctx, card, false);
+            uses.extend_bursts(
+                DeliveredBurst::adding(mana, mana_added_by(ability))
+                    .map(|burst| burst.with_graveyard_delta(delta)),
+            );
             continue;
         }
         if is_mana_ability(ability) {
@@ -11075,11 +11169,7 @@ fn delivered_bursts_reach_further(
         if follow_ups.cards == DeliveredCards::Several {
             spenders.add_delivered_prices(ctx, pass.colors, follow_ups, burst.card, excluded);
         }
-        // CR 601.2a: a burst cast from the AI's graveyard leaves it.
-        let leaving = burst
-            .card
-            .is_some_and(|card| ctx.state.graveyard_of(ctx.ai_player).contains(&card));
-        spenders.add_fuelled_escapes(ctx, pass.colors, burst.graveyard_cards, u32::from(leaving));
+        spenders.add_fuelled_escapes(ctx, pass.colors, burst.card, burst.graveyard_delta);
         let (out, supply) = match burst.output {
             BurstOutput::Unknown => {
                 return spenders.open_ended_min.is_some()
@@ -11277,19 +11367,23 @@ impl DownstreamSpenders {
         }
     }
 
-    /// CR 702.138a: adds the escape cards awaiting fuel that `cards` more in
-    /// the AI's graveyard, and `leaving` fewer, let be cast.
+    /// CR 702.138a: adds the escape cards awaiting fuel that a burst changing
+    /// the AI's graveyard by `delta` lets be cast, besides `burst_card`, the
+    /// card making the burst.
     fn add_fuelled_escapes(
         &mut self,
         ctx: &PolicyContext<'_>,
         colors: Option<&ManaSupply>,
-        cards: u32,
-        leaving: u32,
+        burst_card: Option<ObjectId>,
+        delta: i32,
     ) {
         let fuelled: Vec<AwaitingFuel> = self
             .awaiting_fuel
             .iter()
-            .filter(|escape| escape.short.saturating_add(leaving) <= cards)
+            .filter(|escape| {
+                burst_card != Some(escape.id)
+                    && i64::from(escape.have) + i64::from(delta) >= i64::from(escape.wanted)
+            })
             .cloned()
             .collect();
         for escape in fuelled {
@@ -11385,8 +11479,8 @@ impl PermanentSpend {
             (true, true) => Self::TapsAndMoves,
             (true, false) => Self::Taps,
             (false, true) => Self::Moves,
-            (false, false) if categories.contains(&CostCategory::UntapsSelf) => Self::Untaps,
-            (false, false) => Self::Unattaches,
+            (false, false) if cost_unattaches_source(cost) => Self::Unattaches,
+            (false, false) => Self::Untaps,
         })
     }
 }
@@ -11440,12 +11534,14 @@ impl PermanentUses {
     }
 }
 
-/// CR 702.138a: an escape card in the AI's graveyard that `short` more
-/// other cards there let be cast, at `cost`.
+/// CR 702.138a: an escape card in the AI's graveyard, at `cost`, whose
+/// escape exiles `wanted` other cards there, which `have` will be once the
+/// ritual and the delivery have been, before any burst.
 #[derive(Debug, Clone)]
 struct AwaitingFuel {
     id: ObjectId,
-    short: u32,
+    wanted: u32,
+    have: u32,
     cost: ManaCost,
     open_ended: bool,
 }
@@ -11496,8 +11592,8 @@ fn downstream_mana_spenders(
     // CR 400.7: a spell, or an activation whose cost moves its card, uses up
     // the card. Another activation leaves its permanent as its cost does
     // (tapped, untapped or unattached), which its other uses read.
-    let (used_up, delivery_categories) = match excluded {
-        ExcludedSink::Spell(id) => (Some(id), Vec::new()),
+    let (used_up, delivery_cost) = match excluded {
+        ExcludedSink::Spell(id) => (Some(id), None),
         ExcludedSink::Activation(id, index) => {
             let cost = ctx
                 .state
@@ -11506,12 +11602,15 @@ fn downstream_mana_spenders(
                 .and_then(|obj| obj.abilities.get(index))
                 .and_then(|ability| ability.cost.as_ref());
             if cost.is_some_and(cost_moves_its_source) {
-                (Some(id), Vec::new())
+                (Some(id), None)
             } else {
-                (None, cost.map(AbilityCost::categories).unwrap_or_default())
+                (None, cost)
             }
         }
     };
+    let delivery_categories = delivery_cost
+        .map(AbilityCost::categories)
+        .unwrap_or_default();
     // CR 107.5 + CR 107.6: the delivery's permanent is left tapped by a
     // `{T}` and untapped by a `{Q}`.
     let delivery_leaves_tapped = if delivery_categories.contains(&CostCategory::TapsSelf) {
@@ -11616,11 +11715,29 @@ fn downstream_mana_spenders(
     // cards there, which the ritual, the delivery and a burst may put there.
     let seen: HashSet<ObjectId> = castable_ids.into_iter().collect();
     let graveyard = ctx.state.graveyard_of(ctx.ai_player);
-    // CR 601.2a + CR 400.7: the ritual cast from the graveyard, and a
-    // delivery cast from there or whose cost moves its card out, leave it.
-    let leaving = [Some(ritual.id), used_up];
+    // CR 601.2a + CR 400.7: the ritual or a delivery cast from the
+    // graveyard leaves it unless it resolves back into it
+    // ([`cast_resolves_into_graveyard`]), as does a delivery whose cost
+    // moves its card out.
+    let leaves_when_cast = |id: ObjectId| {
+        ctx.state.objects.get(&id).is_some_and(|card| {
+            !cast_resolves_into_graveyard(ctx, ritual, card, (CastRoute::AnyWay, card.zone))
+        })
+    };
+    let delivery_leaving = match excluded {
+        ExcludedSink::Spell(id) => leaves_when_cast(id).then_some(id),
+        ExcludedSink::Activation(..) => used_up,
+    };
+    let leaving = [
+        leaves_when_cast(ritual.id).then_some(ritual.id),
+        delivery_leaving,
+    ];
     let fuel = ritual_graveyard_fuel(ctx, ritual)
         .saturating_add(u32::from(delivery_feeds_the_graveyard(ctx, excluded)));
+    let staying = graveyard
+        .iter()
+        .filter(|&&id| !leaving.contains(&Some(id)))
+        .count();
     let mut resolved: Option<Option<(&GameState, HashSet<ObjectId>)>> = None;
     for obj in graveyard.iter().filter_map(|id| ctx.state.objects.get(id)) {
         if ctx.deadline_expired() {
@@ -11630,10 +11747,7 @@ fn downstream_mana_spenders(
         if seen.contains(&obj.id) || obj.id == excluded.object() || !spell_spends(obj) {
             continue;
         }
-        let others = graveyard
-            .iter()
-            .filter(|&&id| id != obj.id && !leaving.contains(&Some(id)))
-            .count();
+        let others = staying.saturating_sub(usize::from(!leaving.contains(&Some(obj.id))));
         let others = u32::try_from(others).unwrap_or(u32::MAX);
         let Some((mana, residual)) = effective_escape_data(ctx.state, obj.id) else {
             continue;
@@ -11641,8 +11755,7 @@ fn downstream_mana_spenders(
         let Some(wanted) = escape_cards_wanted(ctx, ritual, obj, &residual) else {
             continue;
         };
-        let short = wanted.saturating_sub(others);
-        if short == 0 {
+        if wanted <= others {
             continue;
         }
         let Some((after, castable_after)) = resolved.get_or_insert_with(|| {
@@ -11671,7 +11784,8 @@ fn downstream_mana_spenders(
         };
         spenders.awaiting_fuel.push(AwaitingFuel {
             id: obj.id,
-            short: short.saturating_sub(fuel),
+            wanted,
+            have: others.saturating_add(fuel),
             cost,
             open_ended,
         });
@@ -11687,14 +11801,11 @@ fn downstream_mana_spenders(
             Some(tapped) if obj.id == excluded.object() => tapped,
             _ => obj.tapped,
         };
-        // CR 701.3d: an Equipment the delivery unattached is attached to
-        // nothing, so it can't be unattached again.
+        // CR 701.3d + CR 118.3: an Equipment the delivery unattached is
+        // attached to nothing, so it can't be unattached again.
         let unattached_again = obj.id == excluded.object()
-            && delivery_categories.contains(&CostCategory::Unattaches)
-            && ability
-                .cost
-                .as_ref()
-                .is_some_and(|cost| cost.categories().contains(&CostCategory::Unattaches));
+            && delivery_cost.is_some_and(cost_unattaches_source)
+            && ability.cost.as_ref().is_some_and(cost_unattaches_source);
         if excluded == ExcludedSink::Activation(obj.id, index)
             || unattached_again
             || activation_spends_a_held_card(ctx, obj, index)
@@ -13346,6 +13457,47 @@ fn zone_change_admits(
         None => trigger.origin_zones.is_empty() || trigger.origin_zones.contains(&from),
     };
     (leaves && reaches(trigger.destination)).then_some(trigger.valid_card.as_ref())
+}
+
+/// CR 701.3d: whether paying `cost` unattaches its source from what it is
+/// attached to: every arm of a choice.
+fn cost_unattaches_source(cost: &AbilityCost) -> bool {
+    match cost {
+        AbilityCost::Unattach => true,
+        AbilityCost::Composite { costs } => costs.iter().any(cost_unattaches_source),
+        AbilityCost::OneOf { costs } => costs.iter().all(cost_unattaches_source),
+        AbilityCost::PerCounter { base, .. } => cost_unattaches_source(base),
+        AbilityCost::Mana { .. }
+        | AbilityCost::ManaDynamic { .. }
+        | AbilityCost::Tap
+        | AbilityCost::Untap
+        | AbilityCost::Loyalty { .. }
+        | AbilityCost::SayPhrase { .. }
+        | AbilityCost::PayLife { .. }
+        | AbilityCost::Discard { .. }
+        | AbilityCost::Sacrifice(_)
+        | AbilityCost::Exile { .. }
+        | AbilityCost::ExileMaterials { .. }
+        | AbilityCost::CollectEvidence { .. }
+        | AbilityCost::ExileWithAggregate { .. }
+        | AbilityCost::TapCreatures { .. }
+        | AbilityCost::RemoveCounter { .. }
+        | AbilityCost::PayEnergy { .. }
+        | AbilityCost::PaySpeed { .. }
+        | AbilityCost::ReturnToHand { .. }
+        | AbilityCost::UnattachFrom { .. }
+        | AbilityCost::Mill { .. }
+        | AbilityCost::Exert
+        | AbilityCost::Blight { .. }
+        | AbilityCost::Reveal { .. }
+        | AbilityCost::Behold { .. }
+        | AbilityCost::Waterbend { .. }
+        | AbilityCost::NinjutsuFamily { .. }
+        | AbilityCost::EffectCost { .. }
+        | AbilityCost::KeywordCostOfCastSpell { .. }
+        | AbilityCost::GetPlayerCounters { .. }
+        | AbilityCost::Unimplemented { .. } => false,
+    }
 }
 
 /// CR 400.7: whether paying `cost` moves its source to another zone:
@@ -25290,6 +25442,78 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(check(5, 1), (true, 1));
     }
 
+    /// CR 702.138a: an escape card in the graveyard short of other cards
+    /// awaits fuel, unless the scan for such cards runs out of time, when
+    /// what is left to spend is not known and none is awaited, whatever the
+    /// graveyard holds.
+    #[test]
+    fn the_escape_scan_stands_down_out_of_time() {
+        let spenders = |escaper: bool, expired: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let delivery = scenario
+                .add_spell_to_hand_from_oracle(P0, "Delivery", false, "Draw a card.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            if escaper {
+                scenario
+                    .add_creature_to_graveyard(P0, "Escaper", 2, 2)
+                    .from_oracle_text("Escape—{9}{B}, Exile five other cards from your graveyard.")
+                    .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+            } else {
+                scenario.add_land_to_graveyard(P0, "Swamp");
+            }
+            let state = scenario.build().state().clone();
+            let candidate = CandidateAction {
+                action: offer_cast(&state, ritual),
+                metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+            };
+            let decision = AiDecisionContext {
+                waiting_for: WaitingFor::Priority { player: AI },
+                candidates: Vec::new(),
+            };
+            let config = AiConfig::default();
+            let mut context = AiContext::empty(&config.weights);
+            if expired {
+                context.deadline = engine::util::Deadline::after(0);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let ctx = PolicyContext {
+                state: &state,
+                decision: &decision,
+                candidate: &candidate,
+                ai_player: AI,
+                config: &config,
+                context: &context,
+                cast_facts: None,
+                search_depth: crate::policies::context::SearchDepth::Root,
+            };
+            let mut output = ManaSupply::default();
+            output.add(ManaType::Black, 3);
+            let cast = RitualCast::new(ritual, cost(0, vec![ManaCostShard::Black]), output);
+            let pass = SinkPass {
+                available: 1,
+                reach: 3,
+                colors: None,
+                cost: &cast.cost,
+                output: &cast.output,
+                excluded: &[],
+            };
+            let spenders =
+                downstream_mana_spenders(&ctx, &cast, &pass, ExcludedSink::Spell(delivery));
+            (spenders.awaiting_fuel.len(), spenders.open_ended_min)
+        };
+        assert_eq!(spenders(true, false).0, 1);
+        assert_eq!(spenders(true, true), (0, Some(0)));
+        assert_eq!(spenders(false, false), (0, None));
+        assert_eq!(spenders(false, true), (0, Some(0)));
+    }
+
     /// CR 118.6: a card with no mana cost can't be cast for one, so an
     /// untap spell without a mana cost doesn't repeat a `{3}, {T}` pinger:
     /// five Mountains reject the ritual.
@@ -31006,6 +31230,305 @@ You can spend mana of any type to cast creature spells.";
         assert_rejected(verdict(CULLING_TEXT, true, "five"), "ritual_sink_unneeded");
     }
 
+    /// CR 702.138a + CR 608.2n: an escape card's fuel counts the cards that
+    /// leave the AI's graveyard as well as those that join it. On seven
+    /// Swamps, with two land cards and a `{B}` instant adding four in the
+    /// graveyard, an escape creature there escaping for `{9}{B}` out of the
+    /// ritual's reach beside a `{B}` delivery has three other cards, and five
+    /// once the ritual and the delivery resolve:
+    /// - returned to the hand and cast, the instant resolves back into the
+    ///   graveyard, so an escape exiling five keeps the ritual; under Rest in
+    ///   Peace none of them get there, and it is rejected;
+    /// - given flashback and cast so, it is exiled (CR 702.34a), and an escape
+    ///   exiling four keeps it while one exiling five doesn't;
+    /// - a returned `{B}` artifact sacrificed for three goes back to the
+    ///   graveyard (CR 701.21a) and keeps it, and one that only taps stays on
+    ///   the battlefield, and is rejected.
+    #[test]
+    fn an_escape_s_fuel_counts_what_leaves_the_graveyard_and_what_returns() {
+        let verdict = |delivery: &'static str,
+                       exile: &'static str,
+                       burst: &dyn Fn(&mut GameScenario),
+                       rest_in_peace: bool| {
+            search_verdict(
+                7,
+                (false, delivery, cost(0, vec![ManaCostShard::Black])),
+                |scenario| {
+                    scenario.add_land_to_graveyard(P0, "Swamp");
+                    scenario.add_land_to_graveyard(P0, "Swamp");
+                    burst(scenario);
+                    let text = format!(
+                        "Escape—{{9}}{{B}}, Exile {exile} other cards from your graveyard."
+                    );
+                    scenario
+                        .add_creature_to_graveyard(P0, "Escaper", 2, 2)
+                        .from_oracle_text(&text)
+                        .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+                    if rest_in_peace {
+                        scenario.add_enchantment_from_oracle(
+                            P0,
+                            "Rest in Peace",
+                            REST_IN_PEACE_TEXT,
+                        );
+                    }
+                },
+                |_| {},
+            )
+        };
+        let instant = |scenario: &mut GameScenario| {
+            scenario
+                .add_spell_to_graveyard(P0, "Found Rite", true)
+                .from_oracle_text("Add {B}{B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+        };
+        let regrow_instant = "Return target instant card from your graveyard to your hand.";
+        assert_neutral(
+            verdict(regrow_instant, "five", &instant, false),
+            "ritual_sink_present",
+        );
+        assert_rejected(
+            verdict(regrow_instant, "five", &instant, true),
+            "ritual_sink_unneeded",
+        );
+        let grant = "Each instant and sorcery card in your graveyard gains flashback until end of turn. The flashback cost is equal to its mana cost.";
+        assert_neutral(
+            verdict(grant, "four", &instant, false),
+            "ritual_sink_present",
+        );
+        assert_rejected(
+            verdict(grant, "five", &instant, false),
+            "ritual_sink_unneeded",
+        );
+        let artifact = |text: &'static str| {
+            move |scenario: &mut GameScenario| {
+                scenario
+                    .add_artifact_to_graveyard(P0, "Found Petal")
+                    .from_oracle_text(text)
+                    .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+            }
+        };
+        let regrow_artifact = "Return target artifact card from your graveyard to your hand.";
+        assert_neutral(
+            verdict(
+                regrow_artifact,
+                "five",
+                &artifact("{T}, Sacrifice this artifact: Add {B}{B}{B}."),
+                false,
+            ),
+            "ritual_sink_present",
+        );
+        assert_rejected(
+            verdict(
+                regrow_artifact,
+                "five",
+                &artifact("{T}: Add {B}{B}{B}."),
+                false,
+            ),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 608.2n + CR 702.81a + CR 702.34a: a delivery cast from the AI's
+    /// graveyard leaves it unless it resolves back into it. On seven Swamps,
+    /// with two land cards and Demonic Tutor in the graveyard, the tutor
+    /// finding a `{B}` instant adding four, and an escape creature there
+    /// escaping for `{9}{B}` by exiling five other cards: retraced, the tutor
+    /// returns, and with the ritual and the instant five are there, which
+    /// keeps the ritual; flashed back, it is exiled, and it is rejected.
+    #[test]
+    fn a_delivery_cast_from_the_graveyard_fuels_an_escape_only_when_it_returns() {
+        let verdict = |keyword: Keyword| {
+            search_verdict(
+                7,
+                (
+                    false,
+                    DEMONIC_TUTOR_TEXT,
+                    cost(1, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_land_to_graveyard(P0, "Swamp");
+                    scenario.add_land_to_graveyard(P0, "Swamp");
+                    scenario.add_land_to_hand(P0, "Swamp");
+                    scenario
+                        .add_creature_to_graveyard(P0, "Escaper", 2, 2)
+                        .from_oracle_text(
+                            "Escape—{9}{B}, Exile five other cards from your graveyard.",
+                        )
+                        .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+                    scenario
+                        .add_spell_to_library_top(P0, "Found Rite", true)
+                        .from_oracle_text("Add {B}{B}{B}{B}.")
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    let tutor = state
+                        .objects
+                        .values()
+                        .find(|candidate| candidate.name == "Seeking Rite")
+                        .map(|card| card.id)
+                        .unwrap();
+                    engine::game::zones::remove_from_zone(state, tutor, Zone::Hand, P0);
+                    engine::game::zones::add_to_zone(state, tutor, Zone::Graveyard, P0);
+                    let card = state.objects.get_mut(&tutor).unwrap();
+                    card.zone = Zone::Graveyard;
+                    card.keywords.push(keyword.clone());
+                    card.base_keywords.push(keyword.clone());
+                },
+            )
+        };
+        assert_neutral(verdict(Keyword::Retrace), "ritual_sink_present");
+        assert_rejected(
+            verdict(Keyword::Flashback(FlashbackCost::Mana(cost(
+                1,
+                vec![ManaCostShard::Black],
+            )))),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 608.2n + CR 702.81a + CR 702.34a: the ritual cast from the AI's
+    /// graveyard leaves it unless it resolves back into it. On seven Swamps,
+    /// with two land cards and Dark Ritual in the graveyard, Demonic Tutor
+    /// finding a `{B}` instant adding four, and an escape creature there
+    /// escaping for `{9}{B}` by exiling five other cards: retraced, the
+    /// ritual returns, and with the tutor and the instant five are there,
+    /// which keeps it; flashed back, it is exiled, and it is rejected.
+    #[test]
+    fn a_ritual_cast_from_the_graveyard_fuels_an_escape_only_when_it_returns() {
+        let verdict = |keyword: Keyword| {
+            search_verdict(
+                7,
+                (
+                    false,
+                    DEMONIC_TUTOR_TEXT,
+                    cost(1, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_land_to_graveyard(P0, "Swamp");
+                    scenario.add_land_to_graveyard(P0, "Swamp");
+                    scenario.add_land_to_hand(P0, "Swamp");
+                    scenario
+                        .add_creature_to_graveyard(P0, "Escaper", 2, 2)
+                        .from_oracle_text(
+                            "Escape—{9}{B}, Exile five other cards from your graveyard.",
+                        )
+                        .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+                    scenario
+                        .add_spell_to_library_top(P0, "Found Rite", true)
+                        .from_oracle_text("Add {B}{B}{B}{B}.")
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    let ritual = state
+                        .objects
+                        .values()
+                        .find(|candidate| candidate.name == "Dark Ritual")
+                        .map(|card| card.id)
+                        .unwrap();
+                    engine::game::zones::remove_from_zone(state, ritual, Zone::Hand, P0);
+                    engine::game::zones::add_to_zone(state, ritual, Zone::Graveyard, P0);
+                    let card = state.objects.get_mut(&ritual).unwrap();
+                    card.zone = Zone::Graveyard;
+                    card.keywords.push(keyword.clone());
+                    card.base_keywords.push(keyword.clone());
+                },
+            )
+        };
+        assert_neutral(verdict(Keyword::Retrace), "ritual_sink_present");
+        assert_rejected(
+            verdict(Keyword::Flashback(FlashbackCost::Mana(cost(
+                0,
+                vec![ManaCostShard::Black],
+            )))),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 701.3d + CR 118.3: an Equipment unattached to deliver a burst is
+    /// attached to nothing, so its other uses that unattach it can't be paid.
+    /// On seven Swamps beside a `{4}{B}` spell, an Equipment on the Memnite
+    /// whose `{1}{B}`, unattach-it ability finds Culling the Weak is no second
+    /// use of five through a `{5}`, unattach-it one, and is rejected; through
+    /// a `{5}, {T}` one, or beside a `{1}{B}, {T}` search, it is one, and
+    /// keeps the ritual.
+    #[test]
+    fn an_unattached_equipment_is_not_unattached_again() {
+        let search = "Search your library for a card, put that card into your hand, then shuffle.";
+        let verdict = |delivery: &str, other: &str| {
+            let text = format!("{delivery}: {search}\n{other}: You gain 1 life.");
+            search_verdict(
+                7,
+                (
+                    false,
+                    "Target player loses 1 life.",
+                    cost(19, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_creature(P0, "Memnite", 1, 1);
+                    scenario
+                        .add_spell_to_hand_from_oracle(P0, "Big Spell", false, SIGN_IN_BLOOD_TEXT)
+                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+                    scenario
+                        .add_artifact_from_oracle(P0, "Seeker Blade", &text)
+                        .with_subtypes(vec!["Equipment"]);
+                    add_culling_to_library(scenario);
+                },
+                |state| {
+                    let find = |state: &GameState, name: &str| {
+                        state
+                            .objects
+                            .values()
+                            .find(|permanent| permanent.name == name)
+                            .map(|permanent| permanent.id)
+                            .unwrap()
+                    };
+                    let host = find(state, "Memnite");
+                    let blade = find(state, "Seeker Blade");
+                    engine::game::effects::attach::attach_to(state, blade, host);
+                },
+            )
+        };
+        let unattach = "{1}{B}, Unattach this Equipment";
+        assert_rejected(
+            verdict(unattach, "{5}, Unattach this Equipment"),
+            "ritual_sink_unneeded",
+        );
+        assert_neutral(
+            verdict(unattach, "{5}, {T}"),
+            "ritual_sink_search_follow_up",
+        );
+        assert_neutral(
+            verdict("{1}{B}, {T}", "{5}, Unattach this Equipment"),
+            "ritual_sink_search_follow_up",
+        );
+    }
+
+    /// CR 701.3d + CR 107.6: how an activation spends its permanent: an
+    /// explicit unattach of the source is one that unattaches it, a `{Q}` one
+    /// that untaps it, and unattaching another permanent from it neither.
+    #[test]
+    fn permanent_spends_tell_untapping_from_unattaching() {
+        let unattach = AbilityCost::Unattach;
+        let untap = AbilityCost::Untap;
+        let both = AbilityCost::Composite {
+            costs: vec![untap.clone(), unattach.clone()],
+        };
+        assert!(cost_unattaches_source(&unattach));
+        assert!(cost_unattaches_source(&both));
+        assert!(!cost_unattaches_source(&untap));
+        assert_eq!(
+            PermanentSpend::of(&unattach),
+            Some(PermanentSpend::Unattaches)
+        );
+        assert_eq!(PermanentSpend::of(&untap), Some(PermanentSpend::Untaps));
+        let from_host = AbilityCost::UnattachFrom {
+            filter: TargetFilter::Any,
+            count: 1,
+        };
+        assert!(!cost_unattaches_source(&from_host));
+        assert_eq!(PermanentSpend::of(&from_host), None);
+    }
+
     /// CR 400.7 + CR 113.6m: a card exiled from the hand for its mana spends
     /// none of the mana it makes on being cast, and a card cast one way isn't
     /// cast another. A `{1}{B}` search for up to two cards on two Swamps
@@ -32100,7 +32623,7 @@ You can spend mana of any type to cast creature spells.";
                 cost: black(),
                 output: fixed(3, None),
                 card: None,
-                graveyard_cards: 0,
+                graveyard_delta: 0,
             }],
         );
         uses.push_burst(DeliveredBurst::not_known(black()));
