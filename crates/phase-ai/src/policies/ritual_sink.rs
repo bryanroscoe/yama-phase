@@ -296,15 +296,15 @@ use engine::game::casting::{
     cast_payment_mana_spend_permission, display_alternative_spell_casts, display_spell_cost,
     find_eligible_sacrifice_targets, has_potentially_authorizing_object_cast_permission,
     object_permits_non_controller_activation, spell_objects_available_to_cast,
-    DisplayAlternativeSpellCast,
+    DisplayAlternativeSpellCast, GraveyardPermissionPoolExt,
 };
 use engine::game::combat::{get_valid_attacker_ids, has_summoning_sickness};
 use engine::game::commander::commander_tax;
 use engine::game::effects::draw::can_draw_at_least_one;
 use engine::game::filter::{matches_target_filter, matches_target_filter_for_zone, FilterContext};
 use engine::game::functioning_abilities::{
-    active_static_definitions, active_trigger_definitions, battlefield_active_statics,
-    game_active_statics, trigger_opts_in_to_command_zone,
+    active_static_definitions, active_static_definitions_indexed, active_trigger_definitions,
+    battlefield_active_statics, game_active_statics, trigger_opts_in_to_command_zone,
 };
 use engine::game::game_object::{BackFaceData, GameObject};
 use engine::game::haunt::haunted_creature;
@@ -1675,6 +1675,20 @@ fn transient_statics(state: &GameState) -> impl Iterator<Item = Cow<'_, StaticDe
             ContinuousModification::AddStaticMode { mode } => {
                 Some(Cow::Owned(StaticDefinition::new(mode.clone())))
             }
+            _ => None,
+        })
+}
+
+/// CR 611.2a: the static modes effects with a duration grant: a whole
+/// definition's, or a bare mode.
+fn transient_static_modes(state: &GameState) -> impl Iterator<Item = &StaticMode> {
+    state
+        .transient_continuous_effects
+        .iter()
+        .flat_map(|effect| &effect.modifications)
+        .filter_map(|modification| match modification {
+            ContinuousModification::GrantStaticAbility { definition } => Some(&definition.mode),
+            ContinuousModification::AddStaticMode { mode } => Some(mode),
             _ => None,
         })
 }
@@ -5470,28 +5484,27 @@ fn context_on<'s>(ctx: &PolicyContext<'s>, state: &'s GameState) -> PolicyContex
 /// them. `None` in a library under two or more permissions to cast it from
 /// the top ([`has_multiple_library_cast_grants`]): the engine prices it
 /// under each one's own terms, with a payment probe of its own copies each.
+/// `None` too when a spell filter the engine reads pricing it may read the
+/// spell's power or toughness on the stack
+/// ([`spell_pricing_may_project_on_stack`]).
 fn display_spell_cost_copies(
     state: &GameState,
     player: PlayerId,
     obj: &GameObject,
 ) -> Option<usize> {
-    let effect_definitions = state
-        .transient_continuous_effects
-        .iter()
-        .flat_map(|effect| &effect.modifications)
-        .filter_map(|modification| match modification {
-            ContinuousModification::GrantStaticAbility { definition } => Some(&**definition),
-            _ => None,
-        });
-    let definitions = game_active_statics(state)
+    if spell_pricing_may_project_on_stack(state, player, obj) {
+        return None;
+    }
+    let modes = game_active_statics(state)
         .map(|(_, definition)| definition)
         .chain(obj.static_definitions.iter_all())
-        .chain(effect_definitions);
+        .map(|definition| &definition.mode)
+        .chain(transient_static_modes(state));
     match obj.zone {
         Zone::Graveyard => {
-            let has_terms = |definition: &StaticDefinition| {
+            let has_terms = |mode: &StaticMode| {
                 matches!(
-                    &definition.mode,
+                    mode,
                     StaticMode::GraveyardCastPermission {
                         mana_spend_permission,
                         enters_modifications,
@@ -5499,12 +5512,187 @@ fn display_spell_cost_copies(
                     } if mana_spend_permission.is_some() || !enters_modifications.is_empty()
                 )
             };
-            let in_graveyard = graveyard_resident_statics(state, player, obj);
-            Some(usize::from(definitions.chain(in_graveyard).any(has_terms)))
+            let in_graveyard =
+                graveyard_resident_statics(state, player, obj).map(|definition| &definition.mode);
+            Some(usize::from(modes.chain(in_graveyard).any(has_terms)))
         }
         Zone::Library => (!has_multiple_library_cast_grants(state, obj)).then_some(0),
         _ => Some(0),
     }
+}
+
+/// CR 601.2a + CR 601.2f: whether pricing `player`'s cast of `obj`'s own
+/// face may read its power or toughness as a spell on the stack, which the
+/// engine does on a copy of the state each time it reads such a filter, not
+/// bounded here: a pending modifier for `player`'s next spell with such a
+/// spell filter, or such a filter on a pending cost reduction of
+/// `player`'s or a static that changes spells' costs or how they are cast
+/// ([`pt_reading_cost_filters`]) that the card's power and toughness where
+/// it is can't answer ([`origin_pt_answers`]).
+fn spell_pricing_may_project_on_stack(
+    state: &GameState,
+    player: PlayerId,
+    obj: &GameObject,
+) -> bool {
+    pending_spell_filter_reads_pt(state, player)
+        || pt_reading_cost_filters(state, player, obj)
+            .any(|filter| !origin_pt_answers(state, obj, filter))
+}
+
+/// [`spell_pricing_may_project_on_stack`] for `obj`'s alternative casts,
+/// none of them a normal cast, so no power or toughness where it is answers
+/// a filter.
+fn alternative_pricing_may_project_on_stack(
+    state: &GameState,
+    player: PlayerId,
+    obj: &GameObject,
+) -> bool {
+    pending_spell_filter_reads_pt(state, player)
+        || pt_reading_cost_filters(state, player, obj).next().is_some()
+}
+
+/// CR 601.2f: whether a pending modifier for `player`'s next spell has a
+/// spell filter reading power or toughness ([`filter_reads_pt`]).
+fn pending_spell_filter_reads_pt(state: &GameState, player: PlayerId) -> bool {
+    state
+        .pending_next_spell_modifiers
+        .iter()
+        .filter(|entry| entry.player == player)
+        .filter_map(|entry| entry.spell_filter.as_ref())
+        .any(filter_reads_pt)
+}
+
+/// CR 601.2f + CR 118.9: the spell filters reading power or toughness
+/// ([`filter_reads_pt`]) the engine reads pricing `player`'s cast of `obj`:
+/// those of `player`'s pending cost reductions, and those of the statics
+/// changing spells' costs or how they are cast ([`cost_mode_filter`]) in
+/// play, of `obj`'s own, functioning from another card in `player`'s
+/// graveyard ([`graveyard_resident_statics`]), or granted by a resolved
+/// effect, as a whole static or a bare mode.
+fn pt_reading_cost_filters<'a>(
+    state: &'a GameState,
+    player: PlayerId,
+    obj: &'a GameObject,
+) -> impl Iterator<Item = &'a TargetFilter> + 'a {
+    let reductions = state
+        .pending_spell_cost_reductions
+        .iter()
+        .filter(move |reduction| reduction.player == player)
+        .filter_map(|reduction| reduction.spell_filter.as_ref());
+    let printed = game_active_statics(state)
+        .map(|(_, definition)| definition)
+        .chain(obj.static_definitions.iter_all())
+        .chain(graveyard_resident_statics(state, player, obj))
+        .filter_map(|definition| cost_mode_filter(&definition.mode, definition.affected.as_ref()));
+    let granted = state
+        .transient_continuous_effects
+        .iter()
+        .flat_map(|effect| {
+            effect
+                .modifications
+                .iter()
+                .filter_map(move |modification| match modification {
+                    ContinuousModification::GrantStaticAbility { definition } => {
+                        cost_mode_filter(&definition.mode, definition.affected.as_ref())
+                    }
+                    ContinuousModification::AddStaticMode { mode } => {
+                        cost_mode_filter(mode, Some(&effect.affected))
+                    }
+                    _ => None,
+                })
+        });
+    reductions
+        .chain(printed)
+        .chain(granted)
+        .filter(|filter| filter_reads_pt(filter))
+}
+
+/// The spell filter of `mode`, a static that changes spells' costs
+/// (CR 601.2f) or how they are cast (CR 118.9), whose affected spells are
+/// `affected`.
+fn cost_mode_filter<'a>(
+    mode: &'a StaticMode,
+    affected: Option<&'a TargetFilter>,
+) -> Option<&'a TargetFilter> {
+    match mode {
+        StaticMode::ModifyCost { spell_filter, .. }
+        | StaticMode::ImposeAdditionalCost { spell_filter, .. } => spell_filter.as_ref(),
+        StaticMode::CastWithKeyword { .. } | StaticMode::CastWithAlternativeCost { .. } => affected,
+        _ => None,
+    }
+}
+
+/// CR 208.1 + CR 208.2a: whether `filter` reads power or toughness.
+fn filter_reads_pt(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => typed.properties.iter().any(prop_reads_pt),
+        TargetFilter::Or { filters } | TargetFilter::And { filters } => {
+            filters.iter().any(filter_reads_pt)
+        }
+        TargetFilter::Not { filter } => filter_reads_pt(filter),
+        _ => false,
+    }
+}
+
+/// Whether `prop` reads power or toughness.
+fn prop_reads_pt(prop: &FilterProp) -> bool {
+    match prop {
+        FilterProp::PtComparison { .. }
+        | FilterProp::ToughnessGTPower
+        | FilterProp::PowerExceedsBase => true,
+        FilterProp::Not { prop } => prop_reads_pt(prop),
+        FilterProp::AnyOf { props } => props.iter().any(prop_reads_pt),
+        _ => false,
+    }
+}
+
+/// CR 208.1 + CR 208.2a + CR 611.3b: whether `obj`'s power and toughness in
+/// its hand answer `filter` for its cast there as it would be on the stack,
+/// as the engine reads them without a copy: a plain face-up card with no
+/// other face, stickers or counters, whose every property of `filter` is a
+/// fixed power or toughness test, with no continuous effect that may change
+/// its characteristics as it moves ([`layers_may_change_cast`]).
+fn origin_pt_answers(state: &GameState, obj: &GameObject, filter: &TargetFilter) -> bool {
+    fn fixed_pt_test(prop: &FilterProp) -> bool {
+        match prop {
+            FilterProp::PtComparison {
+                value: QuantityExpr::Fixed { .. },
+                ..
+            }
+            | FilterProp::ToughnessGTPower
+            | FilterProp::PowerExceedsBase => true,
+            FilterProp::Not { prop } => fixed_pt_test(prop),
+            FilterProp::AnyOf { props } => props.iter().all(fixed_pt_test),
+            _ => false,
+        }
+    }
+    obj.zone == Zone::Hand
+        && obj.back_face.is_none()
+        && !obj.face_down
+        && obj.stickers.is_empty()
+        && obj.counters.is_empty()
+        && matches!(filter, TargetFilter::Typed(typed) if typed.properties.iter().all(fixed_pt_test))
+        && !layers_may_change_cast(state, obj)
+}
+
+/// CR 613.1 + CR 611.3b: whether a continuous effect may change `obj`'s
+/// characteristics as it is cast: any effect with a duration, or a
+/// continuous static of `obj`'s own or of any object's that doesn't apply
+/// only to its source.
+fn layers_may_change_cast(state: &GameState, obj: &GameObject) -> bool {
+    !state.transient_continuous_effects.is_empty()
+        || state.objects.values().any(|source| {
+            source
+                .static_definitions
+                .iter_all()
+                .chain(source.base_static_definitions.iter())
+                .any(|definition| {
+                    definition.mode == StaticMode::Continuous
+                        && !definition.modifications.is_empty()
+                        && (source.id == obj.id
+                            || definition.affected.as_ref() != Some(&TargetFilter::SelfRef))
+                })
+        })
 }
 
 /// CR 113.6b + CR 601.2a: the static abilities of the cards other than
@@ -5525,30 +5713,18 @@ fn graveyard_resident_statics<'a>(
 }
 
 /// CR 601.2a + CR 609.4b: whether `obj` is in a library with two or more
-/// permissions in play, of its own or granted by a resolved effect to cast
-/// it from the top. The engine prices such a cast under each permission's
+/// permissions in play, of its own or granted by a resolved effect, as a
+/// whole static or a bare mode, to cast it from the top. The engine prices such a cast under each permission's
 /// own terms, copying the state and probing its payment on more copies for
 /// each, so its copies are not bounded and the AI doesn't ask.
 fn has_multiple_library_cast_grants(state: &GameState, obj: &GameObject) -> bool {
-    let effect_definitions = state
-        .transient_continuous_effects
-        .iter()
-        .flat_map(|effect| &effect.modifications)
-        .filter_map(|modification| match modification {
-            ContinuousModification::GrantStaticAbility { definition } => Some(&**definition),
-            _ => None,
-        });
     obj.zone == Zone::Library
         && game_active_statics(state)
             .map(|(_, definition)| definition)
             .chain(obj.static_definitions.iter_all())
-            .chain(effect_definitions)
-            .filter(|definition| {
-                matches!(
-                    definition.mode,
-                    StaticMode::TopOfLibraryCastPermission { .. }
-                )
-            })
+            .map(|definition| &definition.mode)
+            .chain(transient_static_modes(state))
+            .filter(|mode| matches!(mode, StaticMode::TopOfLibraryCastPermission { .. }))
             .nth(1)
             .is_some()
 }
@@ -5995,12 +6171,14 @@ enum GrantedRoutes {
 /// CR 601.3 + CR 118.9: whether a static may let the AI cast `obj` the
 /// `routes` way from where it is: one of the AI's permanents or emblems, one
 /// of `obj`'s own that functions, one functioning from another card in the
-/// AI's graveyard ([`graveyard_resident_statics`]), or one a resolved effect
-/// grants the AI (CR 611.2c), that reaches `obj`'s zone and admits it; a
-/// resolved effect giving `obj` such a keyword; or a pending modifier for
-/// the AI's next spell (CR 601.2f) whose spell filter admits `obj` and that
-/// gives it such a keyword, or for any other way a cast without paying its
-/// mana cost (CR 118.9a).
+/// AI's graveyard whose condition holds for the AI (CR 113.6b + CR 109.5),
+/// or one a resolved effect grants the AI (CR 611.2c), as a whole static or
+/// a bare mode, that reaches `obj`'s zone, admits it and is not used up
+/// ([`grant_still_open`]); a resolved effect giving `obj` such a keyword; or
+/// a pending modifier for the AI's next spell (CR 601.2f) whose spell filter
+/// admits `obj` and that gives it such a keyword, or for any other way a
+/// cast without paying its mana cost (CR 118.9a). A printed permission
+/// limited to one cast in all is none (CR 601.3).
 fn has_relevant_alternative_cast_grant(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -6010,9 +6188,9 @@ fn has_relevant_alternative_cast_grant(
         GrantedRoutes::AnyOtherWay => keyword_gives_a_cast(keyword),
         GrantedRoutes::FromGraveyard => GRAVEYARD_CAST_KEYWORDS.contains(&keyword.kind()),
     };
-    let definition_routes = |definition: &StaticDefinition| match routes {
-        GrantedRoutes::AnyOtherWay => grant_reaches_zone(definition, obj.zone),
-        GrantedRoutes::FromGraveyard => match &definition.mode {
+    let mode_routes = |mode: &StaticMode| match routes {
+        GrantedRoutes::AnyOtherWay => mode_reaches_zone(mode, obj.zone),
+        GrantedRoutes::FromGraveyard => match mode {
             StaticMode::GraveyardCastPermission { .. } => true,
             StaticMode::CastWithKeyword { keyword } => keyword_routes(keyword),
             _ => false,
@@ -6022,22 +6200,27 @@ fn has_relevant_alternative_cast_grant(
         let filter_context = FilterContext::from_source_with_controller(source, ctx.ai_player);
         matches_target_filter_for_zone(ctx.state, obj.id, obj.zone, filter, &filter_context)
     };
-    let applies = |source: ObjectId, definition: &StaticDefinition| {
-        definition_routes(definition)
-            && definition
-                .affected
-                .as_ref()
-                .is_none_or(|filter| admits(source, filter))
+    let applies = |source: ObjectId, mode: &StaticMode, affected: Option<&TargetFilter>| {
+        mode_routes(mode)
+            && grant_still_open(ctx, source, obj, mode)
+            && affected.is_none_or(|filter| admits(source, filter))
+    };
+    let printed_applies = |source: ObjectId, definition: &StaticDefinition| {
+        let single_cast = matches!(
+            &definition.mode,
+            StaticMode::GraveyardCastPermission { cast_limit, .. } if !cast_limit.is_unlimited()
+        );
+        !single_cast && applies(source, &definition.mode, definition.affected.as_ref())
     };
     let board = game_active_statics(ctx.state).any(|(source, definition)| {
         let owns = match source.zone {
             Zone::Battlefield => source.controller == ctx.ai_player,
             _ => source.owner == ctx.ai_player,
         };
-        owns && applies(source.id, definition)
+        owns && printed_applies(source.id, definition)
     });
-    let own =
-        active_static_definitions(ctx.state, obj).any(|definition| applies(obj.id, definition));
+    let own = active_static_definitions(ctx.state, obj)
+        .any(|definition| printed_applies(obj.id, definition));
     let in_graveyard = ctx
         .state
         .graveyard_of(ctx.ai_player)
@@ -6045,9 +6228,8 @@ fn has_relevant_alternative_cast_grant(
         .filter(|&&id| id != obj.id)
         .filter_map(|id| ctx.state.objects.get(id))
         .any(|card| {
-            card.static_definitions.iter_all().any(|definition| {
-                definition.active_zones.contains(&Zone::Graveyard) && applies(card.id, definition)
-            })
+            active_static_definitions_indexed(ctx.state, card, Some(ctx.ai_player))
+                .any(|(_, definition)| printed_applies(card.id, definition))
         });
     let from_effect = ctx.state.transient_continuous_effects.iter().any(|effect| {
         let to_ai =
@@ -6057,7 +6239,21 @@ fn has_relevant_alternative_cast_grant(
             .iter()
             .any(|modification| match modification {
                 ContinuousModification::GrantStaticAbility { definition } => {
-                    to_ai && applies(effect.source_id, definition)
+                    to_ai
+                        && applies(
+                            effect.source_id,
+                            &definition.mode,
+                            definition.affected.as_ref(),
+                        )
+                }
+                // A bare mode names the AI, or the cards the AI's effect
+                // lets it cast.
+                ContinuousModification::AddStaticMode { mode } => {
+                    let card_filter = match &effect.affected {
+                        TargetFilter::SpecificPlayer { .. } => to_ai.then_some(None),
+                        filter => (effect.controller == ctx.ai_player).then_some(Some(filter)),
+                    };
+                    card_filter.is_some_and(|filter| applies(effect.source_id, mode, filter))
                 }
                 ContinuousModification::AddKeyword { keyword } => {
                     keyword_routes(keyword) && admits(effect.source_id, &effect.affected)
@@ -6081,16 +6277,56 @@ fn has_relevant_alternative_cast_grant(
     board || own || in_graveyard || from_effect || from_pending
 }
 
-/// Whether `definition` lets a card in `zone` be cast some way other than
+/// CR 601.2b: whether `mode`, a grant from `source`, is not used up for
+/// `obj`: a graveyard permission whose pool holds `obj` (CR 109.5) with its
+/// once-a-turn use, or that of one of `obj`'s permanent types (CR 110.4),
+/// left; a once-a-turn free cast from the hand with its use left. Every
+/// other grant is open.
+fn grant_still_open(
+    ctx: &PolicyContext<'_>,
+    source: ObjectId,
+    obj: &GameObject,
+    mode: &StaticMode,
+) -> bool {
+    let state = ctx.state;
+    match mode {
+        StaticMode::GraveyardCastPermission {
+            frequency, pool, ..
+        } => {
+            let slot_left = match frequency {
+                CastFrequency::Unlimited => true,
+                CastFrequency::OncePerTurn => {
+                    !state.graveyard_cast_permissions_used.contains(&source)
+                }
+                CastFrequency::OncePerTurnPerPermanentType => {
+                    CoreType::PERMANENT_TYPES.iter().any(|core_type| {
+                        obj.card_types.core_types.contains(core_type)
+                            && !state
+                                .graveyard_cast_permissions_used_per_type
+                                .contains(&(source, *core_type))
+                    })
+                }
+            };
+            pool.admits(state, obj, ctx.ai_player) && slot_left
+        }
+        StaticMode::CastFromHandFree { frequency, .. } => {
+            *frequency != CastFrequency::OncePerTurn
+                || !state.hand_cast_free_permissions_used.contains(&source)
+        }
+        _ => true,
+    }
+}
+
+/// Whether `mode` lets a card in `zone` be cast some way other than
 /// normally: a graveyard, exile or library permission from that zone, a free
 /// cast from the hand, or a keyword or alternative cost anywhere.
-fn grant_reaches_zone(definition: &StaticDefinition, zone: Zone) -> bool {
+fn mode_reaches_zone(mode: &StaticMode, zone: Zone) -> bool {
     // CR 702.8a: a keyword that only changes when a spell may be cast, such
     // as flash, gives it no other way to be cast.
-    if let StaticMode::CastWithKeyword { keyword } = &definition.mode {
+    if let StaticMode::CastWithKeyword { keyword } = mode {
         return keyword_gives_a_cast(keyword);
     }
-    match definition.mode.kind() {
+    match mode.kind() {
         StaticModeKind::GraveyardCastPermission => zone == Zone::Graveyard,
         StaticModeKind::ExileCastPermission => zone == Zone::Exile,
         StaticModeKind::TopOfLibraryCastPermission | StaticModeKind::TopOfLibraryPlotPermission => {
@@ -6159,18 +6395,20 @@ fn drop_idle_alternative_casts(
 /// rest cast the back face (CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b).
 /// Asking copies the state, and the engine copies it again for each way it
 /// tries the card there ([`alternative_cast_surface`]), all at `clones`'
-/// expense; `None` when `clones` doesn't allow them.
+/// expense; `None` when `clones` doesn't allow them, and, with no copy
+/// spent, when they are not bounded
+/// ([`has_multiple_library_cast_grants`],
+/// [`alternative_pricing_may_project_on_stack`]).
 pub(super) fn own_face_alternative_casts(
     state: &GameState,
     player: PlayerId,
     object_id: ObjectId,
     clones: &CloneBudget,
 ) -> Option<Vec<DisplayAlternativeSpellCast>> {
-    if state
-        .objects
-        .get(&object_id)
-        .is_some_and(|obj| has_multiple_library_cast_grants(state, obj))
-    {
+    if state.objects.get(&object_id).is_some_and(|obj| {
+        has_multiple_library_cast_grants(state, obj)
+            || alternative_pricing_may_project_on_stack(state, player, obj)
+    }) {
         return None;
     }
     let mut own_face_only = clones.copy(state)?;
@@ -11608,30 +11846,26 @@ fn keyword_gives_a_cast(keyword: &Keyword) -> bool {
 /// The copies the engine may make trying the ways static abilities may
 /// grant `obj` to be cast by `player` other than normally: those in play,
 /// its own, those functioning from another card in `player`'s graveyard
-/// ([`graveyard_resident_statics`]), and those a resolved effect grants
-/// ([`grant_cast_copies`]); and those any pending next-spell modifier gives
+/// ([`graveyard_resident_statics`]), and those a resolved effect grants as a
+/// whole static or a bare mode ([`mode_cast_copies`]), or as a keyword; and
+/// those any pending next-spell modifier gives
 /// (CR 601.2f): a keyword giving a cast ([`keyword_cast_copies`]) or a cast
 /// without paying its mana cost (CR 118.9a).
 fn alternative_cast_grants(state: &GameState, player: PlayerId, obj: &GameObject) -> usize {
     let riders = graveyard_rider_kinds(state, player, obj);
-    let board: usize = game_active_statics(state)
+    let statics: usize = game_active_statics(state)
         .map(|(_, definition)| definition)
         .chain(graveyard_resident_statics(state, player, obj))
-        .map(|definition| grant_cast_copies(definition, obj, &riders))
+        .chain(obj.static_definitions.iter_all())
+        .map(|definition| &definition.mode)
+        .chain(transient_static_modes(state))
+        .map(|mode| mode_cast_copies(mode, obj, &riders))
         .sum();
-    let own: usize = obj
-        .static_definitions
-        .iter_all()
-        .map(|definition| grant_cast_copies(definition, obj, &riders))
-        .sum();
-    let from_effects: usize = state
+    let keywords: usize = state
         .transient_continuous_effects
         .iter()
         .flat_map(|effect| &effect.modifications)
         .map(|modification| match modification {
-            ContinuousModification::GrantStaticAbility { definition } => {
-                grant_cast_copies(definition, obj, &riders)
-            }
             ContinuousModification::AddKeyword { keyword } if keyword_gives_a_cast(keyword) => {
                 keyword_cast_copies(keyword)
             }
@@ -11651,43 +11885,43 @@ fn alternative_cast_grants(state: &GameState, player: PlayerId, obj: &GameObject
             | NextSpellModifier::CastAsThoughFlash => 0,
         })
         .sum();
-    board + own + from_effects + from_pending
+    statics + keywords + from_pending
 }
 
 /// CR 702.152a + CR 702.103a: the blitz and bestow casts the engine may try
 /// for `player`'s cast of `obj` under a graveyard permission: each kind it
 /// has, printed or effective, or that a static in play, its own, one
 /// functioning from another card in `player`'s graveyard
-/// ([`graveyard_resident_statics`]), a resolved effect or any pending
-/// next-spell modifier (CR 601.2f) may give it or its spells.
+/// ([`graveyard_resident_statics`]), a resolved effect, as a whole static, a
+/// bare mode or a keyword, or any pending next-spell modifier (CR 601.2f)
+/// may give it or its spells.
 fn graveyard_rider_kinds(
     state: &GameState,
     player: PlayerId,
     obj: &GameObject,
 ) -> Vec<KeywordKind> {
-    let grants = |definition: &StaticDefinition, kind: KeywordKind| matches!(&definition.mode, StaticMode::CastWithKeyword { keyword } if keyword.kind() == kind);
+    let grants = |mode: &StaticMode, kind: KeywordKind| matches!(mode, StaticMode::CastWithKeyword { keyword } if keyword.kind() == kind);
     [KeywordKind::Blitz, KeywordKind::Bestow]
         .into_iter()
         .filter(|&kind| {
             obj.keywords.iter().any(|keyword| keyword.kind() == kind)
                 || object_has_effective_keyword_kind(state, obj.id, kind)
-                || game_active_statics(state).any(|(_, definition)| grants(definition, kind))
-                || graveyard_resident_statics(state, player, obj)
-                    .any(|definition| grants(definition, kind))
-                || obj
-                    .static_definitions
-                    .iter_all()
-                    .any(|definition| grants(definition, kind))
+                || game_active_statics(state)
+                    .map(|(_, definition)| definition)
+                    .chain(graveyard_resident_statics(state, player, obj))
+                    .chain(obj.static_definitions.iter_all())
+                    .map(|definition| &definition.mode)
+                    .chain(transient_static_modes(state))
+                    .any(|mode| grants(mode, kind))
                 || state
                     .transient_continuous_effects
                     .iter()
                     .flat_map(|effect| &effect.modifications)
-                    .any(|modification| match modification {
-                        ContinuousModification::GrantStaticAbility { definition } => {
-                            grants(definition, kind)
-                        }
-                        ContinuousModification::AddKeyword { keyword } => keyword.kind() == kind,
-                        _ => false,
+                    .any(|modification| {
+                        matches!(
+                            modification,
+                            ContinuousModification::AddKeyword { keyword } if keyword.kind() == kind
+                        )
                     })
                 || state.pending_next_spell_modifiers.iter().any(|entry| {
                     matches!(
@@ -11699,23 +11933,19 @@ fn graveyard_rider_kinds(
         .collect()
 }
 
-/// The copies the engine may make trying the casts `definition` grants
-/// `obj`, none when it grants none from where `obj` is (CR 601.3 + CR 118.9,
-/// [`grant_reaches_zone`]). A graveyard permission tries its printed-cost
+/// The copies the engine may make trying the casts `mode` grants `obj`,
+/// none when it grants none from where `obj` is (CR 601.3 + CR 118.9,
+/// [`mode_reaches_zone`]). A graveyard permission tries its printed-cost
 /// cast and the blitz and bestow casts of the `riders` kinds
 /// ([`graveyard_rider_kinds`]) once for each permanent type a once-per-type
 /// grant opens (CR 110.4 + CR 601.2a), each read on a copy and its payment
 /// terms on a second, and bestow's form on a copy of its own (CR 702.103b),
 /// as is a bestow keyword granted to spells.
-fn grant_cast_copies(
-    definition: &StaticDefinition,
-    obj: &GameObject,
-    riders: &[KeywordKind],
-) -> usize {
-    if !grant_reaches_zone(definition, obj.zone) {
+fn mode_cast_copies(mode: &StaticMode, obj: &GameObject, riders: &[KeywordKind]) -> usize {
+    if !mode_reaches_zone(mode, obj.zone) {
         return 0;
     }
-    match &definition.mode {
+    match mode {
         StaticMode::GraveyardCastPermission { frequency, .. } => {
             const COPIES_PER_CANDIDATE: usize = 2;
             let slots = match frequency {
@@ -11740,8 +11970,11 @@ fn grant_cast_copies(
 /// each way it tries charged to `clones` before asking
 /// ([`alternative_cast_surface`]); a card with none isn't asked about.
 /// `None` when the copies are spent, or for a card in a library under two
-/// or more permissions to cast it from the top, whose copies are not
-/// bounded ([`has_multiple_library_cast_grants`]).
+/// or more permissions to cast it from the top
+/// ([`has_multiple_library_cast_grants`]) or one whose pricing may read its
+/// power or toughness on the stack
+/// ([`alternative_pricing_may_project_on_stack`]), whose copies are not
+/// bounded.
 fn bounded_display_alternative_spell_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -11754,6 +11987,9 @@ fn bounded_display_alternative_spell_casts(
     let surface = alternative_cast_surface(state, ctx.ai_player, obj);
     if surface == 0 {
         return Some(Vec::new());
+    }
+    if alternative_pricing_may_project_on_stack(state, ctx.ai_player, obj) {
+        return None;
     }
     if !clones.spend_many(state, u32::try_from(surface).ok()?) {
         return None;
@@ -13510,10 +13746,14 @@ fn downstream_mana_spenders(
                     spenders.open_ended_at(0);
                     return spenders;
                 };
-                let cost =
-                    front.unwrap_or_else(|| add_surcharge(&obj.mana_cost, &ManaCost::generic(tax)));
-                let own_open = open_ended_with(obj, surcharges.as_ref());
-                add_spell(&mut spenders, obj, &cost, own_open);
+                // CR 601.3: off the hand and the command zone, a card the
+                // engine gives no price has no cast of its own.
+                let printed = matches!(obj.zone, Zone::Hand | Zone::Command)
+                    .then(|| add_surcharge(&obj.mana_cost, &ManaCost::generic(tax)));
+                if let Some(cost) = front.or(printed) {
+                    let own_open = open_ended_with(obj, surcharges.as_ref());
+                    add_spell(&mut spenders, obj, &cost, own_open);
+                }
             }
             (surcharges, false)
         };
@@ -37253,15 +37493,15 @@ You can spend mana of any type to cast creature spells.";
                 let mut grant =
                     parsed_static_definition("You may cast creature spells from your graveyard.");
                 let riders = |obj: &GameObject| graveyard_rider_kinds(ctx.state, AI, obj);
-                let unlimited = grant_cast_copies(&grant, blitzer, &riders(blitzer));
+                let unlimited = mode_cast_copies(&grant.mode, blitzer, &riders(blitzer));
                 if let StaticMode::GraveyardCastPermission { frequency, .. } = &mut grant.mode {
                     *frequency = CastFrequency::OncePerTurnPerPermanentType;
                 }
                 (
                     alternative_cast_surface(ctx.state, AI, bestower),
-                    grant_cast_copies(&grant, buried, &riders(buried)),
+                    mode_cast_copies(&grant.mode, buried, &riders(buried)),
                     unlimited,
-                    grant_cast_copies(&grant, blitzer, &riders(blitzer)),
+                    mode_cast_copies(&grant.mode, blitzer, &riders(blitzer)),
                 )
             },
         );
@@ -38360,19 +38600,21 @@ You can spend mana of any type to cast creature spells.";
         definition
     }
 
-    /// A creature permission paying with mana of any type, its payment
-    /// terms (CR 609.4b).
+    /// A permission to cast creature spells from any graveyard paying with
+    /// mana of any type, its payment terms (CR 609.4b).
     fn termed_creature_permission() -> StaticDefinition {
         let mut permission =
             parsed_static_definition("You may cast creature spells from your graveyard.");
         let StaticMode::GraveyardCastPermission {
             mana_spend_permission,
+            pool,
             ..
         } = &mut permission.mode
         else {
             panic!("reach guard: the graveyard permission parses");
         };
         *mana_spend_permission = Some(ManaSpendPermission::AnyTypeOrColor);
+        *pool = GraveyardPermissionPool::AnyGraveyard;
         permission
     }
 
@@ -38380,11 +38622,42 @@ You can spend mana of any type to cast creature spells.";
     /// functioning from a card in the casting player's graveyard, whoever
     /// owns the card cast: a creature card of the opponent's in the
     /// opponent's graveyard is priced for the AI on one copy of the engine's
-    /// when a card in the AI's graveyard has a permission with payment terms
-    /// functioning there, and on none when that permission functions only on
-    /// the battlefield.
+    /// when a card in the AI's graveyard has a permission to cast creature
+    /// spells from any graveyard with payment terms functioning there, and
+    /// on none when that permission functions only on the battlefield, where
+    /// the AI may not cast it. With no copy left it is not priced.
     #[test]
     fn a_graveyard_permission_with_terms_in_the_caster_s_graveyard_is_charged() {
+        let priced = |functions: bool, left: u32| {
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_creature_to_graveyard(P0, "Keeper", 1, 1)
+                        .with_static_definition(functioning_from_graveyard(
+                            termed_creature_permission(),
+                            functions,
+                        ));
+                    scenario
+                        .add_creature_to_graveyard(P1, "Foreign", 2, 2)
+                        .with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+                },
+                |_| {},
+                false,
+                |ctx, cast, _, _| {
+                    let foreign = &ctx.state.objects[&ids_named(ctx.state, "Foreign")[0]];
+                    cast.clones.0.set(left);
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let price = front_face_display_spell_cost(ctx, &cast.clones, foreign);
+                    (price, STATE_COPIES.with(std::cell::Cell::get) - before)
+                },
+            )
+        };
+        assert_eq!(
+            priced(true, 1),
+            (Some(Some(cost(1, vec![ManaCostShard::Black]))), 1)
+        );
+        assert_eq!(priced(true, 0), (None, 0));
+        assert_eq!(priced(false, 1), (Some(None), 0));
         let copies = |functions: bool| {
             on_downstream_board(
                 |scenario| {
@@ -38463,6 +38736,575 @@ You can spend mana of any type to cast creature spells.";
         };
         assert_eq!(read(true), (true, vec![KeywordKind::Blitz], 6));
         assert_eq!(read(false), (false, Vec::new(), 1));
+    }
+
+    /// A bare mode a resolved effect of the AI's grants, naming `affected`.
+    fn grant_mode(state: &mut GameState, mode: StaticMode, affected: TargetFilter) {
+        let source = *state.battlefield.front().expect("a land to grant from");
+        state.add_transient_continuous_effect(
+            source,
+            AI,
+            Duration::UntilEndOfTurn,
+            affected,
+            vec![ContinuousModification::AddStaticMode { mode }],
+            None,
+        );
+    }
+
+    /// CR 601.2a + CR 609.4b + CR 611.2c: a resolved effect granting the AI
+    /// a bare permission to cast spells from the top of its library is one
+    /// more permission there: beside one in play, or another such grant, a
+    /// card on top is neither priced nor listed, by its own face on a copy
+    /// or otherwise, at no copy however many are left.
+    #[test]
+    fn a_bare_library_permission_counts_toward_several() {
+        let lens = parsed_static_definition("You may cast spells from the top of your library.");
+        assert!(matches!(
+            lens.mode,
+            StaticMode::TopOfLibraryCastPermission { .. }
+        ));
+        let read = |in_play: bool| {
+            let lens = lens.clone();
+            on_downstream_board(
+                move |scenario| {
+                    if in_play {
+                        scenario.add_artifact_from_oracle(
+                            P0,
+                            "Top Lens",
+                            "You may cast spells from the top of your library.",
+                        );
+                    }
+                    add_sign_in_blood_to_library(scenario);
+                },
+                move |state| {
+                    for _ in 0..(2 - usize::from(in_play)) {
+                        grant_mode(
+                            state,
+                            lens.mode.clone(),
+                            TargetFilter::SpecificPlayer { id: AI },
+                        );
+                    }
+                },
+                false,
+                |ctx, cast, _, _| {
+                    let card = &ctx.state.objects[&ids_named(ctx.state, "Sign in Blood")[0]];
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let front = front_face_display_spell_cost(ctx, &cast.clones, card);
+                    let mut copy = ctx.state.clone();
+                    let on_copy = front_face_display_spell_cost_on_copy(
+                        ctx,
+                        &mut copy,
+                        &cast.clones,
+                        card.id,
+                    );
+                    let listed =
+                        bounded_display_alternative_spell_casts(ctx, card, ctx.state, &cast.clones);
+                    let own_face = own_face_alternative_casts(ctx.state, AI, card.id, &cast.clones);
+                    (
+                        front.is_none(),
+                        on_copy.is_none(),
+                        listed.is_none(),
+                        own_face.is_none(),
+                        STATE_COPIES.with(std::cell::Cell::get) - before,
+                    )
+                },
+            )
+        };
+        assert_eq!(read(true), (true, true, true, true, 0));
+        assert_eq!(read(false), (true, true, true, true, 0));
+    }
+
+    /// CR 601.2b + CR 702.109a + CR 611.2c: a creature card with dash in
+    /// hand, beside a resolved effect of the AI's letting it cast creature
+    /// spells from its hand without paying their mana costs, as a bare mode,
+    /// costs two copies to list: its dash and the free cast. With one left it
+    /// is not listed and none is spent.
+    #[test]
+    fn a_bare_free_cast_from_hand_is_charged() {
+        let read = |left: u32| {
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_creature_to_hand(P0, "Dasher", 2, 2)
+                        .from_oracle_text("Dash {1}{B}")
+                        .with_mana_cost(cost(2, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    grant_mode(
+                        state,
+                        StaticMode::CastFromHandFree {
+                            frequency: CastFrequency::Unlimited,
+                            origin: Default::default(),
+                        },
+                        TargetFilter::Typed(engine::types::ability::TypedFilter::creature()),
+                    );
+                },
+                false,
+                |ctx, _, _, _| {
+                    let card = &ctx.state.objects[&ids_named(ctx.state, "Dasher")[0]];
+                    assert!(card.keywords.iter().any(|k| k.kind() == KeywordKind::Dash));
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let listed = bounded_display_alternative_spell_casts(
+                        ctx,
+                        card,
+                        ctx.state,
+                        &CloneBudget::new(left),
+                    );
+                    (
+                        listed.map(|listed| listed.len()),
+                        STATE_COPIES.with(std::cell::Cell::get) - before,
+                    )
+                },
+            )
+        };
+        assert_eq!(read(1), (None, 0));
+        let (listed, copies) = read(2);
+        assert!(listed.is_some_and(|listed| listed > 0), "{listed:?}");
+        assert_eq!(copies, 2);
+    }
+
+    /// CR 601.2a + CR 601.2f + CR 715.3a: a card with an Adventure in hand,
+    /// beside a spell filter naming creature spells with power 4 or greater
+    /// on a pending modifier for the AI's next spell, a pending cost
+    /// reduction of the AI's, or a permanent's grant of a keyword to such
+    /// spells, is priced by the engine reading its power on the stack, on a
+    /// copy each time: neither its own face nor its alternative casts, its
+    /// own face's included, are asked for, and no copy is spent, the
+    /// engine's own included.
+    #[test]
+    fn a_power_filter_the_engine_reads_on_the_stack_stands_down() {
+        let reducer = parsed_static_definition(
+            "Creature spells you cast with power 4 or greater cost {1} less to cast.",
+        );
+        let StaticMode::ModifyCost {
+            spell_filter: Some(filter),
+            ..
+        } = &reducer.mode
+        else {
+            panic!("reach guard: the reduction parses");
+        };
+        assert!(filter_reads_pt(filter), "reach guard: {filter:?}");
+        let pending = |state: &mut GameState, filter: TargetFilter| {
+            state
+                .pending_next_spell_modifiers
+                .push(PendingNextSpellModifier {
+                    player: AI,
+                    modifier: NextSpellModifier::CastAsThoughFlash,
+                    spell_filter: Some(filter),
+                    source_id: None,
+                });
+        };
+        let reduction = |state: &mut GameState, filter: TargetFilter| {
+            state
+                .pending_spell_cost_reductions
+                .push(PendingSpellCostReduction {
+                    player: AI,
+                    amount: 1,
+                    spell_filter: Some(filter),
+                });
+        };
+        let keyword = |state: &mut GameState, filter: TargetFilter| {
+            let source = *state.battlefield.front().expect("a land to grant from");
+            state
+                .objects
+                .get_mut(&source)
+                .unwrap()
+                .static_definitions
+                .push(
+                    StaticDefinition::new(StaticMode::CastWithKeyword {
+                        keyword: Keyword::Flash,
+                    })
+                    .affected(filter),
+                );
+        };
+        type Place<'a> = &'a dyn Fn(&mut GameState, TargetFilter);
+        let places: [Place<'_>; 3] = [&pending, &reduction, &keyword];
+        for place in places {
+            let filter = filter.clone();
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_creature_to_hand(P0, "Adventurer", 5, 5)
+                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    let adventurer = ids_named(state, "Adventurer")[0];
+                    give_adventure(
+                        state,
+                        adventurer,
+                        cost(1, vec![ManaCostShard::White]),
+                        CoreType::Sorcery,
+                    );
+                    place(state, filter);
+                },
+                false,
+                |ctx, cast, _, _| {
+                    let card = &ctx.state.objects[&ids_named(ctx.state, "Adventurer")[0]];
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let projections = engine::game::casting::spell_cost_projections();
+                    let front = front_face_display_spell_cost(ctx, &cast.clones, card);
+                    let listed =
+                        bounded_display_alternative_spell_casts(ctx, card, ctx.state, &cast.clones);
+                    let own_face = own_face_alternative_casts(ctx.state, AI, card.id, &cast.clones);
+                    assert!(front.is_none());
+                    assert!(listed.is_none());
+                    assert!(own_face.is_none());
+                    assert_eq!(STATE_COPIES.with(std::cell::Cell::get) - before, 0);
+                    assert_eq!(engine::game::casting::spell_cost_projections(), projections);
+                },
+            );
+        }
+    }
+
+    /// A bare mode a resolved effect of `controller`'s grants, naming
+    /// `affected`; the effect's source.
+    fn grant_mode_of(
+        state: &mut GameState,
+        controller: PlayerId,
+        mode: StaticMode,
+        affected: TargetFilter,
+    ) -> ObjectId {
+        let source = *state.battlefield.front().expect("a land to grant from");
+        state.add_transient_continuous_effect(
+            source,
+            controller,
+            Duration::UntilEndOfTurn,
+            affected,
+            vec![ContinuousModification::AddStaticMode { mode }],
+            None,
+        );
+        source
+    }
+
+    /// CR 611.2c + CR 702.152a + CR 609.4b: a resolved effect granting the
+    /// AI, as bare modes, blitz for creature spells and a permission to cast
+    /// them from its graveyard with payment terms makes blitz a rider under
+    /// a graveyard permission for a plain creature card there, and prices
+    /// its own face on one copy of the engine's.
+    #[test]
+    fn bare_granted_riders_and_terms_are_charged() {
+        let read = |granted: bool| {
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_creature_to_graveyard(P0, "Plain", 2, 2)
+                        .with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+                },
+                move |state| {
+                    if granted {
+                        for mode in [
+                            StaticMode::CastWithKeyword {
+                                keyword: Keyword::Blitz(BlitzCost::Mana(ManaCost::generic(2))),
+                            },
+                            termed_creature_permission().mode,
+                        ] {
+                            grant_mode_of(state, AI, mode, TargetFilter::SpecificPlayer { id: AI });
+                        }
+                    }
+                },
+                false,
+                |ctx, _, _, _| {
+                    let plain = &ctx.state.objects[&ids_named(ctx.state, "Plain")[0]];
+                    (
+                        graveyard_rider_kinds(ctx.state, AI, plain),
+                        display_spell_cost_copies(ctx.state, AI, plain),
+                    )
+                },
+            )
+        };
+        assert_eq!(read(true), (vec![KeywordKind::Blitz], Some(1)));
+        assert_eq!(read(false), (Vec::new(), Some(0)));
+    }
+
+    /// CR 601.3 + CR 601.2b + CR 109.5 + CR 110.4 + CR 611.2c: which grants
+    /// let the AI cast a card another way. A bare graveyard permission a
+    /// resolved effect grants the AI is one for a creature card in its
+    /// graveyard, and one granting the opponent is none. A bare free cast
+    /// from the hand for creature spells is one for a creature card in hand
+    /// when the AI's effect grants it, none when the opponent's does, and
+    /// none once its once-a-turn use is spent. A permission in play to cast
+    /// creature spells from its controller's graveyard is none for the
+    /// opponent's creature card in the opponent's graveyard, and one from
+    /// any graveyard is; a printed one limited to one cast in all is none;
+    /// one a turn for each permanent type is none once the creature type's
+    /// use is spent.
+    #[test]
+    fn only_open_grants_cast_a_card_another_way() {
+        let creatures = || TargetFilter::Typed(engine::types::ability::TypedFilter::creature());
+        let free_cast = |frequency: CastFrequency| StaticMode::CastFromHandFree {
+            frequency,
+            origin: Default::default(),
+        };
+        let bare = |controller: PlayerId,
+                    mode: StaticMode,
+                    affected: TargetFilter,
+                    spent: bool,
+                    card: (PlayerId, Zone),
+                    routes: GrantedRoutes| {
+            on_downstream_board(
+                |scenario| {
+                    let (owner, zone) = card;
+                    match zone {
+                        Zone::Hand => {
+                            scenario.add_creature_to_hand(owner, "Card", 2, 2);
+                        }
+                        _ => {
+                            scenario.add_creature_to_graveyard(owner, "Card", 2, 2);
+                        }
+                    }
+                },
+                move |state| {
+                    let source = grant_mode_of(state, controller, mode, affected);
+                    if spent {
+                        state.hand_cast_free_permissions_used.insert(source);
+                    }
+                },
+                false,
+                |ctx, _, _, _| {
+                    let card = &ctx.state.objects[&ids_named(ctx.state, "Card")[0]];
+                    has_relevant_alternative_cast_grant(ctx, card, routes)
+                },
+            )
+        };
+        let to = |id: PlayerId| TargetFilter::SpecificPlayer { id };
+        let graveyard_permission = || termed_creature_permission().mode;
+        let in_graveyard = (P0, Zone::Graveyard);
+        let in_hand = (P0, Zone::Hand);
+        let from_graveyard = GrantedRoutes::FromGraveyard;
+        let any_way = GrantedRoutes::AnyOtherWay;
+        assert!(bare(
+            AI,
+            graveyard_permission(),
+            to(AI),
+            false,
+            in_graveyard,
+            from_graveyard
+        ));
+        assert!(!bare(
+            P1,
+            graveyard_permission(),
+            to(P1),
+            false,
+            in_graveyard,
+            from_graveyard
+        ));
+        let once = free_cast(CastFrequency::OncePerTurn);
+        assert!(bare(AI, once.clone(), creatures(), false, in_hand, any_way));
+        assert!(!bare(
+            P1,
+            once.clone(),
+            creatures(),
+            false,
+            in_hand,
+            any_way
+        ));
+        assert!(!bare(AI, once, creatures(), true, in_hand, any_way));
+
+        let printed = |edit: &dyn Fn(&mut StaticMode), spent: Option<CoreType>| {
+            let mut permission =
+                parsed_static_definition("You may cast creature spells from your graveyard.");
+            edit(&mut permission.mode);
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_artifact_from_oracle(P0, "Archive", "")
+                        .with_static_definition(permission);
+                    scenario.add_creature_to_graveyard(P1, "Card", 2, 2);
+                    scenario.add_creature_to_graveyard(P0, "Own Card", 2, 2);
+                },
+                |state| {
+                    if let Some(core_type) = spent {
+                        let archive = ids_named(state, "Archive")[0];
+                        state
+                            .graveyard_cast_permissions_used_per_type
+                            .insert((archive, core_type));
+                    }
+                },
+                false,
+                |ctx, _, _, _| {
+                    let read = |name: &str| {
+                        let card = &ctx.state.objects[&ids_named(ctx.state, name)[0]];
+                        has_relevant_alternative_cast_grant(ctx, card, GrantedRoutes::FromGraveyard)
+                    };
+                    (read("Card"), read("Own Card"))
+                },
+            )
+        };
+        let set_pool = |mode: &mut StaticMode| {
+            if let StaticMode::GraveyardCastPermission { pool, .. } = mode {
+                *pool = GraveyardPermissionPool::AnyGraveyard;
+            }
+        };
+        let single = |mode: &mut StaticMode| {
+            if let StaticMode::GraveyardCastPermission { cast_limit, .. } = mode {
+                *cast_limit = engine::types::statics::PermissionCastLimit::Single;
+            }
+        };
+        let per_type = |mode: &mut StaticMode| {
+            if let StaticMode::GraveyardCastPermission { frequency, .. } = mode {
+                *frequency = CastFrequency::OncePerTurnPerPermanentType;
+            }
+        };
+        assert_eq!(printed(&|_| {}, None), (false, true));
+        assert_eq!(printed(&set_pool, None), (true, true));
+        assert_eq!(printed(&single, None), (false, false));
+        assert_eq!(printed(&per_type, None), (false, true));
+        assert_eq!(printed(&per_type, Some(CoreType::Creature)), (false, false));
+    }
+
+    /// CR 601.2f + CR 208.1: a permanent reducing creature spells with power
+    /// 4 or greater prices a plain `{4}{B}` 5/5 creature card in hand from its
+    /// power there, with no copy of the engine's: it is priced at `{3}{B}`.
+    /// With an Adventure, or beside any effect with a duration, the engine
+    /// reads its power on the stack, and it is not priced.
+    #[test]
+    fn a_power_filter_the_hand_answers_is_priced() {
+        let read = |adventure: bool, effect: bool| {
+            on_downstream_board(
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Reducer",
+                        "Creature spells you cast with power 4 or greater cost {1} less to cast.",
+                    );
+                    scenario
+                        .add_creature_to_hand(P0, "Big", 5, 5)
+                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+                },
+                move |state| {
+                    let big = ids_named(state, "Big")[0];
+                    if adventure {
+                        give_adventure(
+                            state,
+                            big,
+                            cost(1, vec![ManaCostShard::White]),
+                            CoreType::Sorcery,
+                        );
+                    }
+                    if effect {
+                        grant_mode(
+                            state,
+                            StaticMode::CastWithKeyword {
+                                keyword: Keyword::Flash,
+                            },
+                            TargetFilter::SpecificPlayer { id: AI },
+                        );
+                    }
+                },
+                false,
+                |ctx, cast, _, _| {
+                    let big = &ctx.state.objects[&ids_named(ctx.state, "Big")[0]];
+                    front_face_display_spell_cost(ctx, &cast.clones, big)
+                },
+            )
+        };
+        assert_eq!(
+            read(false, false),
+            Some(Some(cost(3, vec![ManaCostShard::Black])))
+        );
+        assert_eq!(read(true, false), None);
+        assert_eq!(read(false, true), None);
+    }
+
+    /// CR 601.3 + CR 113.6b + CR 601.2b + CR 715.3a: a `{9}{B}` creature
+    /// card in the AI's graveyard castable there only as its `{2}{W}`
+    /// sorcery Adventure stays so beside a permission to cast creature
+    /// spells from the graveyard on another card there that functions there
+    /// but whose once-a-turn use is spent, or whose condition doesn't hold;
+    /// downstream it spends only by its Adventure. With the use left and
+    /// the condition holding, it is castable as itself. Beside a permission
+    /// naming no cards, which the engine refuses, it is taken to be
+    /// castable as itself, but the engine gives that cast no price, so it
+    /// still spends only by its Adventure.
+    #[test]
+    fn a_spent_or_conditioned_graveyard_permission_leaves_an_adventure_only_card() {
+        let read =
+            |frequency: CastFrequency, condition: StaticCondition, spent: bool, filtered: bool| {
+                on_downstream_board(
+                    |scenario| {
+                        let mut permission = parsed_static_definition(
+                            "You may cast creature spells from your graveyard.",
+                        );
+                        let StaticMode::GraveyardCastPermission {
+                            frequency: once, ..
+                        } = &mut permission.mode
+                        else {
+                            panic!("reach guard: the graveyard permission parses");
+                        };
+                        *once = frequency;
+                        permission.condition = Some(condition);
+                        if !filtered {
+                            permission.affected = None;
+                        }
+                        scenario
+                            .add_creature_to_graveyard(P0, "Keeper", 1, 1)
+                            .with_static_definition(functioning_from_graveyard(permission, true));
+                        scenario
+                            .add_creature_to_graveyard(P0, "Adventurer", 9, 9)
+                            .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+                    },
+                    move |state| {
+                        grant_graveyard_adventure(state, cost(2, vec![ManaCostShard::White]));
+                        if spent {
+                            let keeper = ids_named(state, "Keeper")[0];
+                            state.graveyard_cast_permissions_used.insert(keeper);
+                        }
+                    },
+                    false,
+                    |ctx, cast, pass, excluded| {
+                        let adventurer = &ctx.state.objects[&ids_named(ctx.state, "Adventurer")[0]];
+                        let only_as_adventure =
+                            casts_from_graveyard_only_as_adventure(ctx, adventurer);
+                        let costs = downstream_mana_spenders(ctx, cast, pass, excluded)
+                            .fixed
+                            .into_iter()
+                            .flat_map(|(_, uses)| uses)
+                            .filter(|(id, _)| *id == adventurer.id)
+                            .map(|(_, cost)| cost)
+                            .collect::<Vec<ManaCost>>();
+                        (only_as_adventure, costs)
+                    },
+                )
+            };
+        let adventure_only = (true, vec![cost(2, vec![ManaCostShard::White])]);
+        assert_eq!(
+            read(
+                CastFrequency::OncePerTurn,
+                StaticCondition::DuringYourTurn,
+                true,
+                true
+            ),
+            adventure_only
+        );
+        assert_eq!(
+            read(
+                CastFrequency::Unlimited,
+                StaticCondition::DuringOpponentsTurn,
+                false,
+                true
+            ),
+            adventure_only
+        );
+        assert!(
+            !read(
+                CastFrequency::OncePerTurn,
+                StaticCondition::DuringYourTurn,
+                false,
+                true
+            )
+            .0
+        );
+        // CR 601.3: a permission naming no cards lets the engine cast none,
+        // so its own face is not spent on by its printed cost.
+        assert_eq!(
+            read(
+                CastFrequency::Unlimited,
+                StaticCondition::DuringYourTurn,
+                false,
+                false
+            ),
+            (false, vec![cost(2, vec![ManaCostShard::White])])
+        );
     }
 
     /// CR 601.3 + CR 715.3a: a permanent giving creature spells blitz is no
