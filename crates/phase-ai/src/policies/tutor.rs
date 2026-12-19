@@ -111,11 +111,11 @@ impl TacticalPolicy for TutorPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        // A hold, not a lean: a preference here was outweighed by the credit
+        // other policies give a tutor that finds a combo piece, though the
+        // found card cannot be drawn before the next draw step either way.
         if top_of_library_tutor_can_wait(ctx) {
-            return PolicyVerdict::preference(
-                -TOP_OF_LIBRARY_TUTOR_HOLD,
-                PolicyReason::new("tutor_hold_for_next_draw"),
-            );
+            return PolicyVerdict::reject(PolicyReason::new("tutor_hold_for_next_draw"));
         }
         PolicyVerdict::Score {
             delta: self.score(ctx),
@@ -123,11 +123,6 @@ impl TacticalPolicy for TutorPolicy {
         }
     }
 }
-
-/// What holding an instant-speed top-of-library tutor is worth on the AI's own
-/// turn, when the card it finds would only sit on the library until the next
-/// draw step.
-const TOP_OF_LIBRARY_TUTOR_HOLD: f64 = 0.6;
 
 /// The most offers in a decision the hold weighs ([`can_draw_this_turn`]).
 const MAX_TUTOR_HOLD_CANDIDATES: usize = 256;
@@ -2073,6 +2068,12 @@ mod tests {
     }
 
     fn tutor_verdict_kind(state: &GameState, tutor: ObjectId) -> &'static str {
+        match tutor_verdict(state, tutor) {
+            PolicyVerdict::Score { reason, .. } | PolicyVerdict::Reject { reason } => reason.kind,
+        }
+    }
+
+    fn tutor_verdict(state: &GameState, tutor: ObjectId) -> PolicyVerdict {
         let candidate = CandidateAction {
             action: GameAction::CastSpell {
                 object_id: tutor,
@@ -2090,7 +2091,7 @@ mod tests {
         };
         let config = AiConfig::default();
         let context = crate::context::AiContext::empty(&config.weights);
-        match TutorPolicy.verdict(&PolicyContext {
+        TutorPolicy.verdict(&PolicyContext {
             state,
             decision: &decision,
             candidate: &candidate,
@@ -2099,9 +2100,32 @@ mod tests {
             context: &context,
             cast_facts: None,
             search_depth: crate::policies::context::SearchDepth::Root,
-        }) {
-            PolicyVerdict::Score { reason, .. } | PolicyVerdict::Reject { reason } => reason.kind,
-        }
+        })
+    }
+
+    /// The own-turn hold is a rejection, so no credit another policy gives a
+    /// tutor that finds a wanted card outweighs it. Where the found card can
+    /// still be drawn this turn (a cantrip beside it), or at an opponent's end
+    /// step, the tutor is scored as before.
+    #[test]
+    fn an_own_turn_top_of_library_tutor_whose_card_cannot_be_drawn_is_held_outright() {
+        use engine::types::phase::Phase;
+
+        let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Reject { .. }
+        ));
+        let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), true);
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Score { .. }
+        ));
+        let (state, tutor) = top_tutor_board(Phase::End, PlayerId(1), false);
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Score { .. }
+        ));
     }
 
     /// An instant top-of-library tutor in the AI's own main phase waits; the

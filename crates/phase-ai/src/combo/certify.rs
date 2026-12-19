@@ -5554,6 +5554,25 @@ mod tests {
         library: &[&str],
         opponents: usize,
     ) -> GameState {
+        breach_table_on(
+            players,
+            hand,
+            board,
+            library,
+            opponents,
+            &["Island", "Island", "Island", "Mountain", "Mountain"],
+        )
+    }
+
+    /// [`breach_table`] with `lands` in place of its Islands and Mountains.
+    fn breach_table_on(
+        players: u8,
+        hand: &[&str],
+        board: &[&str],
+        library: &[&str],
+        opponents: usize,
+        lands: &[&str],
+    ) -> GameState {
         let db = crate::test_support::shared_integration_card_db();
         let mut scenario = if players == 2 {
             GameScenario::new()
@@ -5571,10 +5590,7 @@ mod tests {
         for name in hand {
             scenario.add_real_card(P0, name, Zone::Hand, db);
         }
-        for name in ["Island", "Island", "Island", "Mountain", "Mountain"]
-            .iter()
-            .chain(board)
-        {
+        for name in lands.iter().chain(board) {
             scenario.add_real_card(P0, name, Zone::Battlefield, db);
         }
         let mut runner = scenario.build();
@@ -5652,6 +5668,56 @@ mod tests {
                 "{mana}, Oracle at {at}: the line wins"
             );
         }
+    }
+
+    /// CR 603.3b + CR 702.40a: with Lotus Petal out and City of Brass
+    /// ("Whenever City of Brass becomes tapped, it deals 1 damage to you.") the
+    /// seat's only blue land, Brain Freeze is cast with the City tapped, and
+    /// its trigger fires beside the storm trigger: the seat orders the two. The
+    /// drive answers that prompt as the engine offers it and plays on, so the
+    /// line is found well inside a rehearsal's work.
+    #[test]
+    fn a_breach_line_drives_through_a_land_trigger_beside_the_storm_trigger() {
+        let finish = [ORACLE.to_string()];
+        let pieces = ["Underworld Breach", "Lotus Petal", "Brain Freeze"];
+        let state = breach_table_on(
+            2,
+            &["Underworld Breach", "Brain Freeze"],
+            &["Lotus Petal"],
+            &library_with(ORACLE, 15, 30),
+            30,
+            &[
+                "Mountain",
+                "Mountain",
+                "Mountain",
+                "Mountain",
+                "City of Brass",
+            ],
+        );
+        let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
+        let search = search_line(
+            &state,
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK / 4,
+            FinishRule::Reserved(&finish),
+            &HashSet::new(),
+        );
+        let SearchOutcome::Found(steps) = &search.outcome else {
+            panic!("no line within {} work", MAX_WORK / 4);
+        };
+        assert!(search.drive_start.is_some(), "the line drove");
+        assert!(
+            steps
+                .iter()
+                .any(|step| matches!(step.action(), GameAction::OrderTriggers { .. })),
+            "the line ordered the triggers that fired together"
+        );
+        assert!(matches!(
+            replayed(state.clone(), steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
     }
 
     const BREACH_LED: [&str; 3] = ["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"];
