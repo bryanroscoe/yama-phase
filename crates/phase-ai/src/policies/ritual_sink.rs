@@ -321,8 +321,10 @@ use engine::game::replacement::{find_applicable_replacements, replacement_regist
 use engine::game::restrictions::{ability_confined_to_sorcery_timing, ability_usage_key};
 use engine::game::room::eligible_doors;
 use engine::game::static_abilities::{
-    check_static_ability, player_mana_spend_permission_for_spell_object,
-    prohibition_scope_matches_player_anchored, StaticCheckContext,
+    check_static_ability, player_board_wide_mana_spend_permission,
+    player_mana_spend_permission_for_activation_source,
+    player_mana_spend_permission_for_spell_object, prohibition_scope_matches_player_anchored,
+    StaticCheckContext,
 };
 use engine::game::targeting::find_legal_targets;
 use engine::game::triggers::trigger_definition_functions_in_zone;
@@ -2016,26 +2018,29 @@ thread_local! {
 }
 
 /// How many of the AI's cards `source`'s required additional cost may put
-/// into its graveyard, at most: its own nontoken permanents a sacrifice takes
-/// (CR 701.21a + CR 111.7), every one matching a cost or as many as a
-/// counted cost takes, and the cards a discard takes from its hand
-/// (CR 701.9a, [`discarded_cards`]). An upper bound on the graveyard's
-/// cards after it, the stand-down direction ([`graveyard_fuel`]).
+/// into its graveyard, at most, as [`cost_cards_into_graveyard`] counts them.
 fn required_cost_cards_into_graveyard(ctx: &PolicyContext<'_>, source: &GameObject) -> u32 {
     let Some(AdditionalCost::Required(cost)) = &source.additional_cost else {
         return 0;
     };
-    cost_cards_into_graveyard(ctx, source, cost)
+    cost_cards_into_graveyard(ctx, source, cost, false)
 }
 
-/// How many of the AI's cards other than `source` paying `cost` may put
-/// into its graveyard, at most, as [`required_cost_cards_into_graveyard`]
-/// counts them. `source` sacrificing or discarding itself is its own card's
-/// move, counted with it ([`cost_puts_source_into_graveyard`]).
+/// How many of the AI's cards paying `cost` for `source` may put into its
+/// graveyard, at most: its own nontoken permanents a sacrifice takes
+/// (CR 701.21a + CR 111.7), every one matching a cost or as many as a
+/// counted cost takes, and the cards a discard takes from its hand
+/// (CR 701.9a, [`discarded_cards`]), each but one a replacement effect may
+/// put elsewhere ([`may_skip_the_graveyard`]). `source` is left out when
+/// `source_counted`, its own move counted with it
+/// ([`cost_puts_source_into_graveyard`]), and never discards itself here.
+/// An upper bound on the graveyard's cards after it, the stand-down
+/// direction ([`graveyard_fuel`]).
 fn cost_cards_into_graveyard(
     ctx: &PolicyContext<'_>,
     source: &GameObject,
     cost: &AbilityCost,
+    source_counted: bool,
 ) -> u32 {
     let mut sacrifices = Vec::new();
     collect_sacrifice_costs(cost, &mut sacrifices);
@@ -2044,7 +2049,18 @@ fn cost_cards_into_graveyard(
         .players
         .get(ctx.ai_player.0 as usize)
         .map_or(0, |player| {
-            player.hand.iter().filter(|&&id| id != source.id).count()
+            player
+                .hand
+                .iter()
+                .filter(|&&id| {
+                    id != source.id
+                        && ctx
+                            .state
+                            .objects
+                            .get(&id)
+                            .is_some_and(|card| !may_skip_the_graveyard(ctx, card, Zone::Hand))
+                })
+                .count()
         });
     let discarded = discarded_cards(cost, u32::try_from(other_hand_cards).unwrap_or(u32::MAX));
     let filter_context = FilterContext::from_source(ctx.state, source.id);
@@ -2054,11 +2070,12 @@ fn cost_cards_into_graveyard(
             .battlefield
             .iter()
             .filter(|&&id| {
-                id != source.id
+                !(source_counted && id == source.id)
                     && ctx.state.objects.get(&id).is_some_and(|obj| {
                         obj.controller == ctx.ai_player
                             && obj.owner == ctx.ai_player
                             && !obj.is_token
+                            && !may_skip_the_graveyard(ctx, obj, Zone::Battlefield)
                     })
                     && matches_target_filter(ctx.state, id, &sacrifice.target, &filter_context)
             })
@@ -4142,16 +4159,17 @@ fn ritual_graveyard_cards(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> u32 {
         .saturating_add(ritual.cost_cards_into_graveyard(ctx))
 }
 
-/// [`ritual_graveyard_cards`], none when a replacement effect may put the
-/// ritual elsewhere as it resolves ([`may_skip_the_graveyard`]), which is
-/// taken to put its cost's cards elsewhere too.
+/// [`ritual_graveyard_cards`], the ritual itself left out when a
+/// replacement effect may put it elsewhere as it resolves
+/// ([`may_skip_the_graveyard`]); its cost's cards are read one by one.
 fn ritual_graveyard_fuel(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> u32 {
-    match ctx.state.objects.get(&ritual.id) {
-        Some(card) if !may_skip_the_graveyard(ctx, card, Zone::Stack) => {
-            ritual_graveyard_cards(ctx, ritual)
-        }
-        _ => 0,
-    }
+    let joins = ritual_joins_the_graveyard(ctx, ritual)
+        && ctx
+            .state
+            .objects
+            .get(&ritual.id)
+            .is_some_and(|card| !may_skip_the_graveyard(ctx, card, Zone::Stack));
+    u32::from(joins).saturating_add(ritual.cost_cards_into_graveyard(ctx))
 }
 
 /// CR 702.138a: the cards the sink delivering a burst puts into the AI's
@@ -4159,19 +4177,24 @@ fn ritual_graveyard_fuel(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> u32 {
 /// nontoken permanents its cost sacrifices (CR 701.21a + CR 111.7 +
 /// CR 704.5d) and the cards it discards (CR 701.9a), unless a replacement
 /// effect may put them elsewhere ([`may_skip_the_graveyard`]): a spell's
-/// required additional cost ([`required_cost_graveyard_cards`]), or an
-/// activation's cost ([`cost_cards_into_graveyard`]).
+/// required additional cost ([`required_cost_cards_into_graveyard`]), or an
+/// activation's cost ([`cost_cards_into_graveyard`]), the permanent itself
+/// among what it sacrifices unless it sacrifices itself by name.
 fn delivery_graveyard_fuel(ctx: &PolicyContext<'_>, delivery: ExcludedSink) -> u32 {
     let own = u32::from(delivery_feeds_the_graveyard(ctx, delivery));
     let Some(card) = ctx.state.objects.get(&delivery.object()) else {
         return own;
     };
     let paid = match delivery {
-        ExcludedSink::Spell(_) => required_cost_graveyard_cards(ctx, card),
-        ExcludedSink::Activation(_, _) if may_skip_the_graveyard(ctx, card, card.zone) => 0,
+        ExcludedSink::Spell(_) => required_cost_cards_into_graveyard(ctx, card),
         ExcludedSink::Activation(id, index) => {
-            activation_cost_before_target_selection(ctx.state, ctx.ai_player, id, index)
-                .map_or(0, |cost| cost_cards_into_graveyard(ctx, card, &cost))
+            activation_cost_before_target_selection(ctx.state, ctx.ai_player, id, index).map_or(
+                0,
+                |cost| {
+                    let counted = cost_puts_source_into_graveyard(&cost);
+                    cost_cards_into_graveyard(ctx, card, &cost, counted)
+                },
+            )
         }
     };
     own.saturating_add(paid)
@@ -5017,6 +5040,36 @@ fn supply_covers_cost(
     supply.covers_pips(cost, Some(permission))
 }
 
+/// CR 609.4b + CR 106.1a + CR 118.14: `cost` as `permission` lets it be
+/// paid, each pip it lets any mana pay made one generic mana, as
+/// [`ManaSupply::covers_pips`] reads them: "any color" makes coloured,
+/// hybrid and `{C/x}` pips generic and keeps `{C}`, "any type" makes `{C}`
+/// generic too. Its mana value is kept, and with no permission it is
+/// `cost`.
+fn relax_cost_for_permission(cost: &ManaCost, permission: Option<ManaSpendPermission>) -> ManaCost {
+    let (Some(permission), ManaCost::Cost { shards, generic }) = (permission, cost) else {
+        return cost.clone();
+    };
+    let mut relaxed_generic = *generic;
+    let mut kept = Vec::new();
+    for shard in shards {
+        let any_mana_pays = shard.single_mana_payment_types().is_some_and(|types| {
+            types
+                .iter()
+                .any(|required| permission.allows_payment_as(required))
+        });
+        if any_mana_pays {
+            relaxed_generic = relaxed_generic.saturating_add(1);
+        } else {
+            kept.push(*shard);
+        }
+    }
+    ManaCost::Cost {
+        shards: kept,
+        generic: relaxed_generic,
+    }
+}
+
 /// CR 601.2f + CR 601.2h + CR 609.4b + CR 118.14: the mana value the sink
 /// costs when it fits `reach` and `colors` with the first of the surcharge
 /// `ways` that does ([`Surcharges::ways`]), whether that cost has an {X}, and
@@ -5112,7 +5165,7 @@ fn add_surcharge(cost: &ManaCost, way: &ManaCost) -> ManaCost {
 fn alternative_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
-    mut alternatives: Vec<DisplayAlternativeSpellCast>,
+    alternatives: Vec<DisplayAlternativeSpellCast>,
     surcharges: Option<&Surcharges>,
     pricing: &SurchargePricing<'_>,
     clones: &CloneBudget,
@@ -5121,12 +5174,51 @@ fn alternative_casts(
     main_phase: bool,
     ritual: &RitualCast,
 ) -> Vec<(ManaCost, bool)> {
+    let mut costs: Vec<(ManaCost, bool)> = priced_alternative_casts(
+        ctx,
+        obj,
+        alternatives,
+        surcharges,
+        pricing,
+        clones,
+        main_phase,
+        ritual,
+    )
+    .into_iter()
+    .filter(|(mana, _, permission)| {
+        mana.mana_value() <= reach
+            && colors.is_none_or(|supply| {
+                supply.covers_pips(mana, None)
+                    || permission.is_some_and(|perm| supply.covers_pips(mana, Some(perm)))
+            })
+    })
+    .map(|(mana, open_ended, _)| (mana, open_ended))
+    .collect();
+    costs.sort_by_key(|(mana, _)| mana.mana_value());
+    costs
+}
+
+/// The alternative casts among the engine's `alternatives` that
+/// [`alternative_casts`] reads, at each price, before `reach` and colours:
+/// each with whether it takes any amount of mana and the spend permission
+/// that pays it (CR 609.4b).
+#[allow(clippy::too_many_arguments)]
+fn priced_alternative_casts(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    mut alternatives: Vec<DisplayAlternativeSpellCast>,
+    surcharges: Option<&Surcharges>,
+    pricing: &SurchargePricing<'_>,
+    clones: &CloneBudget,
+    main_phase: bool,
+    ritual: &RitualCast,
+) -> Vec<(ManaCost, bool, Option<ManaSpendPermission>)> {
     drop_idle_alternative_casts(ctx, obj, ritual, clones, &mut alternatives);
     let own_face_up = (!alternatives.is_empty() && surcharges.is_none_or(Surcharges::add_mana))
         .then(|| own_face_up_alternative_casts(ctx, obj, clones));
     let unknown = matches!(own_face_up, Some(None));
     let unsurcharged = [NO_SURCHARGE];
-    let mut costs: Vec<(ManaCost, bool)> = Vec::new();
+    let mut costs = Vec::new();
     for alt in alternatives.iter().filter(|alt| {
         (alt.instant_speed || main_phase) && matches!(alt.mana_cost, ManaCost::Cost { .. })
     }) {
@@ -5145,21 +5237,12 @@ fn alternative_casts(
                 Some(mana) => (mana, false),
                 None => (alt.mana_cost.clone(), true),
             };
-            let fits = (mana.mana_value() > 0 || mana.has_x())
-                && mana.mana_value() <= reach
-                && colors.is_none_or(|supply| {
-                    supply.covers_pips(&mana, None)
-                        || alt
-                            .spend_permission
-                            .is_some_and(|perm| supply.covers_pips(&mana, Some(perm)))
-                });
-            if fits {
+            if mana.mana_value() > 0 || mana.has_x() {
                 let open_ended = unknown || price_unknown || mana.has_x() || repeatable;
-                costs.push((mana, open_ended));
+                costs.push((mana, open_ended, alt.spend_permission));
             }
         }
     }
-    costs.sort_by_key(|(mana, _)| mana.mana_value());
     costs
 }
 
@@ -5638,6 +5721,19 @@ impl CloneBudget {
         let copy = bounded_state_copy(state)?;
         self.0.set(left);
         Some(copy)
+    }
+
+    /// Spends one for a question that copies `state` itself; `false` when
+    /// none is left or the state is too large to copy.
+    fn spend(&self, state: &GameState) -> bool {
+        let Some(left) = self.0.get().checked_sub(1) else {
+            return false;
+        };
+        if state_too_large(state) {
+            return false;
+        }
+        self.0.set(left);
+        true
     }
 }
 
@@ -8301,8 +8397,9 @@ type ActivationSource<'a> = (&'a GameObject, Vec<(usize, AbilityDefinition)>);
 /// it activate, that has an activated ability there, printed or granted
 /// (cycling, a graveyard grant: `activated_ability_definitions`), with
 /// those abilities. `None` when there are more than
-/// [`MAX_OFF_BATTLEFIELD_SCAN`] cards to look at or the verdict runs out of
-/// time.
+/// [`MAX_OFF_BATTLEFIELD_SCAN`] cards to look at, more than
+/// [`MAX_DOWNSTREAM_ACTIVATIONS`] abilities to list, or the verdict runs out
+/// of time.
 fn off_battlefield_activation_sources<'a>(
     ctx: &'a PolicyContext<'_>,
     ritual: ObjectId,
@@ -8319,6 +8416,7 @@ fn off_battlefield_activation_sources<'a>(
         .filter(|player| state.zone_storage_seat(Zone::Graveyard, player.id) == player.id)
         .flat_map(|player| state.graveyard_of(player.id));
     let mut sources = Vec::new();
+    let mut listed = 0usize;
     for (looked_at, id) in hand.chain(graveyards).chain(state.exile.iter()).enumerate() {
         if looked_at >= MAX_OFF_BATTLEFIELD_SCAN || ctx.deadline_expired() {
             return None;
@@ -8337,6 +8435,10 @@ fn off_battlefield_activation_sources<'a>(
             .iter()
             .any(|(_, ability)| ability.kind == AbilityKind::Activated)
         {
+            listed = listed.saturating_add(abilities.len());
+            if listed > MAX_DOWNSTREAM_ACTIVATIONS {
+                return None;
+            }
             sources.push((obj, abilities));
         }
     }
@@ -8942,7 +9044,7 @@ fn graveyard_follow_ups(
                             ctx,
                             ritual,
                             obj,
-                            (&total, required_cost_graveyard_cards(ctx, obj)),
+                            (&total, required_cost_cards_into_graveyard(ctx, obj)),
                             Arrival::default(),
                             &mut follow_ups,
                         );
@@ -10582,7 +10684,7 @@ fn push_spell_bursts(
         card,
         cast_resolves_into_graveyard(ctx, ritual, card, (route, from)),
     )
-    .saturating_add(cards_delta(required_cost_graveyard_cards(ctx, card)));
+    .saturating_add(cards_delta(required_cost_cards_into_graveyard(ctx, card)));
     let ways = if graveyard_cast_cost_may_change(ctx, ritual, card) {
         None
     } else {
@@ -10601,19 +10703,6 @@ fn push_spell_bursts(
                 uses.push_burst(burst.with_graveyard_delta(graveyard_delta));
             }
         }
-    }
-}
-
-/// CR 601.2b + CR 601.2f: [`required_cost_cards_into_graveyard`] for a
-/// delivered card cast for a burst; none when a replacement effect may put
-/// the card elsewhere as it resolves ([`may_skip_the_graveyard`]), which is
-/// taken to put the cards its cost takes elsewhere too, as
-/// [`ritual_graveyard_fuel`] reads the ritual's.
-fn required_cost_graveyard_cards(ctx: &PolicyContext<'_>, card: &GameObject) -> u32 {
-    if may_skip_the_graveyard(ctx, card, Zone::Stack) {
-        0
-    } else {
-        required_cost_cards_into_graveyard(ctx, card)
     }
 }
 
@@ -10666,25 +10755,15 @@ fn cast_resolves_into_graveyard(
 
 /// CR 702.81a + CR 702.138a + CR 601.3: whether `card`, in its graveyard,
 /// may be cast from there by a way that doesn't exile it as it resolves:
-/// escape its graveyard pays, or a permission without an alternative cost
-/// ([`graveyard_permission_without_alternative_cost`]).
+/// retrace with a land card in hand, escape its graveyard pays, or a static
+/// letting it be cast from there.
 fn graveyard_cast_returns(ctx: &PolicyContext<'_>, ritual: &RitualCast, card: &GameObject) -> bool {
-    let escaped = effective_escape_data(ctx.state, card.id)
-        .is_some_and(|(_, exile)| escape_payments(ctx, card, &exile, ritual) > 0);
-    escaped || graveyard_permission_without_alternative_cost(ctx, ritual, card)
-}
-
-/// CR 601.3 + CR 702.81a: whether `card`, in its graveyard, may be cast
-/// from there at its mana cost: retrace with a land card in hand, or a
-/// static letting it be cast from there.
-fn graveyard_permission_without_alternative_cost(
-    ctx: &PolicyContext<'_>,
-    ritual: &RitualCast,
-    card: &GameObject,
-) -> bool {
     let retraced = object_has_effective_keyword_kind(ctx.state, card.id, KeywordKind::Retrace)
         && other_land_cards_in_hand(ctx, card, ritual.id) > 0;
+    let escaped = effective_escape_data(ctx.state, card.id)
+        .is_some_and(|(_, exile)| escape_payments(ctx, card, &exile, ritual) > 0);
     retraced
+        || escaped
         || ritual.activation_board(ctx).graveyard_casts
         || card
             .static_definitions
@@ -11020,7 +11099,7 @@ fn found_card_uses(
                     ctx,
                     ritual,
                     card,
-                    (&cast, required_cost_graveyard_cards(ctx, card)),
+                    (&cast, required_cost_cards_into_graveyard(ctx, card)),
                     arrival,
                     &mut uses,
                 );
@@ -11142,7 +11221,6 @@ fn follow_up_totals(
         ctx,
         ritual,
         pass,
-        obj,
         cast,
         &follow_ups,
         ExcludedSink::Spell(obj.id),
@@ -11189,8 +11267,11 @@ fn follow_up_totals(
 /// CR 605.3a + CR 601.2h: whether a burst of mana among `follow_ups`
 /// ([`DeliveredBurst`]), used after the sink's `delivery`, lets the AI spend
 /// more with the ritual than it could without it. Both together must fit
-/// the pass's reach and, when the mana left is all the bursts', its colours.
-/// What the AI may spend it on is [`downstream_mana_spenders`], besides
+/// the pass's reach and, when the mana left is all the bursts', its colours,
+/// each paid as its own spend permission lets it
+/// ([`relax_cost_for_permission`]: the delivery's, and the burst card's or
+/// else the board's). What the AI may spend it on is
+/// [`downstream_mana_spenders`], besides
 /// `excluded`, and the uses of the other cards delivered with the burst's
 /// own ([`DownstreamSpenders::add_delivered_prices`]).
 ///
@@ -11216,20 +11297,36 @@ fn delivered_bursts_reach_further(
     ctx: &PolicyContext<'_>,
     ritual: &RitualCast,
     pass: &SinkPass<'_>,
-    obj: &GameObject,
     delivery: &ManaCost,
     follow_ups: &FollowUps,
     excluded: ExcludedSink,
 ) -> bool {
+    // CR 609.4b: the delivery is paid as its own spend permission lets it,
+    // and the burst as its card's does, or the board's when no one card
+    // makes it.
+    let delivery_permission = match excluded {
+        ExcludedSink::Spell(id) => {
+            player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, id)
+        }
+        ExcludedSink::Activation(id, _) => {
+            player_mana_spend_permission_for_activation_source(ctx.state, ctx.ai_player, id)
+        }
+    };
+    let delivery = relax_cost_for_permission(delivery, delivery_permission);
+    let board_permission = player_board_wide_mana_spend_permission(ctx.state, ctx.ai_player);
     let fitting: Vec<(&DeliveredBurst, ManaCost)> = follow_ups
         .mana_bursts
         .iter()
         .filter_map(|burst| {
-            let spent = add_surcharge(delivery, &without_x(&burst.cost));
+            let burst_permission = burst.card.map_or(board_permission, |card| {
+                player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, card)
+            });
+            let burst_cost = relax_cost_for_permission(&without_x(&burst.cost), burst_permission);
+            let spent = add_surcharge(&delivery, &burst_cost);
             let fits = spent.mana_value() <= pass.reach
                 && pass
                     .colors
-                    .is_none_or(|supply| supply_covers_cost(ctx, supply, obj.id, &spent));
+                    .is_none_or(|supply| supply.covers_pips(&spent, None));
             fits.then_some((burst, spent))
         })
         .collect();
@@ -11243,7 +11340,7 @@ fn delivered_bursts_reach_further(
         if follow_ups.cards == DeliveredCards::Several {
             spenders.add_delivered_prices(ctx, pass.colors, follow_ups, burst.card, excluded);
         }
-        spenders.add_fuelled_escapes(ctx, pass.colors, burst.card, burst.graveyard_delta);
+        spenders.add_fuelled_escapes(pass.colors, burst.card, burst.graveyard_delta);
         let (fixed, chosen_colors) = match burst.output {
             BurstOutput::Unknown => {
                 return spenders.open_ended_min.is_some()
@@ -11266,9 +11363,9 @@ fn delivered_bursts_reach_further(
             .max(without_burst);
         // CR 601.2h: when the mana left is all the bursts', a use is paid
         // with what the pool leaves after `spent` and what the burst adds.
-        let paid = |(id, cost): &SpenderCost| {
+        let paid = |(_, cost): &SpenderCost| {
             pass.colors.is_none_or(|pool| {
-                burst_covers_spender(ctx, pool, &spent, (&fixed, chosen_colors), *id, cost)
+                burst_covers_spender(pool, &spent, (&fixed, chosen_colors), cost)
             })
         };
         let fixes_colors = pass.colors.is_some() && {
@@ -11276,7 +11373,7 @@ fn delivered_bursts_reach_further(
             // `left_without`.
             let sources_pay_spent = pass.available >= spent_value
                 && untapped_source_colors(ctx)
-                    .is_some_and(|sources| supply_covers_cost(ctx, &sources, obj.id, &spent));
+                    .is_some_and(|sources| sources.covers_pips(&spent, None));
             let least = if sources_pay_spent { left_without } else { 0 };
             spenders.color_blocked.iter().any(|spender| {
                 let mana_value = spender.1.mana_value();
@@ -11314,37 +11411,28 @@ fn delivered_bursts_reach_further(
 
 /// CR 601.2h + CR 608.2d + CR 106.1b: whether `pool`, the mana there is
 /// beside a burst, having paid `spent` (the delivery and the burst's cost),
-/// pays `id`'s use at `cost` with what the burst adds: `fixed` of fixed
-/// types, and `chosen_colors` more of colours chosen as it is added, which
-/// pay coloured pips only (CR 107.4c). Both together must cover `spent` and
+/// pays a use at `cost` with what the burst adds: `fixed` of fixed types,
+/// and `chosen_colors` more of colours chosen as it is added, which pay
+/// coloured pips only (CR 107.4c). Both together must cover `spent` and
 /// `cost`, and what the pool may have left after `spent`
-/// ([`ManaSupply::most_left_after`]) with the burst must cover `cost`, a
-/// spend permission included.
+/// ([`ManaSupply::most_left_after`]) with the burst must cover `cost`. Each
+/// cost comes relaxed by the spend permission that pays it
+/// ([`relax_cost_for_permission`]).
 fn burst_covers_spender(
-    ctx: &PolicyContext<'_>,
     pool: &ManaSupply,
     spent: &ManaCost,
     (fixed, chosen_colors): (&ManaSupply, u32),
-    id: ObjectId,
     cost: &ManaCost,
 ) -> bool {
-    let covers = |supply: &ManaSupply, cost: &ManaCost| {
-        if chosen_colors == 0 {
-            supply_covers_cost(ctx, supply, id, cost)
-        } else {
-            player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, id).is_some()
-                || supply.covers_pips_choosing(cost, chosen_colors)
-        }
-    };
     let cost = without_x(cost);
     let mut combined = *pool;
     combined.add_supply(fixed);
-    if !covers(&combined, &add_surcharge(spent, &cost)) {
+    if !combined.covers_pips_choosing(&add_surcharge(spent, &cost), chosen_colors) {
         return false;
     }
     let mut left = pool.most_left_after(spent);
     left.add_supply(fixed);
-    covers(&left, &cost)
+    left.covers_pips_choosing(&cost, chosen_colors)
 }
 
 /// Whether one cost from each of some of `groups` together cost more than
@@ -11386,7 +11474,8 @@ fn some_subset_sums_within<'a>(
     sums & through(at_most) & !through(above) != 0
 }
 
-/// A use's cost, its colours read for the object whose use it is.
+/// The object whose use it is and the use's cost, relaxed by the spend
+/// permission that pays it ([`relax_cost_for_permission`]).
 type SpenderCost = (ObjectId, ManaCost);
 
 /// The uses the AI may spend mana on in this window after a sink delivers
@@ -11416,18 +11505,18 @@ struct DownstreamSpenders {
 }
 
 impl DownstreamSpenders {
-    /// Adds `object`'s use at `cost`, one of `card`'s uses when given,
-    /// open-ended when `open_ended` or its cost has an {X}.
+    /// Adds `object`'s use at `cost`, relaxed by the spend permission that
+    /// pays it, one of `card`'s uses when given, open-ended when
+    /// `open_ended` or its cost has an {X}.
     fn add(
         &mut self,
-        ctx: &PolicyContext<'_>,
         colors: Option<&ManaSupply>,
         object: ObjectId,
         card: Option<ObjectId>,
         cost: &ManaCost,
         open_ended: bool,
     ) {
-        if !self.is_fixed(ctx, colors, object, cost, open_ended) {
+        if !self.is_fixed(colors, object, cost, open_ended) {
             return;
         }
         let spender = (object, cost.clone());
@@ -11446,14 +11535,13 @@ impl DownstreamSpenders {
     /// [`MAX_PERMANENT_COSTS`] of one kind, they are left unread.
     fn add_permanent_use(
         &mut self,
-        ctx: &PolicyContext<'_>,
         colors: Option<&ManaSupply>,
         permanent: ObjectId,
         spend: PermanentSpend,
         cost: &ManaCost,
         open_ended: bool,
     ) {
-        if !self.is_fixed(ctx, colors, permanent, cost, open_ended) {
+        if !self.is_fixed(colors, permanent, cost, open_ended) {
             return;
         }
         let at = match self
@@ -11476,13 +11564,12 @@ impl DownstreamSpenders {
     /// paid; otherwise records it as colour-blocked or open-ended.
     fn is_fixed(
         &mut self,
-        ctx: &PolicyContext<'_>,
         colors: Option<&ManaSupply>,
         object: ObjectId,
         cost: &ManaCost,
         open_ended: bool,
     ) -> bool {
-        if colors.is_some_and(|pool| !supply_covers_cost(ctx, pool, object, &without_x(cost))) {
+        if colors.is_some_and(|pool| !pool.covers_pips(&without_x(cost), None)) {
             self.color_blocked.push((object, cost.clone()));
             false
         } else if open_ended || cost.has_x() {
@@ -11511,7 +11598,6 @@ impl DownstreamSpenders {
     /// card making the burst.
     fn add_fuelled_escapes(
         &mut self,
-        ctx: &PolicyContext<'_>,
         colors: Option<&ManaSupply>,
         burst_card: Option<ObjectId>,
         delta: i32,
@@ -11527,7 +11613,6 @@ impl DownstreamSpenders {
             .collect();
         for escape in fuelled {
             self.add(
-                ctx,
                 colors,
                 escape.id,
                 Some(escape.id),
@@ -11570,7 +11655,7 @@ impl DownstreamSpenders {
     /// The uses of the cards delivered with a burst's own
     /// ([`DeliveredCards::Several`]), by card, besides those of `burst_card`,
     /// which making the burst spends. A use whose card isn't one is its own,
-    /// its colours read for the sink's object.
+    /// paid as the sink's object's spend permission lets it.
     fn add_delivered_prices(
         &mut self,
         ctx: &PolicyContext<'_>,
@@ -11585,7 +11670,10 @@ impl DownstreamSpenders {
                 continue;
             }
             let object = card.unwrap_or(excluded.object());
-            self.add(ctx, colors, object, card, price, false);
+            let permission =
+                player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, object);
+            let price = relax_cost_for_permission(price, permission);
+            self.add(colors, object, card, &price, false);
         }
     }
 }
@@ -11728,11 +11816,16 @@ struct AwaitingFuel {
 /// - Each card the AI may cast that is no pure burst of mana nor a land, at
 ///   its cost now ([`display_spell_cost`]), a commander's tax (CR 903.8)
 ///   included: open-ended with a surcharge, or an activation that spends
-///   mana once it is a permanent. Also at each alternative cost a keyword
-///   fixes ([`keyword_alternative_casts`]) where one may apply, face down
-///   from the hand ([`casts_face_down`]), and at its other face's costs
-///   ([`other_face_costs`]), the only ones of a card whose own face is
-///   idle.
+///   mana once it is a permanent. Also at each alternative cast and other
+///   face the engine offers from where it is
+///   ([`priced_alternative_casts`]); a card whose own face is idle at its
+///   other face's costs ([`other_face_costs`]) only. Past
+///   [`MAX_SPENDER_ALTERNATIVES`] of one card's or
+///   [`MAX_DOWNSTREAM_ALTERNATIVES`] in all, open-ended at no mana.
+/// - Each use is paid as the spend permission for it lets it
+///   ([`relax_cost_for_permission`], CR 609.4b): a cast's for that spell,
+///   an activation's for its source, and a special action's for all of the
+///   AI's mana.
 /// - Each escape card in the AI's graveyard short of other cards there to
 ///   exile (CR 702.138a), awaiting the cards the ritual, the delivery and a
 ///   burst put there ([`DownstreamSpenders::awaiting_fuel`]): at its price
@@ -11808,22 +11901,31 @@ fn downstream_mana_spenders(
     };
     let spell_spends =
         |obj: &GameObject| spell_may_spend(obj) && spell_is_idle(ctx, ritual, obj) != Some(true);
-    let spell_open_ended = |obj: &GameObject| {
-        let surcharged = spell_surcharges(ctx, obj, ritual.id).is_none_or(|own| {
+    let open_ended_with = |obj: &GameObject, surcharges: Option<&Surcharges>| {
+        let surcharged = surcharges.is_none_or(|own| {
             own.repeatable || own.truncated || own.ways.iter().any(|way| *way != NO_SURCHARGE)
         });
         surcharged || permanent_face_activates(obj)
     };
-    let add_spell = |spenders: &mut DownstreamSpenders, obj: &GameObject, cost: &ManaCost| {
-        spenders.add(
-            ctx,
-            colors,
-            obj.id,
-            Some(obj.id),
-            cost,
-            spell_open_ended(obj),
-        );
+    let spell_open_ended =
+        |obj: &GameObject| open_ended_with(obj, spell_surcharges(ctx, obj, ritual.id).as_ref());
+    // CR 609.4b: a cast is paid as the spend permission for that spell lets
+    // it.
+    let spell_cost = |obj: &GameObject, cost: &ManaCost| {
+        let permission =
+            player_mana_spend_permission_for_spell_object(ctx.state, ctx.ai_player, obj.id);
+        relax_cost_for_permission(cost, permission)
     };
+    let add_spell =
+        |spenders: &mut DownstreamSpenders, obj: &GameObject, cost: &ManaCost, open_ended| {
+            spenders.add(
+                colors,
+                obj.id,
+                Some(obj.id),
+                &spell_cost(obj, cost),
+                open_ended,
+            );
+        };
     // CR 709.3 + CR 712.11b: a card whose own face is idle may still be cast
     // as its other face.
     let add_other_face = |spenders: &mut DownstreamSpenders, obj: &GameObject| {
@@ -11846,7 +11948,7 @@ fn downstream_mana_spenders(
         }
         let open_ended = other_face_has_surcharges(obj) || back_face_activates(obj);
         for cost in other_face_costs(obj, &printed, obj.zone, main_phase) {
-            spenders.add(ctx, colors, obj.id, Some(obj.id), &cost, open_ended);
+            add_spell(spenders, obj, &cost, open_ended);
         }
     };
     // CR 903.8: commanders are read from the command zone, as
@@ -11864,49 +11966,52 @@ fn downstream_mana_spenders(
         .filter(|obj| obj.zone != Zone::Command)
         .chain(commanders)
         .filter(|obj| spell_may_spend(obj));
-    // CR 118.9 + CR 118.9a: a keyword's alternative cost instead of its
-    // mana cost, but only one alternative cost applies: not from a graveyard
-    // only an alternative cost lets it be cast from, nor from exile, where
-    // its cast may be one (foretell, plot). CR 118.9d +
-    // CR 903.8: the commander tax and a cost modification apply to it too;
-    // one that may apply leaves it open-ended, at less what it takes off the
-    // mana cost now. CR 708.2 + CR 702.37a + CR 702.168a: from the hand in
-    // the AI's main phase, face down for `{3}`.
-    let add_alternative_casts =
-        |spenders: &mut DownstreamSpenders, obj: &GameObject, cost_now: &ManaCost, tax: u32| {
-            let alternatives_apply = match obj.zone {
-                Zone::Hand | Zone::Command | Zone::Library => true,
-                Zone::Graveyard => graveyard_permission_without_alternative_cost(ctx, ritual, obj),
-                _ => false,
-            };
-            if alternatives_apply {
-                let tax = ManaCost::generic(tax);
-                let may_change = graveyard_cast_cost_may_change(ctx, ritual, obj);
-                let taken_off = add_surcharge(&obj.mana_cost, &tax)
-                    .mana_value()
-                    .saturating_sub(cost_now.mana_value());
-                for (alternative, _) in keyword_alternative_casts(&obj.keywords) {
-                    let cost = add_surcharge(&alternative, &tax);
-                    if may_change {
-                        spenders.open_ended_at(cost.mana_value().saturating_sub(taken_off));
-                    } else {
-                        spenders.add(
-                            ctx,
-                            colors,
-                            obj.id,
-                            Some(obj.id),
-                            &cost,
-                            spell_open_ended(obj),
-                        );
-                    }
-                }
-            }
-            if obj.zone == Zone::Hand && main_phase && casts_face_down(&obj.keywords) {
-                let face_down = ManaCost::generic(FACE_DOWN_CAST_COST);
-                spenders.add(ctx, colors, obj.id, Some(obj.id), &face_down, false);
-            }
-        };
+    // CR 601.2b + CR 601.3 + CR 118.9a: the card's alternative casts and
+    // other faces the engine offers from where it is, priced as the engine
+    // prices them (CR 118.9d + CR 903.8), each paid as its own spend
+    // permission lets it. Asking about a card with another face copies the
+    // state, at the assessment's expense.
+    let add_alternative_casts = |spenders: &mut DownstreamSpenders,
+                                 obj: &GameObject,
+                                 surcharges: Option<&Surcharges>|
+     -> Option<usize> {
+        if obj.back_face.is_some() && !ritual.clones.spend(ctx.state) {
+            return None;
+        }
+        let listed = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
+        let pricing = SurchargePricing::for_card(ritual, obj);
+        let priced = priced_alternative_casts(
+            ctx,
+            obj,
+            listed,
+            surcharges,
+            &pricing,
+            &ritual.clones,
+            main_phase,
+            ritual,
+        );
+        if priced.len() > MAX_SPENDER_ALTERNATIVES {
+            return None;
+        }
+        let activates = permanent_face_activates(obj);
+        for (mana, open_ended, permission) in &priced {
+            let mana = relax_cost_for_permission(mana, *permission);
+            spenders.add(
+                colors,
+                obj.id,
+                Some(obj.id),
+                &mana,
+                *open_ended || activates,
+            );
+        }
+        Some(priced.len())
+    };
+    let mut alternatives_read = 0usize;
     for obj in castable {
+        if ctx.deadline_expired() {
+            spenders.open_ended_at(0);
+            return spenders;
+        }
         if spell_is_idle(ctx, ritual, obj) == Some(true) {
             add_other_face(&mut spenders, obj);
             continue;
@@ -11919,9 +12024,21 @@ fn downstream_mana_spenders(
         // printed cost standing in for it doesn't.
         let cost = display_spell_cost(ctx.state, ctx.ai_player, obj.id)
             .unwrap_or_else(|| add_surcharge(&obj.mana_cost, &ManaCost::generic(tax)));
-        add_spell(&mut spenders, obj, &cost);
-        add_alternative_casts(&mut spenders, obj, &cost, tax);
-        add_other_face(&mut spenders, obj);
+        let surcharges = spell_surcharges(ctx, obj, ritual.id);
+        let own_open = open_ended_with(obj, surcharges.as_ref());
+        add_spell(&mut spenders, obj, &cost, own_open);
+        // Past [`MAX_SPENDER_ALTERNATIVES`] of one card's, or
+        // [`MAX_DOWNSTREAM_ALTERNATIVES`] in all, or with no state copy left,
+        // what else may be spent is not known.
+        match add_alternative_casts(&mut spenders, obj, surcharges.as_ref()) {
+            Some(read) if alternatives_read + read <= MAX_DOWNSTREAM_ALTERNATIVES => {
+                alternatives_read += read;
+            }
+            _ => {
+                spenders.open_ended_at(0);
+                return spenders;
+            }
+        }
     }
     // CR 702.138a: an escape card in the AI's graveyard short of other
     // cards there, which the ritual, the delivery and a burst may put there.
@@ -11998,7 +12115,7 @@ fn downstream_mana_spenders(
             id: obj.id,
             wanted,
             have: others.saturating_add(fuel),
-            cost,
+            cost: spell_cost(obj, &cost),
             open_ended,
         });
     }
@@ -12034,14 +12151,19 @@ fn downstream_mana_spenders(
         let open_ended = board.modifies_abilities
             || ability.cost_reduction.is_some()
             || activation_demand(ctx, obj, index, ability, ritual) != SinkDemand::Fixed;
+        // CR 609.4b: an activation is paid as the spend permission for its
+        // source lets it.
+        let permission =
+            player_mana_spend_permission_for_activation_source(ctx.state, ctx.ai_player, obj.id);
+        let mana = relax_cost_for_permission(&mana, permission);
         let spend = ability.cost.as_ref().and_then(PermanentSpend::of);
         match spend {
             Some(spend) if obj.zone == Zone::Battlefield => {
-                spenders.add_permanent_use(ctx, colors, obj.id, spend, &mana, open_ended);
+                spenders.add_permanent_use(colors, obj.id, spend, &mana, open_ended);
             }
             _ => {
                 let card = (obj.zone != Zone::Battlefield).then_some(obj.id);
-                spenders.add(ctx, colors, obj.id, card, &mana, open_ended);
+                spenders.add(colors, obj.id, card, &mana, open_ended);
             }
         }
     };
@@ -12093,6 +12215,9 @@ fn downstream_mana_spenders(
     {
         spenders.open_ended_at(0);
     }
+    // CR 609.4b: a special action is paid as a spend permission for all of
+    // the AI's mana lets it.
+    let board_permission = player_board_wide_mana_spend_permission(ctx.state, ctx.ai_player);
     for action in &actions {
         let Some(obj) = ctx.state.objects.get(&action.object) else {
             continue;
@@ -12103,7 +12228,8 @@ fn downstream_mana_spenders(
         if let SinkSource::SpecialAction { mana, .. } = &action.source {
             let open_ended = action.demand != SinkDemand::Fixed;
             let card = (obj.zone != Zone::Battlefield).then_some(obj.id);
-            spenders.add(ctx, colors, obj.id, card, mana, open_ended);
+            let mana = relax_cost_for_permission(mana, board_permission);
+            spenders.add(colors, obj.id, card, &mana, open_ended);
         }
     }
     spenders.finalize_permanents();
@@ -12111,8 +12237,16 @@ fn downstream_mana_spenders(
 }
 
 /// How many activated abilities [`downstream_mana_spenders`] reads, on the
-/// battlefield and off it.
+/// battlefield and off it, and [`off_battlefield_activation_sources`] lists.
 const MAX_DOWNSTREAM_ACTIVATIONS: usize = 256;
+
+/// How many priced alternative casts of one card
+/// [`downstream_mana_spenders`] reads.
+const MAX_SPENDER_ALTERNATIVES: usize = 16;
+
+/// How many priced alternative casts [`downstream_mana_spenders`] reads in
+/// all.
+const MAX_DOWNSTREAM_ALTERNATIVES: usize = 256;
 
 /// CR 602.2 + CR 602.5d: the mana `obj`'s ability `index` costs, when the
 /// AI may activate it now: an activated ability that isn't a mana ability
@@ -12230,7 +12364,6 @@ fn follow_up_demand(
             ctx,
             ritual,
             pass,
-            obj,
             mana,
             &follow_ups,
             ExcludedSink::Activation(obj.id, index),
@@ -14112,14 +14245,19 @@ mod tests {
     use super::*;
     use engine::ai_support::{ActionMetadata, AiDecisionContext, CandidateAction, TacticalClass};
     use engine::game::zones::create_object;
-    use engine::types::ability::{ManaContribution, QuantityExpr, TargetFilter};
+    use engine::types::ability::{
+        CardPlayMode, ExileGrantCostProvenance, ManaContribution, PlayFromExileProvenance,
+        QuantityExpr, TargetFilter,
+    };
     use engine::types::counter::CounterType;
     use engine::types::game_state::{
         CastPaymentMode, DelayedTrigger, PendingSpellCostReduction, WaitingFor,
     };
     use engine::types::identifiers::CardId;
     use engine::types::keywords::Keyword;
+    use engine::types::keywords::{BlitzCost, EvokeCost};
     use engine::types::mana::{ManaColor, ManaCost};
+    use engine::types::statics::CastFrequency;
     use engine::types::triggers::TriggerMode;
     use engine::types::zones::Zone;
     use engine::types::TriggerDefinition;
@@ -26981,6 +27119,15 @@ You can spend mana of any type to cast creature spells.";
         swamps: usize,
         stage: impl FnOnce(&mut GameScenario),
     ) -> PolicyVerdict {
+        demonic_tutor_verdict_adjusted(swamps, stage, |_| {})
+    }
+
+    /// [`demonic_tutor_verdict`] once `adjust` changes the state.
+    fn demonic_tutor_verdict_adjusted(
+        swamps: usize,
+        stage: impl FnOnce(&mut GameScenario),
+        adjust: impl FnOnce(&mut GameState),
+    ) -> PolicyVerdict {
         search_verdict(
             swamps,
             (
@@ -26989,7 +27136,7 @@ You can spend mana of any type to cast creature spells.";
                 cost(1, vec![ManaCostShard::Black]),
             ),
             stage,
-            |_| {},
+            adjust,
         )
     }
 
@@ -31788,13 +31935,15 @@ You can spend mana of any type to cast creature spells.";
 
     /// CR 118.9 + CR 702.140a: a spender may be cast for an alternative cost
     /// a keyword fixes. On two Swamps a tutor finding Culling the Weak with
-    /// Memnite leaves five: a `{5}{B}` creature in hand with mutate `{4}{B}`
-    /// keeps the ritual, and without mutate, or with mutate `{5}{B}`, it is
+    /// a Memnite to sacrifice leaves five, and another Memnite stays to be
+    /// mutated onto: a `{5}{B}` creature in hand with mutate `{4}{B}` keeps
+    /// the ritual, and without mutate, or with mutate `{5}{B}`, it is
     /// rejected.
     #[test]
     fn a_spender_s_alternative_cast_is_priced() {
         let verdict = |mutate: Option<ManaCost>| {
             demonic_tutor_verdict(2, |scenario| {
+                scenario.add_creature(P0, "Memnite", 1, 1);
                 scenario.add_creature(P0, "Memnite", 1, 1);
                 add_culling_to_library(scenario);
                 let mut mutant = scenario.add_creature_to_hand(P0, "Mutant", 6, 6);
@@ -31867,28 +32016,38 @@ You can spend mana of any type to cast creature spells.";
         assert_rejected(verdict(false), "ritual_sink_unneeded");
     }
 
-    /// CR 118.9a: one alternative cost applies to a spell. On two Swamps a
-    /// tutor finding Culling the Weak with Memnite leaves five, and a
-    /// `{6}{B}` sorcery in the graveyard has spectacle `{3}{B}`: by retrace,
-    /// cast at its mana cost, spectacle may replace it, and the ritual is
-    /// kept; by flashback `{5}{B}{B}`, an alternative cost itself, it can't,
-    /// and the ritual is rejected.
+    /// CR 118.9a + CR 601.3: a downstream cast is one the engine offers. On
+    /// two Swamps a tutor finding Culling the Weak with Memnite leaves five,
+    /// and a `{6}{B}` sorcery has spectacle `{3}{B}`, an opponent having lost
+    /// life this turn (CR 702.137a). From the graveyard by flashback
+    /// `{5}{B}{B}`, an alternative cost itself, spectacle can't replace it,
+    /// and the engine offers spectacle from the hand only, so by retrace it
+    /// isn't offered either: the ritual is rejected both ways.
     #[test]
     fn a_graveyard_cast_by_an_alternative_cost_takes_no_other() {
         let verdict = |keyword: Keyword| {
-            demonic_tutor_verdict(2, |scenario| {
-                scenario.add_creature(P0, "Memnite", 1, 1);
-                scenario.add_land_to_hand(P0, "Swamp");
-                add_culling_to_library(scenario);
-                scenario
-                    .add_spell_to_graveyard(P0, "Grave Spell", false)
-                    .from_oracle_text(SIGN_IN_BLOOD_TEXT)
-                    .with_mana_cost(cost(6, vec![ManaCostShard::Black]))
-                    .with_keyword(Keyword::Spectacle(cost(3, vec![ManaCostShard::Black])))
-                    .with_keyword(keyword);
-            })
+            search_verdict(
+                2,
+                (
+                    false,
+                    DEMONIC_TUTOR_TEXT,
+                    cost(1, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_creature(P0, "Memnite", 1, 1);
+                    scenario.add_land_to_hand(P0, "Swamp");
+                    add_culling_to_library(scenario);
+                    scenario
+                        .add_spell_to_graveyard(P0, "Grave Spell", false)
+                        .from_oracle_text(SIGN_IN_BLOOD_TEXT)
+                        .with_mana_cost(cost(6, vec![ManaCostShard::Black]))
+                        .with_keyword(Keyword::Spectacle(cost(3, vec![ManaCostShard::Black])))
+                        .with_keyword(keyword);
+                },
+                |state| state.players[1].life_lost_this_turn = 1,
+            )
         };
-        assert_neutral(verdict(Keyword::Retrace), "ritual_sink_present");
+        assert_rejected(verdict(Keyword::Retrace), "ritual_sink_unneeded");
         assert_rejected(
             verdict(Keyword::Flashback(FlashbackCost::Mana(cost(
                 5,
@@ -32038,6 +32197,17 @@ You can spend mana of any type to cast creature spells.";
         adjust: impl FnOnce(&mut GameState),
         expired: bool,
     ) -> DownstreamSpenders {
+        on_downstream_board(stage, adjust, expired, downstream_mana_spenders)
+    }
+
+    /// What `read` makes of the board [`downstream_spenders_on`] reads, with
+    /// the ritual's cast, its pass and the delivery.
+    fn on_downstream_board<R>(
+        stage: impl FnOnce(&mut GameScenario),
+        adjust: impl FnOnce(&mut GameState),
+        expired: bool,
+        read: impl FnOnce(&PolicyContext<'_>, &RitualCast, &SinkPass<'_>, ExcludedSink) -> R,
+    ) -> R {
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
         scenario.add_basic_land(P0, ManaColor::Black);
@@ -32087,7 +32257,7 @@ You can spend mana of any type to cast creature spells.";
             output: &cast.output,
             excluded: &[],
         };
-        downstream_mana_spenders(&ctx, &cast, &pass, ExcludedSink::Spell(delivery))
+        read(&ctx, &cast, &pass, ExcludedSink::Spell(delivery))
     }
 
     /// The activations [`downstream_mana_spenders`] reads stop at
@@ -32116,6 +32286,541 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(spenders(3, false), None);
         assert_eq!(spenders(MAX_DOWNSTREAM_ACTIVATIONS + 1, false), Some(0));
         assert_eq!(spenders(3, true), Some(0));
+    }
+
+    /// The casts [`downstream_mana_spenders`] reads stop when the verdict's
+    /// time runs out, and past [`MAX_SPENDER_ALTERNATIVES`] priced
+    /// alternative casts of one card, leaving what else may be spent
+    /// open-ended at no mana. A `{1}{B}` creature with evoke, dash and blitz
+    /// and one kicker is read at six alternative prices; with kickers `{1}`,
+    /// `{2}` and `{4}` it has twenty-four, and is not; out of time, none of
+    /// its casts is read.
+    #[test]
+    fn downstream_casts_are_read_within_bounds() {
+        let spenders = |kickers: u32, expired: bool| {
+            downstream_spenders_on(
+                |scenario| {
+                    let mut caster = scenario.add_creature_to_hand(P0, "Caster", 2, 2);
+                    caster.with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+                    caster.with_keyword(Keyword::Evoke(EvokeCost::Mana(ManaCost::generic(1))));
+                    caster.with_keyword(Keyword::Dash(ManaCost::generic(2)));
+                    caster.with_keyword(Keyword::Blitz(BlitzCost::Mana(ManaCost::generic(3))));
+                },
+                |state| {
+                    let costs = (0..kickers)
+                        .map(|leg| AbilityCost::Mana {
+                            cost: ManaCost::generic(1 << leg),
+                        })
+                        .collect();
+                    let caster = ids_named(state, "Caster")[0];
+                    state.objects.get_mut(&caster).unwrap().additional_cost =
+                        Some(AdditionalCost::Kicker {
+                            costs,
+                            repeatability: Default::default(),
+                        });
+                },
+                expired,
+            )
+        };
+        let read = spenders(1, false);
+        assert_eq!(read.open_ended_min, None);
+        assert_eq!(read.fixed_groups().map(<[_]>::len).sum::<usize>(), 6);
+        assert_eq!(spenders(3, false).open_ended_min, Some(0));
+        let late = spenders(1, true);
+        assert_eq!(late.open_ended_min, Some(0));
+        assert!(late.fixed.is_empty() && late.open_ended.is_empty());
+    }
+
+    /// [`off_battlefield_activation_sources`] lists at most
+    /// [`MAX_DOWNSTREAM_ACTIVATIONS`] abilities: a card in hand with three is
+    /// listed, and one with more than the bound is not.
+    #[test]
+    fn off_battlefield_abilities_are_listed_within_bounds() {
+        let listed = |abilities: usize| {
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_creature_to_hand(P0, "Cycler", 1, 1)
+                        .from_oracle_text("{2}: Draw a card.");
+                },
+                |state| {
+                    for id in ids_named(state, "Cycler") {
+                        let cycler = state.objects.get_mut(&id).unwrap();
+                        let ability = cycler.abilities[0].clone();
+                        cycler.abilities = vec![ability; abilities].into();
+                    }
+                },
+                false,
+                |ctx, cast, _, _| off_battlefield_activation_sources(ctx, cast.id).map(|s| s.len()),
+            )
+        };
+        assert_eq!(listed(3), Some(1));
+        assert_eq!(listed(MAX_DOWNSTREAM_ACTIVATIONS + 1), None);
+    }
+
+    /// Makes the spend permission the statics of the permanents named `name`
+    /// grant `concession`, their printed ones too.
+    fn grant_spend_concession(state: &mut GameState, name: &str, concession: ManaSpendPermission) {
+        let regrant = |definition: &mut StaticDefinition| {
+            if let StaticMode::SpendManaAsAnyColor {
+                concession: granted,
+                ..
+            } = &mut definition.mode
+            {
+                *granted = concession;
+            }
+        };
+        for id in ids_named(state, name) {
+            let obj = state.objects.get_mut(&id).unwrap();
+            if let Some(definition) = obj.static_definitions.get_mut(0) {
+                regrant(definition);
+            }
+            Arc::make_mut(&mut obj.base_static_definitions)
+                .iter_mut()
+                .for_each(regrant);
+        }
+    }
+
+    /// CR 609.4b + CR 106.1a + CR 118.14: a permission lets any mana pay the
+    /// pips it covers, kept at the cost's mana value.
+    #[test]
+    fn a_spend_permission_relaxes_the_pips_it_covers() {
+        let mixed = cost(
+            1,
+            vec![
+                ManaCostShard::White,
+                ManaCostShard::Colorless,
+                ManaCostShard::BlackRed,
+                ManaCostShard::ColorlessBlue,
+                ManaCostShard::Snow,
+                ManaCostShard::X,
+            ],
+        );
+        assert_eq!(relax_cost_for_permission(&mixed, None), mixed);
+        assert_eq!(
+            relax_cost_for_permission(&mixed, Some(ManaSpendPermission::AnyColor)),
+            cost(
+                4,
+                vec![
+                    ManaCostShard::Colorless,
+                    ManaCostShard::Snow,
+                    ManaCostShard::X
+                ]
+            )
+        );
+        assert_eq!(
+            relax_cost_for_permission(&mixed, Some(ManaSpendPermission::AnyTypeOrColor)),
+            cost(5, vec![ManaCostShard::Snow, ManaCostShard::X])
+        );
+    }
+
+    /// CR 609.4b + CR 118.14: a downstream use's colours are read as the
+    /// spend permission for it lets them be paid, from the ritual's
+    /// `{B}{B}{B}`: a `{2}{C}` creature with evoke `{W}`, whose spells mana of
+    /// any type may pay, and a creature's `{W}` ability, which mana of any
+    /// colour may pay for abilities of creatures, are each one the pool can
+    /// pay; without those permissions, the three are colour-blocked.
+    #[test]
+    fn downstream_uses_are_paid_as_their_permissions_let_them() {
+        let blocked = |permitted: bool| {
+            on_downstream_board(
+                |scenario| {
+                    if permitted {
+                        scenario.add_artifact_from_oracle(
+                            P0,
+                            "Creature Prism",
+                            "You can spend mana of any type to cast creature spells.",
+                        );
+                        scenario.add_artifact_from_oracle(
+                            P0,
+                            "Ability Prism",
+                            "You may spend mana as though it were mana of any color to activate abilities of creatures you control.",
+                        );
+                    }
+                    let mut payoff = scenario.add_creature_to_hand(P0, "Payoff", 3, 3);
+                    payoff.with_mana_cost(cost(2, vec![ManaCostShard::Colorless]));
+                    payoff.with_keyword(Keyword::Evoke(EvokeCost::Mana(cost(
+                        0,
+                        vec![ManaCostShard::White],
+                    ))));
+                    scenario
+                        .add_creature(P0, "Healer", 1, 1)
+                        .from_oracle_text("{W}: You gain 1 life.");
+                },
+                |_| {},
+                false,
+                |ctx, cast, pass, excluded| {
+                    let mut pool = ManaSupply::default();
+                    pool.add(ManaType::Black, 3);
+                    let pass = SinkPass {
+                        colors: Some(&pool),
+                        ..*pass
+                    };
+                    downstream_mana_spenders(ctx, cast, &pass, excluded)
+                        .color_blocked
+                        .len()
+                },
+            )
+        };
+        assert_eq!(blocked(true), 0);
+        assert_eq!(blocked(false), 3);
+    }
+
+    /// CR 609.4b: each payment is relaxed by its own permission. On a Swamp
+    /// Dark Ritual's `{B}{B}{B}` pays a `{W}` sorcery tutor, which only
+    /// sorcery spells may pay with mana of any colour, and a `{B}` burst it
+    /// finds adding `{R}{R}{R}`, leaving `{B}` with the burst: a `{3}{B}`
+    /// creature can be paid, and keeps the ritual; a `{2}{B}{B}` one can't,
+    /// the permission not its, and it is rejected.
+    #[test]
+    fn a_spell_s_spend_permission_pays_that_spell_alone() {
+        let verdict = |payoff: ManaCost| {
+            search_verdict(
+                1,
+                (
+                    false,
+                    DEMONIC_TUTOR_TEXT,
+                    cost(0, vec![ManaCostShard::White]),
+                ),
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Sorcery Prism",
+                        "You can spend mana of any type to cast sorcery spells.",
+                    );
+                    scenario
+                        .add_creature_to_hand(P0, "Payoff", 3, 3)
+                        .with_mana_cost(payoff);
+                    scenario
+                        .add_spell_to_library_top(P0, "Found Rite", true)
+                        .from_oracle_text("Add {R}{R}{R}.")
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    grant_spend_concession(state, "Sorcery Prism", ManaSpendPermission::AnyColor);
+                    let tutor = ids_named(state, "Seeking Rite")[0];
+                    let payoff = ids_named(state, "Payoff")[0];
+                    assert_eq!(
+                        player_mana_spend_permission_for_spell_object(state, P0, tutor),
+                        Some(ManaSpendPermission::AnyColor),
+                        "reach guard: the tutor may be paid with any colour"
+                    );
+                    assert_eq!(
+                        player_mana_spend_permission_for_spell_object(state, P0, payoff),
+                        None,
+                        "reach guard: the creature may not"
+                    );
+                },
+            )
+        };
+        assert_neutral(
+            verdict(cost(3, vec![ManaCostShard::Black])),
+            "ritual_sink_present",
+        );
+        assert_rejected(
+            verdict(cost(2, vec![ManaCostShard::Black; 2])),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 609.4b: an activation is paid as its source's permission lets it.
+    /// On a Swamp Dark Ritual's `{B}{B}{B}` pays a creature's `{W}` search,
+    /// which mana of any colour may pay for abilities of creatures, and a
+    /// `{B}` burst it finds adding `{R}{R}{R}`: a `{3}{B}` creature can then
+    /// be paid, and keeps the ritual; a `{2}{B}{B}` one can't, and it is
+    /// rejected.
+    #[test]
+    fn an_activation_is_paid_as_its_source_s_permission_lets_it() {
+        let verdict = |payoff: ManaCost| {
+            search_verdict(
+                1,
+                (
+                    false,
+                    "Target player loses 1 life.",
+                    cost(19, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Creature Prism",
+                        "You may spend mana as though it were mana of any color to activate abilities of creatures you control.",
+                    );
+                    scenario.add_creature(P0, "Seeker Beast", 1, 1).from_oracle_text(
+                        "{W}: Search your library for a card, put that card into your hand, then shuffle.",
+                    );
+                    scenario
+                        .add_creature_to_hand(P0, "Payoff", 3, 3)
+                        .with_mana_cost(payoff);
+                    scenario
+                        .add_spell_to_library_top(P0, "Found Rite", true)
+                        .from_oracle_text("Add {R}{R}{R}.")
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    let seeker = ids_named(state, "Seeker Beast")[0];
+                    assert_eq!(
+                        player_mana_spend_permission_for_activation_source(state, P0, seeker),
+                        Some(ManaSpendPermission::AnyColor),
+                        "reach guard: the search may be paid with any colour"
+                    );
+                },
+            )
+        };
+        assert_neutral(
+            verdict(cost(3, vec![ManaCostShard::Black])),
+            "ritual_sink_search_follow_up",
+        );
+        assert_rejected(
+            verdict(cost(2, vec![ManaCostShard::Black; 2])),
+            "ritual_sink_unneeded",
+        );
+    }
+
+    /// CR 106.1a + CR 118.14: mana of any colour pays no `{C}`; mana of any
+    /// type does. On a Swamp Dark Ritual reaches three, and a `{B}` tutor
+    /// may find a free rock sacrificed for one mana of any colour: a `{2}{C}`
+    /// creature whose spells mana of any colour may pay is rejected, and one
+    /// whose spells mana of any type may pay is paid by the ritual itself,
+    /// which keeps it.
+    #[test]
+    fn a_burst_s_chosen_colour_pays_colourless_only_by_any_type() {
+        let verdict = |concession: ManaSpendPermission| {
+            search_verdict(
+                1,
+                (
+                    false,
+                    DEMONIC_TUTOR_TEXT,
+                    cost(0, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Prism",
+                        "You can spend mana of any type to cast creature spells.",
+                    );
+                    scenario
+                        .add_creature_to_hand(P0, "Payoff", 3, 3)
+                        .with_mana_cost(cost(2, vec![ManaCostShard::Colorless]));
+                    add_artifact_to_library(
+                        scenario,
+                        "Petal Rock",
+                        "{T}, Sacrifice this artifact: Add one mana of any color.",
+                        0,
+                    );
+                },
+                |state| {
+                    grant_spend_concession(state, "Prism", concession);
+                    let payoff = ids_named(state, "Payoff")[0];
+                    assert_eq!(
+                        player_mana_spend_permission_for_spell_object(state, P0, payoff),
+                        Some(concession),
+                        "reach guard: the creature's spells take the concession"
+                    );
+                },
+            )
+        };
+        assert_rejected(
+            verdict(ManaSpendPermission::AnyColor),
+            "ritual_sink_unneeded",
+        );
+        assert_neutral(
+            verdict(ManaSpendPermission::AnyTypeOrColor),
+            "ritual_sink_present",
+        );
+    }
+
+    /// CR 702.140a + CR 118.9a: mutate is an alternative cost, which a cast
+    /// from exile may use only under a permission at the card's mana cost.
+    /// On two Swamps a tutor finding Culling the Weak with a Memnite to
+    /// sacrifice leaves five, and another Memnite stays to be mutated onto:
+    /// an exiled `{5}{B}` creature with mutate `{4}{B}` the AI may play from
+    /// exile keeps the ritual; free to cast from exile, foretold for
+    /// `{5}{B}`, or plotted, it is rejected.
+    #[test]
+    fn an_exiled_spender_s_mutate_needs_a_normal_cost_route() {
+        let impulse = |free: bool| CastingPermission::PlayFromExile {
+            graveyard_replacement: None,
+            provenance: PlayFromExileProvenance::Impulse,
+            mode: CardPlayMode::Play,
+            duration: Duration::Permanent,
+            granted_to: P0,
+            frequency: CastFrequency::Unlimited,
+            source_id: None,
+            invalidation: None,
+            source_name: None,
+            exiled_by_ability_controller: None,
+            mana_spend_permission: None,
+            card_filter: None,
+            single_use_group: None,
+            single_use: false,
+            cast_cost_modifier: None,
+            alt_ability_cost: None,
+            without_paying_mana_cost: free,
+            land_enter_tapped: EtbTapState::Unspecified,
+        };
+        let verdict = |permission: CastingPermission| {
+            demonic_tutor_verdict_adjusted(
+                2,
+                |scenario| {
+                    scenario.add_creature(P0, "Memnite", 1, 1);
+                    scenario.add_creature(P0, "Memnite", 1, 1);
+                    add_culling_to_library(scenario);
+                    let mut mutant = scenario.add_creature_to_exile(P0, "Mutant", 6, 6);
+                    mutant.with_mana_cost(cost(5, vec![ManaCostShard::Black]));
+                    mutant.with_keyword(Keyword::Mutate(cost(4, vec![ManaCostShard::Black])));
+                },
+                move |state| {
+                    for id in ids_named(state, "Mutant") {
+                        let mutant = state.objects.get_mut(&id).unwrap();
+                        mutant.casting_permissions.push(permission.clone());
+                    }
+                },
+            )
+        };
+        assert_neutral(verdict(impulse(false)), "ritual_sink_present");
+        for permission in [
+            impulse(true),
+            CastingPermission::Foretold {
+                cost: cost(5, vec![ManaCostShard::Black]),
+                turn_foretold: 0,
+            },
+            CastingPermission::Plotted { turn_plotted: 0 },
+        ] {
+            assert_rejected(verdict(permission), "ritual_sink_unneeded");
+        }
+    }
+
+    /// CR 702.37c + CR 118.9a: a face-down cast is an alternative cost, which
+    /// a cast from the graveyard may use only under a permission at the
+    /// card's mana cost. On two Swamps a `{6}{B}` morph creature in the
+    /// graveyard granted a cast there at its mana cost may be cast face down
+    /// for `{3}`, which keeps the ritual; beside a permission to cast instants
+    /// from graveyards only, it is rejected.
+    #[test]
+    fn a_graveyard_spender_s_face_down_cast_needs_a_normal_cost_grant() {
+        let verdict = |granted: bool| {
+            demonic_tutor_verdict_adjusted(
+                2,
+                |scenario| {
+                    if !granted {
+                        scenario.add_artifact_from_oracle(
+                            P0,
+                            "Instant Archive",
+                            "You may cast instant spells from your graveyard.",
+                        );
+                    }
+                    let mut morph = scenario.add_creature_to_graveyard(P0, "Morpher", 5, 5);
+                    morph.with_mana_cost(cost(6, vec![ManaCostShard::Black]));
+                    morph.with_keyword(Keyword::morph(ManaCost::generic(3)));
+                },
+                move |state| {
+                    if !granted {
+                        return;
+                    }
+                    for id in ids_named(state, "Morpher") {
+                        let morph = state.objects.get_mut(&id).unwrap();
+                        morph
+                            .casting_permissions
+                            .push(CastingPermission::ExileWithAltCost {
+                                source_id: None,
+                                cost_provenance: ExileGrantCostProvenance::NormalCost,
+                                cost: cost(6, vec![ManaCostShard::Black]),
+                                cast_transformed: false,
+                                constraint: None,
+                                granted_to: Some(P0),
+                                resolution_cleanup: None,
+                                duration: None,
+                                graveyard_replacement: None,
+                                mana_spend_permission: None,
+                                enters_with_counter: None,
+                                enters_with_modifications: Default::default(),
+                                cast_cost_modifier: None,
+                                single_use_group: None,
+                                alt_ability_cost: None,
+                            });
+                    }
+                },
+            )
+        };
+        assert_neutral(verdict(true), "ritual_sink_present");
+        assert_rejected(verdict(false), "ritual_sink_unneeded");
+    }
+
+    /// CR 614.1a + CR 701.21a: a sacrificed creature a replacement effect
+    /// exiles instead fuels no escape. The sacrificing tutor's fixture keeps
+    /// the ritual for a five-card escape; with an opponent's permanent
+    /// exiling the AI's dying nontoken creatures instead, the two Memnites
+    /// don't reach the graveyard, and it is rejected.
+    #[test]
+    fn a_sacrificed_creature_exiled_instead_fuels_no_escape() {
+        let verdict = |exiled: bool| {
+            search_verdict(
+                2,
+                (
+                    false,
+                    SACRIFICING_TUTOR_TEXT,
+                    cost(1, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_creature(P0, "Memnite", 1, 1);
+                    scenario.add_creature(P0, "Memnite", 1, 1);
+                    if exiled {
+                        scenario.add_creature(P1, "Warden", 2, 2).from_oracle_text(
+                            "If a nontoken creature an opponent controls would die, exile that card instead.",
+                        );
+                    }
+                    add_culling_to_library(scenario);
+                    scenario
+                        .add_creature_to_graveyard(P0, "Escaper", 2, 2)
+                        .from_oracle_text(
+                            "Escape—{4}{B}, Exile five other cards from your graveyard.",
+                        )
+                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict(false), "ritual_sink_present");
+        assert_rejected(verdict(true), "ritual_sink_unneeded");
+    }
+
+    /// CR 701.21a: an activation sacrificing "a creature" may sacrifice its
+    /// own permanent. On two Swamps a lone creature's `{1}`,
+    /// sacrifice-a-creature search finds a `{B}` instant adding `{B}{B}{B}`,
+    /// and the ritual, the creature and the instant make three: an escape
+    /// creature alone in the graveyard exiling three keeps the ritual, and
+    /// one exiling four doesn't.
+    #[test]
+    fn an_activation_sacrificing_a_creature_may_sacrifice_itself() {
+        let verdict = |exile: &'static str| {
+            search_verdict(
+                2,
+                (
+                    false,
+                    "Target player loses 1 life.",
+                    cost(19, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_creature(P0, "Seeker Beast", 1, 1).from_oracle_text(
+                        "{1}, Sacrifice a creature: Search your library for a card, put that card into your hand, then shuffle.",
+                    );
+                    scenario
+                        .add_spell_to_library_top(P0, "Found Rite", true)
+                        .from_oracle_text("Add {B}{B}{B}.")
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                    let text = format!(
+                        "Escape—{{4}}{{B}}, Exile {exile} other cards from your graveyard."
+                    );
+                    scenario
+                        .add_creature_to_graveyard(P0, "Escaper", 2, 2)
+                        .from_oracle_text(&text)
+                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+                },
+                |_| {},
+            )
+        };
+        assert_neutral(verdict("three"), "ritual_sink_search_follow_up");
+        assert_rejected(verdict("four"), "ritual_sink_unneeded");
     }
 
     /// CR 701.3d + CR 118.3: an Equipment unattached to deliver a burst is
