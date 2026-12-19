@@ -94,7 +94,9 @@ pub struct PracticeSetup<'a> {
     pub hand: &'a [ObjectId],
     /// How many lands from the player's library are put onto the battlefield
     /// untapped beside them, one of each name before a second of any, basic
-    /// lands first. A land that cannot enter without a choice is passed over.
+    /// lands first, and a land that adds mana with nothing watching it tap
+    /// before one that doesn't. A land that cannot enter without a choice is
+    /// passed over.
     pub lands: usize,
 }
 
@@ -212,14 +214,16 @@ fn enter_ahead(copy: &mut GameState, id: ObjectId) -> bool {
 
 /// The lands a practice position may take from `player`'s library, in the
 /// order it takes them: one of each name before a second of any, basic lands
-/// first, so a deck of several colors gets each of them. Cards the setup
-/// already places are left alone.
+/// first, so a deck of several colors gets each of them. Within each of those
+/// tiers a clean land ([`clean_practice_land`]) comes before one that is not,
+/// which is taken only once the clean ones run out. Cards the setup already
+/// places are left alone.
 fn practice_lands(state: &GameState, player: PlayerId, setup: &PracticeSetup<'_>) -> Vec<ObjectId> {
     let Some(seat) = state.players.iter().find(|seat| seat.id == player) else {
         return Vec::new();
     };
-    // (copies of this name already listed, not basic, library position)
-    let mut lands: Vec<((usize, bool, usize), ObjectId)> = Vec::new();
+    // (copies of this name already listed, not basic, not clean, library position)
+    let mut lands: Vec<((usize, bool, bool, usize), ObjectId)> = Vec::new();
     let mut seen: Vec<(&str, usize)> = Vec::new();
     for (position, id) in seat.library.iter().enumerate() {
         let Some(object) = state.objects.get(id) else {
@@ -242,8 +246,114 @@ fn practice_lands(state: &GameState, player: PlayerId, setup: &PracticeSetup<'_>
                 0
             }
         };
-        lands.push(((copies, !basic, position), *id));
+        let clean = clean_practice_land(state, object, player);
+        lands.push(((copies, !basic, !clean, position), *id));
     }
     lands.sort_unstable_by_key(|(key, _)| *key);
     lands.into_iter().map(|(_, id)| id).collect()
+}
+
+/// A land the practice position can tap for mana and nothing else: one that
+/// would add mana in `state` as it is now (CR 106.5 + CR 106.7: a land that adds
+/// what an opponent's lands could produce adds nothing while no opponent
+/// controls a land), and that has no trigger watching it tap or make mana
+/// (CR 106.12a + CR 605.1b + CR 701.26a), which would put an ability on the
+/// stack or change a life total in the middle of a rehearsal.
+fn clean_practice_land(
+    state: &GameState,
+    land: &crate::game::game_object::GameObject,
+    player: PlayerId,
+) -> bool {
+    crate::game::mana_sources::object_would_add_mana(state, land, player)
+        && !land.trigger_definitions.iter_all().any(|entry| {
+            crate::game::mana_sources::trigger_mode_observes_mana_activation(
+                &entry.definition().mode,
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::scenario::{GameScenario, P0, P1};
+    use crate::types::mana::ManaColor;
+
+    const CITY_OF_BRASS: &str = "Whenever City of Brass becomes tapped, it deals 1 damage to you.\n{T}: Add one mana of any color.";
+    const EXOTIC_ORCHARD: &str =
+        "{T}: Add one mana of any color that a land an opponent controls could produce.";
+    const DUAL: &str = "({T}: Add {U} or {R}.)";
+
+    fn no_setup() -> PracticeSetup<'static> {
+        PracticeSetup {
+            battlefield: &[],
+            hand: &[],
+            lands: 3,
+        }
+    }
+
+    /// Library lands placed top first in the given order: the tap-damage land
+    /// and the opponent-land land precede the dual in deck order.
+    fn library(
+        scenario: &mut GameScenario,
+        with_dual: bool,
+    ) -> (ObjectId, ObjectId, Option<ObjectId>) {
+        let dual = with_dual.then(|| {
+            scenario
+                .add_land_to_library_top(P0, "Volcanic Island")
+                .with_subtypes(vec!["Island", "Mountain"])
+                .from_oracle_text(DUAL)
+                .id()
+        });
+        let orchard = scenario
+            .add_land_to_library_top(P0, "Exotic Orchard")
+            .from_oracle_text(EXOTIC_ORCHARD)
+            .id();
+        let city = scenario
+            .add_land_to_library_top(P0, "City of Brass")
+            .from_oracle_text(CITY_OF_BRASS)
+            .id();
+        (city, orchard, dual)
+    }
+
+    #[test]
+    fn practice_lands_take_a_clean_dual_before_tap_damage_and_opponent_land_lands() {
+        let mut scenario = GameScenario::new();
+        let (city, orchard, dual) = library(&mut scenario, true);
+        let runner = scenario.build();
+        let order = practice_lands(runner.state(), P0, &no_setup());
+        assert_eq!(order, vec![dual.unwrap(), city, orchard]);
+    }
+
+    #[test]
+    fn practice_lands_fall_back_to_unclean_lands_when_no_clean_land_remains() {
+        let mut scenario = GameScenario::new();
+        let (city, orchard, _) = library(&mut scenario, false);
+        let runner = scenario.build();
+        let order = practice_lands(runner.state(), P0, &no_setup());
+        assert_eq!(order, vec![city, orchard]);
+    }
+
+    #[test]
+    fn practice_lands_take_an_opponent_land_land_once_an_opponent_controls_a_land() {
+        let mut scenario = GameScenario::new();
+        let (city, orchard, _) = library(&mut scenario, false);
+        scenario.add_basic_land(P1, ManaColor::Black);
+        let runner = scenario.build();
+        let order = practice_lands(runner.state(), P0, &no_setup());
+        assert_eq!(order, vec![orchard, city]);
+    }
+
+    #[test]
+    fn practice_lands_keep_basic_lands_first() {
+        let mut scenario = GameScenario::new();
+        let (city, orchard, dual) = library(&mut scenario, true);
+        let mountain = scenario
+            .add_land_to_library_top(P0, "Mountain")
+            .as_basic()
+            .with_subtypes(vec!["Mountain"])
+            .id();
+        let runner = scenario.build();
+        let order = practice_lands(runner.state(), P0, &no_setup());
+        assert_eq!(order, vec![mountain, dual.unwrap(), city, orchard]);
+    }
 }

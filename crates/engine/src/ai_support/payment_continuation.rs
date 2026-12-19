@@ -6,24 +6,33 @@
 //! only after bounded reducer simulation reaches the matching root's real stack
 //! finalization.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ai_support::candidate_actions;
 use crate::ai_support::candidates::suspend_payment_candidates_are_exhaustive;
 use crate::game::casting::{pending_suspend, suspend_cost_destination};
 use crate::game::engine::{apply_as_current_for_simulation, apply_interaction_for_simulation};
+use crate::game::game_object::GameObject;
+use crate::game::mana_payment::ShardRequirement;
+use crate::types::ability::{
+    AbilityCost, AbilityDefinition, AbilityKind, DelayedTriggerCondition, Effect, ManaProduction,
+    QuantityExpr, SacrificeCost, TargetFilter,
+};
 use crate::types::actions::GameAction;
+use crate::types::card_type::CoreType;
 use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
-    CastOfferKind, CollectEvidenceResume, CostResume, DeferredLifeCostResume, GameState,
-    ManaAbilityCostCursor, ManaAbilityResume, ManaChoiceContext, NamedChoiceSource, PendingCast,
-    PendingCastOwner, PendingCostMoveCompletion, PendingCostMoveResume, PendingManaAbility,
-    StackEntryKind, WaitingFor,
+    AssistState, CastOfferKind, CastingVariant, CollectEvidenceResume, CostResume,
+    DeferredLifeCostResume, GameState, ManaAbilityCostCursor, ManaAbilityResume, ManaChoice,
+    ManaChoiceContext, NamedChoiceSource, PendingCast, PendingCastOwner, PendingCostMoveCompletion,
+    PendingCostMoveResume, PendingManaAbility, StackEntryKind, WaitingFor,
 };
 use crate::types::identifiers::{CardId, ObjectId, ObjectIncarnationRef};
+use crate::types::mana::{ManaCost, ManaCostShard, ManaSourceOutput, ManaSourcePenalty, ManaType};
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
+use crate::types::ReplacementEvent;
 
 /// Maximum non-cancellation roots the bounded batch can safely enumerate.
 pub const PAYMENT_CONTINUATION_MAX_ROOTS: usize = 64;
@@ -835,9 +844,25 @@ fn witness_payment_continuations_inner(
             }
         };
 
+    let pruning = PaymentPruning::capture(state, &root);
+    // An AI decision defers the lane of a root whose source can never help pay
+    // (a dead source) or that activates a source interchangeable with an
+    // earlier root's: once another lane is certified, replaying that lane's
+    // path from the deferred root's own successor certifies it in a few
+    // reducer steps, and only a failed replay searches its lane.
+    let defer_roots = matches!(policy, SearchPolicy::EveryRoot)
+        && !partial_direct_payment_search
+        && pruning.is_some()
+        && matches!(state.waiting_for, WaitingFor::ManaPayment { .. });
+
     let mut attempts = 0;
     let mut successors = empty();
     let mut queue = VecDeque::new();
+    let mut deferred: Vec<WitnessNode> = Vec::new();
+    let mut searched_root_steps: Vec<GameAction> = Vec::new();
+    let mut visited = VisitedPureStates::default();
+    // Each certified lane's whole path, its root action first.
+    let mut certified_paths: Vec<Vec<GameAction>> = Vec::new();
     for (index, action) in order {
         if attempts == attempt_budget {
             return (
@@ -865,6 +890,7 @@ fn witness_payment_continuations_inner(
         }
         if !root_present(&successor, &root) {
             if finalized_root_matches(&successor, &root, &baseline, &result.events) {
+                certified_paths.push(vec![action.clone()]);
                 successors[index] = Some(AcceptedPaymentSuccessor {
                     action: action.clone(),
                     state: successor,
@@ -894,7 +920,10 @@ fn witness_payment_continuations_inner(
             classify_payment_continuation(&successor),
             PaymentContinuationState::Affiliated(ref current_root) if current_root == &root
         ) {
-            queue.push_back(WitnessNode {
+            let steps = pruning
+                .as_ref()
+                .and_then(|pruning| pruning.root_steps(state, action));
+            let node = WitnessNode {
                 root_index: index,
                 root_action: action.clone(),
                 root_successor: successor.clone(),
@@ -902,53 +931,205 @@ fn witness_payment_continuations_inner(
                 state: successor,
                 events: result.events,
                 remaining_actions: None,
-            });
+                path: Vec::new(),
+                steps,
+            };
+            visited.first_visit(&node);
+            match pruning.as_ref().filter(|_| defer_roots) {
+                Some(pruning) if pruning.source_is_dead(state, action) => deferred.push(node),
+                Some(pruning) if pure_step_mana_types(state, pruning.payer, action).is_some() => {
+                    let canonical = pruning.canonical_step(action);
+                    if canonical != *action && searched_root_steps.contains(&canonical) {
+                        deferred.push(node);
+                    } else {
+                        searched_root_steps.push(canonical);
+                        queue.push_back(node);
+                    }
+                }
+                _ => queue.push_back(node),
+            }
         } else {
             unexplored = true;
         }
     }
 
-    while let Some(mut node) = queue.pop_front() {
-        let Some(next_action) = node.next_action(suspend_offer.then_some(&mut unexplored)) else {
-            continue;
-        };
-        if attempts == attempt_budget {
-            return (
-                indeterminate_batch(
-                    PaymentContinuationIndeterminate::AttemptBudgetExhausted,
-                    successors,
+    loop {
+        while let Some(mut node) = queue.pop_front() {
+            // An AI decision needs one certificate per root: a certified lane's
+            // other branches can add nothing.
+            if matches!(policy, SearchPolicy::EveryRoot) && successors[node.root_index].is_some() {
+                continue;
+            }
+            let Some(next_action) =
+                node.next_action(suspend_offer.then_some(&mut unexplored), pruning.as_ref())
+            else {
+                continue;
+            };
+            if attempts == attempt_budget {
+                return (
+                    indeterminate_batch(
+                        PaymentContinuationIndeterminate::AttemptBudgetExhausted,
+                        successors,
+                        attempts,
+                        counters,
+                    ),
                     attempts,
-                    counters,
-                ),
-                attempts,
-            );
-        }
-        attempts += 1;
-        #[cfg(feature = "test-support")]
-        if let Some(counters) = &mut counters {
-            counters.continuation_applies += 1;
-        }
-        let mut next_state = node.state.clone();
-        let result = apply_as_current_for_simulation(&mut next_state, next_action);
+                );
+            }
+            attempts += 1;
+            #[cfg(feature = "test-support")]
+            if let Some(counters) = &mut counters {
+                counters.continuation_applies += 1;
+            }
+            let mut next_state = node.state.clone();
+            let result = apply_as_current_for_simulation(&mut next_state, next_action.clone());
 
-        // One continuation action per dequeue gives every root (and every
-        // forked descendant) a turn before a high-branching lane can spend a
-        // second reducer attempt.
-        if node.has_remaining_actions() {
-            queue.push_back(node.clone());
+            // One continuation action per dequeue gives every root (and every
+            // forked descendant) a turn before a high-branching lane can spend a
+            // second reducer attempt.
+            if node.has_remaining_actions() {
+                queue.push_back(node.clone());
+            }
+
+            let Ok(result) = result else {
+                continue;
+            };
+            if information_unsafe(&node.state, &next_state, &result.events) {
+                unexplored = true;
+                continue;
+            }
+            let mut events = node.events.clone();
+            events.extend(result.events);
+            if !root_present(&next_state, &root) {
+                if finalized_root_matches(&next_state, &root, &baseline, &events) {
+                    let mut path = vec![node.root_action.clone()];
+                    path.extend(node.path.iter().cloned());
+                    path.push(next_action);
+                    certified_paths.push(path);
+                    successors[node.root_index] = Some(AcceptedPaymentSuccessor {
+                        action: node.root_action,
+                        state: node.root_successor,
+                        step: PaymentContinuationStep::Continues,
+                        trace: WitnessedStepTrace {
+                            events: node.root_events,
+                            deferred_triggers_before: state.deferred_triggers.len(),
+                        },
+                    });
+                    if let SearchPolicy::AnyRoot { .. } = policy {
+                        return (
+                            indeterminate_batch(
+                                PaymentContinuationIndeterminate::StoppedAtFirstCompletion,
+                                successors,
+                                attempts,
+                                counters,
+                            ),
+                            attempts,
+                        );
+                    }
+                    if partial_direct_payment_search {
+                        #[cfg(feature = "test-support")]
+                        if let Some(counters) = &mut counters {
+                            counters.total_attempts = attempts;
+                        }
+                        return (
+                            PaymentContinuationBatch {
+                                status: PaymentContinuationBatchStatus::Indeterminate(
+                                    PaymentContinuationIndeterminate::PartialDirectPaymentSearch,
+                                ),
+                                successors,
+                            },
+                            attempts,
+                        );
+                    }
+                } else {
+                    unexplored = true;
+                }
+                continue;
+            }
+            if matches!(
+                classify_payment_continuation(&next_state),
+                PaymentContinuationState::Affiliated(ref current_root) if current_root == &root
+            ) {
+                let steps = pruning
+                    .as_ref()
+                    .and_then(|pruning| pruning.child_steps(&node, &next_action));
+                let mut path = node.path.clone();
+                path.push(next_action);
+                let child = WitnessNode {
+                    root_index: node.root_index,
+                    root_action: node.root_action,
+                    root_successor: node.root_successor,
+                    root_events: node.root_events,
+                    state: next_state,
+                    events,
+                    remaining_actions: None,
+                    path,
+                    steps,
+                };
+                if !visited.first_visit(&child) {
+                    continue;
+                }
+                if partial_direct_payment_search || matches!(policy, SearchPolicy::AnyRoot { .. }) {
+                    queue.push_front(child);
+                } else {
+                    queue.push_back(child);
+                }
+            } else {
+                unexplored = true;
+            }
         }
 
-        let Ok(result) = result else {
-            continue;
-        };
-        if information_unsafe(&node.state, &next_state, &result.events) {
-            unexplored = true;
-            continue;
+        if deferred.is_empty() {
+            break;
         }
-        let mut events = node.events.clone();
-        events.extend(result.events);
-        if !root_present(&next_state, &root) {
-            if finalized_root_matches(&next_state, &root, &baseline, &events) {
+        // Certify each deferred root by replaying the shortest certified path
+        // from its own successor; a root the replay doesn't finish is searched.
+        let shortest = certified_paths
+            .iter()
+            .min_by_key(|path| path.len())
+            .cloned();
+        for node in std::mem::take(&mut deferred) {
+            let Some(path) = &shortest else {
+                queue.push_back(node);
+                continue;
+            };
+            let mut current = node.state.clone();
+            let mut events = node.events.clone();
+            let mut certified = false;
+            for action in path {
+                if attempts == attempt_budget {
+                    return (
+                        indeterminate_batch(
+                            PaymentContinuationIndeterminate::AttemptBudgetExhausted,
+                            successors,
+                            attempts,
+                            counters,
+                        ),
+                        attempts,
+                    );
+                }
+                attempts += 1;
+                #[cfg(feature = "test-support")]
+                if let Some(counters) = &mut counters {
+                    counters.continuation_applies += 1;
+                }
+                let Ok(result) = apply_as_current_for_simulation(&mut current, action.clone())
+                else {
+                    break;
+                };
+                events.extend(result.events);
+                if !root_present(&current, &root) {
+                    certified = finalized_root_matches(&current, &root, &baseline, &events);
+                    break;
+                }
+                if !matches!(
+                    classify_payment_continuation(&current),
+                    PaymentContinuationState::Affiliated(ref current_root) if current_root == &root
+                ) {
+                    break;
+                }
+            }
+            if certified {
                 successors[node.root_index] = Some(AcceptedPaymentSuccessor {
                     action: node.root_action,
                     state: node.root_successor,
@@ -958,57 +1139,9 @@ fn witness_payment_continuations_inner(
                         deferred_triggers_before: state.deferred_triggers.len(),
                     },
                 });
-                if let SearchPolicy::AnyRoot { .. } = policy {
-                    return (
-                        indeterminate_batch(
-                            PaymentContinuationIndeterminate::StoppedAtFirstCompletion,
-                            successors,
-                            attempts,
-                            counters,
-                        ),
-                        attempts,
-                    );
-                }
-                if partial_direct_payment_search {
-                    #[cfg(feature = "test-support")]
-                    if let Some(counters) = &mut counters {
-                        counters.total_attempts = attempts;
-                    }
-                    return (
-                        PaymentContinuationBatch {
-                            status: PaymentContinuationBatchStatus::Indeterminate(
-                                PaymentContinuationIndeterminate::PartialDirectPaymentSearch,
-                            ),
-                            successors,
-                        },
-                        attempts,
-                    );
-                }
             } else {
-                unexplored = true;
+                queue.push_back(node);
             }
-            continue;
-        }
-        if matches!(
-            classify_payment_continuation(&next_state),
-            PaymentContinuationState::Affiliated(ref current_root) if current_root == &root
-        ) {
-            let child = WitnessNode {
-                root_index: node.root_index,
-                root_action: node.root_action,
-                root_successor: node.root_successor,
-                root_events: node.root_events,
-                state: next_state,
-                events,
-                remaining_actions: None,
-            };
-            if partial_direct_payment_search || matches!(policy, SearchPolicy::AnyRoot { .. }) {
-                queue.push_front(child);
-            } else {
-                queue.push_back(child);
-            }
-        } else {
-            unexplored = true;
         }
     }
 
@@ -1058,6 +1191,12 @@ struct WitnessNode {
     state: GameState,
     events: Vec<GameEvent>,
     remaining_actions: Option<(Vec<GameAction>, usize)>,
+    /// The continuation actions applied after the root action.
+    path: Vec<GameAction>,
+    /// When every step from the decision is pure ([`PaymentPruning`]), those
+    /// steps with their sources canonical, each activation followed by its
+    /// color choice; `None` once a step isn't.
+    steps: Option<Vec<Vec<GameAction>>>,
 }
 
 fn payment_action_priority(action: &GameAction) -> u8 {
@@ -1071,7 +1210,11 @@ fn payment_action_priority(action: &GameAction) -> u8 {
 }
 
 impl WitnessNode {
-    fn next_action(&mut self, unexplored: Option<&mut bool>) -> Option<GameAction> {
+    fn next_action(
+        &mut self,
+        unexplored: Option<&mut bool>,
+        pruning: Option<&PaymentPruning>,
+    ) -> Option<GameAction> {
         if self.remaining_actions.is_none() {
             // The reducer below remains the legality authority. Reusing the
             // raw engine candidate domain avoids first simulating every broad
@@ -1084,9 +1227,14 @@ impl WitnessNode {
             if let Some(unexplored) = unexplored {
                 *unexplored |= !suspend_payment_candidates_are_exhaustive(&self.state, &actions);
             }
+            if let Some(pruning) = pruning.filter(|_| self.steps.is_some()) {
+                actions = pruning.prune_children(&self.state, actions);
+            }
+            let order = ChildOrder::of(&self.state);
             actions.sort_by(|left, right| {
                 payment_action_priority(left)
                     .cmp(&payment_action_priority(right))
+                    .then_with(|| order.rank(left).cmp(&order.rank(right)))
                     .then_with(|| left.cmp_stable(right))
             });
             self.remaining_actions = Some((actions, 0));
@@ -1766,6 +1914,779 @@ fn pending_matches_root(pending: &PendingCast, root: &PaymentContinuationRoot) -
     }
 }
 
+/// What a payment search may assume about the mana its steps add, read once
+/// from the decision's state. [`PaymentPruning::capture`] checks every
+/// assumption the pruning rests on; any doubt leaves the search exhaustive.
+///
+/// A step is *pure* when it activates a mana ability whose only costs are
+/// `{T}` and sacrificing its own source, whose only effect is adding mana, and
+/// that nothing on the battlefield watches (or its color choice that finishes
+/// such an activation). A pure step touches its own source and its
+/// controller's mana pool and nothing else, so pure steps commute, and one
+/// whose mana can pay nothing still owed can be dropped from any path that
+/// finalizes the payment: the path without it finalizes too.
+#[derive(Debug, Clone)]
+struct PaymentPruning {
+    payer: PlayerId,
+    /// CR 107.4a + CR 107.4e: the mana types that can pay a symbol of the
+    /// locked spell cost or a mana symbol in the cost of one of the payer's
+    /// mana abilities. Neither holds a generic symbol, or there would be no
+    /// pruning: any mana pays generic mana (CR 107.4b).
+    useful: Vec<ManaType>,
+    /// The mana the locked cost takes, when each of its symbols takes exactly
+    /// one mana and nothing but mana pays any of them.
+    owed: Option<u32>,
+    /// Each interchangeable mana source mapped to the lowest id of its class.
+    classes: HashMap<ObjectId, ObjectId>,
+}
+
+impl PaymentPruning {
+    /// The pruning assumptions for the spell payment at `state`, or `None` when
+    /// one fails:
+    /// - the decision is the ordinary mana window of a spell's cast, paid by
+    ///   its caster alone, with no tap-payment mode (Convoke, Improvise,
+    ///   Delve: CR 702.51a, CR 702.126a, CR 702.66a) and no permission to
+    ///   spend mana as though it were another type (CR 609.4b);
+    /// - the locked cost has no generic part and no symbol other than colored,
+    ///   colorless, hybrid, and Phyrexian ones (CR 107.4);
+    /// - no replacement effect modifies mana production (CR 106.12b +
+    ///   CR 614.1a), and no trigger watches tapping or mana (CR 106.12a +
+    ///   CR 605.1b + CR 701.26a), on the battlefield, in the command zone, or
+    ///   as a delayed trigger;
+    /// - each of the payer's mana abilities pays only with `{T}`, sacrifices,
+    ///   discards, life, and mana that has no generic part, so tapping a source
+    ///   or adding mana changes no other activation's cost.
+    fn capture(state: &GameState, root: &PaymentContinuationRoot) -> Option<Self> {
+        let PaymentContinuationRoot::Spell {
+            object_id, payer, ..
+        } = root
+        else {
+            return None;
+        };
+        if state.pending_deferred_life_cost_resume.is_some()
+            || state.pending_cost_move_resume.is_some()
+            || !pruning_window(state, *payer)
+        {
+            return None;
+        }
+        let pending = state.pending_cast.as_deref()?;
+        if pending.object_id != *object_id
+            || pending.activation_ability_index.is_some()
+            || !matches!(
+                pending.assist_state,
+                AssistState::NotOffered | AssistState::Offered
+            )
+            || crate::game::casting::spell_has_delve_payment_for(
+                state,
+                *payer,
+                pending.object_id,
+                pending.casting_variant == CastingVariant::Fuse,
+            )
+            || crate::game::casting::pending_cast_has_mana_spend_permission(state, *payer)
+        {
+            return None;
+        }
+        let ManaCost::Cost { shards, generic: 0 } = &pending.cost else {
+            return None;
+        };
+        let mut useful = Vec::new();
+        for shard in shards {
+            add_shard_mana_types(*shard, &mut useful)?;
+        }
+        if mana_observed_or_replaced(state) {
+            return None;
+        }
+        for &id in &state.battlefield {
+            let Some(object) = state.objects.get(&id) else {
+                continue;
+            };
+            if object.controller != *payer {
+                continue;
+            }
+            for ability in object.abilities.iter().filter(|ability| {
+                ability.kind == AbilityKind::Activated
+                    && crate::types::ability::is_mana_ability(ability)
+            }) {
+                if let Some(cost) = &ability.cost {
+                    add_activation_cost_mana_types(cost, &mut useful)?;
+                }
+            }
+        }
+        let owed = (shards.iter().all(|shard| {
+            !crate::game::mana_payment::is_native_phyrexian_shard(*shard)
+                && !matches!(
+                    crate::game::mana_payment::shard_to_mana_type(*shard),
+                    ShardRequirement::HybridPhyrexian(..)
+                )
+        }) && crate::game::static_abilities::player_life_payment_colors(state, *payer)
+            .is_empty())
+        .then_some(shards.len() as u32);
+        Some(Self {
+            payer: *payer,
+            useful,
+            owed,
+            classes: interchangeable_mana_sources(state, *payer),
+        })
+    }
+
+    fn useful(&self, types: &[ManaType]) -> bool {
+        types
+            .iter()
+            .any(|mana_type| self.useful.contains(mana_type))
+    }
+
+    /// The children of a node on a pure path, less those that cannot help:
+    /// none at all when even every useful mana the payer could still make
+    /// falls short of the cost (CR 601.2h: partial payments are not allowed);
+    /// otherwise every pure step whose mana can pay nothing still owed, every
+    /// color choice of such mana (CR 106.1b + CR 107.4a), and every activation
+    /// of a source interchangeable with an earlier child's.
+    fn prune_children(&self, state: &GameState, actions: Vec<GameAction>) -> Vec<GameAction> {
+        if !pruning_window(state, self.payer) {
+            return actions;
+        }
+        if matches!(state.waiting_for, WaitingFor::ManaPayment { .. })
+            && self
+                .owed
+                .zip(self.useful_supply(state))
+                .is_some_and(|(owed, supply)| supply < owed)
+        {
+            return Vec::new();
+        }
+        let mut kept = Vec::with_capacity(actions.len());
+        let mut sources: Vec<GameAction> = Vec::new();
+        for action in actions {
+            if let GameAction::ChooseManaColor { choice, .. } = &action {
+                if !self.useful(&mana_choice_types(choice)) {
+                    continue;
+                }
+            }
+            if let Some(types) = pure_step_mana_types(state, self.payer, &action) {
+                if !self.useful(&types) {
+                    continue;
+                }
+                let canonical = self.canonical_step(&action);
+                if sources.contains(&canonical) {
+                    continue;
+                }
+                sources.push(canonical);
+            }
+            kept.push(action);
+        }
+        kept
+    }
+
+    /// `action` with its source replaced by the lowest id of its
+    /// interchangeable class, so activations of interchangeable sources
+    /// compare equal.
+    fn canonical_step(&self, action: &GameAction) -> GameAction {
+        let mut canonical = action.clone();
+        match &mut canonical {
+            GameAction::TapLandForMana { selection } => {
+                if let Some(class) = self.classes.get(&selection.source.object_id) {
+                    selection.source = ObjectIncarnationRef {
+                        object_id: *class,
+                        incarnation: 0,
+                    };
+                }
+            }
+            GameAction::ActivateAbility { source_id, .. } => {
+                if let Some(class) = self.classes.get(source_id) {
+                    *source_id = *class;
+                }
+            }
+            _ => {}
+        }
+        canonical
+    }
+
+    /// An upper bound on the useful mana the payer can have: the useful mana
+    /// in their pool, and for each of their sources the most its `{T}`
+    /// abilities could add (CR 118.3: they share the one tap) plus what each
+    /// of its abilities that sacrifices the source without tapping it could
+    /// add, counting only abilities that can add a useful type. `None` when a
+    /// mana ability can be activated more than once (no `{T}` and no
+    /// sacrifice of its source) or adds an amount that isn't fixed.
+    fn useful_supply(&self, state: &GameState) -> Option<u32> {
+        let player = state.players.iter().find(|seat| seat.id == self.payer)?;
+        let mut supply = player
+            .mana_pool
+            .count_where(|unit| self.useful.contains(&unit.color)) as u32;
+        for &id in &state.battlefield {
+            let Some(object) = state.objects.get(&id) else {
+                continue;
+            };
+            if object.controller != self.payer {
+                continue;
+            }
+            // CR 305.6: a land of a basic land type has its intrinsic ability.
+            let mut most_from_tap = u32::from(
+                object.card_types.core_types.contains(&CoreType::Land)
+                    && object.card_types.subtypes.iter().any(|subtype| {
+                        crate::game::mana_payment::land_subtype_to_mana_type(subtype)
+                            .is_some_and(|mana_type| self.useful.contains(&mana_type))
+                    }),
+            );
+            let mut from_sacrifice = 0;
+            for ability in object.abilities.iter().filter(|ability| {
+                ability.kind == AbilityKind::Activated
+                    && crate::types::ability::is_mana_ability(ability)
+            }) {
+                let Effect::Mana { produced, .. } = &*ability.effect else {
+                    return None;
+                };
+                let taps = crate::types::ability::cost_has_component(&ability.cost, |cost| {
+                    matches!(cost, AbilityCost::Tap)
+                });
+                let sacrifices_source =
+                    crate::types::ability::cost_has_component(&ability.cost, |cost| {
+                        matches!(
+                            cost,
+                            AbilityCost::Sacrifice(SacrificeCost {
+                                target: TargetFilter::SelfRef,
+                                ..
+                            })
+                        )
+                    });
+                if (!taps && !sacrifices_source)
+                    || ability.sub_ability.is_some()
+                    || ability.else_ability.is_some()
+                {
+                    return None;
+                }
+                let count = fixed_mana_count(produced)?;
+                let types = crate::game::mana_sources::mana_options_from_production(
+                    state, self.payer, id, produced,
+                );
+                if !self.useful(&types) {
+                    continue;
+                }
+                if taps {
+                    most_from_tap = most_from_tap.max(count);
+                } else {
+                    from_sacrifice += count;
+                }
+            }
+            if object.tapped {
+                most_from_tap = 0;
+            }
+            supply += most_from_tap + from_sacrifice;
+        }
+        Some(supply)
+    }
+
+    /// Whether every mana ability of `action`'s source is pure and adds no
+    /// useful mana, so the source can never help pay: tapping it changes
+    /// nothing the payment depends on.
+    fn source_is_dead(&self, state: &GameState, action: &GameAction) -> bool {
+        let source = match action {
+            GameAction::TapLandForMana { selection } => selection.source.object_id,
+            GameAction::ActivateAbility { source_id, .. } => *source_id,
+            _ => return false,
+        };
+        let Some(object) = state.objects.get(&source) else {
+            return false;
+        };
+        if pure_step_mana_types(state, self.payer, action).is_none() {
+            return false;
+        }
+        let intrinsic: Vec<ManaType> = if object.card_types.core_types.contains(&CoreType::Land) {
+            object
+                .card_types
+                .subtypes
+                .iter()
+                .filter_map(|subtype| crate::game::mana_payment::land_subtype_to_mana_type(subtype))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        !self.useful(&intrinsic)
+            && object
+                .abilities
+                .iter()
+                .filter(|ability| {
+                    ability.kind == AbilityKind::Activated
+                        && crate::types::ability::is_mana_ability(ability)
+                })
+                .all(|ability| {
+                    pure_mana_ability(ability)
+                        && match &*ability.effect {
+                            Effect::Mana { produced, .. } => !self.useful(
+                                &crate::game::mana_sources::mana_options_from_production(
+                                    state, self.payer, source, produced,
+                                ),
+                            ),
+                            _ => false,
+                        }
+                })
+    }
+}
+
+/// The payment windows pruning reads: the spell's own mana window, and a color
+/// choice of a mana ability activated in it.
+fn pruning_window(state: &GameState, payer: PlayerId) -> bool {
+    match &state.waiting_for {
+        WaitingFor::ManaPayment {
+            player,
+            convoke_mode: None,
+        } => *player == payer,
+        WaitingFor::ChooseManaColor {
+            player,
+            context: ManaChoiceContext::ManaAbility(pending),
+            ..
+        } => {
+            *player == payer
+                && pending.player == payer
+                && matches!(
+                    pending.resume,
+                    ManaAbilityResume::ManaPayment {
+                        convoke_mode: None,
+                        ..
+                    }
+                )
+        }
+        _ => false,
+    }
+}
+
+/// CR 106.12a + CR 106.12b + CR 605.1b + CR 614.1a: whether anything can
+/// change what activating a mana ability does: a replacement effect that
+/// modifies mana production, or a trigger that watches tapping or mana, on a
+/// permanent, in the command zone, or as a delayed trigger.
+fn mana_observed_or_replaced(state: &GameState) -> bool {
+    let watches = |trigger: &crate::types::ability::TriggerDefinition| {
+        crate::game::mana_sources::trigger_mode_observes_mana_activation(&trigger.mode)
+    };
+    state
+        .battlefield
+        .iter()
+        .chain(state.command_zone.iter())
+        .filter_map(|id| state.objects.get(id))
+        .any(|object| {
+            object
+                .trigger_definitions
+                .iter_all()
+                .any(|entry| watches(entry.definition()))
+                || object
+                    .replacement_definitions
+                    .iter_all()
+                    .any(|replacement| replacement.event == ReplacementEvent::ProduceMana)
+        })
+        || state
+            .delayed_triggers
+            .iter()
+            .any(|delayed| match &delayed.condition {
+                DelayedTriggerCondition::WheneverEvent { trigger, .. } => watches(trigger),
+                DelayedTriggerCondition::WhenNextEvent {
+                    trigger,
+                    or_trigger,
+                    ..
+                } => watches(trigger) || or_trigger.as_deref().is_some_and(watches),
+                _ => false,
+            })
+}
+
+/// CR 107.4a + CR 107.4e + CR 107.4f + CR 107.4h: add the mana types that can
+/// pay `shard` with mana, or `None` for a symbol whose payment isn't one mana
+/// of a listed type (generic halves, snow, `{X}`, and the like).
+fn add_shard_mana_types(shard: ManaCostShard, useful: &mut Vec<ManaType>) -> Option<()> {
+    let types: &[ManaType] = match crate::game::mana_payment::shard_to_mana_type(shard) {
+        ShardRequirement::Single(mana_type) | ShardRequirement::Phyrexian(mana_type) => {
+            &[mana_type]
+        }
+        ShardRequirement::Hybrid(first, second)
+        | ShardRequirement::HybridPhyrexian(first, second) => &[first, second],
+        ShardRequirement::ColorlessHybrid(color) => &[ManaType::Colorless, color],
+        ShardRequirement::TwoGenericHybrid(_)
+        | ShardRequirement::TwoGenericHybridPhyrexian(_)
+        | ShardRequirement::Snow
+        | ShardRequirement::TwoOrMoreColorSource
+        | ShardRequirement::X => return None,
+    };
+    for mana_type in types {
+        if !useful.contains(mana_type) {
+            useful.push(*mana_type);
+        }
+    }
+    Some(())
+}
+
+/// Add the mana types that can pay the mana in a mana ability's `cost`, or
+/// `None` when that cost can take mana of any type (a generic part) or can
+/// use another permanent's state (tapping or untapping another permanent, or
+/// sacrificing one that isn't the source).
+fn add_activation_cost_mana_types(cost: &AbilityCost, useful: &mut Vec<ManaType>) -> Option<()> {
+    match cost {
+        AbilityCost::Composite { costs } => {
+            for cost in costs {
+                add_activation_cost_mana_types(cost, useful)?;
+            }
+            Some(())
+        }
+        AbilityCost::Mana {
+            cost: ManaCost::Cost { shards, generic: 0 },
+        } => {
+            for shard in shards {
+                add_shard_mana_types(*shard, useful)?;
+            }
+            Some(())
+        }
+        AbilityCost::Mana {
+            cost: ManaCost::NoCost,
+        }
+        | AbilityCost::Tap
+        | AbilityCost::Discard { .. }
+        | AbilityCost::PayLife { .. }
+        | AbilityCost::Sacrifice(SacrificeCost {
+            target: TargetFilter::SelfRef,
+            ..
+        }) => Some(()),
+        _ => None,
+    }
+}
+
+/// CR 605.1a: a mana ability whose only costs are `{T}` and sacrificing its
+/// own source, whose only effect adds mana, and that harms no one.
+fn pure_mana_ability(ability: &AbilityDefinition) -> bool {
+    ability.kind == AbilityKind::Activated
+        && crate::types::ability::is_mana_ability(ability)
+        && matches!(&*ability.effect, Effect::Mana { .. })
+        && ability.sub_ability.is_none()
+        && ability.else_ability.is_none()
+        && ability
+            .cost
+            .as_ref()
+            .is_some_and(crate::game::mana_abilities::cost_component_choice_free)
+        && matches!(
+            crate::game::mana_sources::mana_ability_penalty(ability),
+            ManaSourcePenalty::None | ManaSourcePenalty::Sacrifices
+        )
+}
+
+/// The mana types a pure step can add, or `None` when `action` isn't a pure
+/// step: a `{T}`/self-sacrifice mana ability of a permanent `payer` controls,
+/// adding mana and nothing else. CR 305.6: a land's intrinsic ability is pure.
+fn pure_step_mana_types(
+    state: &GameState,
+    payer: PlayerId,
+    action: &GameAction,
+) -> Option<Vec<ManaType>> {
+    let (source, ability_index) = match action {
+        GameAction::TapLandForMana { selection } => {
+            if !selection.taps_for_mana.is_empty() {
+                return None;
+            }
+            (selection.source.object_id, selection.ability_index)
+        }
+        GameAction::ActivateAbility {
+            source_id,
+            ability_index,
+            ..
+        } => (*source_id, Some(*ability_index)),
+        _ => return None,
+    };
+    let object = state.objects.get(&source)?;
+    if object.zone != Zone::Battlefield || object.controller != payer {
+        return None;
+    }
+    let Some(index) = ability_index else {
+        return match action {
+            GameAction::TapLandForMana { selection } => Some(
+                selection
+                    .atomic_combination
+                    .clone()
+                    .unwrap_or_else(|| vec![selection.mana_type]),
+            ),
+            _ => None,
+        };
+    };
+    let ability = object.abilities.get(index)?;
+    if !pure_mana_ability(ability) {
+        return None;
+    }
+    let Effect::Mana { produced, .. } = &*ability.effect else {
+        return None;
+    };
+    Some(match action {
+        GameAction::TapLandForMana { selection }
+            if matches!(selection.output, ManaSourceOutput::Concrete(_)) =>
+        {
+            selection
+                .atomic_combination
+                .clone()
+                .unwrap_or_else(|| vec![selection.mana_type])
+        }
+        _ => {
+            crate::game::mana_sources::mana_options_from_production(state, payer, source, produced)
+        }
+    })
+}
+
+fn mana_choice_types(choice: &ManaChoice) -> Vec<ManaType> {
+    match choice {
+        ManaChoice::SingleColor(mana_type) => vec![*mana_type],
+        ManaChoice::Combination(types) => types.clone(),
+    }
+}
+
+/// The amount of mana `produced` adds, when it is fixed.
+fn fixed_mana_count(produced: &ManaProduction) -> Option<u32> {
+    let fixed = |count: &QuantityExpr| match count {
+        QuantityExpr::Fixed { value } => u32::try_from(*value).ok(),
+        _ => None,
+    };
+    match produced {
+        ManaProduction::Fixed { colors, .. } => Some(colors.len() as u32),
+        ManaProduction::Mixed {
+            colorless_count,
+            colors,
+        } => Some(colorless_count + colors.len() as u32),
+        ManaProduction::Colorless { count }
+        | ManaProduction::AnyOneColor { count, .. }
+        | ManaProduction::AnyCombination { count, .. }
+        | ManaProduction::ChosenColor { count, .. } => fixed(count),
+        _ => None,
+    }
+}
+
+/// Mana sources `payer` controls that no game rule can tell apart: same
+/// name, same characteristics and state as one another, untapped, with no
+/// counters, attachments, or pairing, and named by nothing else the payment
+/// can read (the spell being cast, the stack, a delayed trigger, a
+/// continuous effect, a mana pool, a resumable payment). Each maps to the
+/// lowest id of its class; a source with no twin maps to itself.
+fn interchangeable_mana_sources(state: &GameState, payer: PlayerId) -> HashMap<ObjectId, ObjectId> {
+    let referenced = referenced_object_numbers(state);
+    let mut ids: Vec<ObjectId> = state.battlefield.iter().copied().collect();
+    ids.sort_unstable();
+    let mut representatives: Vec<ObjectId> = Vec::new();
+    let mut classes = HashMap::new();
+    for id in ids {
+        let Some(object) = state.objects.get(&id) else {
+            continue;
+        };
+        if object.controller != payer
+            || object.tapped
+            || object.face_down
+            || !object.counters.is_empty()
+            || !object.attachments.is_empty()
+            || object.attached_to.is_some()
+            || object.paired_with.is_some()
+            || referenced.contains(&id.0)
+            || object.abilities.iter().any(|ability| {
+                !ability.activation_restrictions.is_empty() || ability.condition.is_some()
+            })
+        {
+            continue;
+        }
+        let representative = representatives
+            .iter()
+            .copied()
+            .find(|candidate| same_but_for_identity(&state.objects[candidate], object))
+            .unwrap_or_else(|| {
+                representatives.push(id);
+                id
+            });
+        classes.insert(id, representative);
+    }
+    classes
+}
+
+/// Whether `object` equals `representative` once its identity (object and
+/// card ids, timestamp, incarnation) is set to the representative's.
+fn same_but_for_identity(representative: &GameObject, object: &GameObject) -> bool {
+    if representative.name != object.name {
+        return false;
+    }
+    let mut renamed = object.clone();
+    renamed.id = representative.id;
+    renamed.card_id = representative.card_id;
+    renamed.timestamp = representative.timestamp;
+    renamed.incarnation = representative.incarnation;
+    renamed == *representative
+}
+
+/// Every number in the parts of `state` that can name an object outside the
+/// object itself and that a payment can read. A false hit only withholds a
+/// source from deduplication.
+fn referenced_object_numbers(state: &GameState) -> HashSet<u64> {
+    fn collect(value: &serde_json::Value, numbers: &mut HashSet<u64>) {
+        match value {
+            serde_json::Value::Number(number) => {
+                if let Some(number) = number.as_u64() {
+                    numbers.insert(number);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| collect(value, numbers))
+            }
+            serde_json::Value::Object(map) => {
+                map.values().for_each(|value| collect(value, numbers))
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
+            }
+        }
+    }
+    let mut numbers = HashSet::new();
+    for value in [
+        serde_json::to_value(&state.pending_cast),
+        serde_json::to_value(&state.stack),
+        serde_json::to_value(&state.delayed_triggers),
+        serde_json::to_value(&state.transient_continuous_effects),
+        serde_json::to_value(&state.waiting_for),
+        serde_json::to_value(&state.lands_tapped_for_mana),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect(&value, &mut numbers);
+    }
+    for seat in &state.players {
+        numbers.extend(seat.mana_pool.shapes().map(|(shape, _)| shape.source_id.0));
+    }
+    numbers
+}
+
+/// The rank of a child in the order a node tries them: a pass that pays the
+/// total cost from the pool first, a color choice of mana still owed next,
+/// and a pass that cannot yet pay last. CR 601.2h: the pass is the payment,
+/// so it is kept even when the pool looks short (it may pay life for
+/// Phyrexian mana, CR 107.4f, or finish through the engine's own source
+/// activations); only its turn moves.
+#[derive(Debug, Clone)]
+struct ChildOrder {
+    pool_pays: bool,
+    owed_types: Vec<ManaType>,
+}
+
+impl ChildOrder {
+    fn of(state: &GameState) -> Self {
+        let payer = state.waiting_for.acting_player();
+        let remaining = payer
+            .and_then(|payer| crate::game::casting::pending_cast_remaining_mana_cost(state, payer));
+        let (pool_pays, owed_types) = match remaining {
+            None => (false, Vec::new()),
+            Some(ManaCost::NoCost) => (true, Vec::new()),
+            Some(ManaCost::Cost { shards, generic }) => {
+                let mut owed = Vec::new();
+                for shard in &shards {
+                    // Ordering only: a symbol paid otherwise adds no type.
+                    let _ = add_shard_mana_types(*shard, &mut owed);
+                }
+                (
+                    generic == 0
+                        && shards.iter().all(|shard| {
+                            crate::game::mana_payment::is_native_phyrexian_shard(*shard)
+                        }),
+                    owed,
+                )
+            }
+            Some(
+                ManaCost::SelfManaCost
+                | ManaCost::SelfManaValue
+                | ManaCost::SelfManaCostReduced { .. },
+            ) => (false, Vec::new()),
+        };
+        Self {
+            pool_pays,
+            owed_types,
+        }
+    }
+
+    fn rank(&self, action: &GameAction) -> u8 {
+        match action {
+            GameAction::PassPriority if self.pool_pays => 0,
+            GameAction::PassPriority => 3,
+            GameAction::ChooseManaColor { choice, .. }
+                if mana_choice_types(choice)
+                    .iter()
+                    .any(|mana_type| self.owed_types.contains(mana_type)) =>
+            {
+                1
+            }
+            _ => 2,
+        }
+    }
+}
+
+impl PaymentPruning {
+    /// The steps of a lane whose root is `action`, taken at the decision
+    /// `state`: a pure step at the spell's mana window, or the color choice
+    /// finishing a pure activation.
+    fn root_steps(&self, state: &GameState, action: &GameAction) -> Option<Vec<Vec<GameAction>>> {
+        if !pruning_window(state, self.payer) {
+            return None;
+        }
+        match &state.waiting_for {
+            WaitingFor::ManaPayment { .. } => {
+                pure_step_mana_types(state, self.payer, action)?;
+                Some(vec![vec![self.canonical_step(action)]])
+            }
+            WaitingFor::ChooseManaColor {
+                context: ManaChoiceContext::ManaAbility(pending),
+                ..
+            } => {
+                let ability = state
+                    .objects
+                    .get(&pending.source_id)?
+                    .abilities
+                    .get(pending.ability_index?)?;
+                pure_mana_ability(ability).then(|| vec![vec![action.clone()]])
+            }
+            _ => None,
+        }
+    }
+
+    /// `node`'s steps followed by `action`, when the path stays pure.
+    fn child_steps(&self, node: &WitnessNode, action: &GameAction) -> Option<Vec<Vec<GameAction>>> {
+        let mut steps = node.steps.clone()?;
+        match action {
+            GameAction::ChooseManaColor { .. } => steps.last_mut()?.push(action.clone()),
+            _ => {
+                pure_step_mana_types(&node.state, self.payer, action)?;
+                steps.push(vec![self.canonical_step(action)]);
+            }
+        }
+        Some(steps)
+    }
+}
+
+/// The pure-step sets each lane has reached at the spell's mana window. Pure
+/// steps commute and interchangeable sources are canonical in them, so two
+/// nodes of one lane with the same set hold the same position up to swapping
+/// interchangeable sources, and the second has nothing new to explore.
+#[derive(Debug, Default)]
+struct VisitedPureStates(Vec<(usize, Vec<Vec<GameAction>>)>);
+
+impl VisitedPureStates {
+    /// `false` when `node`'s lane already reached its pure-step set.
+    fn first_visit(&mut self, node: &WitnessNode) -> bool {
+        let Some(steps) = node.steps.as_ref() else {
+            return true;
+        };
+        if !matches!(node.state.waiting_for, WaitingFor::ManaPayment { .. }) {
+            return true;
+        }
+        let mut key = steps.clone();
+        key.sort_by(|left, right| {
+            left.iter()
+                .zip(right)
+                .map(|(left, right)| left.cmp_stable(right))
+                .find(|ordering| ordering.is_ne())
+                .unwrap_or_else(|| left.len().cmp(&right.len()))
+        });
+        if self
+            .0
+            .iter()
+            .any(|(lane, seen)| *lane == node.root_index && *seen == key)
+        {
+            return false;
+        }
+        self.0.push((node.root_index, key));
+        true
+    }
+}
+
 impl PaymentContinuationRoot {
     fn object_id(&self) -> ObjectId {
         match self {
@@ -1949,5 +2870,325 @@ mod tests {
             classify_payment_continuation(&state),
             PaymentContinuationState::NotAffiliated
         );
+    }
+
+    mod pruning {
+        use super::*;
+        use crate::game::scenario::{GameScenario, P0};
+        use crate::types::mana::ManaColor;
+
+        const TREASURE: &str = "{T}, Sacrifice this artifact: Add one mana of any color.";
+
+        /// The live mana window of a manually paid spell costing `shards`,
+        /// with `board` built first. Returns the state and the board's ids.
+        fn payment_state(
+            shards: Vec<ManaCostShard>,
+            board: impl FnOnce(&mut GameScenario) -> Vec<ObjectId>,
+        ) -> (GameState, Vec<ObjectId>) {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(crate::types::phase::Phase::PreCombatMain);
+            let spell = scenario
+                .add_spell_to_hand_from_oracle(P0, "Witness Spell", true, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost { shards, generic: 0 })
+                .id();
+            let ids = board(&mut scenario);
+            let mut runner = scenario.build();
+            let card_id = runner.state().objects[&spell].card_id;
+            runner
+                .act(GameAction::CastSpell {
+                    object_id: spell,
+                    card_id,
+                    targets: Vec::new(),
+                    payment_mode: crate::types::game_state::CastPaymentMode::Manual,
+                })
+                .expect("the manual cast reaches its mana window");
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::ManaPayment { .. }
+            ));
+            (runner.state().clone(), ids)
+        }
+
+        fn capture(state: &GameState) -> Option<PaymentPruning> {
+            let PaymentContinuationState::Affiliated(root) = classify_payment_continuation(state)
+            else {
+                panic!("the mana window is an affiliated payment");
+            };
+            PaymentPruning::capture(state, &root)
+        }
+
+        fn candidates(state: &GameState) -> Vec<GameAction> {
+            candidate_actions(state)
+                .into_iter()
+                .map(|candidate| candidate.action)
+                .collect()
+        }
+
+        fn source(action: &GameAction) -> Option<ObjectId> {
+            match action {
+                GameAction::TapLandForMana { selection } => Some(selection.source.object_id),
+                GameAction::ActivateAbility { source_id, .. } => Some(*source_id),
+                _ => None,
+            }
+        }
+
+        fn three_mountains_two_treasures_and_a_dual(scenario: &mut GameScenario) -> Vec<ObjectId> {
+            let mut ids: Vec<ObjectId> = (0..3)
+                .map(|_| scenario.add_basic_land(P0, ManaColor::Red))
+                .collect();
+            ids.extend((0..2).map(|_| {
+                scenario
+                    .add_artifact_from_oracle(P0, "Treasure", TREASURE)
+                    .id()
+            }));
+            ids.push(
+                scenario
+                    .add_land(P0, "Badlands")
+                    .with_subtypes(vec!["Swamp", "Mountain"])
+                    .from_oracle_text("({T}: Add {B} or {R}.)")
+                    .id(),
+            );
+            ids
+        }
+
+        #[test]
+        fn identical_untapped_sources_share_a_class_and_others_do_not() {
+            let (state, ids) = payment_state(
+                vec![ManaCostShard::Red],
+                three_mountains_two_treasures_and_a_dual,
+            );
+            let pruning = capture(&state).expect("a plain board can be pruned");
+            let class = |id: ObjectId| pruning.classes[&id];
+            assert_eq!(class(ids[1]), class(ids[0]));
+            assert_eq!(class(ids[2]), class(ids[0]));
+            assert_eq!(class(ids[4]), class(ids[3]));
+            assert_ne!(class(ids[3]), class(ids[0]));
+            assert_eq!(class(ids[5]), ids[5], "the dual has no twin");
+        }
+
+        /// CR 107.4a: only red pays `{R}{R}`, so the dual's black row goes;
+        /// the three Mountains are one class, so one of them stays.
+        #[test]
+        fn children_drop_useless_rows_and_interchangeable_twins() {
+            let (state, ids) = payment_state(
+                vec![ManaCostShard::Red, ManaCostShard::Red],
+                three_mountains_two_treasures_and_a_dual,
+            );
+            let pruning = capture(&state).expect("a plain board can be pruned");
+            let kept = pruning.prune_children(&state, candidates(&state));
+            let mountains = kept
+                .iter()
+                .filter(|action| source(action).is_some_and(|id| ids[..3].contains(&id)))
+                .count();
+            let treasures = kept
+                .iter()
+                .filter(|action| source(action).is_some_and(|id| ids[3..5].contains(&id)))
+                .count();
+            assert_eq!(mountains, 1);
+            assert_eq!(treasures, 1);
+            assert!(kept.iter().any(|action| matches!(
+                action,
+                GameAction::TapLandForMana { selection }
+                    if selection.source.object_id == ids[5] && selection.mana_type == ManaType::Red
+            )));
+            assert!(!kept.iter().any(|action| matches!(
+                action,
+                GameAction::TapLandForMana { selection } if selection.mana_type == ManaType::Black
+            )));
+            assert!(kept.contains(&GameAction::PassPriority));
+            assert!(kept.contains(&GameAction::CancelCast));
+        }
+
+        /// CR 107.4a: with `{B}` owed, black is the Treasure's first color and
+        /// the colors that pay nothing are dropped.
+        #[test]
+        fn a_color_choice_tries_owed_colors_first_and_drops_useless_ones() {
+            let (mut state, ids) = payment_state(
+                vec![ManaCostShard::Black],
+                three_mountains_two_treasures_and_a_dual,
+            );
+            let pruning = capture(&state).expect("a plain board can be pruned");
+            let treasure = GameAction::ActivateAbility {
+                source_id: ids[3],
+                ability_index: 0,
+                payment_mode: crate::types::game_state::CastPaymentMode::Auto,
+            };
+            apply_as_current_for_simulation(&mut state, treasure)
+                .expect("the Treasure's mana ability is activatable while paying");
+            assert!(matches!(
+                state.waiting_for,
+                WaitingFor::ChooseManaColor { .. }
+            ));
+            let mut colors = candidates(&state);
+            let order = ChildOrder::of(&state);
+            colors.sort_by(|left, right| {
+                order
+                    .rank(left)
+                    .cmp(&order.rank(right))
+                    .then_with(|| left.cmp_stable(right))
+            });
+            assert!(matches!(
+                colors.first(),
+                Some(GameAction::ChooseManaColor {
+                    choice: ManaChoice::SingleColor(ManaType::Black),
+                    ..
+                })
+            ));
+            assert_eq!(
+                pruning.prune_children(&state, colors),
+                vec![GameAction::ChooseManaColor {
+                    choice: ManaChoice::SingleColor(ManaType::Black),
+                    count: 1,
+                }]
+            );
+        }
+
+        /// CR 601.2h: a pass that pays the total cost from the pool comes
+        /// first; one that can't yet pay comes last, but stays.
+        #[test]
+        fn a_paying_pass_comes_first_and_an_unpaying_one_last() {
+            let (state, _) = payment_state(
+                vec![ManaCostShard::Red],
+                three_mountains_two_treasures_and_a_dual,
+            );
+            let order = ChildOrder::of(&state);
+            assert_eq!(order.rank(&GameAction::PassPriority), 3);
+            let mut paid = state.clone();
+            let tap = candidates(&state)
+                .into_iter()
+                .find(|action| matches!(
+                    action,
+                    GameAction::TapLandForMana { selection } if selection.mana_type == ManaType::Red
+                ))
+                .expect("a red row is offered");
+            apply_as_current_for_simulation(&mut paid, tap).expect("the tap is legal");
+            assert_eq!(ChildOrder::of(&paid).rank(&GameAction::PassPriority), 0);
+        }
+
+        /// CR 601.2h: three red sources can't pay `{R}{R}{R}{R}`, so a node of
+        /// that payment has no child worth a reducer step.
+        #[test]
+        fn a_payment_short_of_useful_mana_has_no_children() {
+            let (state, _) = payment_state(vec![ManaCostShard::Red; 4], |scenario| {
+                (0..3)
+                    .map(|_| scenario.add_basic_land(P0, ManaColor::Red))
+                    .collect()
+            });
+            let pruning = capture(&state).expect("a plain board can be pruned");
+            assert_eq!(pruning.useful_supply(&state), Some(3));
+            assert!(pruning
+                .prune_children(&state, candidates(&state))
+                .is_empty());
+        }
+
+        #[test]
+        fn permuted_pure_steps_are_one_visit() {
+            let mut state = GameState::new_two_player(1);
+            state.waiting_for = WaitingFor::ManaPayment {
+                player: PlayerId(0),
+                convoke_mode: None,
+            };
+            let tap = |id: u64| GameAction::ActivateAbility {
+                source_id: ObjectId(id),
+                ability_index: 0,
+                payment_mode: crate::types::game_state::CastPaymentMode::Auto,
+            };
+            let node = |root_index: usize, steps: Vec<Vec<GameAction>>| WitnessNode {
+                root_index,
+                root_action: GameAction::PassPriority,
+                root_successor: state.clone(),
+                root_events: Vec::new(),
+                state: state.clone(),
+                events: Vec::new(),
+                remaining_actions: None,
+                path: Vec::new(),
+                steps: Some(steps),
+            };
+            let mut visited = VisitedPureStates::default();
+            assert!(visited.first_visit(&node(0, vec![vec![tap(1)], vec![tap(2)]])));
+            assert!(!visited.first_visit(&node(0, vec![vec![tap(2)], vec![tap(1)]])));
+            assert!(
+                visited.first_visit(&node(1, vec![vec![tap(2)], vec![tap(1)]])),
+                "each lane keeps its own visits"
+            );
+            assert!(visited.first_visit(&node(0, vec![vec![tap(1)]])));
+        }
+
+        /// CR 106.12a + CR 701.26a: a land that damages its controller when it
+        /// becomes tapped makes a tap more than its mana.
+        #[test]
+        fn a_tap_trigger_turns_pruning_off() {
+            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
+                vec![scenario
+                    .add_land_from_oracle(
+                        P0,
+                        "City of Brass",
+                        "Whenever City of Brass becomes tapped, it deals 1 damage to you.\n{T}: Add one mana of any color.",
+                    )
+                    .id()]
+            });
+            assert!(capture(&state).is_none());
+        }
+
+        /// CR 106.12b + CR 614.1a: a replacement that changes mana production.
+        #[test]
+        fn a_mana_production_replacement_turns_pruning_off() {
+            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
+                vec![scenario
+                    .add_enchantment_from_oracle(
+                        P0,
+                        "Mana Reflection",
+                        "If you tap a permanent for mana, it produces twice as much of that mana instead.",
+                    )
+                    .id()]
+            });
+            assert!(capture(&state).is_none());
+        }
+
+        /// CR 609.4b: with mana spendable as though any color, any mana pays.
+        #[test]
+        fn a_spend_permission_turns_pruning_off() {
+            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
+                vec![scenario
+                    .add_enchantment_from_oracle(
+                        P0,
+                        "Spend Permission",
+                        "You may spend mana as though it were mana of any color.",
+                    )
+                    .id()]
+            });
+            assert!(capture(&state).is_none());
+        }
+
+        /// CR 107.4b: a mana ability that costs generic mana can use any mana.
+        #[test]
+        fn a_generic_activation_cost_turns_pruning_off() {
+            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
+                vec![scenario
+                    .add_artifact_from_oracle(P0, "Signet", "{1}, {T}: Add {W}{U}.")
+                    .id()]
+            });
+            assert!(capture(&state).is_none());
+        }
+
+        /// CR 107.4e: a filter land's hybrid activation cost makes both of its
+        /// halves useful, so a source of either is kept.
+        #[test]
+        fn a_hybrid_activation_cost_keeps_both_halves_useful() {
+            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
+                vec![scenario
+                    .add_land_from_oracle(
+                        P0,
+                        "Filter Land",
+                        "{T}: Add {C}.\n{W/U}, {T}: Add {W}{W}, {W}{U}, or {U}{U}.",
+                    )
+                    .id()]
+            });
+            let pruning = capture(&state).expect("a hybrid activation cost keeps pruning on");
+            for mana_type in [ManaType::Red, ManaType::White, ManaType::Blue] {
+                assert!(pruning.useful.contains(&mana_type), "{mana_type:?}");
+            }
+            assert!(!pruning.useful.contains(&ManaType::Green));
+        }
     }
 }
