@@ -304,7 +304,8 @@ use engine::game::effects::draw::can_draw_at_least_one;
 use engine::game::filter::{matches_target_filter, matches_target_filter_for_zone, FilterContext};
 use engine::game::functioning_abilities::{
     active_static_definitions, active_static_definitions_indexed, active_trigger_definitions,
-    battlefield_active_statics, game_active_statics, trigger_opts_in_to_command_zone,
+    battlefield_active_statics, game_active_statics, game_functioning_statics,
+    trigger_opts_in_to_command_zone,
 };
 use engine::game::game_object::{BackFaceData, GameObject};
 use engine::game::haunt::haunted_creature;
@@ -5521,69 +5522,41 @@ fn display_spell_cost_copies(
     }
 }
 
-/// CR 601.2a + CR 601.2f: whether pricing `player`'s cast of `obj`'s own
-/// face may read its power or toughness as a spell on the stack, which the
-/// engine does on a copy of the state each time it reads such a filter, not
-/// bounded here: a pending modifier for `player`'s next spell with such a
-/// spell filter, or such a filter on a pending cost reduction of
-/// `player`'s or a static that changes spells' costs or how they are cast
-/// ([`pt_reading_cost_filters`]) that the card's power and toughness where
-/// it is can't answer ([`origin_pt_answers`]).
+/// CR 601.2a + CR 601.2f: whether pricing or listing `player`'s casts of
+/// `obj` may read a spell's power or toughness, which the engine may do on a
+/// copy of the state with the spell on the stack each time it reads such a
+/// filter, not bounded here: a spell filter or affected filter reading power
+/// or toughness ([`filter_reads_pt`]) on a pending modifier for `player`'s
+/// next spell, a pending cost reduction of `player`'s, or a static that reads
+/// spells as they are cast ([`spell_mode_filters`]): one functioning in
+/// play, whatever its condition; one of `obj`'s own, on either face; one
+/// functioning from a card in `player`'s graveyard; or one a resolved effect
+/// grants, as a whole static or a bare mode.
 fn spell_pricing_may_project_on_stack(
     state: &GameState,
     player: PlayerId,
     obj: &GameObject,
 ) -> bool {
-    pending_spell_filter_reads_pt(state, player)
-        || pt_reading_cost_filters(state, player, obj)
-            .any(|filter| !origin_pt_answers(state, obj, filter))
-}
-
-/// [`spell_pricing_may_project_on_stack`] for `obj`'s alternative casts,
-/// none of them a normal cast, so no power or toughness where it is answers
-/// a filter.
-fn alternative_pricing_may_project_on_stack(
-    state: &GameState,
-    player: PlayerId,
-    obj: &GameObject,
-) -> bool {
-    pending_spell_filter_reads_pt(state, player)
-        || pt_reading_cost_filters(state, player, obj).next().is_some()
-}
-
-/// CR 601.2f: whether a pending modifier for `player`'s next spell has a
-/// spell filter reading power or toughness ([`filter_reads_pt`]).
-fn pending_spell_filter_reads_pt(state: &GameState, player: PlayerId) -> bool {
-    state
+    let pending = state
         .pending_next_spell_modifiers
         .iter()
         .filter(|entry| entry.player == player)
-        .filter_map(|entry| entry.spell_filter.as_ref())
-        .any(filter_reads_pt)
-}
-
-/// CR 601.2f + CR 118.9: the spell filters reading power or toughness
-/// ([`filter_reads_pt`]) the engine reads pricing `player`'s cast of `obj`:
-/// those of `player`'s pending cost reductions, and those of the statics
-/// changing spells' costs or how they are cast ([`cost_mode_filter`]) in
-/// play, of `obj`'s own, functioning from another card in `player`'s
-/// graveyard ([`graveyard_resident_statics`]), or granted by a resolved
-/// effect, as a whole static or a bare mode.
-fn pt_reading_cost_filters<'a>(
-    state: &'a GameState,
-    player: PlayerId,
-    obj: &'a GameObject,
-) -> impl Iterator<Item = &'a TargetFilter> + 'a {
+        .filter_map(|entry| entry.spell_filter.as_ref());
     let reductions = state
         .pending_spell_cost_reductions
         .iter()
-        .filter(move |reduction| reduction.player == player)
+        .filter(|reduction| reduction.player == player)
         .filter_map(|reduction| reduction.spell_filter.as_ref());
-    let printed = game_active_statics(state)
+    let own_faces = obj.static_definitions.iter_all().chain(
+        obj.back_face
+            .iter()
+            .flat_map(|back| back.static_definitions.iter_all()),
+    );
+    let printed = game_functioning_statics(state)
         .map(|(_, definition)| definition)
-        .chain(obj.static_definitions.iter_all())
+        .chain(own_faces)
         .chain(graveyard_resident_statics(state, player, obj))
-        .filter_map(|definition| cost_mode_filter(&definition.mode, definition.affected.as_ref()));
+        .flat_map(|definition| spell_mode_filters(&definition.mode, definition.affected.as_ref()));
     let granted = state
         .transient_continuous_effects
         .iter()
@@ -5591,34 +5564,47 @@ fn pt_reading_cost_filters<'a>(
             effect
                 .modifications
                 .iter()
-                .filter_map(move |modification| match modification {
+                .flat_map(move |modification| match modification {
                     ContinuousModification::GrantStaticAbility { definition } => {
-                        cost_mode_filter(&definition.mode, definition.affected.as_ref())
+                        spell_mode_filters(&definition.mode, definition.affected.as_ref())
                     }
                     ContinuousModification::AddStaticMode { mode } => {
-                        cost_mode_filter(mode, Some(&effect.affected))
+                        spell_mode_filters(mode, Some(&effect.affected))
                     }
-                    _ => None,
+                    _ => [None, None],
                 })
         });
-    reductions
-        .chain(printed)
-        .chain(granted)
-        .filter(|filter| filter_reads_pt(filter))
+    pending
+        .chain(reductions)
+        .chain(printed.flatten())
+        .chain(granted.flatten())
+        .any(filter_reads_pt)
 }
 
-/// The spell filter of `mode`, a static that changes spells' costs
-/// (CR 601.2f) or how they are cast (CR 118.9), whose affected spells are
-/// `affected`.
-fn cost_mode_filter<'a>(
+/// The filters `mode`, a static whose affected objects are `affected`, reads
+/// spells by as they are cast: its spell filter and affected filter when it
+/// changes their costs (CR 601.2f), how their mana is spent (CR 609.4b) or
+/// how many may be cast (CR 101.2), and its affected filter when it changes
+/// how they may be cast (CR 118.9 + CR 601.3). A static that changes
+/// objects' characteristics reads none.
+fn spell_mode_filters<'a>(
     mode: &'a StaticMode,
     affected: Option<&'a TargetFilter>,
-) -> Option<&'a TargetFilter> {
+) -> [Option<&'a TargetFilter>; 2] {
     match mode {
         StaticMode::ModifyCost { spell_filter, .. }
-        | StaticMode::ImposeAdditionalCost { spell_filter, .. } => spell_filter.as_ref(),
-        StaticMode::CastWithKeyword { .. } | StaticMode::CastWithAlternativeCost { .. } => affected,
-        _ => None,
+        | StaticMode::ImposeAdditionalCost { spell_filter, .. }
+        | StaticMode::SpendManaAsAnyColor { spell_filter, .. }
+        | StaticMode::PerTurnCastLimit { spell_filter, .. } => [spell_filter.as_ref(), affected],
+        StaticMode::CastWithKeyword { .. }
+        | StaticMode::CastWithAlternativeCost { .. }
+        | StaticMode::AlternativeKeywordCost { .. }
+        | StaticMode::GraveyardCastPermission { .. }
+        | StaticMode::TopOfLibraryCastPermission { .. }
+        | StaticMode::TopOfLibraryPlotPermission
+        | StaticMode::ExileCastPermission { .. }
+        | StaticMode::CastFromHandFree { .. } => [affected, None],
+        _ => [None, None],
     }
 }
 
@@ -5644,55 +5630,6 @@ fn prop_reads_pt(prop: &FilterProp) -> bool {
         FilterProp::AnyOf { props } => props.iter().any(prop_reads_pt),
         _ => false,
     }
-}
-
-/// CR 208.1 + CR 208.2a + CR 611.3b: whether `obj`'s power and toughness in
-/// its hand answer `filter` for its cast there as it would be on the stack,
-/// as the engine reads them without a copy: a plain face-up card with no
-/// other face, stickers or counters, whose every property of `filter` is a
-/// fixed power or toughness test, with no continuous effect that may change
-/// its characteristics as it moves ([`layers_may_change_cast`]).
-fn origin_pt_answers(state: &GameState, obj: &GameObject, filter: &TargetFilter) -> bool {
-    fn fixed_pt_test(prop: &FilterProp) -> bool {
-        match prop {
-            FilterProp::PtComparison {
-                value: QuantityExpr::Fixed { .. },
-                ..
-            }
-            | FilterProp::ToughnessGTPower
-            | FilterProp::PowerExceedsBase => true,
-            FilterProp::Not { prop } => fixed_pt_test(prop),
-            FilterProp::AnyOf { props } => props.iter().all(fixed_pt_test),
-            _ => false,
-        }
-    }
-    obj.zone == Zone::Hand
-        && obj.back_face.is_none()
-        && !obj.face_down
-        && obj.stickers.is_empty()
-        && obj.counters.is_empty()
-        && matches!(filter, TargetFilter::Typed(typed) if typed.properties.iter().all(fixed_pt_test))
-        && !layers_may_change_cast(state, obj)
-}
-
-/// CR 613.1 + CR 611.3b: whether a continuous effect may change `obj`'s
-/// characteristics as it is cast: any effect with a duration, or a
-/// continuous static of `obj`'s own or of any object's that doesn't apply
-/// only to its source.
-fn layers_may_change_cast(state: &GameState, obj: &GameObject) -> bool {
-    !state.transient_continuous_effects.is_empty()
-        || state.objects.values().any(|source| {
-            source
-                .static_definitions
-                .iter_all()
-                .chain(source.base_static_definitions.iter())
-                .any(|definition| {
-                    definition.mode == StaticMode::Continuous
-                        && !definition.modifications.is_empty()
-                        && (source.id == obj.id
-                            || definition.affected.as_ref() != Some(&TargetFilter::SelfRef))
-                })
-        })
 }
 
 /// CR 113.6b + CR 601.2a: the static abilities of the cards other than
@@ -6398,7 +6335,7 @@ fn drop_idle_alternative_casts(
 /// expense; `None` when `clones` doesn't allow them, and, with no copy
 /// spent, when they are not bounded
 /// ([`has_multiple_library_cast_grants`],
-/// [`alternative_pricing_may_project_on_stack`]).
+/// [`spell_pricing_may_project_on_stack`]).
 pub(super) fn own_face_alternative_casts(
     state: &GameState,
     player: PlayerId,
@@ -6407,7 +6344,7 @@ pub(super) fn own_face_alternative_casts(
 ) -> Option<Vec<DisplayAlternativeSpellCast>> {
     if state.objects.get(&object_id).is_some_and(|obj| {
         has_multiple_library_cast_grants(state, obj)
-            || alternative_pricing_may_project_on_stack(state, player, obj)
+            || spell_pricing_may_project_on_stack(state, player, obj)
     }) {
         return None;
     }
@@ -11973,7 +11910,7 @@ fn mode_cast_copies(mode: &StaticMode, obj: &GameObject, riders: &[KeywordKind])
 /// or more permissions to cast it from the top
 /// ([`has_multiple_library_cast_grants`]) or one whose pricing may read its
 /// power or toughness on the stack
-/// ([`alternative_pricing_may_project_on_stack`]), whose copies are not
+/// ([`spell_pricing_may_project_on_stack`]), whose copies are not
 /// bounded.
 fn bounded_display_alternative_spell_casts(
     ctx: &PolicyContext<'_>,
@@ -11981,15 +11918,14 @@ fn bounded_display_alternative_spell_casts(
     state: &GameState,
     clones: &CloneBudget,
 ) -> Option<Vec<DisplayAlternativeSpellCast>> {
-    if has_multiple_library_cast_grants(state, obj) {
+    if has_multiple_library_cast_grants(state, obj)
+        || spell_pricing_may_project_on_stack(state, ctx.ai_player, obj)
+    {
         return None;
     }
     let surface = alternative_cast_surface(state, ctx.ai_player, obj);
     if surface == 0 {
         return Some(Vec::new());
-    }
-    if alternative_pricing_may_project_on_stack(state, ctx.ai_player, obj) {
-        return None;
     }
     if !clones.spend_many(state, u32::try_from(surface).ok()?) {
         return None;
@@ -38751,67 +38687,87 @@ You can spend mana of any type to cast creature spells.";
         );
     }
 
+    /// Whether each of the four ways the assessment prices or lists the
+    /// casts of the card named `name` stands down — its own face, its own
+    /// face on a copy, its alternative casts, and those of its own face —
+    /// with the copies they charge and the engine's projections of a spell
+    /// onto the stack.
+    fn entry_point_stand_downs(
+        ctx: &PolicyContext<'_>,
+        cast: &RitualCast,
+        name: &str,
+    ) -> ([bool; 4], u32, usize) {
+        let card = &ctx.state.objects[&ids_named(ctx.state, name)[0]];
+        let copies = STATE_COPIES.with(std::cell::Cell::get);
+        let projections = engine::game::casting::spell_cost_projections();
+        let front = front_face_display_spell_cost(ctx, &cast.clones, card);
+        let mut copy = ctx.state.clone();
+        let on_copy = front_face_display_spell_cost_on_copy(ctx, &mut copy, &cast.clones, card.id);
+        let listed = bounded_display_alternative_spell_casts(ctx, card, ctx.state, &cast.clones);
+        let own_face = own_face_alternative_casts(ctx.state, AI, card.id, &cast.clones);
+        (
+            [
+                front.is_none(),
+                on_copy.is_none(),
+                listed.is_none(),
+                own_face.is_none(),
+            ],
+            STATE_COPIES.with(std::cell::Cell::get) - copies,
+            engine::game::casting::spell_cost_projections() - projections,
+        )
+    }
+
     /// CR 601.2a + CR 609.4b + CR 611.2c: a resolved effect granting the AI
-    /// a bare permission to cast spells from the top of its library is one
-    /// more permission there: beside one in play, or another such grant, a
-    /// card on top is neither priced nor listed, by its own face on a copy
-    /// or otherwise, at no copy however many are left.
+    /// a bare permission to cast spells from the top of its library, bound
+    /// to the AI's library, lets the engine price a card on top on its own,
+    /// at no copy. It is one more permission there: beside one in play, or
+    /// another such grant, the card is neither priced nor listed, by its own
+    /// face on a copy or otherwise, at no copy however many are left.
     #[test]
     fn a_bare_library_permission_counts_toward_several() {
-        let lens = parsed_static_definition("You may cast spells from the top of your library.");
-        assert!(matches!(
-            lens.mode,
-            StaticMode::TopOfLibraryCastPermission { .. }
-        ));
-        let read = |in_play: bool| {
-            let lens = lens.clone();
-            on_downstream_board(
-                move |scenario| {
-                    if in_play {
-                        scenario.add_artifact_from_oracle(
-                            P0,
-                            "Top Lens",
-                            "You may cast spells from the top of your library.",
-                        );
-                    }
-                    add_sign_in_blood_to_library(scenario);
-                },
-                move |state| {
-                    for _ in 0..(2 - usize::from(in_play)) {
-                        grant_mode(
-                            state,
-                            lens.mode.clone(),
-                            TargetFilter::SpecificPlayer { id: AI },
-                        );
-                    }
-                },
-                false,
-                |ctx, cast, _, _| {
-                    let card = &ctx.state.objects[&ids_named(ctx.state, "Sign in Blood")[0]];
-                    let before = STATE_COPIES.with(std::cell::Cell::get);
-                    let front = front_face_display_spell_cost(ctx, &cast.clones, card);
-                    let mut copy = ctx.state.clone();
-                    let on_copy = front_face_display_spell_cost_on_copy(
-                        ctx,
-                        &mut copy,
-                        &cast.clones,
-                        card.id,
-                    );
-                    let listed =
-                        bounded_display_alternative_spell_casts(ctx, card, ctx.state, &cast.clones);
-                    let own_face = own_face_alternative_casts(ctx.state, AI, card.id, &cast.clones);
-                    (
-                        front.is_none(),
-                        on_copy.is_none(),
-                        listed.is_none(),
-                        own_face.is_none(),
-                        STATE_COPIES.with(std::cell::Cell::get) - before,
-                    )
-                },
-            )
+        let mut lens =
+            parsed_static_definition("You may cast spells from the top of your library.");
+        let StaticMode::TopOfLibraryCastPermission { library, .. } = &mut lens.mode else {
+            panic!("reach guard: the library permission parses");
         };
-        assert_eq!(read(true), (true, true, true, true, 0));
-        assert_eq!(read(false), (true, true, true, true, 0));
+        *library = ControllerRef::SpecificPlayer { id: P0 };
+        let board = |in_play: bool| {
+            move |scenario: &mut GameScenario| {
+                if in_play {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Top Lens",
+                        "You may cast spells from the top of your library.",
+                    );
+                }
+                add_sign_in_blood_to_library(scenario);
+            }
+        };
+        let grants = |granted: usize| {
+            let mode = lens.mode.clone();
+            move |state: &mut GameState| {
+                for _ in 0..granted {
+                    grant_mode(state, mode.clone(), TargetFilter::SpecificPlayer { id: AI });
+                }
+            }
+        };
+        let single = on_downstream_board(board(false), grants(1), false, |ctx, cast, _, _| {
+            let card = &ctx.state.objects[&ids_named(ctx.state, "Sign in Blood")[0]];
+            let before = STATE_COPIES.with(std::cell::Cell::get);
+            let price = front_face_display_spell_cost(ctx, &cast.clones, card);
+            (price, STATE_COPIES.with(std::cell::Cell::get) - before)
+        });
+        assert_eq!(
+            single,
+            (Some(Some(cost(0, vec![ManaCostShard::Black; 2]))), 0)
+        );
+        for (in_play, granted) in [(true, 1), (false, 2)] {
+            let read =
+                on_downstream_board(board(in_play), grants(granted), false, |ctx, cast, _, _| {
+                    entry_point_stand_downs(ctx, cast, "Sign in Blood")
+                });
+            assert_eq!(read, ([true; 4], 0, 0), "{in_play} {granted}");
+        }
     }
 
     /// CR 601.2b + CR 702.109a + CR 611.2c: a creature card with dash in
@@ -38863,96 +38819,218 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(copies, 2);
     }
 
-    /// CR 601.2a + CR 601.2f + CR 715.3a: a card with an Adventure in hand,
-    /// beside a spell filter naming creature spells with power 4 or greater
-    /// on a pending modifier for the AI's next spell, a pending cost
-    /// reduction of the AI's, or a permanent's grant of a keyword to such
-    /// spells, is priced by the engine reading its power on the stack, on a
-    /// copy each time: neither its own face nor its alternative casts, its
-    /// own face's included, are asked for, and no copy is spent, the
-    /// engine's own included.
-    #[test]
-    fn a_power_filter_the_engine_reads_on_the_stack_stands_down() {
+    /// The filter of a permanent's reduction for creature spells with power
+    /// 4 or greater, which reads power ([`filter_reads_pt`]).
+    fn power_filter() -> TargetFilter {
         let reducer = parsed_static_definition(
             "Creature spells you cast with power 4 or greater cost {1} less to cast.",
         );
         let StaticMode::ModifyCost {
             spell_filter: Some(filter),
             ..
-        } = &reducer.mode
+        } = reducer.mode
         else {
             panic!("reach guard: the reduction parses");
         };
-        assert!(filter_reads_pt(filter), "reach guard: {filter:?}");
-        let pending = |state: &mut GameState, filter: TargetFilter| {
-            state
-                .pending_next_spell_modifiers
-                .push(PendingNextSpellModifier {
-                    player: AI,
-                    modifier: NextSpellModifier::CastAsThoughFlash,
-                    spell_filter: Some(filter),
-                    source_id: None,
-                });
+        assert!(filter_reads_pt(&filter), "reach guard: {filter:?}");
+        filter
+    }
+
+    /// A static of a permanent's in play.
+    fn add_static_in_play(state: &mut GameState, definition: StaticDefinition) {
+        let source = *state.battlefield.front().expect("a permanent in play");
+        state
+            .objects
+            .get_mut(&source)
+            .unwrap()
+            .static_definitions
+            .push(definition);
+    }
+
+    /// CR 601.2a + CR 601.2f + CR 118.9 + CR 609.4b: the engine may read a
+    /// spell's power on the stack, on a copy each time, wherever a filter
+    /// reading power names the spells a cast reads: a pending modifier for
+    /// the AI's next spell and a pending cost reduction, beside a card with
+    /// an Adventure in hand; a permanent's reduction, beside a plain
+    /// creature card, one with warp, and one with dash when the reduction
+    /// applies only to a dash cast, or naming them by its affected filter; a
+    /// permanent's additional cost, spending
+    /// permission or keyword grant; and a reduction on the card's own other
+    /// face. Each way its casts are priced or listed stands down, at no
+    /// copy and no projection of the engine's.
+    #[test]
+    fn a_power_filter_the_engine_may_read_on_the_stack_stands_down() {
+        let creature = |text: &'static str| {
+            move |scenario: &mut GameScenario| {
+                scenario
+                    .add_creature_to_hand(P0, "Card", 9, 9)
+                    .from_oracle_text(text)
+                    .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+            }
         };
-        let reduction = |state: &mut GameState, filter: TargetFilter| {
-            state
-                .pending_spell_cost_reductions
-                .push(PendingSpellCostReduction {
-                    player: AI,
-                    amount: 1,
-                    spell_filter: Some(filter),
-                });
+        let adventure = |state: &mut GameState| {
+            let card = ids_named(state, "Card")[0];
+            give_adventure(
+                state,
+                card,
+                cost(1, vec![ManaCostShard::White]),
+                CoreType::Sorcery,
+            );
         };
-        let keyword = |state: &mut GameState, filter: TargetFilter| {
-            let source = *state.battlefield.front().expect("a land to grant from");
-            state
-                .objects
-                .get_mut(&source)
-                .unwrap()
-                .static_definitions
-                .push(
-                    StaticDefinition::new(StaticMode::CastWithKeyword {
-                        keyword: Keyword::Flash,
-                    })
-                    .affected(filter),
-                );
+        let reduction = || {
+            StaticDefinition::new(StaticMode::ModifyCost {
+                mode: CostModifyMode::Reduce,
+                amount: ManaCost::generic(1),
+                spell_filter: Some(power_filter()),
+                dynamic_count: None,
+                reach: CostReductionReach::default(),
+            })
         };
-        type Place<'a> = &'a dyn Fn(&mut GameState, TargetFilter);
-        let places: [Place<'_>; 3] = [&pending, &reduction, &keyword];
-        for place in places {
-            let filter = filter.clone();
-            on_downstream_board(
-                |scenario| {
-                    scenario
-                        .add_creature_to_hand(P0, "Adventurer", 5, 5)
-                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
-                },
-                |state| {
-                    let adventurer = ids_named(state, "Adventurer")[0];
-                    give_adventure(
+        type Adjust = Box<dyn Fn(&mut GameState)>;
+        let cases: Vec<(&str, &'static str, Adjust)> = vec![
+            (
+                "pending modifier",
+                "",
+                Box::new(move |state: &mut GameState| {
+                    adventure(state);
+                    state
+                        .pending_next_spell_modifiers
+                        .push(PendingNextSpellModifier {
+                            player: AI,
+                            modifier: NextSpellModifier::CastAsThoughFlash,
+                            spell_filter: Some(power_filter()),
+                            source_id: None,
+                        });
+                }),
+            ),
+            (
+                "pending reduction",
+                "",
+                Box::new(move |state: &mut GameState| {
+                    adventure(state);
+                    state
+                        .pending_spell_cost_reductions
+                        .push(PendingSpellCostReduction {
+                            player: AI,
+                            amount: 1,
+                            spell_filter: Some(power_filter()),
+                        });
+                }),
+            ),
+            (
+                "reduction",
+                "",
+                Box::new(move |state: &mut GameState| add_static_in_play(state, reduction())),
+            ),
+            (
+                "reduction beside warp",
+                "Warp {1}{B}",
+                Box::new(move |state: &mut GameState| add_static_in_play(state, reduction())),
+            ),
+            (
+                "dash reduction",
+                "Dash {1}{B}",
+                Box::new(move |state: &mut GameState| {
+                    let mut dash_only = reduction();
+                    dash_only.condition = Some(StaticCondition::CastingAsVariant {
+                        variant: engine::types::game_state::CastingVariant::Dash,
+                    });
+                    add_static_in_play(state, dash_only);
+                }),
+            ),
+            (
+                "reduction by its affected filter",
+                "",
+                Box::new(|state: &mut GameState| {
+                    let mut affecting = StaticDefinition::new(StaticMode::ModifyCost {
+                        mode: CostModifyMode::Reduce,
+                        amount: ManaCost::generic(1),
+                        spell_filter: None,
+                        dynamic_count: None,
+                        reach: CostReductionReach::default(),
+                    });
+                    affecting.affected = Some(power_filter());
+                    add_static_in_play(state, affecting);
+                }),
+            ),
+            (
+                "additional cost",
+                "",
+                Box::new(|state: &mut GameState| {
+                    add_static_in_play(
                         state,
-                        adventurer,
-                        cost(1, vec![ManaCostShard::White]),
-                        CoreType::Sorcery,
+                        StaticDefinition::new(StaticMode::ImposeAdditionalCost {
+                            cost: AbilityCost::PayLife {
+                                amount: QuantityExpr::Fixed { value: 3 },
+                            },
+                            spell_filter: Some(power_filter()),
+                            action: engine::types::statics::AdditionalCostTaxAction::Cast,
+                        }),
                     );
-                    place(state, filter);
-                },
+                }),
+            ),
+            (
+                "spending permission",
+                "",
+                Box::new(|state: &mut GameState| {
+                    add_static_in_play(
+                        state,
+                        StaticDefinition::new(StaticMode::SpendManaAsAnyColor {
+                            spell_filter: Some(power_filter()),
+                            activation_source_filter: None,
+                            concession: ManaSpendPermission::default(),
+                        }),
+                    );
+                }),
+            ),
+            (
+                "keyword grant",
+                "",
+                Box::new(|state: &mut GameState| {
+                    add_static_in_play(
+                        state,
+                        StaticDefinition::new(StaticMode::CastWithKeyword {
+                            keyword: Keyword::Flash,
+                        })
+                        .affected(power_filter()),
+                    );
+                }),
+            ),
+            (
+                "other face's reduction",
+                "",
+                Box::new(move |state: &mut GameState| {
+                    adventure(state);
+                    let card = ids_named(state, "Card")[0];
+                    state
+                        .objects
+                        .get_mut(&card)
+                        .unwrap()
+                        .back_face
+                        .as_mut()
+                        .unwrap()
+                        .static_definitions
+                        .push(reduction());
+                }),
+            ),
+        ];
+        for (case, text, adjust) in cases {
+            let read = on_downstream_board(
+                creature(text),
+                |state| adjust(state),
                 false,
                 |ctx, cast, _, _| {
-                    let card = &ctx.state.objects[&ids_named(ctx.state, "Adventurer")[0]];
-                    let before = STATE_COPIES.with(std::cell::Cell::get);
-                    let projections = engine::game::casting::spell_cost_projections();
-                    let front = front_face_display_spell_cost(ctx, &cast.clones, card);
-                    let listed =
-                        bounded_display_alternative_spell_casts(ctx, card, ctx.state, &cast.clones);
-                    let own_face = own_face_alternative_casts(ctx.state, AI, card.id, &cast.clones);
-                    assert!(front.is_none());
-                    assert!(listed.is_none());
-                    assert!(own_face.is_none());
-                    assert_eq!(STATE_COPIES.with(std::cell::Cell::get) - before, 0);
-                    assert_eq!(engine::game::casting::spell_cost_projections(), projections);
+                    let card = &ctx.state.objects[&ids_named(ctx.state, "Card")[0]];
+                    if text.starts_with("Warp") {
+                        assert!(card.keywords.iter().any(|k| k.kind() == KeywordKind::Warp));
+                    }
+                    if text.starts_with("Dash") {
+                        assert!(card.keywords.iter().any(|k| k.kind() == KeywordKind::Dash));
+                    }
+                    entry_point_stand_downs(ctx, cast, "Card")
                 },
             );
+            assert_eq!(read, ([true; 4], 0, 0), "{case}");
         }
     }
 
@@ -39152,58 +39230,106 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(printed(&per_type, Some(CoreType::Creature)), (false, false));
     }
 
-    /// CR 601.2f + CR 208.1: a permanent reducing creature spells with power
-    /// 4 or greater prices a plain `{4}{B}` 5/5 creature card in hand from its
-    /// power there, with no copy of the engine's: it is priced at `{3}{B}`.
-    /// With an Adventure, or beside any effect with a duration, the engine
-    /// reads its power on the stack, and it is not priced.
+    /// CR 113.6b + CR 611.2c + CR 601.2f: a reduction for creature spells
+    /// with power 4 or greater on a card in the AI's graveyard that
+    /// functions there, or a keyword grant to such spells a resolved effect
+    /// of the AI's makes as a whole static or a bare mode, stands each way a
+    /// creature card's casts in hand are priced or listed down, at no copy
+    /// and no projection of the engine's. Functioning only on the
+    /// battlefield, the reduction in the graveyard stands nothing down.
     #[test]
-    fn a_power_filter_the_hand_answers_is_priced() {
-        let read = |adventure: bool, effect: bool| {
-            on_downstream_board(
-                |scenario| {
-                    scenario.add_artifact_from_oracle(
-                        P0,
-                        "Reducer",
-                        "Creature spells you cast with power 4 or greater cost {1} less to cast.",
-                    );
-                    scenario
-                        .add_creature_to_hand(P0, "Big", 5, 5)
-                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
-                },
-                move |state| {
-                    let big = ids_named(state, "Big")[0];
-                    if adventure {
-                        give_adventure(
-                            state,
-                            big,
-                            cost(1, vec![ManaCostShard::White]),
-                            CoreType::Sorcery,
-                        );
-                    }
-                    if effect {
-                        grant_mode(
-                            state,
-                            StaticMode::CastWithKeyword {
-                                keyword: Keyword::Flash,
-                            },
-                            TargetFilter::SpecificPlayer { id: AI },
-                        );
-                    }
-                },
-                false,
-                |ctx, cast, _, _| {
-                    let big = &ctx.state.objects[&ids_named(ctx.state, "Big")[0]];
-                    front_face_display_spell_cost(ctx, &cast.clones, big)
-                },
+    fn a_power_filter_from_the_graveyard_or_an_effect_stands_down() {
+        let reduction = |functions: bool| {
+            functioning_from_graveyard(
+                StaticDefinition::new(StaticMode::ModifyCost {
+                    mode: CostModifyMode::Reduce,
+                    amount: ManaCost::generic(1),
+                    spell_filter: Some(power_filter()),
+                    dynamic_count: None,
+                    reach: CostReductionReach::default(),
+                }),
+                functions,
             )
         };
-        assert_eq!(
-            read(false, false),
-            Some(Some(cost(3, vec![ManaCostShard::Black])))
+        let read = |functions: Option<bool>, adjust: &dyn Fn(&mut GameState)| {
+            on_downstream_board(
+                |scenario| {
+                    if let Some(functions) = functions {
+                        scenario
+                            .add_creature_to_graveyard(P0, "Keeper", 1, 1)
+                            .with_static_definition(reduction(functions));
+                    }
+                    scenario
+                        .add_creature_to_hand(P0, "Card", 9, 9)
+                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+                },
+                |state| adjust(state),
+                false,
+                |ctx, cast, _, _| entry_point_stand_downs(ctx, cast, "Card"),
+            )
+        };
+        let flash = || StaticMode::CastWithKeyword {
+            keyword: Keyword::Flash,
+        };
+        let whole = |state: &mut GameState| {
+            let source = *state.battlefield.front().expect("a land to grant from");
+            state.add_transient_continuous_effect(
+                source,
+                AI,
+                Duration::UntilEndOfTurn,
+                TargetFilter::SpecificPlayer { id: AI },
+                vec![ContinuousModification::GrantStaticAbility {
+                    definition: Box::new(StaticDefinition::new(flash()).affected(power_filter())),
+                }],
+                None,
+            );
+        };
+        let bare = |state: &mut GameState| {
+            grant_mode(state, flash(), power_filter());
+        };
+        let stood_down = ([true; 4], 0, 0);
+        assert_eq!(read(Some(true), &|_| {}), stood_down);
+        assert_eq!(read(None, &whole), stood_down);
+        assert_eq!(read(None, &bare), stood_down);
+        let (stand_downs, _, projections) = read(Some(false), &|_| {});
+        assert_eq!((stand_downs[0], projections), (false, 0));
+    }
+
+    /// CR 601.2f + CR 613.1: a filter reading power on a static that changes
+    /// creatures' characteristics names no spell, so beside one, and a
+    /// permanent reducing creature spells by `{1}`, a `{4}{B}` 5/5 creature
+    /// card in hand is priced at `{3}{B}` with no projection of the
+    /// engine's.
+    #[test]
+    fn a_power_filter_on_no_spell_leaves_pricing_alone() {
+        on_downstream_board(
+            |scenario| {
+                scenario.add_artifact_from_oracle(
+                    P0,
+                    "Reducer",
+                    "Creature spells you cast cost {1} less to cast.",
+                );
+                scenario
+                    .add_creature_to_hand(P0, "Big", 5, 5)
+                    .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+            },
+            |state| {
+                let mut anthem =
+                    StaticDefinition::new(StaticMode::Continuous).affected(power_filter());
+                anthem.modifications = vec![ContinuousModification::AddPower { value: 1 }];
+                add_static_in_play(state, anthem);
+            },
+            false,
+            |ctx, cast, _, _| {
+                let big = &ctx.state.objects[&ids_named(ctx.state, "Big")[0]];
+                let projections = engine::game::casting::spell_cost_projections();
+                assert_eq!(
+                    front_face_display_spell_cost(ctx, &cast.clones, big),
+                    Some(Some(cost(3, vec![ManaCostShard::Black])))
+                );
+                assert_eq!(engine::game::casting::spell_cost_projections(), projections);
+            },
         );
-        assert_eq!(read(true, false), None);
-        assert_eq!(read(false, true), None);
     }
 
     /// CR 601.3 + CR 113.6b + CR 601.2b + CR 715.3a: a `{9}{B}` creature
