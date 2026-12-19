@@ -1848,64 +1848,13 @@ impl RitualCast {
         })
     }
 
-    /// How many of the AI's cards the ritual's required costs may put into
-    /// its graveyard, at most: its own nontoken permanents a sacrifice takes
-    /// (CR 701.21a + CR 111.7), every one matching a cost or as many as a
-    /// counted cost takes, and the cards a discard takes from its hand
-    /// (CR 701.9a, [`discarded_cards`]). An upper bound on the graveyard's
-    /// cards after it, the stand-down direction ([`graveyard_fuel`]).
+    /// [`required_cost_cards_into_graveyard`] for the ritual, read once.
     fn cost_cards_into_graveyard(&self, ctx: &PolicyContext<'_>) -> u32 {
         *self.cost_cards.get_or_init(|| {
-            let Some(ritual) = ctx.state.objects.get(&self.id) else {
-                return 0;
-            };
-            let Some(AdditionalCost::Required(cost)) = &ritual.additional_cost else {
-                return 0;
-            };
-            let mut sacrifices = Vec::new();
-            collect_sacrifice_costs(cost, &mut sacrifices);
-            let other_hand_cards = ctx
-                .state
-                .players
-                .get(ctx.ai_player.0 as usize)
-                .map_or(0, |player| {
-                    player.hand.iter().filter(|&&id| id != self.id).count()
-                });
-            let discarded =
-                discarded_cards(cost, u32::try_from(other_hand_cards).unwrap_or(u32::MAX));
-            let filter_context = FilterContext::from_source(ctx.state, self.id);
-            let into_graveyard = |sacrifice: &SacrificeCost| {
-                let eligible = ctx
-                    .state
-                    .battlefield
-                    .iter()
-                    .filter(|&&id| {
-                        ctx.state.objects.get(&id).is_some_and(|obj| {
-                            obj.controller == ctx.ai_player
-                                && obj.owner == ctx.ai_player
-                                && !obj.is_token
-                        }) && matches_target_filter(
-                            ctx.state,
-                            id,
-                            &sacrifice.target,
-                            &filter_context,
-                        )
-                    })
-                    .count();
-                let taken = match &sacrifice.requirement {
-                    SacrificeRequirement::ObjectCount { bounds } => {
-                        bounds.max_count(eligible).min(eligible)
-                    }
-                    SacrificeRequirement::All
-                    | SacrificeRequirement::Variable
-                    | SacrificeRequirement::Aggregate { .. } => eligible,
-                };
-                u32::try_from(taken).unwrap_or(u32::MAX)
-            };
-            sacrifices
-                .into_iter()
-                .map(into_graveyard)
-                .fold(discarded, u32::saturating_add)
+            ctx.state
+                .objects
+                .get(&self.id)
+                .map_or(0, |ritual| required_cost_cards_into_graveyard(ctx, ritual))
         })
     }
 
@@ -2064,6 +2013,54 @@ thread_local! {
     /// Test witness: how many times [`combat_trick_window`] and
     /// [`granted_mana_output`] walked the battlefield on this thread.
     static BOARD_WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many of the AI's cards `source`'s required additional cost may put
+/// into its graveyard, at most: its own nontoken permanents a sacrifice takes
+/// (CR 701.21a + CR 111.7), every one matching a cost or as many as a
+/// counted cost takes, and the cards a discard takes from its hand
+/// (CR 701.9a, [`discarded_cards`]). An upper bound on the graveyard's
+/// cards after it, the stand-down direction ([`graveyard_fuel`]).
+fn required_cost_cards_into_graveyard(ctx: &PolicyContext<'_>, source: &GameObject) -> u32 {
+    let Some(AdditionalCost::Required(cost)) = &source.additional_cost else {
+        return 0;
+    };
+    let mut sacrifices = Vec::new();
+    collect_sacrifice_costs(cost, &mut sacrifices);
+    let other_hand_cards = ctx
+        .state
+        .players
+        .get(ctx.ai_player.0 as usize)
+        .map_or(0, |player| {
+            player.hand.iter().filter(|&&id| id != source.id).count()
+        });
+    let discarded = discarded_cards(cost, u32::try_from(other_hand_cards).unwrap_or(u32::MAX));
+    let filter_context = FilterContext::from_source(ctx.state, source.id);
+    let into_graveyard = |sacrifice: &SacrificeCost| {
+        let eligible = ctx
+            .state
+            .battlefield
+            .iter()
+            .filter(|&&id| {
+                ctx.state.objects.get(&id).is_some_and(|obj| {
+                    obj.controller == ctx.ai_player && obj.owner == ctx.ai_player && !obj.is_token
+                }) && matches_target_filter(ctx.state, id, &sacrifice.target, &filter_context)
+            })
+            .count();
+        let taken = match &sacrifice.requirement {
+            SacrificeRequirement::ObjectCount { bounds } => {
+                bounds.max_count(eligible).min(eligible)
+            }
+            SacrificeRequirement::All
+            | SacrificeRequirement::Variable
+            | SacrificeRequirement::Aggregate { .. } => eligible,
+        };
+        u32::try_from(taken).unwrap_or(u32::MAX)
+    };
+    sacrifices
+        .into_iter()
+        .map(into_graveyard)
+        .fold(discarded, u32::saturating_add)
 }
 
 /// Every sacrifice `cost` requires. A sacrifice that is one arm of a choice
@@ -10546,36 +10543,17 @@ fn push_spell_bursts(
     }
 }
 
-/// CR 601.2b + CR 601.2f: how many cards `card`'s required additional cost
-/// puts into its payer's graveyard: one for each sacrifice it requires
-/// (CR 701.21a, [`collect_sacrifice_costs`]) and those it discards from the
-/// AI's hand (CR 701.9a, [`discarded_cards`]). A replacement effect that may
-/// put `card` elsewhere from there ([`may_skip_the_graveyard`]) is taken to
-/// put the cards it takes elsewhere too.
+/// CR 601.2b + CR 601.2f: [`required_cost_cards_into_graveyard`] for a
+/// delivered card cast for a burst; none when a replacement effect may put
+/// the card elsewhere as it resolves ([`may_skip_the_graveyard`]), which is
+/// taken to put the cards its cost takes elsewhere too, as
+/// [`ritual_graveyard_fuel`] reads the ritual's.
 fn required_cost_graveyard_cards(ctx: &PolicyContext<'_>, card: &GameObject) -> u32 {
-    let Some(AdditionalCost::Required(cost)) = &card.additional_cost else {
-        return 0;
-    };
-    let sacrificed = if may_skip_the_graveyard(ctx, card, Zone::Battlefield) {
+    if may_skip_the_graveyard(ctx, card, Zone::Stack) {
         0
     } else {
-        let mut sacrifices = Vec::new();
-        collect_sacrifice_costs(cost, &mut sacrifices);
-        u32::try_from(sacrifices.len()).unwrap_or(u32::MAX)
-    };
-    let discarded = if may_skip_the_graveyard(ctx, card, Zone::Hand) {
-        0
-    } else {
-        let hand = ctx
-            .state
-            .players
-            .get(ctx.ai_player.0 as usize)
-            .map_or(0, |player| {
-                player.hand.iter().filter(|&&id| id != card.id).count()
-            });
-        discarded_cards(cost, u32::try_from(hand).unwrap_or(u32::MAX))
-    };
-    sacrificed.saturating_add(discarded)
+        required_cost_cards_into_graveyard(ctx, card)
+    }
 }
 
 /// CR 605.1a + CR 605.3a: the bursts of mana `card`'s mana abilities make
@@ -11097,7 +11075,11 @@ fn delivered_bursts_reach_further(
         if follow_ups.cards == DeliveredCards::Several {
             spenders.add_delivered_prices(ctx, pass.colors, follow_ups, burst.card, excluded);
         }
-        spenders.add_fuelled_escapes(ctx, pass.colors, burst.graveyard_cards);
+        // CR 601.2a: a burst cast from the AI's graveyard leaves it.
+        let leaving = burst
+            .card
+            .is_some_and(|card| ctx.state.graveyard_of(ctx.ai_player).contains(&card));
+        spenders.add_fuelled_escapes(ctx, pass.colors, burst.graveyard_cards, u32::from(leaving));
         let (out, supply) = match burst.output {
             BurstOutput::Unknown => {
                 return spenders.open_ended_min.is_some()
@@ -11296,17 +11278,18 @@ impl DownstreamSpenders {
     }
 
     /// CR 702.138a: adds the escape cards awaiting fuel that `cards` more in
-    /// the AI's graveyard let be cast.
+    /// the AI's graveyard, and `leaving` fewer, let be cast.
     fn add_fuelled_escapes(
         &mut self,
         ctx: &PolicyContext<'_>,
         colors: Option<&ManaSupply>,
         cards: u32,
+        leaving: u32,
     ) {
         let fuelled: Vec<AwaitingFuel> = self
             .awaiting_fuel
             .iter()
-            .filter(|escape| escape.short <= cards)
+            .filter(|escape| escape.short.saturating_add(leaving) <= cards)
             .cloned()
             .collect();
         for escape in fuelled {
@@ -11330,9 +11313,13 @@ impl DownstreamSpenders {
 
     fn fixed_groups(&self) -> impl Iterator<Item = &[u32]> {
         let permanent_groups = self.permanents.iter().flat_map(|(_, uses)| {
-            [uses.combined.as_slice(), uses.restores.as_slice()]
-                .into_iter()
-                .filter(|costs| !costs.is_empty())
+            [
+                uses.combined.as_slice(),
+                uses.untaps.as_slice(),
+                uses.unattaches.as_slice(),
+            ]
+            .into_iter()
+            .filter(|costs| !costs.is_empty())
         });
         self.fixed
             .iter()
@@ -11380,8 +11367,10 @@ enum PermanentSpend {
     TapsAndMoves,
     /// Moves it without tapping it.
     Moves,
-    /// Untaps or unattaches it, leaving it where it is (CR 107.6).
-    Restores,
+    /// Untaps it, leaving it where it is (CR 107.6).
+    Untaps,
+    /// Unattaches it, leaving it where it is (CR 701.3d).
+    Unattaches,
 }
 
 impl PermanentSpend {
@@ -11390,12 +11379,14 @@ impl PermanentSpend {
         if !cost_spends_source(cost) {
             return None;
         }
-        let taps = cost.categories().contains(&CostCategory::TapsSelf);
+        let categories = cost.categories();
+        let taps = categories.contains(&CostCategory::TapsSelf);
         Some(match (taps, cost_moves_its_source(cost)) {
             (true, true) => Self::TapsAndMoves,
             (true, false) => Self::Taps,
             (false, true) => Self::Moves,
-            (false, false) => Self::Restores,
+            (false, false) if categories.contains(&CostCategory::UntapsSelf) => Self::Untaps,
+            (false, false) => Self::Unattaches,
         })
     }
 }
@@ -11412,9 +11403,10 @@ struct PermanentUses {
     /// What one turn of these uses may cost: one of them, or one that taps
     /// it and then one that moves it.
     combined: Vec<u32>,
-    /// Those that untap or unattach it, of which one is had at most
-    /// (CR 107.6).
-    restores: Vec<u32>,
+    /// Those that untap it, of which one is had at most (CR 107.6).
+    untaps: Vec<u32>,
+    /// Those that unattach it, of which one is had at most (CR 701.3d).
+    unattaches: Vec<u32>,
 }
 
 impl PermanentUses {
@@ -11423,8 +11415,12 @@ impl PermanentUses {
             PermanentSpend::Taps => self.taps.push(mana_value),
             PermanentSpend::TapsAndMoves => self.taps_and_moves.push(mana_value),
             PermanentSpend::Moves => self.moves.push(mana_value),
-            PermanentSpend::Restores => {
-                self.restores.push(mana_value);
+            PermanentSpend::Untaps => {
+                self.untaps.push(mana_value);
+                return;
+            }
+            PermanentSpend::Unattaches => {
+                self.unattaches.push(mana_value);
                 return;
             }
         }
@@ -11498,10 +11494,10 @@ fn downstream_mana_spenders(
     let colors = pass.colors;
     let main_phase = own_main_phase(ctx);
     // CR 400.7: a spell, or an activation whose cost moves its card, uses up
-    // the card. CR 107.5 + CR 107.6: one that taps or untaps its permanent
-    // leaves it tapped or untapped, which its other uses read.
-    let (used_up, delivery_leaves_tapped) = match excluded {
-        ExcludedSink::Spell(id) => (Some(id), None),
+    // the card. Another activation leaves its permanent as its cost does
+    // (tapped, untapped or unattached), which its other uses read.
+    let (used_up, delivery_categories) = match excluded {
+        ExcludedSink::Spell(id) => (Some(id), Vec::new()),
         ExcludedSink::Activation(id, index) => {
             let cost = ctx
                 .state
@@ -11510,19 +11506,20 @@ fn downstream_mana_spenders(
                 .and_then(|obj| obj.abilities.get(index))
                 .and_then(|ability| ability.cost.as_ref());
             if cost.is_some_and(cost_moves_its_source) {
-                (Some(id), None)
+                (Some(id), Vec::new())
             } else {
-                let categories = cost.map(AbilityCost::categories).unwrap_or_default();
-                let tapped = if categories.contains(&CostCategory::TapsSelf) {
-                    Some(true)
-                } else if categories.contains(&CostCategory::UntapsSelf) {
-                    Some(false)
-                } else {
-                    None
-                };
-                (None, tapped)
+                (None, cost.map(AbilityCost::categories).unwrap_or_default())
             }
         }
+    };
+    // CR 107.5 + CR 107.6: the delivery's permanent is left tapped by a
+    // `{T}` and untapped by a `{Q}`.
+    let delivery_leaves_tapped = if delivery_categories.contains(&CostCategory::TapsSelf) {
+        Some(true)
+    } else if delivery_categories.contains(&CostCategory::UntapsSelf) {
+        Some(false)
+    } else {
+        None
     };
     let left_out =
         |id: ObjectId| id == ritual.id || pass.excluded.contains(&id) || used_up == Some(id);
@@ -11565,6 +11562,20 @@ fn downstream_mana_spenders(
         let Some(printed) = recast_characteristics(obj) else {
             return;
         };
+        // An idle other face spends nothing either; not known, it is had.
+        let other_idle = obj.back_face.as_ref().and_then(|face| {
+            face_is_idle(
+                ctx,
+                ritual,
+                obj.id,
+                &face.card_types,
+                face.keywords.contains(&Keyword::Flash),
+                &face.abilities,
+            )
+        });
+        if other_idle == Some(true) {
+            return;
+        }
         let open_ended = other_face_has_surcharges(obj) || back_face_activates(obj);
         for cost in other_face_costs(obj, &printed, obj.zone, main_phase) {
             spenders.add(ctx, colors, obj.id, Some(obj.id), &cost, open_ended);
@@ -11605,14 +11616,25 @@ fn downstream_mana_spenders(
     // cards there, which the ritual, the delivery and a burst may put there.
     let seen: HashSet<ObjectId> = castable_ids.into_iter().collect();
     let graveyard = ctx.state.graveyard_of(ctx.ai_player);
-    let others = u32::try_from(graveyard.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    // CR 601.2a + CR 400.7: the ritual cast from the graveyard, and a
+    // delivery cast from there or whose cost moves its card out, leave it.
+    let leaving = [Some(ritual.id), used_up];
     let fuel = ritual_graveyard_fuel(ctx, ritual)
         .saturating_add(u32::from(delivery_feeds_the_graveyard(ctx, excluded)));
     let mut resolved: Option<Option<(&GameState, HashSet<ObjectId>)>> = None;
     for obj in graveyard.iter().filter_map(|id| ctx.state.objects.get(id)) {
+        if ctx.deadline_expired() {
+            spenders.open_ended_at(0);
+            return spenders;
+        }
         if seen.contains(&obj.id) || obj.id == excluded.object() || !spell_spends(obj) {
             continue;
         }
+        let others = graveyard
+            .iter()
+            .filter(|&&id| id != obj.id && !leaving.contains(&Some(id)))
+            .count();
+        let others = u32::try_from(others).unwrap_or(u32::MAX);
         let Some((mana, residual)) = effective_escape_data(ctx.state, obj.id) else {
             continue;
         };
@@ -11665,7 +11687,16 @@ fn downstream_mana_spenders(
             Some(tapped) if obj.id == excluded.object() => tapped,
             _ => obj.tapped,
         };
+        // CR 701.3d: an Equipment the delivery unattached is attached to
+        // nothing, so it can't be unattached again.
+        let unattached_again = obj.id == excluded.object()
+            && delivery_categories.contains(&CostCategory::Unattaches)
+            && ability
+                .cost
+                .as_ref()
+                .is_some_and(|cost| cost.categories().contains(&CostCategory::Unattaches));
         if excluded == ExcludedSink::Activation(obj.id, index)
+            || unattached_again
             || activation_spends_a_held_card(ctx, obj, index)
         {
             return;
@@ -30843,15 +30874,17 @@ You can spend mana of any type to cast creature spells.";
         assert_rejected(escape(2, eleven, 10, false), "ritual_sink_unneeded");
     }
 
-    /// CR 709.3 + CR 400.7: a card whose own face is idle may be cast as its
-    /// other face. On seven Swamps Demonic Tutor and Culling the Weak leave
-    /// ten with Dark Ritual and eight without; beside a `{4}{B}` spell, a
-    /// `{4}{B}` counterspell with nothing to counter is no second use of
+    /// CR 709.3 + CR 712.11b: a card whose own face is idle may be cast as
+    /// its other face. On seven Swamps Demonic Tutor and Culling the Weak
+    /// leave ten with Dark Ritual and eight without; beside a `{4}{B}` spell,
+    /// a `{4}{B}` counterspell with nothing to counter is no second use of
     /// five, and is rejected, unless it is a split card whose other half is
-    /// a `{4}{B}` sorcery, which keeps it.
+    /// a `{4}{B}` sorcery, which keeps it; an other half that is an idle
+    /// counterspell too is none, and is rejected.
     #[test]
     fn an_idle_card_is_cast_as_its_other_face_downstream_of_a_burst() {
-        let verdict = |split: bool| {
+        // `None` for no other half, `Some(true)` for an idle one.
+        let verdict = |other_half: Option<bool>| {
             let counter = std::cell::Cell::new(None);
             demonic_tutor_staged(
                 7,
@@ -30871,30 +30904,106 @@ You can spend mana of any type to cast creature spells.";
                     counter.set(Some(id));
                 },
                 &|state| {
-                    if !split {
+                    let Some(idle) = other_half else {
                         return;
-                    }
+                    };
+                    let id = counter.get().unwrap();
                     let mut back = BackFaceData {
                         name: "Other Half".to_string(),
                         mana_cost: cost(4, vec![ManaCostShard::Black]),
                         layout_kind: Some(LayoutKind::Split),
                         ..BackFaceData::default()
                     };
-                    back.card_types.core_types.push(CoreType::Sorcery);
-                    back.abilities.push(AbilityDefinition::new(
-                        AbilityKind::Spell,
-                        Effect::Draw {
-                            count: QuantityExpr::Fixed { value: 1 },
-                            target: TargetFilter::Controller,
-                        },
-                    ));
-                    let id = counter.get().unwrap();
+                    if idle {
+                        back.card_types.core_types.push(CoreType::Instant);
+                        back.abilities = state.objects[&id].abilities.to_vec();
+                    } else {
+                        back.card_types.core_types.push(CoreType::Sorcery);
+                        back.abilities.push(AbilityDefinition::new(
+                            AbilityKind::Spell,
+                            Effect::Draw {
+                                count: QuantityExpr::Fixed { value: 1 },
+                                target: TargetFilter::Controller,
+                            },
+                        ));
+                    }
                     state.objects.get_mut(&id).unwrap().back_face = Some(back);
                 },
             )
         };
-        assert_rejected(verdict(false), "ritual_sink_unneeded");
-        assert_neutral(verdict(true), "ritual_sink_present");
+        assert_rejected(verdict(None), "ritual_sink_unneeded");
+        assert_neutral(verdict(Some(false)), "ritual_sink_present");
+        assert_rejected(verdict(Some(true)), "ritual_sink_unneeded");
+    }
+
+    /// CR 701.21a + CR 111.7 + CR 702.138a: the cards a burst's required
+    /// sacrifice takes fuel an escape as the sacrifice counts them. On seven
+    /// Swamps beside a `{4}{B}` spell, with one other card in the graveyard
+    /// and an escape card there escaping for `{9}{B}` out of the ritual's
+    /// reach beside Demonic Tutor, a found `{B}` ritual sacrificing two
+    /// creatures for four puts itself and two creatures there beside the
+    /// ritual and the tutor, which lets it exile six, keeping the ritual, and
+    /// not seven. Tokens sacrificed cease to exist (CR 704.5d): with only
+    /// token creatures, Culling the Weak puts itself alone there, which
+    /// doesn't let it exile five, and the ritual is rejected; with nontoken
+    /// ones it does, and it is kept.
+    #[test]
+    fn a_burst_s_sacrifices_fuel_an_escape_with_the_cards_they_take() {
+        let verdict = |burst: &'static str, tokens: bool, exile: &'static str| {
+            let escaper = std::cell::Cell::new(None);
+            search_verdict(
+                7,
+                (
+                    false,
+                    DEMONIC_TUTOR_TEXT,
+                    cost(1, vec![ManaCostShard::Black]),
+                ),
+                |scenario| {
+                    scenario.add_creature(P0, "Fodder", 1, 1);
+                    scenario.add_creature(P0, "Other Fodder", 1, 1);
+                    scenario
+                        .add_spell_to_hand_from_oracle(P0, "Big Spell", false, SIGN_IN_BLOOD_TEXT)
+                        .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+                    scenario.add_spell_to_graveyard(P0, "Spent", false);
+                    let text = format!(
+                        "Target player loses 2 life.\nEscape—{{9}}{{B}}, Exile {exile} other cards from your graveyard."
+                    );
+                    let id = scenario
+                        .add_spell_to_hand_from_oracle(P0, "Escaper", false, &text)
+                        .with_mana_cost(cost(9, vec![ManaCostShard::Black]))
+                        .id();
+                    escaper.set(Some(id));
+                    scenario
+                        .add_spell_to_library_top(P0, "Found Rite", true)
+                        .from_oracle_text(burst)
+                        .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    let id = escaper.get().unwrap();
+                    engine::game::zones::remove_from_zone(state, id, Zone::Hand, P0);
+                    engine::game::zones::add_to_zone(state, id, Zone::Graveyard, P0);
+                    state.objects.get_mut(&id).unwrap().zone = Zone::Graveyard;
+                    if tokens {
+                        let fodder: Vec<ObjectId> = state
+                            .objects
+                            .values()
+                            .filter(|permanent| permanent.name.ends_with("Fodder"))
+                            .map(|permanent| permanent.id)
+                            .collect();
+                        for id in fodder {
+                            state.objects.get_mut(&id).unwrap().is_token = true;
+                        }
+                    }
+                },
+            )
+        };
+        let two =
+            "As an additional cost to cast this spell, sacrifice two creatures.\nAdd {B}{B}{B}{B}.";
+        assert_neutral(verdict(two, false, "six"), "ritual_sink_present");
+        assert_rejected(verdict(two, false, "seven"), "ritual_sink_unneeded");
+        assert_rejected(verdict(two, true, "six"), "ritual_sink_unneeded");
+        assert_neutral(verdict(CULLING_TEXT, false, "five"), "ritual_sink_present");
+        assert_rejected(verdict(CULLING_TEXT, true, "five"), "ritual_sink_unneeded");
     }
 
     /// CR 400.7 + CR 113.6m: a card exiled from the hand for its mana spends
