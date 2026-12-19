@@ -25,7 +25,12 @@
 //! counted by both.
 
 use engine::analysis::deck_signals::{self, DeckCard};
+use engine::game::game_object::GameObject;
 use engine::game::DeckEntry;
+use engine::types::ability::{
+    cost_has_component, AbilityCost, AbilityDefinition, AbilityKind, TargetFilter,
+};
+use engine::types::zones::Zone;
 
 use crate::features::commitment;
 
@@ -33,6 +38,38 @@ pub use engine::analysis::deck_signals::mana_ramp::{
     chain_has_mana_effect, is_extra_landdrop_parts, is_land_fetch_spell_parts, is_mana_dork_parts,
     is_ramp_piece_parts, is_ritual_parts, target_filter_references_land,
 };
+
+/// A mana ability activated from the hand whose cost exiles the card itself
+/// ("Exile this card from your hand: Add {R}."). CR 113.6m: an ability whose
+/// cost moves its object out of a zone functions only in that zone, so this is
+/// free, instant-speed burst mana that exists only while the card stays in
+/// hand — one mana, once, never a battlefield source.
+pub fn is_hand_exile_mana_ability(ability: &AbilityDefinition) -> bool {
+    ability.kind == AbilityKind::Activated
+        && ability.activation_zone == Some(Zone::Hand)
+        && chain_has_mana_effect(ability)
+        && cost_has_component(&ability.cost, |cost| {
+            matches!(
+                cost,
+                AbilityCost::Exile {
+                    filter: Some(TargetFilter::SelfRef),
+                    ..
+                }
+            )
+        })
+}
+
+/// A card whose abilities are all [`is_hand_exile_mana_ability`] and that has
+/// no keyword, trigger, replacement, or static ability: hard-cast, it is a
+/// vanilla body that spent the free mana it would have made from hand.
+pub fn is_vanilla_hand_exile_burst_mana(object: &GameObject) -> bool {
+    !object.abilities.is_empty()
+        && object.abilities.iter().all(is_hand_exile_mana_ability)
+        && object.keywords.is_empty()
+        && object.trigger_definitions.is_empty()
+        && object.replacement_definitions.is_empty()
+        && object.static_definitions.is_empty()
+}
 
 /// CR 106.1 + CR 605.1a: per-deck mana ramp classification.
 ///
@@ -232,5 +269,47 @@ mod tests {
             ),
         ]);
         assert_eq!(feature.commitment, commitment);
+    }
+
+    /// Simian Spirit Guide's parsed shape: an activated mana ability usable
+    /// from the hand whose cost exiles the card itself.
+    fn hand_exile_mana_ability() -> AbilityDefinition {
+        let mut ability = AbilityDefinition::new(AbilityKind::Activated, mana_effect());
+        ability.cost = Some(AbilityCost::Exile {
+            count: 1,
+            zone: Some(Zone::Hand),
+            filter: Some(TargetFilter::SelfRef),
+        });
+        ability.activation_zone = Some(Zone::Hand);
+        ability
+    }
+
+    #[test]
+    fn hand_exile_mana_ability_is_recognised_structurally() {
+        assert!(is_hand_exile_mana_ability(&hand_exile_mana_ability()));
+
+        let mut dork = AbilityDefinition::new(AbilityKind::Activated, mana_effect());
+        dork.cost = Some(AbilityCost::Tap);
+        assert!(!is_hand_exile_mana_ability(&dork), "a tap dork");
+
+        let mut battlefield_exile = hand_exile_mana_ability();
+        battlefield_exile.activation_zone = None;
+        assert!(
+            !is_hand_exile_mana_ability(&battlefield_exile),
+            "an exile-self cost that works from the battlefield"
+        );
+    }
+
+    /// A hand-exile burst-mana creature is never counted as a battlefield
+    /// mana dork.
+    #[test]
+    fn hand_exile_burst_mana_creature_is_not_a_dork() {
+        let mut guide = face("Guide", CoreType::Creature);
+        guide.abilities.push(hand_exile_mana_ability());
+        let deck = vec![DeckEntry {
+            card: guide,
+            count: 4,
+        }];
+        assert_eq!(detect(&deck).dork_count, 0);
     }
 }

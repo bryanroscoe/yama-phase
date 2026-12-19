@@ -3,13 +3,16 @@
 //! Scores ramp spell casts and mana ability activations based on the current
 //! turn and hand state. On-curve ramp (turns 1–3) is strongly preferred;
 //! late ramp is contextually valued when it enables expensive threats; casting
-//! non-ramp over an available ramp spell is penalized.
+//! non-ramp over an available ramp spell is penalized. One-shot burst mana
+//! (rituals, self-consuming mana abilities) is not ramp: it is valued only when
+//! this window's mana needs it.
 //!
 //! CR 305.2: one land per turn normally; ramp spells effectively extend this
 //! limit by accelerating mana availability. CR 605.1a: activated mana abilities
 //! resolve immediately — they don't go on the stack. CR 601.2f: cost reductions
 //! interact with the total cost after it's locked in.
 
+use engine::game::mana_abilities::is_renewable_mana_ability;
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::GameState;
@@ -17,8 +20,9 @@ use engine::types::player::PlayerId;
 
 use super::context::PolicyContext;
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
+use super::ritual_sink::{assess_ritual_cast, RitualAssessment};
 use crate::features::mana_ramp::{
-    chain_has_mana_effect, is_land_fetch_spell_parts, is_ritual_parts,
+    chain_has_mana_effect, is_hand_exile_mana_ability, is_land_fetch_spell_parts, is_ritual_parts,
 };
 use crate::features::DeckFeatures;
 #[cfg(test)]
@@ -67,8 +71,24 @@ impl TacticalPolicy for RampTimingPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
-        let action_is_ramp = is_ramp_shaped_action(ctx);
+        let shape = ramp_shape_of_action(ctx);
         let turn = ctx.state.turn_number;
+
+        // CR 106.4: one-shot burst mana (a ritual, a self-sacrificing mana
+        // artifact, a card exiled from hand) empties at the end of the step or
+        // phase, so it develops nothing for later turns. It earns a bonus only
+        // when this window's mana actually needs it ([`assess_ritual_cast`]);
+        // whether it has anywhere to go at all is `RitualSink`'s veto.
+        if shape == RampShape::OneShot {
+            if matches!(assess_ritual_cast(ctx), RitualAssessment::Needed(_)) {
+                return PolicyVerdict::preference(
+                    DELTA_RAMP_ENABLES_THREAT,
+                    PolicyReason::new("burst_mana_enables_cast").with_fact("turn", turn as i64),
+                );
+            }
+            return PolicyVerdict::neutral(PolicyReason::new("burst_mana_not_ramp"));
+        }
+        let action_is_ramp = shape == RampShape::Permanent;
 
         // CR 605.1a + CR 305.2: ramp on turns ≤ 3 has the strongest payoff —
         // one extra mana source now multiplies over all remaining turns.
@@ -110,40 +130,71 @@ impl TacticalPolicy for RampTimingPolicy {
     }
 }
 
-/// True when the current candidate action is ramp-shaped — a ramp mana
-/// ability activation, land-fetch spell, or ritual. Delegates to the feature
-/// module's parts-based classifiers so there is a single structural source of
-/// truth across feature detection and runtime policy scoring.
+/// What kind of mana acceleration the candidate action is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RampShape {
+    /// Not mana acceleration.
+    None,
+    /// Mana that lasts beyond this turn: a land-fetch spell or a renewable
+    /// mana ability.
+    Permanent,
+    /// Mana for this step or phase only (CR 106.4): a ritual, or a mana ability
+    /// that consumes its own source.
+    OneShot,
+}
+
+/// The [`RampShape`] of the current candidate action — a mana ability
+/// activation, land-fetch spell, or ritual. Delegates to the feature module's
+/// parts-based classifiers so there is a single structural source of truth
+/// across feature detection and runtime policy scoring.
+///
+/// A mana ability is one-shot when it does not renew
+/// (`is_renewable_mana_ability`: a Treasure or another self-sacrificing mana
+/// artifact sacrifices itself, CR 701.21) or is activated from the hand by
+/// exiling the card ([`is_hand_exile_mana_ability`], CR 113.6m).
 ///
 /// Note: `GameAction::TapLandForMana` is deliberately NOT handled here. It
 /// routes to `DecisionKind::ManaPayment` (see `decision_kind.rs`) and
 /// `engine::ai_support::candidates` explicitly excludes it from priority
 /// candidates, so this policy — which declares `CastSpell`,
 /// `ActivateManaAbility`, `ActivateAbility` — never sees it.
-fn is_ramp_shaped_action(ctx: &PolicyContext<'_>) -> bool {
+fn ramp_shape_of_action(ctx: &PolicyContext<'_>) -> RampShape {
     match &ctx.candidate.action {
         GameAction::ActivateAbility {
             source_id,
             ability_index,
             ..
         } => {
-            let Some(obj) = ctx.state.objects.get(source_id) else {
-                return false;
-            };
-            let Some(ability) = obj.abilities.get(*ability_index) else {
-                return false;
+            let Some(ability) = ctx
+                .state
+                .objects
+                .get(source_id)
+                .and_then(|obj| obj.abilities.get(*ability_index))
+            else {
+                return RampShape::None;
             };
             // A dork/rock activation: the ability chain contains Effect::Mana.
-            chain_has_mana_effect(ability)
+            if !chain_has_mana_effect(ability) {
+                RampShape::None
+            } else if is_hand_exile_mana_ability(ability) || !is_renewable_mana_ability(ability) {
+                RampShape::OneShot
+            } else {
+                RampShape::Permanent
+            }
         }
         GameAction::CastSpell { object_id, .. } => {
             let Some(obj) = ctx.state.objects.get(object_id) else {
-                return false;
+                return RampShape::None;
             };
-            is_land_fetch_spell_parts(&obj.card_types.core_types, &obj.abilities)
-                || is_ritual_parts(&obj.card_types.core_types, &obj.abilities)
+            if is_land_fetch_spell_parts(&obj.card_types.core_types, &obj.abilities) {
+                RampShape::Permanent
+            } else if is_ritual_parts(&obj.card_types.core_types, &obj.abilities) {
+                RampShape::OneShot
+            } else {
+                RampShape::None
+            }
         }
-        _ => false,
+        _ => RampShape::None,
     }
 }
 
@@ -180,8 +231,10 @@ fn hand_has_expensive_spell(ctx: &PolicyContext<'_>, threshold: u32) -> bool {
     })
 }
 
-/// True if the AI player has a ramp spell (fetch or ritual) in hand that has
-/// not been played yet. Used to penalize playing non-ramp over available ramp.
+/// True if the AI player has a land-fetch spell in hand that has not been
+/// played yet. Used to penalize playing non-ramp over available ramp. A ritual
+/// is not counted: its mana lasts one step or phase (CR 106.4), so casting a
+/// real spell first defers nothing.
 fn hand_has_ramp_spell(ctx: &PolicyContext<'_>) -> bool {
     let Some(player) = ctx.state.players.get(ctx.ai_player.0 as usize) else {
         return false;
@@ -191,7 +244,6 @@ fn hand_has_ramp_spell(ctx: &PolicyContext<'_>) -> bool {
             return false;
         };
         is_land_fetch_spell_parts(&obj.card_types.core_types, &obj.abilities)
-            || is_ritual_parts(&obj.card_types.core_types, &obj.abilities)
     })
 }
 
@@ -519,5 +571,140 @@ mod tests {
             }
             PolicyVerdict::Reject { .. } => panic!("unexpected Reject"),
         }
+    }
+
+    fn verdict_of(state: &GameState, candidate: &CandidateAction) -> PolicyVerdict {
+        let decision = decision();
+        let (context, config) = context_with_features(ramp_features(0.5));
+        RampTimingPolicy.verdict(&PolicyContext {
+            state,
+            decision: &decision,
+            candidate,
+            ai_player: AI,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        })
+    }
+
+    fn assert_score(verdict: PolicyVerdict, kind: &str, expected: f64) {
+        match verdict {
+            PolicyVerdict::Score { delta, reason } => {
+                assert_eq!(reason.kind, kind);
+                assert_eq!(delta, expected);
+            }
+            PolicyVerdict::Reject { .. } => panic!("unexpected Reject"),
+        }
+    }
+
+    /// A `{B}` instant adding {B}{B}{B} in hand, on turn 2 of the AI's own
+    /// precombat main with one untapped land.
+    fn ritual_turn_two() -> (GameState, ObjectId) {
+        let mut state = GameState::new_two_player(42);
+        state.turn_number = 2;
+        state.active_player = AI;
+        state.phase = engine::types::phase::Phase::PreCombatMain;
+        let land = create_object(
+            &mut state,
+            CardId(9),
+            AI,
+            "Swamp".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&land)
+            .unwrap()
+            .card_types
+            .core_types
+            .push(CoreType::Land);
+        let ritual = create_object(&mut state, CardId(10), AI, "Ritual".to_string(), Zone::Hand);
+        let obj = state.objects.get_mut(&ritual).unwrap();
+        obj.card_types.core_types.push(CoreType::Instant);
+        obj.mana_cost = engine::types::mana::ManaCost::generic(1);
+        Arc::make_mut(&mut obj.abilities).push(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::Mana {
+                produced: ManaProduction::Fixed {
+                    colors: vec![engine::types::mana::ManaColor::Black; 3],
+                    contribution: ManaContribution::Base,
+                },
+                restrictions: Vec::new(),
+                grants: Vec::new(),
+                expiry: None,
+                target: None,
+            },
+        ));
+        (state, ritual)
+    }
+
+    fn creature_in_hand(state: &mut GameState, card_id: CardId, mana_value: u32) -> ObjectId {
+        let id = create_object(state, card_id, AI, "Threat".to_string(), Zone::Hand);
+        let obj = state.objects.get_mut(&id).unwrap();
+        obj.card_types.core_types.push(CoreType::Creature);
+        obj.mana_cost = engine::types::mana::ManaCost::generic(mana_value);
+        id
+    }
+
+    /// CR 106.4: a ritual on curve with nothing to spend on develops nothing,
+    /// so it takes no on-curve ramp bonus.
+    #[test]
+    fn ritual_on_curve_is_not_permanent_ramp() {
+        let (state, ritual) = ritual_turn_two();
+        assert_score(
+            verdict_of(&state, &cast_candidate(ritual, CardId(10))),
+            "burst_mana_not_ramp",
+            0.0,
+        );
+    }
+
+    /// The ritual reaches a three-drop one land cannot: the burst is worth it.
+    #[test]
+    fn ritual_enabling_an_unaffordable_cast_is_valued() {
+        let (mut state, ritual) = ritual_turn_two();
+        creature_in_hand(&mut state, CardId(11), 3);
+        assert_score(
+            verdict_of(&state, &cast_candidate(ritual, CardId(10))),
+            "burst_mana_enables_cast",
+            DELTA_RAMP_ENABLES_THREAT,
+        );
+    }
+
+    /// A ritual in hand is not ramp the AI should have played first: a real
+    /// spell cast now defers nothing.
+    #[test]
+    fn ritual_in_hand_does_not_penalise_a_real_spell() {
+        let (mut state, _ritual) = ritual_turn_two();
+        let threat = creature_in_hand(&mut state, CardId(11), 1);
+        assert_score(
+            verdict_of(&state, &cast_candidate(threat, CardId(11))),
+            "ramp_timing_na",
+            0.0,
+        );
+    }
+
+    /// "Exile this card from your hand: Add {R}." is one mana, once (CR 113.6m)
+    /// — never on-curve ramp.
+    #[test]
+    fn hand_exile_mana_activation_is_one_shot() {
+        let mut state = GameState::new_two_player(42);
+        state.turn_number = 2;
+        let guide = create_object(&mut state, CardId(40), AI, "Guide".to_string(), Zone::Hand);
+        let obj = state.objects.get_mut(&guide).unwrap();
+        obj.card_types.core_types.push(CoreType::Creature);
+        let mut ability = make_mana_ability();
+        ability.cost = Some(engine::types::ability::AbilityCost::Exile {
+            count: 1,
+            zone: Some(Zone::Hand),
+            filter: Some(TargetFilter::SelfRef),
+        });
+        ability.activation_zone = Some(Zone::Hand);
+        Arc::make_mut(&mut obj.abilities).push(ability);
+        assert_score(
+            verdict_of(&state, &activate_candidate(guide, 0)),
+            "burst_mana_not_ramp",
+            0.0,
+        );
     }
 }

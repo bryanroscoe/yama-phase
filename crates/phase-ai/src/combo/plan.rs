@@ -166,6 +166,12 @@ const MAX_PAYOFFS: usize = 6;
 /// out on the battlefield as a payoff, one at a time.
 const GAME_SET_OUT_PAYOFFS: usize = 2;
 
+/// The share of its weight a wanted card gains for each further live combo
+/// missing it ([`PursuitView::wanted`]): a tie-break between cards equally far
+/// from a win. Small enough that the last piece of a combo still outranks one
+/// of two pieces shared by up to ten combos.
+const SHARED_COMBO_WEIGHT_STEP: f64 = 0.1;
+
 /// What rehearsing a combo showed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rehearsal {
@@ -1506,21 +1512,66 @@ impl PursuitView {
 
     /// How much `player` wants each card it does not have yet, by lowercased
     /// name: 1 for the last card a combo is missing, a half for one of two, and
-    /// so on. Only combos a rehearsal won with count, and only while every
+    /// so on, raised by [`SHARED_COMBO_WEIGHT_STEP`] of that for each further
+    /// live combo that is also missing it — a card two combos share finishes
+    /// either, so of two cards equally far from a win the shared one is wanted
+    /// more. Only combos a rehearsal won with count, and only while every
     /// missing card is still in the library to be found.
     pub(crate) fn wanted(&self, state: &GameState, player: PlayerId) -> HashMap<String, f64> {
-        let mut wanted: HashMap<String, f64> = HashMap::new();
+        // Per card: its best weight and how many live combos are missing it.
+        let mut wanted: HashMap<String, (f64, u32)> = HashMap::new();
         for missing in self.live(state, player) {
-            if missing.is_empty() {
+            // A combo listing a name twice (a piece that is also its payoff)
+            // is still one combo missing it.
+            let mut names: Vec<String> = missing.iter().map(|card| card.to_lowercase()).collect();
+            names.sort_unstable();
+            names.dedup();
+            if names.is_empty() {
                 continue;
             }
-            let weight = 1.0 / missing.len() as f64;
-            for card in missing {
-                let entry = wanted.entry(card.to_lowercase()).or_insert(0.0);
-                *entry = entry.max(weight);
+            let weight = 1.0 / names.len() as f64;
+            for card in names {
+                let entry = wanted.entry(card).or_insert((0.0, 0));
+                entry.0 = entry.0.max(weight);
+                entry.1 += 1;
             }
         }
         wanted
+            .into_iter()
+            .map(|(card, (weight, combos))| {
+                let shared = f64::from(combos.saturating_sub(1));
+                (card, weight * (1.0 + SHARED_COMBO_WEIGHT_STEP * shared))
+            })
+            .collect()
+    }
+
+    /// Whether a live combo of `player`'s names the card `name` (one of its
+    /// pieces, its payoff, its setup, or a card its winning line cast), with
+    /// that card counted as present: a card already on the stack is out of
+    /// reach, but it is still that combo being played. The combo is live while
+    /// every other card it needs is in reach or may still be in the library
+    /// ([`Reach::missing_besides`]). None for any seat but the deciding one,
+    /// whose rehearsals no other seat knows.
+    pub(crate) fn names(&self, state: &GameState, player: PlayerId, name: &str) -> bool {
+        let name = name.to_lowercase();
+        let mut naming = self
+            .combos_of(player)
+            .iter()
+            .filter(|combo| {
+                combo
+                    .cards()
+                    .map(str::to_lowercase)
+                    .chain(combo.held.iter().cloned())
+                    .any(|card| card == name)
+            })
+            .peekable();
+        if naming.peek().is_none() {
+            return false;
+        }
+        let Some(reach) = Reach::new(state, player, None) else {
+            return false;
+        };
+        naming.any(|combo| reach.missing_besides(combo, Some(&name)).is_some())
     }
 
     /// Whether `player` should not cast the card named `name` yet: for some
@@ -2305,13 +2356,22 @@ impl<'s> Reach<'s> {
     /// library (it sees every copy elsewhere, and one in the graveyard or exile
     /// cannot be cast from there).
     pub(super) fn missing<'c>(&self, combo: &'c PursuedCombo) -> Option<Vec<&'c str>> {
+        self.missing_besides(combo, None)
+    }
+
+    /// [`Self::missing`], with the card named `present` (lowercased) counted as
+    /// in reach wherever it is.
+    pub(super) fn missing_besides<'c>(
+        &self,
+        combo: &'c PursuedCombo,
+        present: Option<&str>,
+    ) -> Option<Vec<&'c str>> {
         let missing: Vec<&str> = combo
             .cards()
+            .filter(|card| present.is_none_or(|present| card.to_lowercase() != present))
             .filter(|card| {
-                !self
-                    .names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(card))
+                let card = card.to_lowercase();
+                !self.names.iter().any(|name| name.to_lowercase() == card)
             })
             .collect();
         if missing.is_empty() {

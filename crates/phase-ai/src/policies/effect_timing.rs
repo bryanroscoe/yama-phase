@@ -1,47 +1,77 @@
+use std::ops::ControlFlow;
+
 use engine::ai_support::current_target_selection_targets;
+use engine::database::synthesis::KeywordTriggerInstaller;
 use engine::game::casting::{
-    activation_cost_before_target_selection, display_alternative_spell_casts, display_spell_cost,
-    spell_objects_available_to_cast,
+    activation_cost_before_target_selection,
+    activation_source_and_activator_are_structurally_eligible, display_alternative_spell_casts,
+    display_spell_cost, object_permits_non_controller_activation, spell_objects_available_to_cast,
 };
-use engine::game::combat::has_summoning_sickness;
 use engine::game::combat::{
     attacker_blockability_in_maximum_free_declaration, attacker_declaration_pending_for,
     defending_player_for_attacker, is_on_attacking_team, MaximumBlockDeclarationBlockability,
 };
+use engine::game::combat::{
+    defending_player_for_target, has_summoning_sickness, AttackTarget, AttackerInfo, CombatState,
+};
 use engine::game::commander::commander_tax;
+use engine::game::filter::{
+    matches_target_filter, player_matches_target_filter_in_state, FilterContext,
+};
+use engine::game::functioning_abilities::active_trigger_definitions;
 use engine::game::game_object::GameObject;
 use engine::game::keywords::has_flash;
 use engine::game::mana_abilities::is_mana_ability;
+use engine::game::restrictions::{
+    ability_confined_to_sorcery_timing, spell_confined_to_sorcery_timing,
+};
 use engine::game::{players, turn_control};
 use engine::types::ability::{
-    AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
-    ContinuousModification, Duration, Effect, GameRestriction, ProhibitedActivity,
-    RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TargetRef,
+    quantity_expr_grammar_any, ControllerRef, FilterGrammarNode, ManaProduction, ObjectProperty,
+    ParsedCondition, QuantityExpr, QuantityRef, StaticCondition, TapCreaturesAggregateStat,
+    TapCreaturesRequirement,
 };
+use engine::types::ability::{
+    AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
+    Comparator, ContinuousModification, DamageKindFilter, DoublePTMode, Duration, Effect,
+    EffectScope, FilterProp, GameRestriction, ProhibitedActivity, PtStat, PtValue, PtValueScope,
+    ResolvedAbility, RestrictionExpiry, RestrictionPlayerScope, StaticDefinition, TapStateChange,
+    TargetFilter, TargetRef, TriggerCondition, TriggerDefinition, TypedFilter,
+};
+use engine::types::ability_visit::{self, DefinitionNode};
 use engine::types::actions::GameAction;
-use engine::types::card_type::CoreType;
-use engine::types::game_state::{GameState, StackEntry, WaitingFor};
+use engine::types::card_type::{CardType, CoreType};
+use engine::types::counter::CounterType;
+use engine::types::game_state::{GameState, StackEntry, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
-use engine::types::keywords::Keyword;
-use engine::types::mana::ManaCost;
+use engine::types::keywords::{Keyword, KeywordKind};
+use engine::types::mana::{ManaColor, ManaCost};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::triggers::{AttackTargetFilter, TriggerMode};
 use engine::types::zones::Zone;
 
+use crate::ability_chain::collect_chain_effects;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
 
 use super::activation::turn_only;
-use super::context::{collect_ability_effects, PolicyContext};
+use super::context::{collect_ability_effects, collect_resolved_abilities, PolicyContext};
 use super::effect_classify::{
     effect_is_combat_trick_payload, extract_target_filter, precombat_main_is_last_trick_window,
-    spell_resolution_effects, targets_creatures_only, CombatBinding, TimingSubject,
+    pt_value_is_non_negative, spell_resolution_effects, targets_creatures_only, CombatBinding,
+    TimingSubject,
 };
 use super::registry::{
     DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy, STRONG_MAX,
 };
-use super::ritual_sink::activation_mana_value;
+use super::ritual_sink::{
+    activation_mana_value, cast_trigger_matches, command_zone_object_pays_off_casts,
+    delayed_event_triggers, sacrifices_a_source_the_ai_does_not_control,
+    too_large_to_scan_per_offer, DelayedResolution, ProbeBudget, MAX_BATTLEFIELD_SCAN,
+    MAX_SINK_SCAN_OBJECTS, MAX_STACK_SCAN,
+};
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
     COUNTER_IMPACT_THRESHOLD,
@@ -223,29 +253,46 @@ fn is_cast_prohibition_only(object: &GameObject) -> bool {
 }
 
 /// A spell that only stops opponents casting spells this turn, cast on the
-/// AI's own turn with an empty stack while it has nothing to do under that
-/// cover, just spends the card: no opponent spell was coming in a window the
-/// AI uses. Rejected only then:
+/// AI's own turn with nothing on the stack worth shielding while it has
+/// nothing to do under that cover, just spends the card: no opponent spell was
+/// coming in a window the AI uses. Rejected only then:
 ///
-/// * the AI's own turn (`turn_decision_maker`) and an empty stack — on an
-///   opponent's turn or in response, the prohibition stops a real play;
-/// * no affordable follow-up in this window: no other nonland, non-prohibition
-///   spell in hand, the command zone (`commander_tax`), or another castable
+/// * the AI's own turn (`turn_decision_maker`) and no stack entry worth
+///   shielding ([`stack_entry_worth_shielding`]) — on an opponent's turn, in
+///   response to an opponent, or over a high-stakes spell of its own, the
+///   prohibition stops a real play;
+/// * no affordable follow-up in this window: no other nonland, non-prohibition,
+///   proactive (not idle by [`reactive_spell_is_idle`]) spell in hand, the command zone
+///   (`commander_tax`), or another castable
 ///   zone (`spell_objects_available_to_cast`) — nor any legal alternative
 ///   casting method (`display_alternative_spell_casts`, e.g. Morph/Disguise,
 ///   Prototype, Evoke, Adventure/Omen, Split/MDFC back face) — whose effective
 ///   cost fits within what `mana_capacity` leaves after `display_spell_cost`
 ///   and whose timing is castable now (CR 307.1, CR 304.1, CR 702.8a), and no
-///   non-mana activated ability on the AI's battlefield whose mana cost fits;
-/// * no attack in progress (`DeclareAttackers` / `DeclareBlockers`, or
-///   `CombatDamage` before regular combat damage is dealt: CR 510.4) or still
-///   to come before combat (with an untapped creature that can attack: CR 302.6);
-/// * no cast payoff on the AI's battlefield.
+///   non-mana activated ability whose mana cost fits on the AI's battlefield
+///   or on another player's permanent that lets the AI activate it (CR 602.2,
+///   [`activation_fits`]);
+/// * no meaningful attack ([`is_meaningful_attack`]) in progress
+///   (`DeclareAttackers` / `DeclareBlockers`, or `CombatDamage` before regular
+///   combat damage is dealt: CR 510.4) or still to come before combat (from
+///   untapped creatures that can attack: CR 302.6), counting only the payoffs
+///   of the attack's [`CombatStage`] still ahead;
+/// * no cast payoff on the AI's battlefield; another player's permanent the
+///   AI may activate is no cast payoff of the AI's. Nor one off the
+///   battlefield: a delayed trigger of the AI's (CR 603.7a) that this cast
+///   sets off and that does more than copy the spell (CR 707.10: a copy of
+///   the prohibition stops nothing more), or an object of the AI's in the
+///   command zone that pays off casts there
+///   ([`command_zone_object_pays_off_casts`], CR 114.4 + CR 113.6b).
 ///
 /// Card-local class check first; then reads `mana_capacity`,
 /// `display_spell_cost`, and `display_alternative_spell_casts`, checks hand,
 /// command-zone, and castable other-zone follow-ups, and walks the AI's
-/// battlefield once (no target sweep).
+/// battlefield, the AI's delayed triggers and its command zone once (no
+/// target sweep). A state or decision too large to scan
+/// ([`too_large_to_scan_per_offer`]), or more than [`MAX_SINK_SCAN_OBJECTS`]
+/// objects across those scans, or running out of time, leaves the spell
+/// unassessed.
 fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<PolicyVerdict> {
     let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
         return None;
@@ -255,7 +302,16 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         return None;
     }
     let neutral = |kind: &'static str| Some(PolicyVerdict::neutral(PolicyReason::new(kind)));
-    if turn_control::turn_decision_maker(ctx.state) != ctx.ai_player || !ctx.state.stack.is_empty()
+    if too_large_to_scan_per_offer(ctx) {
+        return neutral("cast_prohibition_unassessed");
+    }
+    let scans = ProbeBudget::new(MAX_SINK_SCAN_OBJECTS as u32);
+    if turn_control::turn_decision_maker(ctx.state) != ctx.ai_player
+        || ctx
+            .state
+            .stack
+            .iter()
+            .any(|entry| stack_entry_worth_shielding(ctx, entry))
     {
         return neutral("cast_prohibition_live_window");
     }
@@ -272,6 +328,7 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     let follow_up_card = |card: &GameObject| {
         !card.card_types.core_types.contains(&CoreType::Land)
             && !is_cast_prohibition_only(card)
+            && !reactive_spell_is_idle(ctx.state, ctx.ai_player, card)
             && (main_phase
                 || card.card_types.core_types.contains(&CoreType::Instant)
                 || has_flash(card))
@@ -302,97 +359,174 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
             };
         normal_fits || alternative_follow_up_fits(card)
     };
-    let hand_follow_up = player.hand.iter().any(|&id| {
+    let Some(hand_follow_up) = any_within(ctx, &scans, player.hand.iter().copied(), |id| {
         id != *object_id
             && ctx
                 .state
                 .objects
                 .get(&id)
                 .is_some_and(|card| follow_up_fits(card, card.mana_cost.mana_value()))
-    });
+    }) else {
+        return neutral("cast_prohibition_unassessed");
+    };
+    if hand_follow_up {
+        return neutral("cast_prohibition_follow_up");
+    }
     // CR 903.8: a commander in the command zone is cast from there for its
     // mana cost plus {2} per earlier cast from there, and is not in the hand.
-    let commander_follow_up = ctx.state.command_zone.iter().any(|&id| {
-        ctx.state.objects.get(&id).is_some_and(|card| {
-            card.owner == ctx.ai_player
-                && card.is_commander
-                && follow_up_fits(
-                    card,
-                    card.mana_cost
-                        .mana_value()
-                        .saturating_add(commander_tax(ctx.state, id)),
-                )
+    let Some(commander_follow_up) =
+        any_within(ctx, &scans, ctx.state.command_zone.iter().copied(), |id| {
+            ctx.state.objects.get(&id).is_some_and(|card| {
+                card.owner == ctx.ai_player
+                    && card.is_commander
+                    && follow_up_fits(
+                        card,
+                        card.mana_cost
+                            .mana_value()
+                            .saturating_add(commander_tax(ctx.state, id)),
+                    )
+            })
         })
-    });
-    if hand_follow_up || commander_follow_up {
+    else {
+        return neutral("cast_prohibition_unassessed");
+    };
+    if commander_follow_up {
         return neutral("cast_prohibition_follow_up");
     }
     // CR 601.2a: spells castable from graveyard (Escape, Flashback,
     // Yawgmoth's Will), exile (PlayFromExile, Foretell, Plot), or top of
     // library via active engine permissions are follow-ups too.
-    let other_zone_follow_up = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+    let castable = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
         .into_iter()
-        .any(|id| {
-            if id == *object_id {
-                return false;
-            }
-            let Some(card) = ctx.state.objects.get(&id) else {
-                return false;
-            };
-            if matches!(card.zone, Zone::Hand | Zone::Command) {
-                return false;
-            }
-            let normal_fits = follow_up_card(card)
-                && display_spell_cost(ctx.state, ctx.ai_player, id)
-                    .as_ref()
-                    .filter(|cost| matches!(cost, ManaCost::Cost { .. }))
-                    .or_else(|| {
-                        matches!(card.mana_cost, ManaCost::Cost { .. }).then_some(&card.mana_cost)
-                    })
-                    .is_some_and(|cost| cost.mana_value() <= reach);
-            normal_fits || alternative_follow_up_fits(card)
+        .filter(|id| {
+            id != object_id
+                && ctx
+                    .state
+                    .objects
+                    .get(id)
+                    .is_some_and(|card| !matches!(card.zone, Zone::Hand | Zone::Command))
         });
-    if other_zone_follow_up {
-        return neutral("cast_prohibition_follow_up");
+    let other_zone_follow_up = any_within(ctx, &scans, castable, |id| {
+        let Some(card) = ctx.state.objects.get(&id) else {
+            return false;
+        };
+        let normal_fits = follow_up_card(card)
+            && display_spell_cost(ctx.state, ctx.ai_player, id)
+                .as_ref()
+                .filter(|cost| matches!(cost, ManaCost::Cost { .. }))
+                .or_else(|| {
+                    matches!(card.mana_cost, ManaCost::Cost { .. }).then_some(&card.mana_cost)
+                })
+                .is_some_and(|cost| cost.mana_value() <= reach);
+        normal_fits || alternative_follow_up_fits(card)
+    });
+    match other_zone_follow_up {
+        None => return neutral("cast_prohibition_unassessed"),
+        Some(true) => return neutral("cast_prohibition_follow_up"),
+        Some(false) => {}
     }
     // CR 508 / CR 509 / CR 510.4: Protect ongoing attacks in DeclareAttackers,
     // DeclareBlockers, and the first-strike priority window of CombatDamage
     // before regular combat damage is dealt. Once regular damage has resolved,
     // no further combat damage step remains to shield.
-    let attacking_now = ctx.state.combat.as_ref().is_some_and(|combat| {
+    let attacking_now = ctx.state.combat.as_ref().filter(|combat| {
         !combat.attackers.is_empty()
             && (matches!(
                 ctx.state.phase,
                 Phase::DeclareAttackers | Phase::DeclareBlockers
             ) || (ctx.state.phase == Phase::CombatDamage && !combat.regular_damage_done))
     });
-    if attacking_now {
-        return neutral("cast_prohibition_covers_attack");
+    if let Some(combat) = attacking_now {
+        let stage = if ctx.state.phase == Phase::DeclareAttackers {
+            CombatStage::AttackersDeclared
+        } else {
+            CombatStage::BlockersDeclared
+        };
+        let attackers = combat.attackers.iter().filter_map(|info| {
+            let attacker = ctx.state.objects.get(&info.object_id)?;
+            Some((
+                attacker,
+                DamageReach::in_combat(ctx.state, combat, info, attacker),
+            ))
+        });
+        match is_meaningful_attack(ctx, attackers, stage, &scans) {
+            None => return neutral("cast_prohibition_unassessed"),
+            Some(true) => return neutral("cast_prohibition_covers_attack"),
+            Some(false) => {}
+        }
     }
     let before_combat = matches!(
         ctx.state.phase,
         Phase::Untap | Phase::Upkeep | Phase::Draw | Phase::PreCombatMain | Phase::BeginCombat
     );
+    // CR 508.1a: an attacker must be untapped and able to attack (CR 302.6).
+    let potential_attackers = ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|object| {
+            before_combat
+                && object.controller == ctx.ai_player
+                && !object.tapped
+                && object.card_types.core_types.contains(&CoreType::Creature)
+                && !has_summoning_sickness(object)
+        })
+        .map(|object| (object, DamageReach::before_attacks(object)));
+    match is_meaningful_attack(ctx, potential_attackers, CombatStage::BeforeAttacks, &scans) {
+        None => return neutral("cast_prohibition_unassessed"),
+        Some(true) => return neutral("cast_prohibition_covers_attack"),
+        Some(false) => {}
+    }
     for object in ctx
         .state
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|object| object.controller == ctx.ai_player)
+        .filter(|object| {
+            object.controller == ctx.ai_player
+                || object_permits_non_controller_activation(ctx.state, ctx.ai_player, object)
+        })
     {
-        if before_combat
-            && !object.tapped
-            && object.card_types.core_types.contains(&CoreType::Creature)
-            && !has_summoning_sickness(object)
-        {
-            return neutral("cast_prohibition_covers_attack");
+        if !scans.take(ctx) {
+            return neutral("cast_prohibition_unassessed");
         }
-        if object.abilities.iter().enumerate().any(|(index, ability)| {
-            activation_fits(ctx, object.id, index, ability, reach, main_phase)
-        }) {
+        if object
+            .abilities
+            .iter()
+            .enumerate()
+            .any(|(index, ability)| activation_fits(ctx, object, index, ability, reach, main_phase))
+        {
             return neutral("cast_prohibition_follow_up");
         }
-        if object_pays_off_casts(object) {
+        // CR 603.2: a cast payoff's trigger is its controller's.
+        if object.controller == ctx.ai_player && object_pays_off_casts(object) {
+            return neutral("cast_prohibition_cast_payoff");
+        }
+    }
+    for delayed in &ctx.state.delayed_triggers {
+        if !scans.take(ctx) {
+            return neutral("cast_prohibition_unassessed");
+        }
+        let set_off = delayed.controller == ctx.ai_player
+            && delayed_event_triggers(&delayed.condition).any(|trigger| {
+                cast_trigger_matches(ctx, delayed.source_id, delayed.controller, trigger, object)
+            });
+        if set_off && DelayedResolution::read(&delayed.ability).does_more {
+            return neutral("cast_prohibition_cast_payoff");
+        }
+    }
+    for payoff in ctx
+        .state
+        .command_zone
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|payoff| payoff.controller == ctx.ai_player)
+    {
+        if !scans.take(ctx) {
+            return neutral("cast_prohibition_unassessed");
+        }
+        if command_zone_object_pays_off_casts(payoff) {
             return neutral("cast_prohibition_cast_payoff");
         }
     }
@@ -401,19 +535,2087 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
     )))
 }
 
-/// A non-mana activated ability (CR 605.1a) whose effective mana cost from
+/// Whether any of `ids` passes `fits`, spending one of `scans` per object:
+/// `None` once the budget or the verdict's time runs out first.
+fn any_within(
+    ctx: &PolicyContext<'_>,
+    scans: &ProbeBudget,
+    ids: impl IntoIterator<Item = ObjectId>,
+    mut fits: impl FnMut(ObjectId) -> bool,
+) -> Option<bool> {
+    for id in ids {
+        if !scans.take(ctx) {
+            return None;
+        }
+        if fits(id) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Total combat damage at which an attack is worth shielding even from a
+/// single creature.
+const MEANINGFUL_ATTACK_DAMAGE: i32 = 2;
+
+/// How far combat has gone for the attack a prohibition would cover, and so
+/// which of its payoffs are still ahead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CombatStage {
+    /// CR 508.1: attackers are not declared yet; attack, block, and damage
+    /// payoffs are all ahead.
+    BeforeAttacks,
+    /// CR 508.3a: attack triggers have fired; block and damage payoffs remain.
+    AttackersDeclared,
+    /// CR 509.1h: blocks are settled and their triggers have fired; only
+    /// combat damage remains.
+    BlockersDeclared,
+}
+
+/// Where an attacker's combat damage still to come can go (CR 510.1).
+struct DamageReach {
+    /// The combat damage it has left to deal ([`combat_damage_left`]).
+    dealt: i32,
+    /// How much of it a player is dealt: all of it while it is unblocked and
+    /// attacks a player; once blocked, only what trample carries past lethal
+    /// damage to its blockers (CR 702.19b), and otherwise none (CR 510.1c);
+    /// none when it attacks a planeswalker or battle.
+    to_player: i32,
+    /// What it attacks, once declared (CR 508.1b); before that, an opponent
+    /// of the AI's choosing.
+    attack_target: Option<AttackTarget>,
+    /// The permanents its damage reaches: its blockers still on the
+    /// battlefield once it is blocked, or the planeswalker or battle it
+    /// attacks while unblocked.
+    permanents: Vec<ObjectId>,
+}
+
+impl DamageReach {
+    /// Before attackers are declared: all of it, at an opponent.
+    fn before_attacks(attacker: &GameObject) -> Self {
+        let dealt = combat_damage_of(attacker);
+        Self {
+            dealt,
+            to_player: dealt,
+            attack_target: None,
+            permanents: Vec::new(),
+        }
+    }
+
+    /// For `info`, an attacker of the current combat: blocked or not (CR
+    /// 509.1h), and what it attacks.
+    fn in_combat(
+        state: &GameState,
+        combat: &CombatState,
+        info: &AttackerInfo,
+        attacker: &GameObject,
+    ) -> Self {
+        let dealt = combat_damage_left(attacker, combat.first_strike_done);
+        let blockers: Vec<&GameObject> = if info.blocked {
+            combat
+                .blocker_assignments
+                .get(&info.object_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| state.objects.get(id))
+                .filter(|blocker| blocker.zone == Zone::Battlefield)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let to_player = match info.attack_target {
+            AttackTarget::Player(_) if !info.blocked => dealt,
+            AttackTarget::Player(_) if attacker.has_keyword(&Keyword::Trample) => {
+                let deathtouch = attacker.has_keyword(&Keyword::Deathtouch);
+                let lethal = blockers.iter().fold(0i32, |sum, blocker| {
+                    sum.saturating_add(lethal_damage_to(blocker, deathtouch))
+                });
+                dealt.saturating_sub(lethal).max(0)
+            }
+            AttackTarget::Player(_) | AttackTarget::Planeswalker(_) | AttackTarget::Battle(_) => 0,
+        };
+        let permanents = match info.attack_target {
+            _ if info.blocked => blockers.iter().map(|blocker| blocker.id).collect(),
+            AttackTarget::Planeswalker(id) | AttackTarget::Battle(id) => vec![id],
+            AttackTarget::Player(_) => Vec::new(),
+        };
+        Self {
+            dealt,
+            to_player,
+            attack_target: Some(info.attack_target),
+            permanents,
+        }
+    }
+
+    /// The player it attacks, once declared.
+    fn defender(&self) -> Option<PlayerId> {
+        match self.attack_target {
+            Some(AttackTarget::Player(player)) => Some(player),
+            _ => None,
+        }
+    }
+}
+
+/// CR 702.19b + CR 702.2c: the damage `blocker` must be assigned before a
+/// trampler's excess goes on: what its toughness has left past damage
+/// already marked, or 1 from a deathtouch source.
+fn lethal_damage_to(blocker: &GameObject, deathtouch: bool) -> i32 {
+    let left = blocker
+        .toughness
+        .unwrap_or(0)
+        .saturating_sub(i32::try_from(blocker.damage_marked).unwrap_or(i32::MAX))
+        .max(0);
+    if deathtouch {
+        left.min(1)
+    } else {
+        left
+    }
+}
+
+/// Whether these attackers are pressure worth a prohibition's cover: two or
+/// more of them, at least [`MEANINGFUL_ATTACK_DAMAGE`] total combat damage
+/// left to deal, enough to take an opponent's last life (CR 119.6 + CR
+/// 704.5a), or a lone attacker whose attack still pays off at `stage`
+/// ([`lone_attack_pays_off`]). A lone one-power creature with nothing riding
+/// on its attack is not; the card would be spent to protect almost nothing.
+/// `None` once `scans` runs out.
+fn is_meaningful_attack<'a>(
+    ctx: &PolicyContext<'_>,
+    attackers: impl Iterator<Item = (&'a GameObject, DamageReach)>,
+    stage: CombatStage,
+    scans: &ProbeBudget,
+) -> Option<bool> {
+    let mut count = 0usize;
+    let mut damage = 0i32;
+    let mut lone = None;
+    for (attacker, reach) in attackers {
+        count += 1;
+        damage = damage.saturating_add(reach.dealt);
+        lone = Some((attacker, reach));
+    }
+    let Some((attacker, reach)) = lone else {
+        return Some(false);
+    };
+    if count >= 2
+        || damage >= MEANINGFUL_ATTACK_DAMAGE
+        || players::opponents(ctx.state, ctx.ai_player)
+            .into_iter()
+            .filter_map(|opponent| ctx.state.players.get(opponent.0 as usize))
+            .any(|opponent| damage >= opponent.life)
+    {
+        return Some(true);
+    }
+    lone_attack_pays_off(ctx, attacker, &reach, stage, scans)
+}
+
+/// Whether a lone `attacker` gains something at `stage` beyond its combat
+/// damage's life loss: a keyword of its own ([`attacker_keyword_pays_off`]),
+/// lethal commander damage to the player it can still hit, Exalted on a
+/// permanent the AI controls before attackers are declared (CR 702.83a + CR
+/// 702.83b: it attacks alone), or a trigger the attack fires
+/// ([`trigger_pays_off_attack`], CR 603.2) on a permanent the AI controls or
+/// on the attacker, a delayed trigger of the AI's (CR 603.7a) read from its
+/// source, or an object of the AI's in the command zone whose trigger
+/// functions there (CR 114.4 + CR 113.6b). One of `scans` per permanent,
+/// delayed trigger and command-zone object read; `None` once it runs out.
+fn lone_attack_pays_off(
+    ctx: &PolicyContext<'_>,
+    attacker: &GameObject,
+    reach: &DamageReach,
+    stage: CombatStage,
+    scans: &ProbeBudget,
+) -> Option<bool> {
+    if attacker_keyword_pays_off(ctx, attacker, stage, reach)
+        || commander_damage_is_lethal(ctx, attacker, reach)
+    {
+        return Some(true);
+    }
+    for source in ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|source| source.controller == ctx.ai_player || source.id == attacker.id)
+    {
+        if !scans.take(ctx) {
+            return None;
+        }
+        if stage == CombatStage::BeforeAttacks && source.has_keyword(&Keyword::Exalted) {
+            return Some(true);
+        }
+        if active_trigger_definitions(ctx.state, source).any(|active| {
+            !installed_by_a_weighed_keyword(source, active.definition)
+                && trigger_pays_off_attack(ctx, source, active.definition, attacker, stage, reach)
+        }) {
+            return Some(true);
+        }
+    }
+    for delayed in &ctx.state.delayed_triggers {
+        if !scans.take(ctx) {
+            return None;
+        }
+        // A delayed trigger's filters are read from the object that made it.
+        let Some(source) = ctx.state.objects.get(&delayed.source_id) else {
+            continue;
+        };
+        if delayed.controller == ctx.ai_player
+            && delayed_event_triggers(&delayed.condition).any(|trigger| {
+                trigger_pays_off_attack(ctx, source, trigger, attacker, stage, reach)
+            })
+        {
+            return Some(true);
+        }
+    }
+    for source in ctx
+        .state
+        .command_zone
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|source| source.controller == ctx.ai_player)
+    {
+        if !scans.take(ctx) {
+            return None;
+        }
+        if active_trigger_definitions(ctx.state, source).any(|active| {
+            trigger_pays_off_attack(ctx, source, active.definition, attacker, stage, reach)
+        }) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Whether one of `attacker`'s own keywords pays off at `stage`:
+/// * before attackers are declared, a "whenever this creature attacks"
+///   keyword: Annihilator (CR 702.86a), Melee (CR 702.121a), Mobilize
+///   (CR 702.181a), Dethrone against an opponent with the most life, tied
+///   included (CR 702.105a), and Myriad beside a second opponent
+///   (CR 702.116a);
+/// * before blockers are declared, a block or unblocked keyword: Afflict
+///   (CR 702.130a), Bushido (CR 702.45a), Flanking (CR 702.25a), and Frenzy
+///   (CR 702.68a);
+/// * while it deals a player combat damage (CR 510.1a: none at zero power,
+///   so nothing triggers, CR 120.8), a keyword riding on that damage: infect
+///   (CR 702.90b), toxic (CR 702.164c), Poisonous (CR 702.70a), Ingest
+///   (CR 702.115a), and Renown before it is renowned (CR 702.112a).
+///
+/// Alone, Battle cry pumps no other attacker (CR 702.91a), Mentor has no
+/// other attacker with less power to target (CR 702.134a), Training no other
+/// attacker with greater power (CR 702.149a), Enlist no creature left
+/// untapped beside it that could attack (CR 702.154a), Provoke only forces a
+/// block (CR 702.39a), and Rampage pumps only past a first blocker
+/// (CR 702.23a): none of them pays off.
+fn attacker_keyword_pays_off(
+    ctx: &PolicyContext<'_>,
+    attacker: &GameObject,
+    stage: CombatStage,
+    reach: &DamageReach,
+) -> bool {
+    let opponents = players::opponents(ctx.state, ctx.ai_player);
+    let life = |player: PlayerId| ctx.state.players.get(player.0 as usize).map(|p| p.life);
+    let most_life = opponents
+        .iter()
+        .chain(std::iter::once(&ctx.ai_player))
+        .filter_map(|player| life(*player))
+        .max();
+    let hits_player = reach.to_player > 0;
+    attacker.keywords.iter().any(|keyword| match keyword {
+        Keyword::Annihilator(_) | Keyword::Melee | Keyword::Mobilize(_) => {
+            stage == CombatStage::BeforeAttacks
+        }
+        Keyword::Dethrone => {
+            stage == CombatStage::BeforeAttacks
+                && opponents
+                    .iter()
+                    .any(|opponent| life(*opponent).is_some() && life(*opponent) == most_life)
+        }
+        Keyword::Myriad => stage == CombatStage::BeforeAttacks && opponents.len() >= 2,
+        Keyword::Afflict(_) | Keyword::Bushido(_) | Keyword::Flanking | Keyword::Frenzy(_) => {
+            stage != CombatStage::BlockersDeclared
+        }
+        Keyword::Infect | Keyword::Toxic(_) | Keyword::Poisonous(_) | Keyword::Ingest => {
+            hits_player
+        }
+        Keyword::Renown(_) => hits_player && !attacker.is_renowned,
+        Keyword::Battlecry
+        | Keyword::Mentor
+        | Keyword::Training
+        | Keyword::Enlist
+        | Keyword::Provoke
+        | Keyword::Rampage(_) => false,
+        _ => false,
+    })
+}
+
+/// Whether `trigger` is one a keyword of `source`'s installs whose payoff
+/// [`attacker_keyword_pays_off`] or the Exalted check already weighs, so it
+/// is not read again as a trigger (CR 702.86a, CR 702.91a and the others
+/// listed there are triggered abilities the engine installs from the
+/// keyword).
+fn installed_by_a_weighed_keyword(source: &GameObject, trigger: &TriggerDefinition) -> bool {
+    source
+        .keywords
+        .iter()
+        .filter(|keyword| {
+            matches!(
+                keyword,
+                Keyword::Annihilator(_)
+                    | Keyword::Melee
+                    | Keyword::Mobilize(_)
+                    | Keyword::Dethrone
+                    | Keyword::Myriad
+                    | Keyword::Afflict(_)
+                    | Keyword::Bushido(_)
+                    | Keyword::Flanking
+                    | Keyword::Frenzy(_)
+                    | Keyword::Poisonous(_)
+                    | Keyword::Ingest
+                    | Keyword::Renown(_)
+                    | Keyword::Exalted
+                    | Keyword::Battlecry
+                    | Keyword::Mentor
+                    | Keyword::Training
+                    | Keyword::Enlist
+                    | Keyword::Provoke
+                    | Keyword::Rampage(_)
+            )
+        })
+        .any(|keyword| KeywordTriggerInstaller::trigger_matches_keyword_kind(trigger, keyword))
+}
+
+/// Whether `trigger`, functioning on `source`, fires for a lone `attacker`'s
+/// attack at or after `stage`, and its condition holds for that attack
+/// ([`lone_attack_condition`]):
+/// * an attack trigger (CR 508.3a, CR 508.3b, CR 508.3d) only before
+///   attackers are declared ([`attack_trigger_fires`]);
+/// * a blocked or unblocked trigger (CR 509.3c, CR 509.3d, CR 509.1h) only
+///   before blockers are declared, for an attacker its filter admits — or
+///   with no filter, the source itself — attacking a target its
+///   attack-target filter admits ([`attacked_target_fits`]);
+/// * a combat-damage trigger only when the attacker's damage reaches a
+///   recipient its filter admits, in an amount it admits
+///   ([`damage_trigger_fires`]), from a source its filter admits.
+fn trigger_pays_off_attack(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    trigger: &TriggerDefinition,
+    attacker: &GameObject,
+    stage: CombatStage,
+    reach: &DamageReach,
+) -> bool {
+    if trigger
+        .condition
+        .as_ref()
+        .is_some_and(|condition| lone_attack_condition(condition) != Some(true))
+    {
+        return false;
+    }
+    let context = FilterContext::from_source(ctx.state, source.id);
+    let admits_attacker =
+        |filter: &TargetFilter| matches_target_filter(ctx.state, attacker.id, filter, &context);
+    match trigger.mode {
+        TriggerMode::Attacks
+        | TriggerMode::EntersOrAttacks
+        | TriggerMode::AttacksOrBlocks
+        | TriggerMode::AttackersDeclared
+        | TriggerMode::AttackersDeclaredOneTarget
+        | TriggerMode::YouAttack => {
+            stage == CombatStage::BeforeAttacks
+                && attack_trigger_fires(ctx, source, trigger, attacker)
+        }
+        TriggerMode::YouAttackUnblocked => {
+            stage != CombatStage::BlockersDeclared
+                && trigger.valid_card.as_ref().is_none_or(admits_attacker)
+                && attacked_target_fits(ctx, source, trigger, reach.attack_target, true)
+        }
+        TriggerMode::AttackerBlocked
+        | TriggerMode::AttackerBlockedOnce
+        | TriggerMode::AttackerBlockedByCreature
+        | TriggerMode::AttackerUnblocked
+        | TriggerMode::AttackerUnblockedOnce
+        | TriggerMode::BecomesBlocked
+        | TriggerMode::BlocksOrBecomesBlocked => {
+            stage != CombatStage::BlockersDeclared
+                && trigger
+                    .valid_card
+                    .as_ref()
+                    .map_or(source.id == attacker.id, admits_attacker)
+                && attacked_target_fits(ctx, source, trigger, reach.attack_target, false)
+        }
+        TriggerMode::DamageDone
+        | TriggerMode::DamageDoneOnce
+        | TriggerMode::DamageDealtOnce
+        | TriggerMode::DamageDoneOnceByController => {
+            trigger.damage_kind != DamageKindFilter::NoncombatOnly
+                && trigger.valid_source.as_ref().is_none_or(admits_attacker)
+                && damage_trigger_fires(ctx, source, trigger, reach, &context)
+        }
+        _ => false,
+    }
+}
+
+/// CR 603.4: whether `condition` holds when a creature attacks alone. A
+/// count of the other attackers reads the lone attack (CR 506.5: there are
+/// none), and "and", "or", "not" and an event-time reading combine such
+/// counts. Any other condition reads something the attack can't settle
+/// beforehand: `None`, and the trigger is not counted.
+fn lone_attack_condition(condition: &TriggerCondition) -> Option<bool> {
+    match condition {
+        TriggerCondition::MinCoAttackers { minimum, .. } => Some(*minimum == 0),
+        TriggerCondition::Not { condition } => lone_attack_condition(condition).map(|holds| !holds),
+        TriggerCondition::EventTime { condition } => lone_attack_condition(condition),
+        TriggerCondition::And { conditions } => {
+            let mut all = Some(true);
+            for holds in conditions.iter().map(lone_attack_condition) {
+                match holds {
+                    Some(false) => return Some(false),
+                    None => all = None,
+                    Some(true) => {}
+                }
+            }
+            all
+        }
+        TriggerCondition::Or { conditions } => {
+            let mut any = Some(false);
+            for holds in conditions.iter().map(lone_attack_condition) {
+                match holds {
+                    Some(true) => return Some(true),
+                    None => any = None,
+                    Some(false) => {}
+                }
+            }
+            any
+        }
+        _ => None,
+    }
+}
+
+/// CR 510.1a + CR 120.8: whether a combat-damage `trigger` on `source` fires
+/// for the damage in `reach`: a player it can still hit (an opponent before
+/// attackers are declared, then the player it attacks), dealt more than 0,
+/// or a permanent its damage reaches, each matching the trigger's recipient
+/// filter, in an amount its threshold admits (CR 120.1 + CR 603.2c).
+fn damage_trigger_fires(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    trigger: &TriggerDefinition,
+    reach: &DamageReach,
+    context: &FilterContext<'_>,
+) -> bool {
+    let amount_fits = |amount: i32| {
+        amount > 0
+            && trigger.damage_amount.as_ref().is_none_or(|amount_filter| {
+                amount_filter.comparator.evaluate(
+                    amount,
+                    i32::try_from(amount_filter.threshold).unwrap_or(i32::MAX),
+                )
+            })
+    };
+    let player_hit = amount_fits(reach.to_player)
+        && match reach.defender() {
+            Some(defender) => trigger.valid_target.as_ref().is_none_or(|filter| {
+                player_matches_target_filter_in_state(
+                    ctx.state,
+                    filter,
+                    defender,
+                    Some(source.controller),
+                    Some(source.id),
+                )
+            }),
+            None => opponent_fits(ctx, source, trigger.valid_target.as_ref()),
+        };
+    let permanent_hit = amount_fits(reach.dealt)
+        && reach.permanents.iter().any(|permanent| {
+            trigger
+                .valid_target
+                .as_ref()
+                .is_none_or(|filter| matches_target_filter(ctx.state, *permanent, filter, context))
+        });
+    player_hit || permanent_hit
+}
+
+/// CR 508.1b + CR 509.1h: whether a blocked or unblocked trigger's
+/// attack-target filter ("attacks a player and isn't blocked") admits what
+/// the attacker attacks: once declared, that target; before, an opponent.
+/// With `reads_defender`, for "attack [a player] and aren't blocked", the
+/// trigger's player filter must also admit the defending player.
+fn attacked_target_fits(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    trigger: &TriggerDefinition,
+    attack_target: Option<AttackTarget>,
+    reads_defender: bool,
+) -> bool {
+    let fits = |target: AttackTarget| {
+        trigger
+            .attack_target_filter
+            .as_ref()
+            .is_none_or(|filter| attack_target_admits(ctx, filter, target))
+            && (!reads_defender
+                || trigger.valid_target.as_ref().is_none_or(|filter| {
+                    defending_player_for_target(ctx.state, target).is_some_and(|defender| {
+                        player_matches_target_filter_in_state(
+                            ctx.state,
+                            filter,
+                            defender,
+                            Some(source.controller),
+                            Some(source.id),
+                        )
+                    })
+                }))
+    };
+    match attack_target {
+        Some(target) => fits(target),
+        None => players::opponents(ctx.state, ctx.ai_player)
+            .into_iter()
+            .any(|opponent| fits(AttackTarget::Player(opponent))),
+    }
+}
+
+/// CR 508.1b + CR 508.3a: whether a trigger's attack-target filter admits an
+/// attack on `target`, as the engine's attack matcher reads it: a player, a
+/// planeswalker, either, a battle (CR 310.5), or the monarch (CR 725.1).
+/// A filter naming a planeswalker subtype, or one that only restricts attacks,
+/// admits none.
+fn attack_target_admits(
+    ctx: &PolicyContext<'_>,
+    filter: &AttackTargetFilter,
+    target: AttackTarget,
+) -> bool {
+    match (filter, target) {
+        (AttackTargetFilter::Player, AttackTarget::Player(_))
+        | (AttackTargetFilter::Planeswalker { subtype: None }, AttackTarget::Planeswalker(_))
+        | (
+            AttackTargetFilter::PlayerOrPlaneswalker,
+            AttackTarget::Player(_) | AttackTarget::Planeswalker(_),
+        )
+        | (AttackTargetFilter::Battle, AttackTarget::Battle(_)) => true,
+        (AttackTargetFilter::Monarch, AttackTarget::Player(player)) => {
+            ctx.state.monarch == Some(player)
+        }
+        _ => false,
+    }
+}
+
+/// CR 508.3a + CR 508.3b + CR 508.3d: whether an attack trigger on `source`
+/// fires when the AI declares `attacker` alone against an opponent. "Whenever
+/// you attack" reads the attacking player against its player scope (CR 109.5:
+/// with none, the source's controller), "whenever [a player] is attacked"
+/// reads that opponent, each with the trigger's attack-target filter
+/// ([`attack_target_admits`]), and every other shape goes through the
+/// engine's per-attack matcher (`attack_trigger_matches_attack`).
+fn attack_trigger_fires(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    trigger: &TriggerDefinition,
+    attacker: &GameObject,
+) -> bool {
+    let context = FilterContext::from_source(ctx.state, source.id);
+    let attacker_fits = trigger
+        .valid_card
+        .as_ref()
+        .is_none_or(|filter| matches_target_filter(ctx.state, attacker.id, filter, &context));
+    let player_fits = |filter: &TargetFilter, player: PlayerId| {
+        player_matches_target_filter_in_state(
+            ctx.state,
+            filter,
+            player,
+            Some(source.controller),
+            Some(source.id),
+        )
+    };
+    let player_scope = trigger
+        .valid_source
+        .as_ref()
+        .filter(|filter| filter.is_player_scope());
+    let attacked_scope = trigger
+        .valid_target
+        .as_ref()
+        .filter(|_| trigger.valid_card.is_none() && trigger.valid_source.is_none());
+    players::opponents(ctx.state, ctx.ai_player)
+        .into_iter()
+        .any(|opponent| {
+            let target = AttackTarget::Player(opponent);
+            let target_fits = || {
+                trigger
+                    .attack_target_filter
+                    .as_ref()
+                    .is_none_or(|filter| attack_target_admits(ctx, filter, target))
+            };
+            if trigger.mode == TriggerMode::YouAttack {
+                attacker_fits
+                    && target_fits()
+                    && trigger
+                        .valid_target
+                        .as_ref()
+                        .map_or(attacker.controller == source.controller, |scope| {
+                            player_fits(scope, attacker.controller)
+                        })
+            } else if let Some(scope) = player_scope {
+                attacker_fits && target_fits() && player_fits(scope, attacker.controller)
+            } else if let Some(attacked) = attacked_scope {
+                target_fits() && player_fits(attacked, opponent)
+            } else {
+                engine::game::triggers::attack_trigger_matches_attack(
+                    ctx.state,
+                    source,
+                    trigger,
+                    attacker.id,
+                    target,
+                )
+            }
+        })
+}
+
+/// Whether some opponent of the AI fits `scope`, a trigger's player filter
+/// read from `source` (CR 109.5); no filter admits any opponent.
+fn opponent_fits(
+    ctx: &PolicyContext<'_>,
+    source: &GameObject,
+    scope: Option<&TargetFilter>,
+) -> bool {
+    players::opponents(ctx.state, ctx.ai_player)
+        .into_iter()
+        .any(|opponent| {
+            scope.is_none_or(|filter| {
+                player_matches_target_filter_in_state(
+                    ctx.state,
+                    filter,
+                    opponent,
+                    Some(source.controller),
+                    Some(source.id),
+                )
+            })
+        })
+}
+
+/// CR 903.10a: whether the combat damage commander `attacker` can still deal
+/// a player brings the player it attacks (before attackers are declared, an
+/// opponent) to 21 damage from it.
+fn commander_damage_is_lethal(
+    ctx: &PolicyContext<'_>,
+    attacker: &GameObject,
+    reach: &DamageReach,
+) -> bool {
+    attacker.is_commander
+        && reach.to_player > 0
+        && players::opponents(ctx.state, ctx.ai_player)
+            .into_iter()
+            .filter(|opponent| {
+                reach
+                    .defender()
+                    .is_none_or(|defender| defender == *opponent)
+            })
+            .any(|opponent| {
+                let taken = ctx
+                    .state
+                    .commander_damage
+                    .iter()
+                    .filter(|entry| entry.player == opponent && entry.commander == attacker.id)
+                    .fold(0u32, |sum, entry| sum.saturating_add(entry.damage));
+                taken.saturating_add(reach.to_player.unsigned_abs()) >= COMMANDER_DAMAGE_TO_LOSE
+            })
+}
+
+/// CR 903.10a: combat damage from one commander that makes a player lose.
+const COMMANDER_DAMAGE_TO_LOSE: u32 = 21;
+
+/// All the combat damage `attacker` deals this combat: a double striker
+/// counts its power twice (CR 702.4b: it deals damage in both combat damage
+/// steps).
+fn combat_damage_of(attacker: &GameObject) -> i32 {
+    let power = attacker.power.unwrap_or(0).max(0);
+    if attacker.has_keyword(&Keyword::DoubleStrike) {
+        power.saturating_mul(2)
+    } else {
+        power
+    }
+}
+
+/// The combat damage `attacker` has left to deal: once the first-strike
+/// combat damage step is done, a creature with first strike but not double
+/// strike deals none in the regular one (CR 702.7b + CR 510.4).
+fn combat_damage_left(attacker: &GameObject, first_strike_done: bool) -> i32 {
+    if first_strike_done
+        && attacker.has_keyword(&Keyword::FirstStrike)
+        && !attacker.has_keyword(&Keyword::DoubleStrike)
+    {
+        0
+    } else {
+        combat_damage_of(attacker)
+    }
+}
+
+/// Whether a stack entry is something a prohibition cast now would shield.
+/// An opponent's spell or ability is the live window the prohibition answers
+/// (CR 117.7: cast in response). So is the AI's own triggered or activated
+/// ability, and its own spell when that spell is high-stakes: impact worth a
+/// counter ([`COUNTER_IMPACT_THRESHOLD`], [`assess_spell_impact`]), a card of
+/// a combo the seat pursues ([`crate::combo::plan::PursuitView::names`]), or a
+/// card that wins the game or makes a player lose it (CR 104.2b + CR 104.3e).
+/// An ordinary cheap spell of its own on the stack is not worth a card's
+/// protection.
+fn stack_entry_worth_shielding(ctx: &PolicyContext<'_>, entry: &StackEntry) -> bool {
+    if entry.controller != ctx.ai_player {
+        return true;
+    }
+    if !matches!(entry.kind, StackEntryKind::Spell { .. }) {
+        return true;
+    }
+    if assess_spell_impact(ctx.state, entry) >= COUNTER_IMPACT_THRESHOLD {
+        return true;
+    }
+    let Some(spell) = ctx.state.objects.get(&entry.id) else {
+        return false;
+    };
+    ctx.context
+        .pursuit
+        .names(ctx.state, ctx.ai_player, &spell.name)
+        || decides_the_game(spell)
+}
+
+/// Whether `object`'s spell or triggered abilities include an effect that
+/// wins the game (CR 104.2b) or makes a chosen player lose it (CR 104.3e).
+fn decides_the_game(object: &GameObject) -> bool {
+    let triggered = object
+        .trigger_definitions
+        .iter_unchecked()
+        .filter_map(|entry| entry.definition.execute.as_deref());
+    object
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .chain(triggered)
+        .flat_map(collect_chain_effects)
+        .any(|effect| {
+            matches!(
+                effect,
+                Effect::WinTheGame { .. } | Effect::LoseTheGame { target: Some(_) }
+            )
+        })
+}
+
+/// Whether `object` is a reactive-only spell with nothing to answer right now,
+/// so casting it is not a proactive play this window. It is when it is an
+/// instant (or flash card) every one of whose modes (CR 700.2) is idle
+/// ([`mode_is_idle`]): a [`ReactiveMode`] whose answer is absent, where the
+/// absent answer is one of:
+///
+/// * a counter or redirect — targets only a spell or ability on the stack
+///   (CR 601.2c + CR 701.6a) — with no opponent's entry on the stack;
+/// * a combat trick (a power/toughness bonus or a combat keyword grant) with no
+///   attack under way; no damage, toughness loss, or fight on the stack,
+///   whoever controls it, against a creature it can pump that its bonus
+///   answers, and no harmful spell or ability whose target or filter the
+///   trick takes that creature out of, by raising a bounded side or granting
+///   the keyword it excludes ([`trick_meets_pending_removal`]); and nothing
+///   else the AI may use in this window that reads the power or toughness it
+///   raises, such as a spell dealing damage equal to a sacrificed creature's
+///   power ([`trick_feeds_noncombat_payoff`]);
+/// * colour hate — a target restricted to a colour, or an effect that happens
+///   only if its target has a colour ("if it's blue") — with no opponent's
+///   permanent or spell of that colour.
+///
+/// A counter or colour-hate target with no answer idles the mode whatever
+/// riders follow it. A mode that answers something else — removal such as a
+/// -X/-X, or a condition on mana value — is not reactive, so the spell is a
+/// real play.
+pub(super) fn reactive_spell_is_idle(
+    state: &GameState,
+    player: PlayerId,
+    object: &GameObject,
+) -> bool {
+    reactive_spell_is_idle_in(state, player, object, &CombatTrickWindow::AttackUnderWay)
+}
+
+/// When a combat trick has its answer ([`ReactiveMode::CombatTrick`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CombatTrickWindow {
+    /// An attack under way, from declare attackers until regular combat
+    /// damage is dealt.
+    AttackUnderWay,
+    /// An attack still to come this turn: the trick is cast in the main phase
+    /// before combat with mana that empties when that phase ends (CR 106.4),
+    /// so it cannot wait for the attack, and `attackers` are the creatures
+    /// that can attack to take it. Ritual-funded casts only; the timing
+    /// policy's own judgement keeps [`CombatTrickWindow::AttackUnderWay`].
+    AttackToCome { attackers: Vec<ObjectId> },
+}
+
+/// [`reactive_spell_is_idle`] with combat tricks answered in `window`.
+pub(super) fn reactive_spell_is_idle_in(
+    state: &GameState,
+    player: PlayerId,
+    object: &GameObject,
+    window: &CombatTrickWindow,
+) -> bool {
+    reactive_face_is_idle(
+        state,
+        player,
+        object.id,
+        &object.card_types,
+        has_flash(object),
+        &object.abilities,
+        window,
+    )
+}
+
+/// [`reactive_spell_is_idle_in`] for one face's characteristics, such as an
+/// Adventure or the back face of a split card, which is cast with its own
+/// characteristics (CR 709.3b + CR 715.3b). `source` is the card.
+pub(super) fn reactive_face_is_idle(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    card_types: &CardType,
+    flash: bool,
+    abilities: &[AbilityDefinition],
+    window: &CombatTrickWindow,
+) -> bool {
+    let instant_speed = card_types.core_types.contains(&CoreType::Instant) || flash;
+    let mut modes = abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .peekable();
+    instant_speed
+        && modes.peek().is_some()
+        && modes.all(|mode| mode_is_idle(state, player, source, mode, window))
+}
+
+/// What a reactive spell mode answers ([`reactive_spell_is_idle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReactiveMode<'a> {
+    /// A spell or ability on the stack, as the target of a counter or redirect.
+    StackObject,
+    /// An attack for the creature `trick` pumps, or removal pending against
+    /// that creature ([`trick_meets_pending_removal`]).
+    CombatTrick { trick: &'a Effect },
+    /// An opposing permanent or spell of one of these colours, as the only
+    /// legal target ("target blue permanent").
+    ColourTarget(Vec<ManaColor>),
+    /// An opposing permanent or spell of one of these colours, as the
+    /// condition for the effect to happen ("if it's blue").
+    ColourCondition(Vec<ManaColor>),
+}
+
+impl ReactiveMode<'_> {
+    /// Whether the mode needs this answer as a target to be cast at all
+    /// (CR 601.2c): without it, riders on the same mode never happen either.
+    fn is_required_target(&self) -> bool {
+        match self {
+            Self::StackObject | Self::ColourTarget(_) => true,
+            Self::CombatTrick { .. } | Self::ColourCondition(_) => false,
+        }
+    }
+
+    fn has_answer(
+        &self,
+        state: &GameState,
+        player: PlayerId,
+        source: ObjectId,
+        window: &CombatTrickWindow,
+    ) -> bool {
+        match (self, window) {
+            (Self::StackObject, _) => state.stack.iter().any(|entry| entry.controller != player),
+            (Self::CombatTrick { trick }, window) => {
+                let target = extract_target_filter(trick);
+                let meets_combat = match window {
+                    // CR 601.2c: a targeted trick cast before combat needs a
+                    // creature that will attack among its legal targets now;
+                    // "target attacking creature" has none. An untargeted
+                    // trick reaches them all.
+                    CombatTrickWindow::AttackToCome { attackers } => attackers
+                        .iter()
+                        .any(|id| trick_can_target(state, player, source, target, *id)),
+                    // CR 508 / CR 509 / CR 510.4: an attack is under way from
+                    // declare attackers until regular combat damage is dealt.
+                    CombatTrickWindow::AttackUnderWay => {
+                        state.combat.as_ref().is_some_and(|combat| {
+                            !combat.attackers.is_empty()
+                                && (matches!(
+                                    state.phase,
+                                    Phase::DeclareAttackers | Phase::DeclareBlockers
+                                ) || (state.phase == Phase::CombatDamage
+                                    && !combat.regular_damage_done))
+                        })
+                    }
+                };
+                meets_combat
+                    || trick_meets_pending_removal(state, player, source, trick, target)
+                    || trick_feeds_noncombat_payoff(state, player, source, trick, target)
+            }
+            (Self::ColourTarget(colours) | Self::ColourCondition(colours), _) => {
+                let opposing_spells = state
+                    .stack
+                    .iter()
+                    .filter(|entry| {
+                        entry.controller != player
+                            && matches!(entry.kind, StackEntryKind::Spell { .. })
+                    })
+                    .map(|entry| entry.id);
+                state
+                    .battlefield
+                    .iter()
+                    .copied()
+                    .chain(opposing_spells)
+                    .filter_map(|id| state.objects.get(&id))
+                    .filter(|object| object.controller != player)
+                    .any(|object| object.color.iter().any(|colour| colours.contains(colour)))
+            }
+        }
+    }
+}
+
+/// Whether a spell mode has nothing to do now ([`reactive_spell_is_idle`]).
+///
+/// When any effect of its chain needs a target that is absent — a spell to
+/// counter, a permanent of a colour — the mode cannot be cast (CR 601.2c), so
+/// it is idle whatever riders follow (a counter that also draws or gains
+/// life). Otherwise it is idle only when every effect of its chain is
+/// reactive and none has its answer: a pump that then deals damage, or a
+/// trick that also draws a card, acts on its own. A colour condition on the
+/// mode ("if it's blue") makes its first effect conditional colour hate.
+fn mode_is_idle(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    ability: &AbilityDefinition,
+    window: &CombatTrickWindow,
+) -> bool {
+    let condition_colours = match &ability.condition {
+        Some(AbilityCondition::TargetMatchesFilter { filter, .. }) => filter_colours(filter),
+        _ => Vec::new(),
+    };
+    let mut answers = Vec::new();
+    let mut every_effect_reactive = true;
+    for (index, effect) in collect_chain_effects(ability).into_iter().enumerate() {
+        let reactive = reactive_effect(effect);
+        if reactive.as_ref().is_some_and(|answer| {
+            answer.is_required_target() && !answer.has_answer(state, player, source, window)
+        }) {
+            return true;
+        }
+        if index == 0 && !condition_colours.is_empty() {
+            answers.push(ReactiveMode::ColourCondition(condition_colours.clone()));
+        } else if let Some(answer) = reactive {
+            answers.push(answer);
+        } else {
+            every_effect_reactive = false;
+        }
+    }
+    every_effect_reactive
+        && !answers.is_empty()
+        && answers
+            .iter()
+            .all(|answer| !answer.has_answer(state, player, source, window))
+}
+
+/// Whether a trick cast by `player` from `source` can pump `creature`: its
+/// target filter matches it (CR 601.2c), or it has no target.
+fn trick_can_target(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    target: Option<&TargetFilter>,
+    creature: ObjectId,
+) -> bool {
+    target.is_none_or(|filter| {
+        let context = FilterContext::from_source_with_controller(source, player);
+        matches_target_filter(state, creature, filter, &context)
+    })
+}
+
+/// Which side of a creature's power and toughness a pump raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtSide {
+    Power,
+    Toughness,
+}
+
+/// What an opponent's spell or ability on the stack does to a creature that a
+/// pump can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRemoval {
+    /// Damage to it (CR 120.3e), lethal once it reaches its toughness (CR
+    /// 704.5g).
+    Damage,
+    /// A toughness reduction, lethal at 0 (CR 704.5f).
+    ToughnessLoss,
+    /// A fight (CR 701.14a): each creature deals damage equal to its power
+    /// to the other, at the same time.
+    Fight,
+    /// Damage a named object deals (CR 120.2b), such as a creature dealing
+    /// damage equal to its power: the creature may deal it or be dealt it.
+    DealtBy,
+}
+
+impl PendingRemoval {
+    /// More toughness survives each of these. More power answers a fight
+    /// only: both creatures deal their damage, and damage destroys neither
+    /// until state-based actions are checked (CR 701.14a + CR 120.5), so more
+    /// power does not save the AI's creature, but lets it kill or trade with
+    /// the other.
+    fn answered_by(self, side: PtSide) -> bool {
+        match (self, side) {
+            (_, PtSide::Toughness) | (Self::Fight | Self::DealtBy, PtSide::Power) => true,
+            (Self::Damage | Self::ToughnessLoss, PtSide::Power) => false,
+        }
+    }
+}
+
+/// Which creatures a stack node's [`PendingRemoval`] reaches.
+enum Threatened<'a> {
+    /// Its object targets, and the object named besides them, if any.
+    Targets(Option<ObjectId>),
+    /// Every creature matching a filter.
+    Matching(&'a TargetFilter),
+}
+
+/// Whether a combat trick has removal to answer outside combat: a spell or
+/// ability on the stack, whoever controls it, would damage, shrink, or fight
+/// a creature `player` controls that the trick can target, or have it deal
+/// damage, and the trick raises the side that answers it
+/// ([`PendingRemoval::answered_by`]). It also answers one whose filter the
+/// trick takes that creature out of ([`trick_evades_filter`]): an opponent's
+/// spell or ability that harms its target ([`targeted_harm`]) and then finds
+/// it illegal, doing nothing to it (CR 608.2b), or a mass harmful effect of
+/// anyone's, which affects only what matches its filter as it resolves
+/// (CR 115.10 + CR 608.2h).
+///
+/// A conservative liveness check, not a survival solve: it compares no
+/// damage or toughness amounts and ignores deathtouch (CR 704.5h), so a pump
+/// too small to save the creature still counts, the stand-down direction.
+/// A stack of more than [`MAX_STACK_SCAN`] objects or a battlefield of more
+/// than [`MAX_BATTLEFIELD_SCAN`] permanents is not walked, and the trick is
+/// taken to answer something on it.
+fn trick_meets_pending_removal(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    trick: &Effect,
+    target: Option<&TargetFilter>,
+) -> bool {
+    if state.stack.is_empty() {
+        return false;
+    }
+    if state.stack.len() > MAX_STACK_SCAN || state.battlefield.len() > MAX_BATTLEFIELD_SCAN {
+        return true;
+    }
+    let sides: Vec<PtSide> = [PtSide::Power, PtSide::Toughness]
+        .into_iter()
+        .filter(|side| trick_raises(trick, *side))
+        .collect();
+    if sides.is_empty() && !trick_grants_keywords(trick) {
+        return false;
+    }
+    let threatened = |id: ObjectId| {
+        state.objects.get(&id).is_some_and(|object| {
+            object.zone == Zone::Battlefield
+                && object.controller == player
+                && object.card_types.core_types.contains(&CoreType::Creature)
+        }) && trick_can_target(state, player, source, target, id)
+    };
+    let threatened_matching = |node: &ResolvedAbility, filter: &TargetFilter| {
+        let context = FilterContext::from_ability(node);
+        state
+            .battlefield
+            .iter()
+            .any(|&id| threatened(id) && matches_target_filter(state, id, filter, &context))
+    };
+    let evades = |node: &ResolvedAbility, creature: ObjectId, filter: &TargetFilter| {
+        let context = FilterContext::from_ability(node);
+        let reading = FilterReading {
+            state,
+            creature,
+            context: &context,
+        };
+        trick_evades_filter(&reading, trick, filter, false)
+    };
+    state
+        .stack
+        .iter()
+        .filter_map(|entry| entry.ability().map(|ability| (entry.controller, ability)))
+        .flat_map(|(controller, ability)| {
+            collect_resolved_abilities(ability)
+                .into_iter()
+                .map(move |node| (controller, node))
+        })
+        .any(|(controller, node)| {
+            let answered = pending_removal(state, node).is_some_and(|(removal, reach)| {
+                sides.iter().any(|side| removal.answered_by(*side))
+                    && match reach {
+                        Threatened::Targets(named) => {
+                            named.is_some_and(threatened)
+                                || node.targets.iter().any(|target_ref| {
+                                    matches!(target_ref, TargetRef::Object(id) if threatened(*id))
+                                })
+                        }
+                        Threatened::Matching(filter) => threatened_matching(node, filter),
+                    }
+            });
+            let escapes_its_target = controller != player
+                && targeted_harm(&node.effect)
+                && node.targets.iter().any(|target_ref| {
+                    matches!(target_ref, TargetRef::Object(id) if threatened(*id)
+                        && target_filters(node).any(|filter| evades(node, *id, filter)))
+                });
+            let escapes_its_sweep = mass_harm_filter(&node.effect).is_some_and(|filter| {
+                let context = FilterContext::from_ability(node);
+                state.battlefield.iter().any(|&id| {
+                    threatened(id)
+                        && matches_target_filter(state, id, filter, &context)
+                        && evades(node, id, filter)
+                })
+            });
+            answered || escapes_its_target || escapes_its_sweep
+        })
+}
+
+/// The filters a stack node's object targets must match as it resolves
+/// (CR 608.2b), and a condition its target must meet ("if it has mana value
+/// 2 or less"), which gates the node's own effect (CR 608.2c).
+fn target_filters(node: &ResolvedAbility) -> impl Iterator<Item = &TargetFilter> {
+    let condition = match &node.condition {
+        Some(AbilityCondition::TargetMatchesFilter { filter, .. }) => Some(filter),
+        _ => None,
+    };
+    extract_target_filter(&node.effect)
+        .into_iter()
+        .chain(condition)
+}
+
+/// Whether an effect harms the object it targets, so a target that leaves
+/// its filter is spared (CR 608.2b): destruction, a move off the
+/// battlefield or into its owner's library, a change or exchange of
+/// control, damage, a fight, a power or toughness loss, -1/-1 counters,
+/// setting its base power and toughness (CR 613.4b), tapping, phasing
+/// out, goading, or removing its counters. A rider such as "can't block"
+/// isn't harm.
+fn targeted_harm(effect: &Effect) -> bool {
+    match effect {
+        Effect::Destroy { .. }
+        | Effect::Bounce { .. }
+        | Effect::GainControl { .. }
+        | Effect::ExchangeControl { .. }
+        | Effect::PutAtLibraryPosition { .. }
+        | Effect::DealDamage { .. }
+        | Effect::Fight { .. }
+        | Effect::PhaseOut { .. }
+        | Effect::Goad { .. }
+        | Effect::RemoveCounter { .. } => true,
+        Effect::ChangeZone { destination, .. } => *destination != Zone::Battlefield,
+        Effect::Pump {
+            power, toughness, ..
+        } => !pt_value_is_non_negative(power) || !pt_value_is_non_negative(toughness),
+        Effect::SetTapState {
+            state: TapStateChange::Tap,
+            ..
+        } => true,
+        Effect::PutCounter { counter_type, .. } => *counter_type == CounterType::Minus1Minus1,
+        Effect::Animate {
+            power, toughness, ..
+        } => power.is_some() || toughness.is_some(),
+        Effect::GenericEffect {
+            static_abilities, ..
+        } => static_abilities.iter().any(|definition| {
+            definition.modifications.iter().any(|modification| {
+                matches!(
+                    modification,
+                    ContinuousModification::SetPower { .. }
+                        | ContinuousModification::SetToughness { .. }
+                        | ContinuousModification::SetPowerDynamic { .. }
+                        | ContinuousModification::SetToughnessDynamic { .. }
+                )
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// The filter of an untargeted effect that harms every permanent matching it
+/// as it resolves (CR 115.10 + CR 608.2h): destruction, damage, a toughness
+/// or power loss, a move off the battlefield, a change of control (CR
+/// 611.2c), tapping, goading.
+fn mass_harm_filter(effect: &Effect) -> Option<&TargetFilter> {
+    match effect {
+        Effect::DestroyAll { target, .. }
+        | Effect::DamageAll { target, .. }
+        | Effect::BounceAll { target, .. }
+        | Effect::GainControlAll { target }
+        | Effect::GoadAll { target } => Some(target),
+        Effect::ChangeZoneAll {
+            destination,
+            target,
+            ..
+        } if *destination != Zone::Battlefield => Some(target),
+        Effect::PumpAll {
+            power,
+            toughness,
+            target,
+        } if !pt_value_is_non_negative(power) || !pt_value_is_non_negative(toughness) => {
+            Some(target)
+        }
+        Effect::SetTapState {
+            target,
+            scope: EffectScope::All,
+            state: TapStateChange::Tap,
+        } => Some(target),
+        _ => None,
+    }
+}
+
+/// A threatened creature, against which a stack node's filters are read.
+struct FilterReading<'a> {
+    state: &'a GameState,
+    creature: ObjectId,
+    context: &'a FilterContext<'a>,
+}
+
+impl FilterReading<'_> {
+    fn holds(&self, filter: &TargetFilter) -> bool {
+        matches_target_filter(self.state, self.creature, filter, self.context)
+    }
+
+    fn holds_property(&self, property: &FilterProp) -> bool {
+        self.holds(&TargetFilter::Typed(TypedFilter {
+            properties: vec![property.clone()],
+            ..TypedFilter::default()
+        }))
+    }
+}
+
+/// CR 608.2b + CR 608.2h: whether a trick may take the threatened creature
+/// out of `filter`, or, `negated` once for each `Not` above, into it. More
+/// power or toughness leaves an upper bound on the current value, and a
+/// keyword it grants leaves a filter for creatures without it; base power
+/// and toughness don't change (CR 208.4b + CR 613.4b + CR 613.4c). Leaving a
+/// conjunction takes leaving one part; leaving a disjunction takes leaving
+/// every part the creature matches now, so a 2/2 under "power or toughness
+/// 2 or less" needs both raised, and a 2/4 only its power. Under `negated`
+/// the two swap (CR 608.2b's legality is the whole filter's).
+fn trick_evades_filter(
+    reading: &FilterReading<'_>,
+    trick: &Effect,
+    filter: &TargetFilter,
+    negated: bool,
+) -> bool {
+    let every_part_now = |parts: &[TargetFilter]| {
+        let now: Vec<&TargetFilter> = parts
+            .iter()
+            .filter(|part| reading.holds(part) != negated)
+            .collect();
+        !now.is_empty()
+            && now
+                .iter()
+                .all(|part| trick_evades_filter(reading, trick, part, negated))
+    };
+    match filter {
+        TargetFilter::Typed(typed) if negated => {
+            let types_only = TargetFilter::Typed(TypedFilter {
+                properties: Vec::new(),
+                ..typed.clone()
+            });
+            let unmet: Vec<&FilterProp> = typed
+                .properties
+                .iter()
+                .filter(|property| !reading.holds_property(property))
+                .collect();
+            reading.holds(&types_only)
+                && !unmet.is_empty()
+                && unmet
+                    .iter()
+                    .all(|property| trick_evades_property(reading, trick, property, true))
+        }
+        TargetFilter::Typed(typed) => typed
+            .properties
+            .iter()
+            .any(|property| trick_evades_property(reading, trick, property, false)),
+        TargetFilter::Not { filter } => trick_evades_filter(reading, trick, filter, !negated),
+        TargetFilter::And { filters } if !negated => filters
+            .iter()
+            .any(|filter| trick_evades_filter(reading, trick, filter, false)),
+        TargetFilter::Or { filters } if negated => filters
+            .iter()
+            .any(|filter| trick_evades_filter(reading, trick, filter, true)),
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => every_part_now(filters),
+        _ => false,
+    }
+}
+
+/// See [`trick_evades_filter`].
+fn trick_evades_property(
+    reading: &FilterReading<'_>,
+    trick: &Effect,
+    property: &FilterProp,
+    negated: bool,
+) -> bool {
+    match property {
+        FilterProp::Not { prop } => trick_evades_property(reading, trick, prop, !negated),
+        FilterProp::AnyOf { props } if negated => props
+            .iter()
+            .any(|property| trick_evades_property(reading, trick, property, true)),
+        FilterProp::AnyOf { props } => {
+            let now: Vec<&FilterProp> = props
+                .iter()
+                .filter(|property| reading.holds_property(property))
+                .collect();
+            !now.is_empty()
+                && now
+                    .iter()
+                    .all(|property| trick_evades_property(reading, trick, property, false))
+        }
+        FilterProp::PtComparison {
+            stat,
+            scope: PtValueScope::Current,
+            comparator,
+            ..
+        } => {
+            let bounded_above = if negated {
+                matches!(comparator, Comparator::GE | Comparator::GT | Comparator::NE)
+            } else {
+                matches!(comparator, Comparator::LE | Comparator::LT | Comparator::EQ)
+            };
+            let raised = match stat {
+                PtStat::Power => trick_raises(trick, PtSide::Power),
+                PtStat::Toughness => trick_raises(trick, PtSide::Toughness),
+                PtStat::TotalPowerToughness => {
+                    trick_raises(trick, PtSide::Power) || trick_raises(trick, PtSide::Toughness)
+                }
+            };
+            bounded_above && raised
+        }
+        FilterProp::ToughnessGTPower => trick_raises(
+            trick,
+            if negated {
+                PtSide::Toughness
+            } else {
+                PtSide::Power
+            },
+        ),
+        FilterProp::PowerExceedsBase | FilterProp::PowerGTSource => {
+            negated && trick_raises(trick, PtSide::Power)
+        }
+        FilterProp::WithoutKeyword { value } => {
+            !negated && trick_grants_keyword(trick, |keyword| keyword == value)
+        }
+        FilterProp::WithKeyword { value } => {
+            negated && trick_grants_keyword(trick, |keyword| keyword == value)
+        }
+        FilterProp::WithoutKeywordKind { value } => {
+            !negated && trick_grants_keyword_kind(trick, *value)
+        }
+        FilterProp::HasKeywordKind { value } => negated && trick_grants_keyword_kind(trick, *value),
+        _ => false,
+    }
+}
+
+/// Whether more power or toughness on a creature `player` controls, as
+/// `trick` gives it, feeds something else the AI may use outside combat in
+/// this window (CR 208.1): a spell it may cast, other than the trick, or an
+/// ability or keyword of a permanent it controls, read first, that reads
+/// the side the trick raises ([`ability_reads_sides`]). Sorcery-speed spells and
+/// abilities count only in a main phase of the AI's own turn (CR 307.1 +
+/// CR 602.5d). It needs a creature the trick can pump; a battlefield of more
+/// than [`MAX_BATTLEFIELD_SCAN`] permanents or more than
+/// [`MAX_SINK_SCAN_OBJECTS`] castable cards is not walked, and the trick is
+/// taken to feed one. A liveness check: what it feeds may not be worth the
+/// trick, or may want a different creature.
+fn trick_feeds_noncombat_payoff(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    trick: &Effect,
+    target: Option<&TargetFilter>,
+) -> bool {
+    let sides: Vec<PtSide> = [PtSide::Power, PtSide::Toughness]
+        .into_iter()
+        .filter(|side| trick_raises(trick, *side))
+        .collect();
+    if sides.is_empty() {
+        return false;
+    }
+    if state.battlefield.len() > MAX_BATTLEFIELD_SCAN {
+        return true;
+    }
+    let pumpable = state.battlefield.iter().any(|&id| {
+        state.objects.get(&id).is_some_and(|object| {
+            object.controller == player
+                && object.card_types.core_types.contains(&CoreType::Creature)
+        }) && trick_can_target(state, player, source, target, id)
+    });
+    if !pumpable {
+        return false;
+    }
+    let main_phase = turn_control::turn_decision_maker(state) == player
+        && matches!(state.phase, Phase::PreCombatMain | Phase::PostCombatMain);
+    // The AI's permanents are read first: the castable list is only made
+    // when none of them pays the trick off.
+    let permanent_reads = state
+        .battlefield
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .filter(|permanent| permanent.controller == player)
+        .any(|permanent| permanent_reads_sides(state, player, permanent, main_phase, &sides));
+    if permanent_reads {
+        return true;
+    }
+    let castable = spell_objects_available_to_cast(state, player);
+    if castable.len() > MAX_SINK_SCAN_OBJECTS {
+        return true;
+    }
+    castable
+        .iter()
+        .filter(|&&id| id != source)
+        .filter_map(|id| state.objects.get(id))
+        .any(|spell| {
+            (main_phase || !spell_confined_to_sorcery_timing(state, player, spell.id))
+                && spell
+                    .abilities
+                    .iter()
+                    .filter(|ability| ability.kind == AbilityKind::Spell)
+                    .any(|ability| ability_reads_sides(ability, &sides))
+        })
+}
+
+/// Whether a permanent the AI controls reads `sides` of a creature: crew,
+/// or saddle in the AI's main phase, which tap creatures with enough total
+/// power (CR 702.122a + CR 702.171a); an activated ability it may
+/// activate in this window, a mana ability (CR 605.1a) included; or a
+/// trigger or static ability.
+fn permanent_reads_sides(
+    state: &GameState,
+    player: PlayerId,
+    permanent: &GameObject,
+    main_phase: bool,
+    sides: &[PtSide],
+) -> bool {
+    let taps_for_power = sides.contains(&PtSide::Power)
+        && permanent.keywords.iter().any(|keyword| match keyword {
+            Keyword::Crew { .. } => true,
+            Keyword::Saddle(_) => main_phase,
+            _ => false,
+        });
+    let activation_reads = permanent
+        .abilities
+        .iter()
+        .enumerate()
+        .any(|(index, ability)| {
+            ability.kind == AbilityKind::Activated
+                && (main_phase
+                    || !ability
+                        .activation_restrictions
+                        .iter()
+                        .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery))
+                    || !ability_confined_to_sorcery_timing(state, player, permanent.id, index))
+                && ability_reads_sides(ability, sides)
+        });
+    taps_for_power
+        || activation_reads
+        || active_trigger_definitions(state, permanent)
+            .any(|active| trigger_reads_sides(active.definition, sides))
+        || permanent
+            .static_definitions
+            .iter_all()
+            .any(|definition| static_reads_sides(definition, sides))
+}
+
+/// Whether an ability, through any effect, cost or condition it carries,
+/// reads `sides` of a creature: a quantity of its current power or
+/// toughness ([`quantity_reads_sides`], not its base power, CR 208.4b), a
+/// fight (CR 701.14a), creatures dealing damage equal to their power (CR
+/// 120.2b), or a lower bound on its current power or toughness
+/// ([`filter_rewards_sides`], [`effect_reads_sides`]).
+fn ability_reads_sides(ability: &AbilityDefinition, sides: &[PtSide]) -> bool {
+    let effect_reads = ability_visit::visit_ability_def(ability, &mut |effect| {
+        if effect_reads_sides(effect, sides) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    effect_reads
+        || ability_visit::nodes::visit_ability_def(ability, &mut |node| {
+            if definition_node_reads_sides(node, sides) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+}
+
+fn trigger_reads_sides(trigger: &TriggerDefinition, sides: &[PtSide]) -> bool {
+    let effect_reads = ability_visit::visit_trigger(trigger, &mut |effect| {
+        if effect_reads_sides(effect, sides) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    effect_reads
+        || ability_visit::nodes::visit_trigger(trigger, &mut |node| {
+            if definition_node_reads_sides(node, sides) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+}
+
+fn static_reads_sides(definition: &StaticDefinition, sides: &[PtSide]) -> bool {
+    let effect_reads = ability_visit::visit_static(definition, &mut |effect| {
+        if effect_reads_sides(effect, sides) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    effect_reads
+        || ability_visit::nodes::visit_static(definition, &mut |node| {
+            if definition_node_reads_sides(node, sides) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+}
+
+/// The costs, conditions and filters of one definition node that read
+/// `sides` ([`ability_reads_sides`]); its effects are walked apart.
+fn definition_node_reads_sides(node: DefinitionNode<'_>, sides: &[PtSide]) -> bool {
+    match node {
+        DefinitionNode::Ability(ability) => {
+            ability
+                .cost
+                .as_ref()
+                .is_some_and(|cost| cost_reads_sides(cost, sides))
+                || ability
+                    .condition
+                    .as_ref()
+                    .is_some_and(|condition| ability_condition_reads_sides(condition, sides))
+                || ability
+                    .activation_restrictions
+                    .iter()
+                    .any(|restriction| match restriction {
+                        ActivationRestriction::RequiresCondition {
+                            condition: Some(condition),
+                        } => parsed_condition_reads_sides(condition, sides),
+                        _ => false,
+                    })
+        }
+        DefinitionNode::Trigger(trigger) => trigger.condition.as_ref().is_some_and(|condition| {
+            condition.any_leaf(|leaf| trigger_condition_leaf_reads_sides(leaf, sides))
+        }),
+        DefinitionNode::Static(definition) => {
+            definition
+                .affected
+                .as_ref()
+                .is_some_and(|filter| filter_rewards_sides(filter, false, sides))
+                || definition
+                    .condition
+                    .as_ref()
+                    .is_some_and(|condition| static_condition_reads_sides(condition, sides))
+        }
+        DefinitionNode::Replacement(_) => false,
+    }
+}
+
+/// CR 602.1b: an activation restriction that reads `sides`: a quantity of
+/// power or toughness, the source's power at least a number, or the source
+/// matching a filter with a lower bound on one.
+fn parsed_condition_reads_sides(condition: &ParsedCondition, sides: &[PtSide]) -> bool {
+    match condition {
+        ParsedCondition::QuantityComparison { lhs, rhs, .. } => {
+            quantity_reads_sides(lhs, sides) || quantity_reads_sides(rhs, sides)
+        }
+        ParsedCondition::SourcePowerAtLeast { .. } => sides.contains(&PtSide::Power),
+        ParsedCondition::SourceMatchesFilter { filter } => {
+            filter_rewards_sides(filter, false, sides)
+        }
+        _ => false,
+    }
+}
+
+/// CR 702.122a + CR 702.171a: a cost that taps creatures with enough total
+/// power, or one that taps creatures with a lower bound of power or
+/// toughness.
+fn cost_reads_sides(cost: &AbilityCost, sides: &[PtSide]) -> bool {
+    let mut reads = false;
+    cost.for_each_cost_node(&mut |node| {
+        reads |= match node {
+            AbilityCost::TapCreatures {
+                requirement:
+                    TapCreaturesRequirement::Aggregate {
+                        stat: TapCreaturesAggregateStat::TotalPower,
+                        ..
+                    },
+                ..
+            } => sides.contains(&PtSide::Power),
+            AbilityCost::TapCreatures { filter, .. } => filter_rewards_sides(filter, false, sides),
+            _ => false,
+        };
+    });
+    reads
+}
+
+fn ability_condition_reads_sides(condition: &AbilityCondition, sides: &[PtSide]) -> bool {
+    condition.any_quantity_expr(&|quantity| quantity_reads_sides(quantity, sides))
+        || condition.any_filter_grammar(&|node| match node {
+            FilterGrammarNode::Filter(filter) => filter_rewards_sides(filter, false, sides),
+            FilterGrammarNode::Prop(_) | FilterGrammarNode::Player(_) => false,
+        })
+}
+
+fn static_condition_reads_sides(condition: &StaticCondition, sides: &[PtSide]) -> bool {
+    match condition {
+        StaticCondition::IsPresent {
+            filter: Some(filter),
+        }
+        | StaticCondition::SourceMatchesFilter { filter } => {
+            filter_rewards_sides(filter, false, sides)
+        }
+        StaticCondition::QuantityComparison { lhs, rhs, .. } => {
+            quantity_reads_sides(lhs, sides) || quantity_reads_sides(rhs, sides)
+        }
+        StaticCondition::QuantityQuality { quantity, .. } => quantity_reads_sides(quantity, sides),
+        StaticCondition::And { conditions } | StaticCondition::Or { conditions } => conditions
+            .iter()
+            .any(|condition| static_condition_reads_sides(condition, sides)),
+        StaticCondition::Not { condition } => static_condition_reads_sides(condition, sides),
+        _ => false,
+    }
+}
+
+fn trigger_condition_leaf_reads_sides(leaf: &TriggerCondition, sides: &[PtSide]) -> bool {
+    match leaf {
+        TriggerCondition::ControlsType { filter }
+        | TriggerCondition::ControlCount { filter, .. }
+        | TriggerCondition::SourceMatchesFilter { filter } => {
+            filter_rewards_sides(filter, false, sides)
+        }
+        TriggerCondition::QuantityComparison { lhs, rhs, .. } => {
+            quantity_reads_sides(lhs, sides) || quantity_reads_sides(rhs, sides)
+        }
+        TriggerCondition::QuantityQuality { quantity, .. } => quantity_reads_sides(quantity, sides),
+        _ => false,
+    }
+}
+
+/// Whether one effect reads `sides`: a fight (CR 701.14a), creatures each
+/// dealing damage equal to their power (CR 120.2b), a quantity it resolves
+/// with ([`effect_quantities`]), such as damage a creature deals equal to
+/// its power, or a lower bound in the filter of a target it doesn't harm
+/// ([`targeted_harm`]) that the AI's creature may be
+/// ([`filter_admits_own_creature`]).
+fn effect_reads_sides(effect: &Effect, sides: &[PtSide]) -> bool {
+    let deals_power = match effect {
+        Effect::Fight { .. } => true,
+        Effect::EachDealsDamageEqualToPower { .. } => sides.contains(&PtSide::Power),
+        _ => false,
+    };
+    deals_power
+        || effect_quantities(effect)
+            .into_iter()
+            .any(|quantity| quantity_reads_sides(quantity, sides))
+        || (!targeted_harm(effect)
+            && extract_target_filter(effect).is_some_and(|filter| {
+                filter_admits_own_creature(filter) && filter_rewards_sides(filter, false, sides)
+            }))
+}
+
+/// Whether `filter` may admit a creature the AI controls: not one limited
+/// to an opponent's: a target is chosen from what its description admits
+/// (CR 601.2c).
+fn filter_admits_own_creature(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => !matches!(
+            typed.controller,
+            Some(ControllerRef::Opponent | ControllerRef::TargetOpponent)
+        ),
+        TargetFilter::And { filters } => filters.iter().all(filter_admits_own_creature),
+        TargetFilter::Or { filters } => filters.iter().any(filter_admits_own_creature),
+        _ => true,
+    }
+}
+
+/// The quantities an effect resolves with (CR 608.2h), for the effects
+/// whose amount commonly follows a creature's power or toughness: damage,
+/// life, cards drawn, milled, discarded, scried, surveiled or looked at,
+/// counters, tokens, a power and toughness change, and mana.
+fn effect_quantities(effect: &Effect) -> Vec<&QuantityExpr> {
+    match effect {
+        Effect::DealDamage { amount, .. }
+        | Effect::DamageAll { amount, .. }
+        | Effect::DamageEachPlayer { amount, .. }
+        | Effect::EachSourceDealsDamage { amount, .. }
+        | Effect::GainLife { amount, .. }
+        | Effect::LoseLife { amount, .. } => vec![amount],
+        Effect::Draw { count, .. }
+        | Effect::Mill { count, .. }
+        | Effect::Discard { count, .. }
+        | Effect::Scry { count, .. }
+        | Effect::Surveil { count, .. }
+        | Effect::PutCounter { count, .. }
+        | Effect::PutCounterAll { count, .. }
+        | Effect::RemoveCounter { count, .. } => vec![count],
+        Effect::Dig {
+            count,
+            keep_count_expr,
+            ..
+        } => std::iter::once(count).chain(keep_count_expr).collect(),
+        Effect::Token {
+            count,
+            power,
+            toughness,
+            ..
+        } => std::iter::once(count)
+            .chain(pt_quantity(power))
+            .chain(pt_quantity(toughness))
+            .collect(),
+        Effect::Pump {
+            power, toughness, ..
+        }
+        | Effect::PumpAll {
+            power, toughness, ..
+        } => pt_quantity(power)
+            .into_iter()
+            .chain(pt_quantity(toughness))
+            .collect(),
+        Effect::Mana {
+            produced:
+                ManaProduction::Colorless { count, .. }
+                | ManaProduction::AnyOneColor { count, .. }
+                | ManaProduction::AnyCombination { count, .. }
+                | ManaProduction::ChosenColor { count, .. },
+            ..
+        } => vec![count],
+        _ => Vec::new(),
+    }
+}
+
+fn pt_quantity(value: &PtValue) -> Option<&QuantityExpr> {
+    match value {
+        PtValue::Quantity(quantity) => Some(quantity),
+        PtValue::Fixed(_) | PtValue::Variable(_) => None,
+    }
+}
+
+/// Whether a quantity reads a creature's current power or toughness on one
+/// of `sides`, directly, as an aggregate over creatures, or as a count of
+/// objects with a lower bound on it ("for each creature you control with
+/// power 4 or greater"); its base power doesn't change (CR 208.4b + CR
+/// 613.4b + CR 613.4c).
+fn quantity_reads_sides(quantity: &QuantityExpr, sides: &[PtSide]) -> bool {
+    let power = sides.contains(&PtSide::Power);
+    let toughness = sides.contains(&PtSide::Toughness);
+    let counts_by_sides = quantity_expr_grammar_any(quantity, &|node| match node {
+        FilterGrammarNode::Filter(filter) => filter_rewards_sides(filter, false, sides),
+        FilterGrammarNode::Prop(_) | FilterGrammarNode::Player(_) => false,
+    });
+    counts_by_sides
+        || quantity.any_ref(&mut |reference| match reference {
+            QuantityRef::Power { .. } => power,
+            QuantityRef::Toughness { .. } => toughness,
+            QuantityRef::PropertyAggregate(aggregate) => match aggregate.property() {
+                ObjectProperty::Power => power,
+                ObjectProperty::Toughness => toughness,
+                ObjectProperty::ManaValue | ObjectProperty::ManaSymbolCount(_) => false,
+            },
+            _ => false,
+        })
+}
+
+/// Whether `filter`, read with `negated` once for each `Not` above, has a
+/// lower bound on a creature's current power or toughness on one of
+/// `sides`, which more of it may come to meet: "power 4 or greater",
+/// "power greater than its base power", "toughness greater than its power".
+fn filter_rewards_sides(filter: &TargetFilter, negated: bool, sides: &[PtSide]) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => typed
+            .properties
+            .iter()
+            .any(|property| property_rewards_sides(property, negated, sides)),
+        TargetFilter::Not { filter } => filter_rewards_sides(filter, !negated, sides),
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => filters
+            .iter()
+            .any(|filter| filter_rewards_sides(filter, negated, sides)),
+        _ => false,
+    }
+}
+
+fn property_rewards_sides(property: &FilterProp, negated: bool, sides: &[PtSide]) -> bool {
+    let power = sides.contains(&PtSide::Power);
+    let toughness = sides.contains(&PtSide::Toughness);
+    match property {
+        FilterProp::Not { prop } => property_rewards_sides(prop, !negated, sides),
+        FilterProp::AnyOf { props } => props
+            .iter()
+            .any(|property| property_rewards_sides(property, negated, sides)),
+        FilterProp::PtComparison {
+            stat,
+            scope: PtValueScope::Current,
+            comparator,
+            ..
+        } => {
+            let bounded_below = if negated {
+                matches!(comparator, Comparator::LE | Comparator::LT | Comparator::NE)
+            } else {
+                matches!(comparator, Comparator::GE | Comparator::GT | Comparator::EQ)
+            };
+            bounded_below
+                && match stat {
+                    PtStat::Power => power,
+                    PtStat::Toughness => toughness,
+                    PtStat::TotalPowerToughness => power || toughness,
+                }
+        }
+        FilterProp::PowerExceedsBase | FilterProp::PowerGTSource => !negated && power,
+        FilterProp::ToughnessGTPower => {
+            if negated {
+                power
+            } else {
+                toughness
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The keyword grants of a combat-trick payload: their keywords and, for a
+/// keyword whose number is computed later, its kind.
+fn granted_keywords(trick: &Effect) -> impl Iterator<Item = &ContinuousModification> {
+    let static_abilities: &[StaticDefinition] = match trick {
+        Effect::GenericEffect {
+            static_abilities, ..
+        } => static_abilities,
+        _ => &[],
+    };
+    static_abilities
+        .iter()
+        .flat_map(|definition| &definition.modifications)
+        .filter(|modification| {
+            matches!(
+                modification,
+                ContinuousModification::AddKeyword { .. }
+                    | ContinuousModification::AddDynamicKeyword { .. }
+            )
+        })
+}
+
+fn trick_grants_keywords(trick: &Effect) -> bool {
+    granted_keywords(trick).next().is_some()
+}
+
+fn trick_grants_keyword(trick: &Effect, granted: impl Fn(&Keyword) -> bool) -> bool {
+    granted_keywords(trick).any(|modification| {
+        matches!(modification, ContinuousModification::AddKeyword { keyword } if granted(keyword))
+    })
+}
+
+fn trick_grants_keyword_kind(trick: &Effect, kind: KeywordKind) -> bool {
+    granted_keywords(trick).any(|modification| match modification {
+        ContinuousModification::AddKeyword { keyword } => keyword.kind() == kind,
+        ContinuousModification::AddDynamicKeyword { kind: dynamic, .. } => {
+            dynamic.with_value(0).kind() == kind
+        }
+        _ => false,
+    })
+}
+
+/// What a stack node does to creatures a pump can answer, and which ones
+/// ([`Threatened`]). A fight's subject is its source (CR 701.14a), or the
+/// creature its source is attached to, when not a target; damage a named
+/// object deals (CR 120.2b) reaches its targets and its source, either of
+/// which may be the creature dealing it.
+fn pending_removal<'a>(
+    state: &GameState,
+    node: &'a ResolvedAbility,
+) -> Option<(PendingRemoval, Threatened<'a>)> {
+    match &node.effect {
+        Effect::DealDamage {
+            damage_source: Some(_),
+            ..
+        } => Some((
+            PendingRemoval::DealtBy,
+            Threatened::Targets(Some(node.source_id)),
+        )),
+        Effect::DealDamage {
+            damage_source: None,
+            ..
+        } => Some((PendingRemoval::Damage, Threatened::Targets(None))),
+        Effect::Fight { subject, .. } => {
+            let subject = match subject {
+                TargetFilter::SelfRef => Some(node.source_id),
+                TargetFilter::AttachedTo => state
+                    .objects
+                    .get(&node.source_id)
+                    .and_then(|source| source.attached_to.as_ref())
+                    .and_then(|host| host.as_object()),
+                _ => None,
+            };
+            Some((PendingRemoval::Fight, Threatened::Targets(subject)))
+        }
+        Effect::Pump { toughness, .. } if !pt_value_is_non_negative(toughness) => {
+            Some((PendingRemoval::ToughnessLoss, Threatened::Targets(None)))
+        }
+        Effect::DamageAll { target, .. } => {
+            Some((PendingRemoval::Damage, Threatened::Matching(target)))
+        }
+        Effect::PumpAll {
+            toughness, target, ..
+        } if !pt_value_is_non_negative(toughness) => {
+            Some((PendingRemoval::ToughnessLoss, Threatened::Matching(target)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a combat-trick payload raises `side` of its creature's power and
+/// toughness.
+fn trick_raises(trick: &Effect, side: PtSide) -> bool {
+    let raises = |value: &PtValue| pt_value_is_non_negative(value) && *value != PtValue::Fixed(0);
+    match trick {
+        Effect::Pump {
+            power, toughness, ..
+        } => match side {
+            PtSide::Power => raises(power),
+            PtSide::Toughness => raises(toughness),
+        },
+        Effect::DoublePT { mode, .. } => match (mode, side) {
+            (DoublePTMode::PowerAndToughness, _)
+            | (DoublePTMode::Power, PtSide::Power)
+            | (DoublePTMode::Toughness, PtSide::Toughness) => true,
+            (DoublePTMode::Power, PtSide::Toughness) | (DoublePTMode::Toughness, PtSide::Power) => {
+                false
+            }
+        },
+        Effect::GenericEffect {
+            static_abilities, ..
+        } => static_abilities
+            .iter()
+            .flat_map(|definition| &definition.modifications)
+            .any(|modification| match (modification, side) {
+                (ContinuousModification::AddPower { value }, PtSide::Power)
+                | (ContinuousModification::AddToughness { value }, PtSide::Toughness) => *value > 0,
+                _ => false,
+            }),
+        _ => false,
+    }
+}
+
+/// See [`mode_is_idle`].
+fn reactive_effect(effect: &Effect) -> Option<ReactiveMode<'_>> {
+    if effect_is_positive_combat_trick(effect) {
+        return Some(ReactiveMode::CombatTrick { trick: effect });
+    }
+    let filter = extract_target_filter(effect)?;
+    if filter_targets_stack(filter) {
+        return Some(ReactiveMode::StackObject);
+    }
+    filter_requires_color(filter).then(|| ReactiveMode::ColourTarget(filter_colours(filter)))
+}
+
+/// A combat-trick payload ([`effect_is_combat_trick_payload`]) that helps the
+/// creature it targets: a `Pump` only when neither change lowers
+/// ([`pt_value_is_non_negative`]; a -X/-X is removal, not a trick), a
+/// doubling, or a temporary combat modifier.
+fn effect_is_positive_combat_trick(effect: &Effect) -> bool {
+    match effect {
+        Effect::Pump {
+            power, toughness, ..
+        } => {
+            pt_value_is_non_negative(power)
+                && pt_value_is_non_negative(toughness)
+                && !matches!((power, toughness), (PtValue::Fixed(0), PtValue::Fixed(0)))
+        }
+        other => effect_is_combat_trick_payload(other),
+    }
+}
+
+/// Every colour a `HasColor` property names anywhere in `filter`.
+fn filter_colours(filter: &TargetFilter) -> Vec<ManaColor> {
+    let mut colours = Vec::new();
+    collect_filter_colours(filter, &mut colours);
+    colours
+}
+
+fn collect_filter_colours(filter: &TargetFilter, colours: &mut Vec<ManaColor>) {
+    match filter {
+        TargetFilter::Typed(typed) => {
+            for property in &typed.properties {
+                if let FilterProp::HasColor { color } = property {
+                    if !colours.contains(color) {
+                        colours.push(*color);
+                    }
+                }
+            }
+        }
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => {
+            for inner in filters {
+                collect_filter_colours(inner, colours);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether every object `filter` matches is a spell or ability on the stack.
+fn filter_targets_stack(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::StackSpell | TargetFilter::StackAbility { .. } => true,
+        TargetFilter::And { filters } => filters.iter().any(filter_targets_stack),
+        TargetFilter::Or { filters } => {
+            !filters.is_empty() && filters.iter().all(filter_targets_stack)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every object `filter` matches must have a particular colour.
+fn filter_requires_color(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => typed
+            .properties
+            .iter()
+            .any(|property| matches!(property, FilterProp::HasColor { .. })),
+        TargetFilter::And { filters } => filters.iter().any(filter_requires_color),
+        TargetFilter::Or { filters } => {
+            !filters.is_empty() && filters.iter().all(filter_requires_color)
+        }
+        _ => false,
+    }
+}
+
+/// A non-mana activated ability (CR 605.1a) of `source` that the AI may
+/// activate (CR 602.2: the engine's check of who may activate it and from
+/// which zone), whose effective mana cost from
 /// `activation_cost_before_target_selection` (CR 601.2f + CR 602.2b) fits in
-/// `reach` and which may be activated in this window (CR 602.5d: "activate only
-/// as a sorcery" needs a main phase of the AI's own turn).
+/// `reach`, which may be activated in this window (CR 602.5d: "activate only
+/// as a sorcery" needs a main phase of the AI's own turn, unless the engine
+/// finds an effect lets the AI activate it as an instant), and which doesn't
+/// sacrifice another player's permanent (CR 701.21a).
 fn activation_fits(
     ctx: &PolicyContext<'_>,
-    source_id: ObjectId,
+    source: &GameObject,
     index: usize,
     ability: &AbilityDefinition,
     reach: u32,
     main_phase: bool,
 ) -> bool {
-    if ability.kind != AbilityKind::Activated || is_mana_ability(ability) {
+    if ability.kind != AbilityKind::Activated
+        || is_mana_ability(ability)
+        || !activation_source_and_activator_are_structurally_eligible(
+            ctx.state,
+            ctx.ai_player,
+            source.id,
+            ability,
+        )
+    {
         return false;
     }
     if !main_phase
@@ -421,15 +2623,19 @@ fn activation_fits(
             .activation_restrictions
             .iter()
             .any(|restriction| matches!(restriction, ActivationRestriction::AsSorcery))
+        && ability_confined_to_sorcery_timing(ctx.state, ctx.ai_player, source.id, index)
     {
         return false;
     }
     let effective_mana = if ability.cost.is_some() {
         let Some(cost) =
-            activation_cost_before_target_selection(ctx.state, ctx.ai_player, source_id, index)
+            activation_cost_before_target_selection(ctx.state, ctx.ai_player, source.id, index)
         else {
             return false;
         };
+        if sacrifices_a_source_the_ai_does_not_control(ctx, source, &cost) {
+            return false;
+        }
         activation_mana_value(&cost).unwrap_or(0)
     } else {
         0
@@ -4517,6 +6723,31 @@ mod cast_prohibition_tests {
     }
 
     fn verdict(state: &GameState, spell: ObjectId) -> PolicyVerdict {
+        let config = AiConfig::default();
+        verdict_in(state, spell, &AiContext::empty(&config.weights))
+    }
+
+    fn verdict_in(state: &GameState, spell: ObjectId, context: &AiContext) -> PolicyVerdict {
+        verdict_for(state, spell, context, P0)
+    }
+
+    fn verdict_for(
+        state: &GameState,
+        spell: ObjectId,
+        context: &AiContext,
+        player: engine::types::player::PlayerId,
+    ) -> PolicyVerdict {
+        verdict_among(state, spell, context, player, 0)
+    }
+
+    /// [`verdict_for`] in a decision of `offers` copies of the cast.
+    fn verdict_among(
+        state: &GameState,
+        spell: ObjectId,
+        context: &AiContext,
+        player: engine::types::player::PlayerId,
+        offers: usize,
+    ) -> PolicyVerdict {
         let candidate = CandidateAction {
             action: GameAction::CastSpell {
                 object_id: spell,
@@ -4524,21 +6755,20 @@ mod cast_prohibition_tests {
                 targets: Vec::new(),
                 payment_mode: CastPaymentMode::Auto,
             },
-            metadata: ActionMetadata::for_actor(Some(P0), TacticalClass::Spell),
+            metadata: ActionMetadata::for_actor(Some(player), TacticalClass::Spell),
         };
         let decision = AiDecisionContext {
-            waiting_for: WaitingFor::Priority { player: P0 },
-            candidates: Vec::new(),
+            waiting_for: WaitingFor::Priority { player },
+            candidates: vec![candidate.clone(); offers],
         };
         let config = AiConfig::default();
-        let context = AiContext::empty(&config.weights);
         EffectTimingPolicy.verdict(&PolicyContext {
             state,
             decision: &decision,
             candidate: &candidate,
-            ai_player: P0,
+            ai_player: player,
             config: &config,
-            context: &context,
+            context,
             cast_facts: None,
             search_depth: crate::policies::context::SearchDepth::Root,
         })
@@ -4548,6 +6778,50 @@ mod cast_prohibition_tests {
         match verdict {
             PolicyVerdict::Reject { reason } | PolicyVerdict::Score { reason, .. } => reason.kind,
         }
+    }
+
+    /// The follow-up scans are bounded: a decision with more offers than a
+    /// per-offer scan weighs, a verdict out of time, or more hand, castable
+    /// and battlefield objects than the scan cap leaves the prohibition
+    /// unassessed instead of scanning on.
+    #[test]
+    fn a_crowded_or_late_prohibition_is_left_unassessed() {
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        let (state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        assert_eq!(
+            kind(&verdict_among(&state, silence, &context, P0, 256)),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            kind(&verdict_among(&state, silence, &context, P0, 257)),
+            "cast_prohibition_unassessed"
+        );
+        let mut late = AiContext::empty(&config.weights);
+        late.deadline = engine::util::Deadline::after(0);
+        assert_eq!(
+            kind(&verdict_in(&state, silence, &late)),
+            "cast_prohibition_unassessed"
+        );
+
+        // Silence, `lands` lands in hand, and one Plains: 126 lands fill the
+        // 128-object scan; one more runs past it.
+        let crowded_hand = |lands: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            for _ in 0..lands {
+                scenario.add_land_to_hand(P0, "Plains");
+            }
+            let state = scenario.build().state().clone();
+            kind(&verdict(&state, silence))
+        };
+        assert_eq!(crowded_hand(126), "cast_prohibition_empty_turn");
+        assert_eq!(crowded_hand(127), "cast_prohibition_unassessed");
     }
 
     /// Reach guard: the parsed cards fall in or out of the class card-locally.
@@ -5390,6 +7664,2715 @@ mod cast_prohibition_tests {
         assert_eq!(
             kind(&verdict(&state, silence)),
             "cast_prohibition_follow_up"
+        );
+    }
+
+    const PYROBLAST_ORACLE: &str =
+        "Choose one —\n• Counter target spell if it's blue.\n• Destroy target permanent if it's blue.";
+    const COUNTERSPELL_ORACLE: &str = "Counter target spell.";
+    const RED_BLAST_ORACLE: &str =
+        "Choose one —\n• Counter target blue spell.\n• Destroy target blue permanent.";
+    const BOLT_ORACLE: &str = "Lightning Bolt deals 3 damage to any target.";
+
+    /// A creature spell of `controller`'s on the stack, of `mana_value` and
+    /// power/toughness 1/1.
+    fn push_creature_spell(
+        state: &mut GameState,
+        controller: engine::types::player::PlayerId,
+        mana_value: u32,
+    ) {
+        use engine::game::zones::create_object;
+        use engine::types::ability::ResolvedAbility;
+        use engine::types::game_state::StackEntryKind;
+        use engine::types::identifiers::CardId;
+
+        let source_id = create_object(
+            state,
+            CardId(state.next_object_id),
+            controller,
+            "Stack Creature".to_string(),
+            Zone::Stack,
+        );
+        let obj = state.objects.get_mut(&source_id).unwrap();
+        obj.mana_cost = ManaCost::generic(mana_value);
+        obj.card_types.core_types.push(CoreType::Creature);
+        obj.power = Some(1);
+        obj.toughness = Some(1);
+        let ability = ResolvedAbility::new(
+            Effect::GainLife {
+                amount: engine::types::ability::QuantityExpr::Fixed { value: 1 },
+                player: TargetFilter::Controller,
+            },
+            Vec::new(),
+            source_id,
+            controller,
+        );
+        state.stack.push_back(StackEntry {
+            id: source_id,
+            source_id,
+            controller,
+            kind: StackEntryKind::Spell {
+                ability: Some(Box::new(ability)),
+                card_id: CardId(source_id.0),
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+    }
+
+    const GIANT_GROWTH_ORACLE: &str = "Target creature gets +3/+3 until end of turn.";
+    const GRASP_ORACLE: &str = "Target creature gets -4/-4 until end of turn.";
+    const DEATH_WIND_ORACLE: &str = "Target creature gets -X/-X until end of turn.";
+    const FATAL_PUSH_ORACLE: &str = "Destroy target creature if it has mana value 2 or less.";
+    const PURGE_ORACLE: &str = "Exile target black or red permanent.";
+
+    /// An opponent's spell on the stack running `effect` (then `sub`, when
+    /// given) aimed at `targets`.
+    fn push_opposing_entry(
+        state: &mut GameState,
+        effect: Effect,
+        targets: Vec<TargetRef>,
+        sub: Option<Effect>,
+    ) {
+        use engine::types::game_state::StackEntry;
+
+        let spell = engine::game::zones::create_object(
+            state,
+            engine::types::identifiers::CardId(900),
+            P1,
+            "Their Spell".to_string(),
+            Zone::Stack,
+        );
+        let mut ability = ResolvedAbility::new(effect, targets.clone(), spell, P1);
+        ability.sub_ability =
+            sub.map(|sub| Box::new(ResolvedAbility::new(sub, targets, spell, P1)));
+        state.stack.push_back(StackEntry {
+            id: spell,
+            source_id: spell,
+            controller: P1,
+            kind: StackEntryKind::Spell {
+                ability: Some(Box::new(ability)),
+                card_id: engine::types::identifiers::CardId(900),
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+    }
+
+    /// The building block behind a pump's liveness outside combat: which
+    /// removal on the stack each side of a pump answers, against a creature
+    /// it can target.
+    #[test]
+    fn a_pump_meets_pending_removal_only_on_the_side_that_answers_it() {
+        use engine::types::ability::{
+            ControllerRef, DoublePTMode, QuantityExpr, StaticDefinition, TypedFilter,
+        };
+
+        let mut scenario = GameScenario::new();
+        let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
+        let foe = scenario.add_creature(P1, "Their Bear", 3, 3).id();
+        let trick_card = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Trick",
+                true,
+                "Target creature gets +1/+1 until end of turn.",
+            )
+            .id();
+        let base = scenario.build().state().clone();
+        let creature = TargetFilter::Typed(TypedFilter::creature());
+        let pump = |power: i32, toughness: i32| Effect::Pump {
+            power: PtValue::Fixed(power),
+            toughness: PtValue::Fixed(toughness),
+            target: creature.clone(),
+        };
+        let double = |mode: DoublePTMode| Effect::DoublePT {
+            mode,
+            target: creature.clone(),
+            factor: 2,
+        };
+        let grant = |modification: ContinuousModification| Effect::GenericEffect {
+            static_abilities: vec![StaticDefinition::continuous()
+                .affected(TargetFilter::ParentTarget)
+                .modifications(vec![modification])],
+            duration: Some(Duration::UntilEndOfTurn),
+            target: Some(creature.clone()),
+            end_cost: None,
+        };
+        let damage = Effect::DealDamage {
+            amount: QuantityExpr::Fixed { value: 3 },
+            target: TargetFilter::Any,
+            damage_source: None,
+            excess: None,
+        };
+        let fight = Effect::Fight {
+            target: creature.clone(),
+            subject: TargetFilter::SelfRef,
+        };
+        let shrink = pump(-2, -2);
+        let shrink_all = Effect::PumpAll {
+            power: PtValue::Fixed(-2),
+            toughness: PtValue::Fixed(-2),
+            target: creature.clone(),
+        };
+        let draw = Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        };
+        let meets = |trick: &Effect,
+                     removal: &Effect,
+                     targets: Vec<TargetRef>,
+                     sub: Option<Effect>| {
+            let mut state = base.clone();
+            push_opposing_entry(&mut state, removal.clone(), targets, sub);
+            trick_meets_pending_removal(&state, P0, trick_card, trick, extract_target_filter(trick))
+        };
+        let at_ally = || vec![TargetRef::Object(ally)];
+        let both = || vec![TargetRef::Object(foe), TargetRef::Object(ally)];
+
+        // CR 701.14a: a fight is answered by either side.
+        assert!(meets(&pump(0, 3), &fight, both(), None));
+        assert!(meets(&pump(3, 0), &fight, both(), None));
+        // CR 704.5f: a toughness loss, targeted or to every creature, only by toughness.
+        for (removal, targets) in [(&shrink, at_ally()), (&shrink_all, Vec::new())] {
+            assert!(meets(&pump(0, 3), removal, targets.clone(), None));
+            assert!(!meets(&pump(3, 0), removal, targets, None));
+        }
+        // CR 704.5g: damage only by toughness, whatever pumps it.
+        for (trick, answers) in [
+            (double(DoublePTMode::PowerAndToughness), true),
+            (double(DoublePTMode::Toughness), true),
+            (double(DoublePTMode::Power), false),
+            (
+                grant(ContinuousModification::AddToughness { value: 2 }),
+                true,
+            ),
+            (grant(ContinuousModification::AddPower { value: 2 }), false),
+        ] {
+            assert_eq!(
+                meets(&trick, &damage, at_ally(), None),
+                answers,
+                "{trick:?}"
+            );
+        }
+        assert!(meets(&double(DoublePTMode::Power), &fight, both(), None));
+        assert!(meets(
+            &grant(ContinuousModification::AddPower { value: 2 }),
+            &fight,
+            both(),
+            None
+        ));
+        // Removal nested only on a sub-ability still counts.
+        assert!(meets(&pump(0, 3), &draw, at_ally(), Some(damage.clone())));
+        // Nothing threatening, or a threatened creature the trick cannot target.
+        assert!(!meets(&pump(0, 3), &draw, at_ally(), None));
+        let foes_only = Effect::Pump {
+            power: PtValue::Fixed(0),
+            toughness: PtValue::Fixed(3),
+            target: TargetFilter::Typed(
+                TypedFilter::creature().controller(ControllerRef::Opponent),
+            ),
+        };
+        assert!(!meets(&foes_only, &damage, at_ally(), None));
+        assert!(!meets(
+            &foes_only,
+            &damage,
+            vec![TargetRef::Object(foe)],
+            None
+        ));
+    }
+
+    const RUSH_OF_BLOOD_ORACLE: &str =
+        "Target creature gets +X/+0 until end of turn, where X is its power.";
+    const SWAT_ORACLE: &str = "Destroy target creature with power 2 or less.";
+    const CUT_DOWN_ORACLE: &str =
+        "Destroy target creature with total power and toughness 5 or less.";
+    const SOLAR_TIDE_MODE_ORACLE: &str = "Destroy all creatures with power 2 or less.";
+    const RETRIBUTION_ORACLE: &str =
+        "Destroy all creatures with power 4 or greater. They can't be regenerated.";
+    const DEFENESTRATE_ORACLE: &str = "Destroy target creature without flying.";
+    const JUMP_ORACLE: &str = "Target creature gains flying until end of turn.";
+
+    /// CR 608.2b + CR 608.2h: a trick that takes the AI's creature out of a
+    /// pending spell's filter answers it. More power leaves "power 2 or less"
+    /// and "total power and toughness 5 or less", targeted or for every
+    /// creature, and flying leaves "without flying"; more toughness leaves
+    /// only the total. More power never takes a 4/4 out of "power 4 or
+    /// greater" or a 2/2 out of a bound on base power (CR 208.4b), and the
+    /// AI's own targeted spell is not answered. Past the battlefield bound the trick is taken to answer.
+    #[test]
+    fn a_trick_answers_a_spell_whose_filter_it_takes_its_creature_out_of() {
+        let mut scenario = GameScenario::new();
+        let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let [rush, growth, toughen, jump] = [
+            ("Rush of Blood", RUSH_OF_BLOOD_ORACLE),
+            ("Giant Growth", GIANT_GROWTH_ORACLE),
+            ("Toughen", "Target creature gets +0/+3 until end of turn."),
+            ("Jump", JUMP_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let [swat, cut_down, solar_tide, retribution, defenestrate] = [
+            ("Swat", SWAT_ORACLE),
+            ("Cut Down", CUT_DOWN_ORACLE),
+            ("Solar Tide", SOLAR_TIDE_MODE_ORACLE),
+            ("Retribution of the Meek", RETRIBUTION_ORACLE),
+            ("Defenestrate", DEFENESTRATE_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P1, name, false, oracle)
+                .id()
+        });
+        let base = scenario.build().state().clone();
+        let effect_of = |id: ObjectId| (*base.objects[&id].abilities[0].effect).clone();
+        let meets_from = |controller, trick: ObjectId, removal: Effect, state: &GameState| {
+            let mut state = state.clone();
+            let targets = if extract_target_filter(&removal).is_some() {
+                vec![TargetRef::Object(bears)]
+            } else {
+                Vec::new()
+            };
+            push_ability(&mut state, controller, swat, removal, targets);
+            let trick = effect_of(trick);
+            trick_meets_pending_removal(&state, P0, rush, &trick, extract_target_filter(&trick))
+        };
+        let meets = |trick, removal| meets_from(P1, trick, removal, &base);
+
+        for removal in [swat, solar_tide] {
+            assert!(meets(rush, effect_of(removal)), "{removal:?}");
+            assert!(meets(growth, effect_of(removal)), "{removal:?}");
+            assert!(!meets(toughen, effect_of(removal)), "{removal:?}");
+        }
+        assert!(meets(rush, effect_of(cut_down)));
+        assert!(meets(toughen, effect_of(cut_down)));
+        let mut strong = base.clone();
+        let creature = strong.objects.get_mut(&bears).unwrap();
+        creature.power = Some(4);
+        creature.toughness = Some(4);
+        assert!(!meets_from(P1, rush, effect_of(retribution), &strong));
+        assert!(!meets_from(P1, growth, effect_of(retribution), &strong));
+        assert!(meets(jump, effect_of(defenestrate)));
+        assert!(!meets(rush, effect_of(defenestrate)));
+        assert!(!meets(jump, effect_of(swat)));
+        assert!(!meets_from(P0, rush, effect_of(swat), &base));
+
+        let mut base_power = effect_of(swat);
+        let Effect::Destroy {
+            target: TargetFilter::Typed(typed),
+            ..
+        } = &mut base_power
+        else {
+            panic!("reach guard: a typed destroy");
+        };
+        let Some(FilterProp::PtComparison { scope, .. }) = typed.properties.first_mut() else {
+            panic!("reach guard: a power comparison");
+        };
+        *scope = PtValueScope::Base;
+        assert!(!meets(rush, base_power.clone()));
+
+        let mut crowded = base.clone();
+        for _ in 0..MAX_BATTLEFIELD_SCAN {
+            crowded.battlefield.push_back(bears);
+        }
+        assert!(meets_from(P1, rush, base_power, &crowded));
+    }
+
+    const POWER_OR_TOUGHNESS_ORACLE: &str =
+        "Destroy target creature with power or toughness 2 or less.";
+
+    /// CR 608.2b: a 2/2 leaves "power or toughness 2 or less" only with both
+    /// raised: more power alone leaves it a legal target. A 2/4 matches it by
+    /// power alone, so more power takes it out.
+    #[test]
+    fn a_trick_leaves_a_disjunction_only_by_every_part_its_creature_meets() {
+        let mut scenario = GameScenario::new();
+        let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let wall = scenario.add_creature(P0, "Tall Wall", 2, 4).id();
+        let [rush, growth] = [
+            ("Rush of Blood", RUSH_OF_BLOOD_ORACLE),
+            ("Giant Growth", GIANT_GROWTH_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let removal = scenario
+            .add_spell_to_hand_from_oracle(P1, "Narrow Cut", false, POWER_OR_TOUGHNESS_ORACLE)
+            .id();
+        let base = scenario.build().state().clone();
+        let effect_of = |id: ObjectId| (*base.objects[&id].abilities[0].effect).clone();
+        let meets = |trick: ObjectId, creature: ObjectId| {
+            let mut state = base.clone();
+            let targets = vec![TargetRef::Object(creature)];
+            push_ability(&mut state, P1, removal, effect_of(removal), targets);
+            let trick_effect = effect_of(trick);
+            let target = extract_target_filter(&trick_effect);
+            trick_meets_pending_removal(&state, P0, trick, &trick_effect, target)
+        };
+        assert!(!meets(rush, bears));
+        assert!(meets(growth, bears));
+        assert!(meets(rush, wall));
+    }
+
+    /// CR 608.2b + CR 608.2c: a target leaving its filter is spared only
+    /// what harms it. "Target creature without flying can't block this turn"
+    /// isn't harm, so flying answers nothing. A destroy whose own condition
+    /// is "if it has power 2 or less" is met by more power; a condition that
+    /// gates only a rider beside an unconditional destroy is not.
+    #[test]
+    fn a_trick_answers_a_filter_only_on_what_harms_its_creature() {
+        let mut scenario = GameScenario::new();
+        let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let [rush, jump] = [
+            ("Rush of Blood", RUSH_OF_BLOOD_ORACLE),
+            ("Jump", JUMP_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let [no_block, swat, murder] = [
+            (
+                "Seismic Stomp",
+                "Target creature without flying can't block this turn.",
+            ),
+            ("Swat", SWAT_ORACLE),
+            ("Murder", "Destroy target creature."),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P1, name, false, oracle)
+                .id()
+        });
+        let base = scenario.build().state().clone();
+        let effect_of = |id: ObjectId| (*base.objects[&id].abilities[0].effect).clone();
+        let meets_node = |trick: ObjectId, node: ResolvedAbility| {
+            let mut state = base.clone();
+            push_ability(
+                &mut state,
+                P1,
+                swat,
+                Effect::Draw {
+                    count: engine::types::ability::QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                },
+                Vec::new(),
+            );
+            let entry = state.stack.back_mut().expect("reach guard: an entry");
+            let StackEntryKind::TriggeredAbility { ability, .. } = &mut entry.kind else {
+                panic!("reach guard: a triggered ability");
+            };
+            **ability = node;
+            let trick_effect = effect_of(trick);
+            let target = extract_target_filter(&trick_effect);
+            trick_meets_pending_removal(&state, P0, trick, &trick_effect, target)
+        };
+        let node =
+            |effect: Effect| ResolvedAbility::new(effect, vec![TargetRef::Object(bears)], swat, P1);
+        assert!(!meets_node(jump, node(effect_of(no_block))));
+
+        let Effect::Destroy {
+            target: power_bound,
+            ..
+        } = effect_of(swat)
+        else {
+            panic!("reach guard: a destroy");
+        };
+        let condition: AbilityCondition = serde_json::from_value(serde_json::json!({
+            "type": "TargetMatchesFilter",
+            "filter": serde_json::to_value(&power_bound).expect("reach guard: a filter"),
+        }))
+        .expect("reach guard: a condition");
+        let mut gated = node(effect_of(murder));
+        gated.condition = Some(condition.clone());
+        assert!(meets_node(rush, gated));
+
+        let mut rider = node(Effect::Draw {
+            count: engine::types::ability::QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        });
+        rider.condition = Some(condition);
+        let mut destroy = node(effect_of(murder));
+        destroy.sub_ability = Some(Box::new(rider));
+        assert!(!meets_node(rush, destroy));
+    }
+
+    const MUSCLE_BURST_ORACLE: &str = "Target creature gets +X/+X until end of turn, where X is 3 plus the number of cards named Muscle Burst in all graveyards.";
+    const FLING_ORACLE: &str = "As an additional cost to cast this spell, sacrifice a creature.\nFling deals damage equal to the sacrificed creature's power to any target.";
+
+    /// CR 208.1: outside combat, with nothing on the stack, a pump is live
+    /// when something else the AI may use now reads the side it raises. In
+    /// the AI's postcombat main phase Fling, which deals damage equal to a
+    /// sacrificed creature's power, makes Muscle Burst live; a `+0/+4` pump
+    /// stays idle beside it, as Muscle Burst does beside Lightning Bolt or
+    /// Divination. A sorcery-speed fight makes it live in the AI's main phase
+    /// and not on an opponent's turn, and a Vehicle with crew 3 makes it live
+    /// (CR 702.122a). With no creature to pump, it stays idle.
+    #[test]
+    fn a_pump_feeding_a_noncombat_payoff_is_live() {
+        let idle_beside = |pump: &str, other: Option<(&str, bool, &str)>, opponent_turn: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+            let trick = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pump", true, pump)
+                .id();
+            if let Some((name, instant, oracle)) = other {
+                scenario.add_spell_to_hand_from_oracle(P0, name, instant, oracle);
+            }
+            let mut state = scenario.build().state().clone();
+            if opponent_turn {
+                state.active_player = P1;
+                state.priority_player = P0;
+                state.phase = Phase::End;
+            }
+            reactive_spell_is_idle(&state, P0, &state.objects[&trick])
+        };
+        let fling = Some(("Fling", true, FLING_ORACLE));
+        let fight = Some((
+            "Prey Upon",
+            false,
+            "Target creature you control fights target creature you don't control.",
+        ));
+        assert!(!idle_beside(MUSCLE_BURST_ORACLE, fling, false));
+        assert!(idle_beside(
+            "Target creature gets +0/+4 until end of turn.",
+            fling,
+            false
+        ));
+        assert!(idle_beside(
+            MUSCLE_BURST_ORACLE,
+            Some(("Lightning Bolt", true, BOLT_ORACLE)),
+            false
+        ));
+        assert!(idle_beside(
+            MUSCLE_BURST_ORACLE,
+            Some(("Divination", false, "Draw two cards.")),
+            false
+        ));
+        assert!(idle_beside(MUSCLE_BURST_ORACLE, None, false));
+        assert!(!idle_beside(MUSCLE_BURST_ORACLE, fight, false));
+        assert!(idle_beside(MUSCLE_BURST_ORACLE, fight, true));
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+        let trick = scenario
+            .add_spell_to_hand_from_oracle(P0, "Muscle Burst", true, MUSCLE_BURST_ORACLE)
+            .id();
+        scenario
+            .add_artifact_from_oracle(P0, "Test Vehicle", "Crew 3")
+            .with_keyword(Keyword::Crew {
+                power: 3,
+                once_per_turn: None,
+            });
+        let state = scenario.build().state().clone();
+        assert!(!reactive_spell_is_idle(&state, P0, &state.objects[&trick]));
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        let trick = scenario
+            .add_spell_to_hand_from_oracle(P0, "Muscle Burst", true, MUSCLE_BURST_ORACLE)
+            .id();
+        scenario.add_spell_to_hand_from_oracle(P0, "Fling", true, FLING_ORACLE);
+        let state = scenario.build().state().clone();
+        assert!(reactive_spell_is_idle(&state, P0, &state.objects[&trick]));
+    }
+
+    /// CR 608.2b + CR 608.2h: a compound filter read against the creature as
+    /// it stands. More power takes a 2/2 out of "a creature with power 2 or
+    /// less", though it stays a creature, and takes a 2/4 out of "power 2 or
+    /// less or toughness 2 or less", which it meets only by power. A 3/3
+    /// outside that filter has nothing to leave, and a creature that isn't
+    /// an artifact never enters "an artifact with power 3 or greater", so
+    /// more power doesn't take it out of "not an artifact with power 3 or
+    /// greater".
+    #[test]
+    fn a_trick_leaves_a_compound_filter_by_the_parts_its_creature_meets() {
+        use engine::types::ability::TypeFilter;
+        let mut scenario = GameScenario::new();
+        let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let wall = scenario.add_creature(P0, "Tall Wall", 2, 4).id();
+        let ogre = scenario.add_creature(P0, "Hill Ogre", 3, 3).id();
+        let [power_pump, growth] = [
+            (
+                "Brute Strength",
+                "Target creature gets +3/+0 until end of turn.",
+            ),
+            ("Giant Growth", GIANT_GROWTH_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let state = scenario.build().state().clone();
+        let pt = |types: Vec<TypeFilter>, stat: PtStat, comparator: Comparator, value: i32| {
+            TargetFilter::Typed(TypedFilter {
+                type_filters: types,
+                properties: vec![FilterProp::PtComparison {
+                    stat,
+                    scope: PtValueScope::Current,
+                    comparator,
+                    value: QuantityExpr::Fixed { value },
+                }],
+                ..TypedFilter::default()
+            })
+        };
+        let evades = |trick: ObjectId, creature: ObjectId, filter: &TargetFilter| {
+            let context = FilterContext::from_source(&state, creature);
+            let reading = FilterReading {
+                state: &state,
+                creature,
+                context: &context,
+            };
+            trick_evades_filter(
+                &reading,
+                &state.objects[&trick].abilities[0].effect,
+                filter,
+                false,
+            )
+        };
+        let small_creature = TargetFilter::And {
+            filters: vec![
+                TargetFilter::Typed(TypedFilter::creature()),
+                pt(Vec::new(), PtStat::Power, Comparator::LE, 2),
+            ],
+        };
+        let small_either_way = TargetFilter::Or {
+            filters: vec![
+                pt(Vec::new(), PtStat::Power, Comparator::LE, 2),
+                pt(Vec::new(), PtStat::Toughness, Comparator::LE, 2),
+            ],
+        };
+        let not_a_big_artifact = TargetFilter::Not {
+            filter: Box::new(pt(
+                vec![TypeFilter::Artifact],
+                PtStat::Power,
+                Comparator::GE,
+                3,
+            )),
+        };
+        assert!(evades(power_pump, bears, &small_creature));
+        assert!(evades(power_pump, wall, &small_either_way));
+        assert!(!evades(power_pump, bears, &small_either_way));
+        assert!(!evades(growth, ogre, &small_either_way));
+        assert!(!evades(power_pump, bears, &not_a_big_artifact));
+    }
+
+    /// CR 702.171a + CR 307.1: saddle is activated only as a sorcery, so a
+    /// Mount makes a pump live in the AI's main phase and not on an
+    /// opponent's turn. Creatures each dealing damage equal to their power
+    /// (CR 120.2b) and a draw for each creature with power 4 or greater read
+    /// more power. A flying grant raises no side, so a fight doesn't make it
+    /// live, and "destroy target creature with power 2 or less" rewards less
+    /// power, not more.
+    #[test]
+    fn a_pump_feeds_only_a_payoff_that_rewards_more_of_what_it_raises() {
+        let idle = |pump: &str, other: Option<(&str, &str)>, mount: bool, opponent_turn: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PostCombatMain);
+            scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+            if mount {
+                scenario
+                    .add_creature(P0, "Test Mount", 3, 3)
+                    .with_keyword(Keyword::Saddle(3));
+            }
+            let trick = scenario
+                .add_spell_to_hand_from_oracle(P0, "Pump", true, pump)
+                .id();
+            let other = other.map(|(name, oracle)| {
+                scenario
+                    .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                    .id()
+            });
+            let mut state = scenario.build().state().clone();
+            if opponent_turn {
+                state.active_player = P1;
+                state.priority_player = P0;
+                state.phase = Phase::End;
+            }
+            (
+                reactive_spell_is_idle(&state, P0, &state.objects[&trick]),
+                other.map(|id| (*state.objects[&id].abilities[0].effect).clone()),
+            )
+        };
+        assert!(!idle(MUSCLE_BURST_ORACLE, None, true, false).0);
+        assert!(idle(MUSCLE_BURST_ORACLE, None, true, true).0);
+        let (each_idle, each) = idle(
+            MUSCLE_BURST_ORACLE,
+            Some((
+                "Joint Strike",
+                "Any number of target creatures you control each deal damage equal to their power to target creature you don't control.",
+            )),
+            false,
+            false,
+        );
+        assert!(matches!(
+            each,
+            Some(Effect::EachDealsDamageEqualToPower { .. })
+        ));
+        assert!(!each_idle);
+        assert!(
+            !idle(
+                MUSCLE_BURST_ORACLE,
+                Some((
+                    "Strength Count",
+                    "Draw a card for each creature you control with power 4 or greater.",
+                )),
+                false,
+                false,
+            )
+            .0
+        );
+        assert!(
+            idle(
+                JUMP_ORACLE,
+                Some((
+                    "Quick Duel",
+                    "Target creature you control fights target creature you don't control.",
+                )),
+                false,
+                false,
+            )
+            .0
+        );
+        assert!(
+            idle(
+                MUSCLE_BURST_ORACLE,
+                Some(("Small Cut", "Destroy target creature with power 2 or less.")),
+                false,
+                false,
+            )
+            .0
+        );
+    }
+
+    const PLUS_TWO_ORACLE: &str = "Target creature gets +2/+2 until end of turn.";
+
+    /// Whether a `+2/+2` instant is idle in the AI's postcombat main phase
+    /// beside its 2/2, an instant in hand with `spell`, and a creature of its
+    /// with `permanent`.
+    fn pump_idle_beside(spell: Option<&str>, permanent: Option<&str>) -> bool {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PostCombatMain);
+        scenario.add_creature(P0, "Grizzly Bears", 2, 2);
+        let trick = scenario
+            .add_spell_to_hand_from_oracle(P0, "Pump", true, PLUS_TWO_ORACLE)
+            .id();
+        if let Some(oracle) = spell {
+            scenario.add_spell_to_hand_from_oracle(P0, "Other", true, oracle);
+        }
+        if let Some(oracle) = permanent {
+            scenario
+                .add_creature(P0, "Test Creature", 1, 1)
+                .from_oracle_text(oracle);
+        }
+        let state = scenario.build().state().clone();
+        reactive_spell_is_idle(&state, P0, &state.objects[&trick])
+    }
+
+    /// CR 608.2b + CR 601.2c: a lower bound in a target filter rewards more
+    /// power only on a target the spell doesn't harm and the AI's creature
+    /// may be. Destroying a creature with power 4 or greater, or making an
+    /// opponent's creature with power 4 or greater unable to block, doesn't
+    /// make the pump live; giving trample to a creature with power 4 or
+    /// greater does.
+    #[test]
+    fn a_target_filter_feeds_a_pump_only_on_what_the_ai_s_creature_gains() {
+        assert!(pump_idle_beside(
+            Some("Destroy target creature with power 4 or greater."),
+            None
+        ));
+        assert!(pump_idle_beside(
+            Some("Target creature an opponent controls with power 4 or greater can't block this turn."),
+            None
+        ));
+        assert!(!pump_idle_beside(
+            Some("Target creature with power 4 or greater gains trample until end of turn."),
+            None
+        ));
+    }
+
+    /// CR 120.2b: damage a creature deals feeds more power only when its
+    /// amount reads power. Each creature dealing 1 damage doesn't make the
+    /// pump live; a creature dealing damage equal to its power does.
+    #[test]
+    fn damage_a_creature_deals_feeds_a_pump_only_when_it_reads_power() {
+        assert!(pump_idle_beside(
+            Some("Each creature you control deals 1 damage to target opponent."),
+            None
+        ));
+        assert!(!pump_idle_beside(
+            Some("Target creature you control deals damage equal to its power to target creature you don't control."),
+            None
+        ));
+    }
+
+    /// CR 602.1b + CR 605.1a: an activation allowed only while its creature's
+    /// power is 4 or greater, and a mana ability adding mana equal to its
+    /// power, each make a pump live; a plain activation doesn't.
+    #[test]
+    fn an_activation_reading_power_feeds_a_pump() {
+        assert!(!pump_idle_beside(
+            None,
+            Some("{T}: Draw a card. Activate only if this creature's power is 4 or greater.")
+        ));
+        assert!(!pump_idle_beside(
+            None,
+            Some("{T}: Add an amount of {G} equal to this creature's power.")
+        ));
+        assert!(pump_idle_beside(None, Some("{T}: Draw a card.")));
+    }
+
+    /// CR 601.2c + CR 602.1b: a filter of creatures an opponent controls,
+    /// alone or joined with another, can't take the AI's creature, and one
+    /// for either side's controller can; an activation allowed only while
+    /// its source matches a lower bound on power reads power.
+    #[test]
+    fn a_filter_s_controller_and_a_source_filter_restriction_are_read() {
+        let big = TargetFilter::Typed(TypedFilter {
+            properties: vec![FilterProp::PtComparison {
+                stat: PtStat::Power,
+                scope: PtValueScope::Current,
+                comparator: Comparator::GE,
+                value: QuantityExpr::Fixed { value: 4 },
+            }],
+            ..TypedFilter::default()
+        });
+        let joined = |controller: ControllerRef| TargetFilter::And {
+            filters: vec![
+                TargetFilter::Typed(TypedFilter::creature().controller(controller)),
+                big.clone(),
+            ],
+        };
+        assert!(!filter_admits_own_creature(&joined(
+            ControllerRef::Opponent
+        )));
+        assert!(filter_admits_own_creature(&joined(ControllerRef::You)));
+        assert!(filter_admits_own_creature(&TargetFilter::Or {
+            filters: vec![joined(ControllerRef::Opponent), big.clone()],
+        }));
+        let restriction = |filter| ParsedCondition::SourceMatchesFilter { filter };
+        assert!(parsed_condition_reads_sides(
+            &restriction(big.clone()),
+            &[PtSide::Power]
+        ));
+        assert!(!parsed_condition_reads_sides(
+            &restriction(big),
+            &[PtSide::Toughness]
+        ));
+        assert!(!parsed_condition_reads_sides(
+            &restriction(TargetFilter::Typed(TypedFilter::creature())),
+            &[PtSide::Power]
+        ));
+    }
+
+    /// CR 608.2b: putting a creature into its owner's library, -1/-1
+    /// counters, setting its base power and toughness (CR 613.4b), whether
+    /// by a continuous effect or by animating a permanent, and an exchange of
+    /// control harm the creature they target; a "can't block" rider doesn't.
+    #[test]
+    fn more_targeted_effects_harm_their_creature() {
+        let mut scenario = GameScenario::new();
+        let texts = [
+            "Put target creature on top of its owner's library.",
+            "Put two -1/-1 counters on target creature.",
+            "Until end of turn, target creature loses all abilities and becomes a blue Frog with base power and toughness 1/1.",
+            "Exchange control of target creature you control and target creature an opponent controls.",
+            "Earthbend 3",
+            "Target creature can't block this turn.",
+        ];
+        let ids: Vec<ObjectId> = texts
+            .iter()
+            .map(|text| {
+                scenario
+                    .add_spell_to_hand_from_oracle(P1, "Removal", false, text)
+                    .id()
+            })
+            .collect();
+        let state = scenario.build().state().clone();
+        let harms: Vec<bool> = ids
+            .iter()
+            .map(|id| targeted_harm(&state.objects[id].abilities[0].effect))
+            .collect();
+        assert!(matches!(
+            *state.objects[&ids[4]].abilities[0].effect,
+            Effect::Animate { .. }
+        ));
+        assert_eq!(harms, [true, true, true, true, true, false]);
+    }
+
+    /// Puts `count` triggered abilities of the opponent's that do `effect` on
+    /// the stack, all from one source on the battlefield.
+    fn push_opposing_triggers(state: &mut GameState, effect: Effect, count: usize) {
+        use engine::types::game_state::StackEntry;
+
+        let source = engine::game::zones::create_object(
+            state,
+            engine::types::identifiers::CardId(901),
+            P1,
+            "Their Source".to_string(),
+            Zone::Battlefield,
+        );
+        for _ in 0..count {
+            let id = ObjectId(state.next_object_id);
+            state.next_object_id += 1;
+            state.stack.push_back(StackEntry {
+                id,
+                source_id: source,
+                controller: P1,
+                kind: StackEntryKind::TriggeredAbility {
+                    source_id: source,
+                    ability: Box::new(ResolvedAbility::new(effect.clone(), Vec::new(), source, P1)),
+                    condition: None,
+                    trigger_event: None,
+                    description: None,
+                    source_name: "Their Source".to_string(),
+                    subject_match_count: None,
+                    damage_total: None,
+                    die_result: None,
+                    provenance: None,
+                },
+            });
+        }
+    }
+
+    /// CR 704.5g: an opposing trigger that deals damage to each creature
+    /// threatens the AI's creature on the battlefield, so a toughness pump
+    /// answers it; the same creature in the graveyard is not threatened. A
+    /// stack of more than [`MAX_STACK_SCAN`] objects is not walked, and the
+    /// pump is taken to answer something on it.
+    #[test]
+    fn a_pump_meets_a_damage_trigger_only_against_a_creature_on_the_battlefield() {
+        use engine::types::ability::{QuantityExpr, TypedFilter};
+
+        let mut scenario = GameScenario::new();
+        let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
+        let trick_card = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Trick",
+                true,
+                "Target creature gets +0/+3 until end of turn.",
+            )
+            .id();
+        let base = scenario.build().state().clone();
+        let creature = TargetFilter::Typed(TypedFilter::creature());
+        let trick = Effect::Pump {
+            power: PtValue::Fixed(0),
+            toughness: PtValue::Fixed(3),
+            target: creature.clone(),
+        };
+        let sweep = Effect::DamageAll {
+            amount: QuantityExpr::Fixed { value: 3 },
+            target: creature,
+            player_filter: None,
+            damage_source: None,
+        };
+        let draw = Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        };
+        let meets = |state: &GameState| {
+            trick_meets_pending_removal(
+                state,
+                P0,
+                trick_card,
+                &trick,
+                extract_target_filter(&trick),
+            )
+        };
+
+        let mut swept = base.clone();
+        push_opposing_triggers(&mut swept, sweep, 1);
+        assert!(meets(&swept));
+
+        let mut gone = swept.clone();
+        engine::game::zones::remove_from_zone(&mut gone, ally, Zone::Battlefield, P0);
+        engine::game::zones::add_to_zone(&mut gone, ally, Zone::Graveyard, P0);
+        gone.objects.get_mut(&ally).unwrap().zone = Zone::Graveyard;
+        assert!(!meets(&gone));
+
+        let mut crowded = base.clone();
+        push_opposing_triggers(&mut crowded, draw.clone(), MAX_STACK_SCAN);
+        assert!(!meets(&crowded), "a full stack of draws is still walked");
+        push_opposing_triggers(&mut crowded, draw, 1);
+        assert!(meets(&crowded));
+    }
+
+    /// Puts an ability of `controller`'s from `source` that does `effect` to
+    /// `targets` on the stack.
+    fn push_ability(
+        state: &mut GameState,
+        controller: engine::types::player::PlayerId,
+        source: ObjectId,
+        effect: Effect,
+        targets: Vec<TargetRef>,
+    ) {
+        use engine::types::game_state::StackEntry;
+
+        let id = ObjectId(state.next_object_id);
+        state.next_object_id += 1;
+        state.stack.push_back(StackEntry {
+            id,
+            source_id: source,
+            controller,
+            kind: StackEntryKind::TriggeredAbility {
+                source_id: source,
+                ability: Box::new(ResolvedAbility::new(effect, targets, source, controller)),
+                condition: None,
+                trigger_event: None,
+                description: None,
+                source_name: String::new(),
+                subject_match_count: None,
+                damage_total: None,
+                die_result: None,
+                provenance: None,
+            },
+        });
+    }
+
+    /// Removal the AI itself put on the stack threatens its creature too.
+    /// CR 701.14a: its creature fights as the ability's source, or as the
+    /// creature its source is attached to, not as a target; damage to each
+    /// creature threatens its own; damage its creature deals (CR 120.2b)
+    /// is answered by power. Its damage aimed only at an opponent's creature
+    /// threatens nothing of its own.
+    #[test]
+    fn a_pump_meets_removal_the_ai_itself_put_on_the_stack() {
+        use engine::game::game_object::AttachTarget;
+        use engine::types::ability::{DamageSource, QuantityExpr, TypedFilter};
+
+        let mut scenario = GameScenario::new();
+        let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
+        let foe = scenario.add_creature(P1, "Their Bear", 3, 3).id();
+        let aura = scenario.add_creature(P0, "Our Aura", 0, 1).id();
+        // Not a creature, so a dealer is found among the targets alone.
+        let bite = scenario.add_spell_to_hand(P0, "Bite", false).id();
+        let trick_card = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Trick",
+                true,
+                "Target creature gets +1/+1 until end of turn.",
+            )
+            .id();
+        let mut base = scenario.build().state().clone();
+        base.objects.get_mut(&aura).unwrap().attached_to = Some(AttachTarget::Object(ally));
+        let creature = TargetFilter::Typed(TypedFilter::creature());
+        let pump = |power: i32, toughness: i32| Effect::Pump {
+            power: PtValue::Fixed(power),
+            toughness: PtValue::Fixed(toughness),
+            target: creature.clone(),
+        };
+        let fight = |subject: TargetFilter| Effect::Fight {
+            target: creature.clone(),
+            subject,
+        };
+        let damage = |damage_source| Effect::DealDamage {
+            amount: QuantityExpr::Fixed { value: 3 },
+            target: TargetFilter::Any,
+            damage_source,
+            excess: None,
+        };
+        let meets = |trick: &Effect, source: ObjectId, effect: Effect, targets: Vec<TargetRef>| {
+            let mut state = base.clone();
+            push_ability(&mut state, P0, source, effect, targets);
+            trick_meets_pending_removal(&state, P0, trick_card, trick, extract_target_filter(trick))
+        };
+        let at = |id: ObjectId| vec![TargetRef::Object(id)];
+
+        assert!(meets(
+            &pump(3, 0),
+            ally,
+            fight(TargetFilter::SelfRef),
+            at(foe)
+        ));
+        assert!(meets(
+            &pump(3, 0),
+            aura,
+            fight(TargetFilter::AttachedTo),
+            at(foe)
+        ));
+        let sweep = Effect::DamageAll {
+            amount: QuantityExpr::Fixed { value: 3 },
+            target: creature.clone(),
+            player_filter: None,
+            damage_source: None,
+        };
+        assert!(meets(&pump(0, 3), aura, sweep, Vec::new()));
+        assert!(!meets(&pump(0, 3), aura, damage(None), at(foe)));
+        assert!(meets(
+            &pump(3, 0),
+            bite,
+            damage(Some(DamageSource::Target)),
+            vec![TargetRef::Object(ally), TargetRef::Object(foe)]
+        ));
+        assert!(!meets(&pump(3, 0), aura, damage(None), at(ally)));
+    }
+
+    /// Reactive spells, read from parsed text, are idle only while what they
+    /// answer is absent: a counter with no opposing spell, colour hate with no
+    /// opposing permanent of its colour, a pump outside an attack. Removal —
+    /// a -X/-X or a mana-value condition — is never idle.
+    #[test]
+    fn reactive_spells_are_idle_only_with_nothing_to_answer() {
+        let mut scenario = GameScenario::new();
+        let [pyroblast, counterspell, red_blast, growth, purge] = [
+            ("Pyroblast", PYROBLAST_ORACLE),
+            ("Counterspell", COUNTERSPELL_ORACLE),
+            ("Red Elemental Blast", RED_BLAST_ORACLE),
+            ("Giant Growth", GIANT_GROWTH_ORACLE),
+            ("Celestial Purge", PURGE_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let removal = [
+            ("Lightning Bolt", BOLT_ORACLE),
+            ("Grasp of Darkness", GRASP_ORACLE),
+            ("Death Wind", DEATH_WIND_ORACLE),
+            ("Fatal Push", FATAL_PUSH_ORACLE),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let ally = scenario.add_creature(P0, "Our Bear", 2, 2).id();
+        let foe = scenario.add_creature(P1, "Their Bear", 2, 2).id();
+        let mut state = scenario.build().state().clone();
+        let idle = |state: &GameState, id: ObjectId| {
+            reactive_spell_is_idle(state, P0, &state.objects[&id])
+        };
+        for id in [pyroblast, counterspell, red_blast, growth, purge] {
+            assert!(
+                idle(&state, id),
+                "{} has nothing to answer",
+                state.objects[&id].name
+            );
+        }
+        for id in removal {
+            assert!(!idle(&state, id), "{} is removal", state.objects[&id].name);
+        }
+
+        assert!(
+            state.objects[&foe].color.is_empty(),
+            "reach guard: the opposing creature starts colourless"
+        );
+        state.objects.get_mut(&foe).unwrap().color = vec![ManaColor::Blue];
+        assert!(!idle(&state, pyroblast), "an opposing blue permanent");
+        assert!(!idle(&state, red_blast), "an opposing blue permanent");
+        assert!(idle(&state, purge), "nothing black or red");
+        state.objects.get_mut(&foe).unwrap().color = vec![ManaColor::Red];
+        assert!(!idle(&state, purge), "an opposing red permanent");
+
+        push_creature_spell(&mut state, P1, 1);
+        assert!(!idle(&state, counterspell), "an opposing spell to counter");
+
+        state.combat = Some(engine::game::combat::CombatState {
+            attackers: vec![engine::game::combat::AttackerInfo::attacking_player(
+                ally, P1,
+            )],
+            ..Default::default()
+        });
+        state.phase = Phase::DeclareBlockers;
+        assert!(!idle(&state, growth), "an attack under way");
+        state.phase = Phase::CombatDamage;
+        assert!(
+            !idle(&state, growth),
+            "first-strike damage is done, regular damage is not"
+        );
+        state.combat.as_mut().unwrap().regular_damage_done = true;
+        assert!(idle(&state, growth), "regular combat damage is done");
+        state.phase = Phase::EndCombat;
+        assert!(idle(&state, growth), "combat damage is over (CR 510.4)");
+    }
+
+    /// A counterspell with a rider still needs a spell to target (CR 601.2c):
+    /// the rider never makes it castable on an empty stack.
+    #[test]
+    fn a_counterspell_with_a_rider_is_idle_without_a_spell_to_counter() {
+        let mut scenario = GameScenario::new();
+        let riders = [
+            ("Counter Cantrip", "Counter target spell.\nDraw a card."),
+            ("Counter Draw", "Counter target spell. Draw a card."),
+            ("Counter Life", "Counter target spell. You gain 3 life."),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let mut state = scenario.build().state().clone();
+        for id in riders {
+            let card = &state.objects[&id];
+            let spell = card
+                .abilities
+                .iter()
+                .find(|ability| ability.kind == AbilityKind::Spell)
+                .expect("a spell mode");
+            assert!(
+                collect_chain_effects(spell).len() > 1,
+                "reach guard: {} chains a rider",
+                card.name
+            );
+            assert!(
+                reactive_spell_is_idle(&state, P0, card),
+                "{} has no spell to counter",
+                card.name
+            );
+        }
+        push_creature_spell(&mut state, P1, 1);
+        for id in riders {
+            let card = &state.objects[&id];
+            assert!(
+                !reactive_spell_is_idle(&state, P0, card),
+                "{} has an opposing spell to counter",
+                card.name
+            );
+        }
+    }
+
+    /// A mode is reactive only when every effect of its chain is: a pump that
+    /// then deals damage, or a pump that also draws, acts on its own outside
+    /// combat.
+    #[test]
+    fn a_pump_chained_to_another_effect_is_never_idle() {
+        let mut scenario = GameScenario::new();
+        let chained = [
+            (
+                "Pump Bite",
+                "Target creature you control gets +1/+1 until end of turn. It deals damage equal to its power to target creature you don't control.",
+            ),
+            (
+                "Pump Cantrip",
+                "Target creature gets +2/+2 until end of turn.\nDraw a card.",
+            ),
+        ]
+        .map(|(name, oracle)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .id()
+        });
+        let state = scenario.build().state().clone();
+        for id in chained {
+            let card = &state.objects[&id];
+            let spell = card
+                .abilities
+                .iter()
+                .find(|ability| ability.kind == AbilityKind::Spell)
+                .expect("a spell mode");
+            assert!(
+                effect_is_positive_combat_trick(&spell.effect),
+                "reach guard: {} starts with a pump",
+                card.name
+            );
+            assert!(
+                collect_chain_effects(spell).len() > 1,
+                "reach guard: {} chains another effect",
+                card.name
+            );
+            assert!(
+                !reactive_spell_is_idle(&state, P0, card),
+                "{} acts outside combat",
+                card.name
+            );
+        }
+    }
+
+    /// A counter or colour-hate instant is no follow-up for an own-turn
+    /// Silence: nothing of an opponent's is there for it to answer.
+    #[test]
+    fn reactive_only_spell_is_not_a_cast_prohibition_follow_up() {
+        for (name, oracle) in [
+            ("Pyroblast", PYROBLAST_ORACLE),
+            ("Counterspell", COUNTERSPELL_ORACLE),
+        ] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::White);
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .with_mana_cost(ManaCost::generic(1));
+            let state = scenario.build().state().clone();
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_empty_turn",
+                "{name} is no follow-up"
+            );
+        }
+        // Negative controls: a proactive instant of the same cost still is, and
+        // so is -X/-X removal.
+        for (name, oracle) in [
+            ("Lightning Bolt", BOLT_ORACLE),
+            ("Grasp of Darkness", GRASP_ORACLE),
+        ] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            for _ in 0..3 {
+                scenario.add_basic_land(P0, ManaColor::White);
+            }
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+                .with_mana_cost(ManaCost::generic(1));
+            let state = scenario.build().state().clone();
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_follow_up",
+                "{name} is a follow-up"
+            );
+        }
+    }
+
+    /// The AI's own cheap creature on the stack is not worth a card's cover;
+    /// an opponent's spell on the stack is the live window.
+    #[test]
+    fn own_low_impact_spell_on_the_stack_does_not_open_the_window() {
+        let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        push_creature_spell(&mut state, P0, 1);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "own one-drop on the stack"
+        );
+        let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        push_creature_spell(&mut state, P1, 1);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_live_window",
+            "an opponent's spell on the stack"
+        );
+    }
+
+    const ORACLE_WIN_TEXT: &str = "When this creature enters, look at the top X cards of your library, where X is your devotion to blue. Put up to one of them on top of your library and the rest on the bottom of your library in a random order. If X is greater than or equal to the number of cards in your library, you win the game.";
+
+    /// Moves a card from its owner's hand onto the stack as their spell.
+    fn cast_from_hand(state: &mut GameState, id: ObjectId) {
+        use engine::types::game_state::StackEntryKind;
+
+        let owner = state.objects[&id].owner;
+        state.players[owner.0 as usize]
+            .hand
+            .retain(|card| *card != id);
+        let obj = state.objects.get_mut(&id).unwrap();
+        obj.zone = Zone::Stack;
+        let card_id = obj.card_id;
+        state.stack.push_back(StackEntry {
+            id,
+            source_id: id,
+            controller: owner,
+            kind: StackEntryKind::Spell {
+                ability: None,
+                card_id,
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+    }
+
+    /// The AI's own spell on the stack opens the window when it wins the game,
+    /// when it is a card of a live combo the seat pursues, or when it is an
+    /// ability: Silence in response protects the line. A combo whose other
+    /// piece is exiled is dead, and another seat's Silence never reads the
+    /// deciding seat's combos.
+    #[test]
+    fn own_combo_or_game_winning_entry_on_the_stack_opens_the_window() {
+        use crate::combo::plan::PursuitView;
+        use crate::combo::{CatalogCombo, Rehearsal};
+        use crate::session::AiSession;
+        use engine::types::player::PlayerId;
+        use std::sync::Arc;
+
+        // `seat`'s Silence and its two-card combo's first piece in hand, in its
+        // own precombat main; the other piece in `other_piece_zone`.
+        let board = |seat: PlayerId, other_piece_zone: Zone| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(seat, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(seat, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            let oracle = scenario
+                .add_creature_to_hand_from_oracle(seat, "Win Oracle", 1, 3, ORACLE_WIN_TEXT)
+                .with_mana_cost(ManaCost::generic(2))
+                .id();
+            let piece = scenario
+                .add_spell_to_hand_from_oracle(seat, "Combo Enchantment", false, "Draw a card.")
+                .with_mana_cost(ManaCost::generic(2))
+                .id();
+            let mut state = scenario.build().state().clone();
+            engine::game::zones::create_object(
+                &mut state,
+                engine::types::identifiers::CardId(900),
+                seat,
+                "Other Piece".to_string(),
+                other_piece_zone,
+            );
+            state.active_player = seat;
+            state.priority_player = seat;
+            crate::test_support::register_deck_lists(&mut state, None);
+            (state, silence, oracle, piece)
+        };
+        let pursuing = |state: &GameState| {
+            let session = AiSession::from_game(state)
+                .with_combos(
+                    P0,
+                    vec![CatalogCombo {
+                        id: "loop".to_string(),
+                        cards: vec!["Combo Enchantment".to_string(), "Other Piece".to_string()],
+                    }],
+                )
+                .with_rehearsals(
+                    P0,
+                    [(
+                        "loop".to_string(),
+                        Rehearsal::Wins {
+                            with: Vec::new(),
+                            cast: Vec::new(),
+                            setup: Vec::new(),
+                            makes: Vec::new(),
+                            finish: Vec::new(),
+                        },
+                    )],
+                );
+            let config = AiConfig::default();
+            let mut context = AiContext::empty(&config.weights);
+            context.pursuit = Arc::new(PursuitView::of(&session, P0));
+            context
+        };
+
+        let (mut state, silence, oracle, _) = board(P0, Zone::Library);
+        assert!(decides_the_game(&state.objects[&oracle]), "reach guard");
+        cast_from_hand(&mut state, oracle);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_live_window",
+            "a game-winning spell of our own"
+        );
+
+        let (mut state, silence, _, piece) = board(P0, Zone::Library);
+        cast_from_hand(&mut state, piece);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "reach guard: without a pursuit, an ordinary spell of our own"
+        );
+        assert_eq!(
+            kind(&verdict_in(&state, silence, &pursuing(&state))),
+            "cast_prohibition_live_window",
+            "a card of a live combo the seat pursues"
+        );
+
+        let (mut state, silence, _, piece) = board(P0, Zone::Exile);
+        cast_from_hand(&mut state, piece);
+        assert_eq!(
+            kind(&verdict_in(&state, silence, &pursuing(&state))),
+            "cast_prohibition_empty_turn",
+            "the combo's other piece is exiled: a dead combo"
+        );
+
+        let (mut state, silence, _, piece) = board(P1, Zone::Library);
+        cast_from_hand(&mut state, piece);
+        assert_eq!(
+            kind(&verdict_for(&state, silence, &pursuing(&state), P1)),
+            "cast_prohibition_empty_turn",
+            "another seat's Silence does not read the deciding seat's combos"
+        );
+
+        let (mut state, silence, oracle, _) = board(P0, Zone::Library);
+        state.stack.push_back(StackEntry {
+            id: ObjectId(state.next_object_id),
+            source_id: oracle,
+            controller: P0,
+            kind: engine::types::game_state::StackEntryKind::ActivatedAbility {
+                source_id: oracle,
+                ability: Box::new(engine::types::ability::ResolvedAbility::new(
+                    Effect::GainLife {
+                        amount: engine::types::ability::QuantityExpr::Fixed { value: 1 },
+                        player: TargetFilter::Controller,
+                    },
+                    Vec::new(),
+                    oracle,
+                    P0,
+                )),
+            },
+        });
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_live_window",
+            "an ability of our own"
+        );
+    }
+
+    /// A lone 1/1 is no attack worth covering; two of them are, and so is a
+    /// lone 1/1 with infect.
+    #[test]
+    fn lone_one_power_attacker_does_not_justify_a_cast_prohibition() {
+        let board = |attackers: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            for _ in 0..attackers {
+                scenario.add_creature(P0, "Sentinel", 1, 1);
+            }
+            scenario.add_creature(P1, "Their Bear", 2, 2);
+            (scenario.build().state().clone(), silence)
+        };
+        let (state, silence) = board(1);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        let (state, silence) = board(2);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack"
+        );
+        let (mut state, silence) = board(1);
+        let sentinel = *state
+            .battlefield
+            .iter()
+            .find(|id| state.objects[id].name == "Sentinel")
+            .expect("the lone attacker");
+        state
+            .objects
+            .get_mut(&sentinel)
+            .unwrap()
+            .keywords
+            .push(Keyword::Infect);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "infect turns one damage into poison"
+        );
+
+        let (mut state, silence) = board(1);
+        state
+            .objects
+            .get_mut(&sentinel)
+            .unwrap()
+            .keywords
+            .push(Keyword::Toxic(1));
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "toxic adds poison"
+        );
+
+        let (state, silence) = {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::White);
+            let silence = scenario
+                .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                .with_mana_cost(white(0))
+                .id();
+            scenario.add_creature_from_oracle(
+                P0,
+                "Sentinel",
+                1,
+                1,
+                "Whenever this creature deals combat damage to a player, draw a card.",
+            );
+            scenario.add_creature(P1, "Their Bear", 2, 2);
+            (scenario.build().state().clone(), silence)
+        };
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "a combat-damage trigger of its own"
+        );
+
+        let (mut state, silence) = board(1);
+        state.objects.get_mut(&sentinel).unwrap().is_commander = true;
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn",
+            "reach guard: a commander far from 21 damage"
+        );
+        state
+            .commander_damage
+            .push(engine::types::game_state::CommanderDamageEntry {
+                player: P1,
+                commander: sentinel,
+                damage: 20,
+            });
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack",
+            "the 21st point of commander damage (CR 903.10a)"
+        );
+    }
+
+    /// Silence and one Plains for P0 at `phase` beside an opposing 2/2, with
+    /// what `setup` adds; `setup` returns the AI's lone attacker. In a combat
+    /// step that attacker is tapped and attacking P1.
+    fn lone_attacker_board(
+        phase: Phase,
+        lands_in_hand: usize,
+        setup: impl FnOnce(&mut GameScenario) -> ObjectId,
+    ) -> (GameState, ObjectId, ObjectId) {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_basic_land(P0, ManaColor::White);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        for _ in 0..lands_in_hand {
+            scenario.add_land_to_hand(P0, "Plains");
+        }
+        scenario.add_creature(P1, "Their Bear", 2, 2);
+        let attacker = setup(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        if matches!(
+            phase,
+            Phase::DeclareAttackers | Phase::DeclareBlockers | Phase::CombatDamage
+        ) {
+            state.objects.get_mut(&attacker).unwrap().tapped = true;
+            state.combat = Some(engine::game::combat::CombatState {
+                attackers: vec![engine::game::combat::AttackerInfo::attacking_player(
+                    attacker, P1,
+                )],
+                ..Default::default()
+            });
+        }
+        (state, silence, attacker)
+    }
+
+    fn lone_attack_kind(phase: Phase, setup: impl FnOnce(&mut GameScenario) -> ObjectId) -> String {
+        let (state, silence, _) = lone_attacker_board(phase, 0, setup);
+        kind(&verdict(&state, silence)).to_string()
+    }
+
+    fn first_trigger_mode(state: &GameState, id: ObjectId) -> TriggerMode {
+        state.objects[&id]
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("parsed trigger")
+            .definition
+            .mode
+            .clone()
+    }
+
+    const UNBLOCKED_SCOUT: &str = "Whenever Sneaky Scout attacks and isn't blocked, draw a card.";
+    const ATTACKING_SCOUT: &str = "Whenever Sneaky Scout attacks, you gain 1 life.";
+    const DAMAGING_SCOUT: &str =
+        "Whenever Sneaky Scout deals combat damage to a player, draw a card.";
+
+    /// CR 508.3a + CR 509.1h: a lone attacker too small to matter by damage
+    /// still earns Silence's cover when its attack or its going unblocked
+    /// pays off, even at zero power, until those triggers have fired.
+    #[test]
+    fn a_lone_attack_or_unblocked_payoff_earns_cover_before_it_fires() {
+        let unblocked = |s: &mut GameScenario| {
+            s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 4, UNBLOCKED_SCOUT)
+                .id()
+        };
+        let (state, _, scout) = lone_attacker_board(Phase::PreCombatMain, 0, unblocked);
+        assert_eq!(
+            first_trigger_mode(&state, scout),
+            TriggerMode::AttackerUnblocked
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, unblocked),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, unblocked),
+            "cast_prohibition_covers_attack",
+            "declared but not yet blocked: the unblocked trigger is still ahead"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareBlockers, unblocked),
+            "cast_prohibition_empty_turn",
+            "once blockers are declared the unblocked trigger has fired"
+        );
+
+        let attacking = |s: &mut GameScenario| {
+            s.add_creature_from_oracle(P0, "Sneaky Scout", 0, 4, ATTACKING_SCOUT)
+                .id()
+        };
+        let (state, _, scout) = lone_attacker_board(Phase::PreCombatMain, 0, attacking);
+        assert_eq!(first_trigger_mode(&state, scout), TriggerMode::Attacks);
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, attacking),
+            "cast_prohibition_covers_attack",
+            "an attack trigger pays off at zero power"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, attacking),
+            "cast_prohibition_empty_turn",
+            "the attack trigger fired at declaration"
+        );
+        let one_power_attacking = |s: &mut GameScenario| {
+            s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 1, ATTACKING_SCOUT)
+                .id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareBlockers, one_power_attacking),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// CR 510.1a + CR 120.8: a combat-damage payoff needs damage to be dealt,
+    /// so a zero-power attacker's damage trigger or infect (CR 702.90b) earns
+    /// no cover, while a one-power attacker's does until regular combat
+    /// damage. A board trigger counts only when its source filter admits the
+    /// attacker.
+    #[test]
+    fn a_lone_damage_payoff_earns_cover_only_with_damage_to_deal() {
+        let damaging = |power: i32| {
+            move |s: &mut GameScenario| {
+                s.add_creature_from_oracle(P0, "Sneaky Scout", power, 4, DAMAGING_SCOUT)
+                    .id()
+            }
+        };
+        let (state, _, scout) = lone_attacker_board(Phase::PreCombatMain, 0, damaging(1));
+        assert_eq!(first_trigger_mode(&state, scout), TriggerMode::DamageDone);
+        for phase in [
+            Phase::PreCombatMain,
+            Phase::DeclareAttackers,
+            Phase::DeclareBlockers,
+        ] {
+            assert_eq!(
+                lone_attack_kind(phase, damaging(1)),
+                "cast_prohibition_covers_attack",
+                "{phase:?}"
+            );
+            assert_eq!(
+                lone_attack_kind(phase, damaging(0)),
+                "cast_prohibition_empty_turn",
+                "{phase:?}"
+            );
+        }
+        let infect = |power: i32| {
+            move |s: &mut GameScenario| {
+                s.add_creature(P0, "Ready Bear", power, 1)
+                    .with_keyword(Keyword::Infect)
+                    .id()
+            }
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, infect(1)),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, infect(0)),
+            "cast_prohibition_empty_turn"
+        );
+        let watched_by = |text: &'static str| {
+            lone_attack_kind(Phase::PreCombatMain, move |s: &mut GameScenario| {
+                s.add_enchantment_from_oracle(P0, "Watcher", text);
+                s.add_creature(P0, "Ready Bear", 1, 1).id()
+            })
+        };
+        assert_eq!(
+            watched_by(
+                "Whenever a creature you control deals combat damage to a player, draw a card."
+            ),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            watched_by(
+                "Whenever a Dragon you control deals combat damage to a player, draw a card."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// CR 702.86a + CR 702.83a + CR 702.83b + CR 702.130a: attack-payoff
+    /// keywords count before attackers are declared — the attacker's own
+    /// Annihilator, or Exalted on another permanent the AI controls, since the
+    /// lone attacker attacks alone — and a block keyword until blockers are.
+    #[test]
+    fn a_lone_attack_keyword_payoff_earns_cover() {
+        let annihilator = |s: &mut GameScenario| {
+            s.add_creature(P0, "Ready Bear", 1, 1)
+                .with_keyword(Keyword::Annihilator(1))
+                .id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, annihilator),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, annihilator),
+            "cast_prohibition_empty_turn"
+        );
+
+        let exalted_beside = |s: &mut GameScenario| {
+            s.add_creature(P0, "Sleepy Exemplar", 1, 1)
+                .with_keyword(Keyword::Exalted)
+                .with_summoning_sickness();
+            s.add_creature(P0, "Ready Bear", 1, 1).id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, exalted_beside),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, exalted_beside),
+            "cast_prohibition_empty_turn",
+            "Exalted triggered when the lone attacker was declared"
+        );
+        let exalted_opponent = |s: &mut GameScenario| {
+            s.add_creature(P1, "Their Exemplar", 1, 1)
+                .with_keyword(Keyword::Exalted);
+            s.add_creature(P0, "Ready Bear", 1, 1).id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, exalted_opponent),
+            "cast_prohibition_empty_turn",
+            "an opponent's Exalted pays the AI nothing"
+        );
+
+        let afflict = |s: &mut GameScenario| {
+            s.add_creature(P0, "Ready Bear", 1, 1)
+                .with_keyword(Keyword::Afflict(2))
+                .id()
+        };
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareAttackers, afflict),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::DeclareBlockers, afflict),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// CR 603.2: an Equipment's or Aura's trigger on the AI's battlefield that
+    /// watches the creature it is attached to pays off that creature's lone
+    /// attack.
+    #[test]
+    fn an_attached_payoff_earns_a_lone_attacker_cover() {
+        let attached = |text: &'static str, aura: bool| {
+            let (mut state, silence, bear) =
+                lone_attacker_board(Phase::PreCombatMain, 0, |s: &mut GameScenario| {
+                    s.add_creature(P0, "Ready Bear", 1, 1).id()
+                });
+            let mut scenario = GameScenario::new();
+            let attachment = if aura {
+                scenario.add_enchantment_from_oracle(P0, "Aura", text).id()
+            } else {
+                scenario.add_artifact_from_oracle(P0, "Gear", text).id()
+            };
+            let built = scenario.build().state().clone();
+            let mut object = built.objects[&attachment].clone();
+            let id = ObjectId(state.next_object_id);
+            state.next_object_id += 1;
+            object.id = id;
+            state.objects.insert(id, object);
+            state.battlefield.push_back(id);
+            engine::game::effects::attach::attach_to(&mut state, id, bear);
+            kind(&verdict(&state, silence)).to_string()
+        };
+        assert_eq!(
+            attached(
+                "Whenever equipped creature deals combat damage to a player, draw a card.\nEquip {2}",
+                false
+            ),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            attached(
+                "Enchant creature\nWhenever enchanted creature attacks, draw a card.",
+                true
+            ),
+            "cast_prohibition_covers_attack"
+        );
+    }
+
+    /// A lone vanilla one-power attacker earns no cover, and neither does a
+    /// board trigger whose filter refuses the attacker or that the AI does
+    /// not control.
+    #[test]
+    fn a_lone_attack_without_a_payoff_of_the_ais_earns_no_cover() {
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, |s: &mut GameScenario| {
+                s.add_creature(P0, "Ready Bear", 1, 1).id()
+            }),
+            "cast_prohibition_empty_turn"
+        );
+        let with_watcher = |owner: PlayerId, text: &'static str| {
+            lone_attack_kind(Phase::PreCombatMain, move |s: &mut GameScenario| {
+                s.add_enchantment_from_oracle(owner, "Watcher", text);
+                s.add_creature(P0, "Ready Bear", 1, 1).id()
+            })
+        };
+        const ANY_ATTACKER: &str = "Whenever a creature attacks, you gain 1 life.";
+        assert_eq!(
+            with_watcher(P0, ANY_ATTACKER),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            with_watcher(P0, "Whenever a creature you control attacks, draw a card."),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            with_watcher(P1, ANY_ATTACKER),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            with_watcher(P0, "Whenever a Dragon you control attacks, draw a card."),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            with_watcher(
+                P0,
+                "Whenever a creature an opponent controls attacks, draw a card."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// The lone attacker's board walk spends the shared scan budget: run out
+    /// before reaching a payoff and the prohibition is left unassessed.
+    #[test]
+    fn a_lone_attack_walk_past_the_scan_budget_is_left_unassessed() {
+        let watched = |s: &mut GameScenario| {
+            let bear = s.add_creature(P0, "Ready Bear", 1, 1).id();
+            s.add_enchantment_from_oracle(
+                P0,
+                "Watcher",
+                "Whenever a creature you control attacks, draw a card.",
+            );
+            bear
+        };
+        let (state, silence, _) = lone_attacker_board(Phase::PreCombatMain, 0, watched);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack"
+        );
+        // Silence and 126 lands fill 127 of the 128 scans before the walk.
+        let (state, silence, _) = lone_attacker_board(Phase::PreCombatMain, 126, watched);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_unassessed"
+        );
+    }
+
+    /// CR 602.2 + CR 113.8: an opponent's permanent whose draw the AI may
+    /// activate is a follow-up when the lands pay it beside the prohibition:
+    /// a Plains and a Mountain do, one Plains doesn't, and a sorcery-speed
+    /// one doesn't in the end step (CR 602.5d). A draw only its controller may
+    /// activate, even beside one the AI may, or one that sacrifices the
+    /// opponent's permanent (CR 701.21a), is no follow-up of the AI's; nor is
+    /// the opponent's cast payoff, whose trigger is its own (CR 603.2).
+    #[test]
+    fn an_opponent_s_activation_the_ai_may_use_is_a_follow_up() {
+        const GOAT: &str = "{1}: Draw a card. Gain control of this creature and put a -1/-1 counter on it. Only your opponents may activate this ability and only as a sorcery.";
+        let kind_in =
+            |phase: Phase, mountain: bool, creature: bool, owner: PlayerId, text: &'static str| {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(phase);
+                scenario.add_basic_land(P0, ManaColor::White);
+                if mountain {
+                    scenario.add_basic_land(P0, ManaColor::Red);
+                }
+                let silence = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+                    .with_mana_cost(white(0))
+                    .id();
+                if creature {
+                    scenario
+                        .add_creature_from_oracle(owner, "Oft-Nabbed Goat", 1, 1, text)
+                        .with_summoning_sickness();
+                } else {
+                    scenario.add_artifact_from_oracle(owner, "Shared Relic", text);
+                }
+                let state = scenario.build().state().clone();
+                kind(&verdict(&state, silence)).to_string()
+            };
+        let kind_with = |mountain: bool, creature: bool, text: &'static str| {
+            kind_in(Phase::PreCombatMain, mountain, creature, P1, text)
+        };
+        assert_eq!(kind_with(true, true, GOAT), "cast_prohibition_follow_up");
+        assert_eq!(kind_with(false, true, GOAT), "cast_prohibition_empty_turn");
+        assert_eq!(
+            kind_with(true, false, "{1}: Draw a card."),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            kind_with(
+                true,
+                false,
+                "{1}, Sacrifice this artifact: Draw a card. Any player may activate this ability."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            kind_with(
+                true,
+                false,
+                "{1}: Draw a card. Any player may activate this ability."
+            ),
+            "cast_prohibition_follow_up"
+        );
+        assert_eq!(
+            kind_in(Phase::End, true, true, P1, GOAT),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            kind_in(
+                Phase::End,
+                true,
+                false,
+                P1,
+                "{1}: Draw a card. Any player may activate this ability."
+            ),
+            "cast_prohibition_follow_up"
+        );
+        assert_eq!(
+            kind_with(
+                true,
+                false,
+                "{1}: Draw a card.\n{5}: You gain 1 life. Any player may activate this ability."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+        const PAYOFF: &str = "Whenever you cast a spell, draw a card.\n{5}: You gain 1 life. Any player may activate this ability.";
+        assert_eq!(
+            kind_in(Phase::PreCombatMain, true, false, P0, PAYOFF),
+            "cast_prohibition_cast_payoff",
+            "reach guard: the payoff is read on the AI's own permanent"
+        );
+        assert_eq!(
+            kind_with(true, false, PAYOFF),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// Silence and one Plains for P0 in its precombat main phase among
+    /// `players`, with a lone 1/1 attacker printed with `oracle`; `adjust`
+    /// then changes the state.
+    fn printed_lone_attack_kind(
+        players: u8,
+        oracle: &str,
+        adjust: impl FnOnce(&mut GameState),
+    ) -> String {
+        let mut scenario = GameScenario::new_n_player(players, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::White);
+        let silence = scenario
+            .add_spell_to_hand_from_oracle(P0, "Silence", true, SILENCE_ORACLE)
+            .with_mana_cost(white(0))
+            .id();
+        scenario.add_creature(P1, "Their Bear", 2, 2);
+        let attacker = scenario
+            .add_creature_from_oracle(P0, "Lone Striker", 1, 1, oracle)
+            .id();
+        let mut state = scenario.build().state().clone();
+        assert!(
+            state.objects[&attacker]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.mode == TriggerMode::Attacks),
+            "reach guard: {oracle} installs an attack trigger"
+        );
+        adjust(&mut state);
+        kind(&verdict(&state, silence)).to_string()
+    }
+
+    /// CR 702.116a + CR 702.105a + CR 702.91a + CR 702.134a + CR 702.149a: a
+    /// printed keyword's own attack trigger is weighed by the keyword, not as
+    /// any attack trigger. Myriad pays off only beside a second opponent;
+    /// Dethrone only against an opponent with the most life, tied included;
+    /// Battle cry, Mentor and Training never for a lone attacker.
+    #[test]
+    fn a_lone_attacker_s_keyword_triggers_are_weighed_by_their_keyword() {
+        assert_eq!(
+            printed_lone_attack_kind(2, "Myriad", |_| {}),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            printed_lone_attack_kind(3, "Myriad", |_| {}),
+            "cast_prohibition_covers_attack"
+        );
+        let dethrone = |ai_life: i32, their_life: i32| {
+            printed_lone_attack_kind(2, "Dethrone", |state| {
+                state.players[0].life = ai_life;
+                state.players[1].life = their_life;
+            })
+        };
+        assert_eq!(dethrone(25, 20), "cast_prohibition_empty_turn");
+        assert_eq!(dethrone(20, 20), "cast_prohibition_covers_attack");
+        assert_eq!(dethrone(20, 25), "cast_prohibition_covers_attack");
+        for keyword in ["Battle cry", "Mentor", "Training"] {
+            assert_eq!(
+                printed_lone_attack_kind(2, keyword, |_| {}),
+                "cast_prohibition_empty_turn",
+                "{keyword}"
+            );
+        }
+    }
+
+    /// CR 603.4 + CR 506.5: a trigger's condition is read for the lone
+    /// attack. "Attacks alone" holds; "and at least two other creatures
+    /// attack" doesn't; a condition the attack can't settle beforehand
+    /// isn't counted.
+    #[test]
+    fn a_lone_attack_trigger_counts_only_when_its_condition_holds_alone() {
+        let with_text = |text: &'static str| {
+            lone_attack_kind(Phase::PreCombatMain, move |s: &mut GameScenario| {
+                s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 1, text)
+                    .id()
+            })
+        };
+        let (state, _, scout) =
+            lone_attacker_board(Phase::PreCombatMain, 0, |s: &mut GameScenario| {
+                s.add_creature_from_oracle(
+                    P0,
+                    "Sneaky Scout",
+                    1,
+                    1,
+                    "Whenever Sneaky Scout and at least two other creatures attack, draw a card.",
+                )
+                .id()
+            });
+        let trigger = state.objects[&scout]
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("parsed trigger")
+            .definition
+            .clone();
+        assert!(
+            matches!(
+                trigger.condition,
+                Some(TriggerCondition::MinCoAttackers { minimum: 2, .. })
+            ),
+            "reach guard: {:?}",
+            trigger.condition
+        );
+        assert_eq!(
+            with_text(
+                "Whenever Sneaky Scout and at least two other creatures attack, draw a card."
+            ),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            with_text("Whenever Sneaky Scout attacks alone, draw a card."),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            with_text("Whenever Sneaky Scout attacks, if you have 30 or more life, draw a card."),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// The opposing creature on `state`'s battlefield.
+    fn their_creature(state: &GameState) -> ObjectId {
+        *state
+            .battlefield
+            .iter()
+            .find(|id| {
+                let object = &state.objects[id];
+                object.controller == P1
+                    && object.card_types.core_types.contains(&CoreType::Creature)
+            })
+            .expect("an opposing creature")
+    }
+
+    /// The lone attacker of `state`'s combat, blocked by the opposing
+    /// creature (CR 509.1h).
+    fn blocked_by_their_creature(state: &mut GameState, attacker: ObjectId) {
+        let blocker = their_creature(state);
+        let combat = state.combat.as_mut().expect("combat");
+        combat.attackers[0].blocked = true;
+        combat.blocker_assignments.insert(attacker, vec![blocker]);
+    }
+
+    /// `setup`'s lone attacker in the declare blockers step, unblocked and
+    /// then blocked by the opposing 2/2.
+    fn unblocked_then_blocked(
+        setup: impl Fn(&mut GameScenario) -> ObjectId,
+        adjust: impl Fn(&mut GameState, ObjectId),
+    ) -> (String, String) {
+        let (mut state, silence, attacker) = lone_attacker_board(Phase::DeclareBlockers, 0, setup);
+        adjust(&mut state, attacker);
+        let unblocked = kind(&verdict(&state, silence)).to_string();
+        blocked_by_their_creature(&mut state, attacker);
+        (unblocked, kind(&verdict(&state, silence)).to_string())
+    }
+
+    /// CR 510.1c + CR 509.1h: a blocked attacker deals a player no combat
+    /// damage, so toxic, Renown, a player combat-damage trigger and lethal
+    /// commander damage pay off only while it is unblocked; a trigger on its
+    /// combat damage to a creature pays off only once it is blocked.
+    #[test]
+    fn a_blocked_lone_attacker_earns_no_player_damage_cover() {
+        let keyworded = |keyword: Keyword| {
+            move |s: &mut GameScenario| {
+                s.add_creature(P0, "Ready Bear", 1, 1)
+                    .with_keyword(keyword.clone())
+                    .id()
+            }
+        };
+        let covered_then_not = (
+            "cast_prohibition_covers_attack".to_string(),
+            "cast_prohibition_empty_turn".to_string(),
+        );
+        assert_eq!(
+            unblocked_then_blocked(keyworded(Keyword::Toxic(1)), |_, _| {}),
+            covered_then_not
+        );
+        assert_eq!(
+            unblocked_then_blocked(keyworded(Keyword::Renown(1)), |_, _| {}),
+            covered_then_not
+        );
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| {
+                    s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 4, DAMAGING_SCOUT)
+                        .id()
+                },
+                |_, _| {}
+            ),
+            covered_then_not
+        );
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| s.add_creature(P0, "Ready Bear", 1, 1).id(),
+                |state, attacker| {
+                    state.objects.get_mut(&attacker).unwrap().is_commander = true;
+                    state
+                        .commander_damage
+                        .push(engine::types::game_state::CommanderDamageEntry {
+                            player: P1,
+                            commander: attacker,
+                            damage: 20,
+                        });
+                }
+            ),
+            covered_then_not
+        );
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| {
+                    s.add_creature_from_oracle(
+                        P0,
+                        "Sneaky Scout",
+                        1,
+                        4,
+                        "Whenever Sneaky Scout deals combat damage to a creature, draw a card.",
+                    )
+                    .id()
+                },
+                |_, _| {}
+            ),
+            (
+                "cast_prohibition_empty_turn".to_string(),
+                "cast_prohibition_covers_attack".to_string()
+            )
+        );
+        // CR 702.19b: trample carries damage past a blocker already dealt
+        // lethal damage to the player.
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| {
+                    s.add_creature(P0, "Ready Bear", 1, 1)
+                        .with_keyword(Keyword::Toxic(1))
+                        .with_keyword(Keyword::Trample)
+                        .id()
+                },
+                |state, _| {
+                    let blocker = their_creature(state);
+                    state.objects.get_mut(&blocker).unwrap().damage_marked = 2;
+                }
+            ),
+            (
+                "cast_prohibition_covers_attack".to_string(),
+                "cast_prohibition_covers_attack".to_string()
+            )
+        );
+        assert_eq!(
+            unblocked_then_blocked(
+                |s: &mut GameScenario| {
+                    s.add_creature(P0, "Ready Bear", 1, 1)
+                        .with_keyword(Keyword::Toxic(1))
+                        .with_keyword(Keyword::Trample)
+                        .id()
+                },
+                |_, _| {}
+            ),
+            covered_then_not
+        );
+    }
+
+    /// CR 508.1b + CR 510.1a: a lone attacker at a planeswalker deals no
+    /// player combat damage, so its toxic earns no cover there.
+    #[test]
+    fn a_lone_attacker_at_a_planeswalker_earns_no_player_damage_cover() {
+        let (mut state, silence, _) =
+            lone_attacker_board(Phase::DeclareBlockers, 0, |s: &mut GameScenario| {
+                s.add_planeswalker_from_oracle(
+                    P1,
+                    "Their Walker",
+                    "Ajani",
+                    3,
+                    "+1: You gain 1 life.",
+                );
+                s.add_creature(P0, "Ready Bear", 1, 1)
+                    .with_keyword(Keyword::Toxic(1))
+                    .id()
+            });
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack"
+        );
+        let walker = *state
+            .battlefield
+            .iter()
+            .find(|id| {
+                state.objects[id]
+                    .card_types
+                    .core_types
+                    .contains(&CoreType::Planeswalker)
+            })
+            .expect("planeswalker");
+        state.combat.as_mut().unwrap().attackers[0].attack_target =
+            AttackTarget::Planeswalker(walker);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    /// CR 702.7b + CR 510.4: once first-strike combat damage is dealt, a
+    /// first striker without double strike has no combat damage left, so
+    /// neither its power nor its toxic earns cover.
+    #[test]
+    fn a_first_striker_after_its_damage_earns_no_cover() {
+        for (power, toxic, double_strike) in [(2, false, false), (1, true, false), (1, true, true)]
+        {
+            let (mut state, silence, _) =
+                lone_attacker_board(Phase::CombatDamage, 0, |s: &mut GameScenario| {
+                    let mut bear = s.add_creature(P0, "Ready Bear", power, 1);
+                    bear.with_keyword(Keyword::FirstStrike);
+                    if toxic {
+                        bear.with_keyword(Keyword::Toxic(1));
+                    }
+                    if double_strike {
+                        bear.with_keyword(Keyword::DoubleStrike);
+                    }
+                    bear.id()
+                });
+            assert_eq!(
+                kind(&verdict(&state, silence)),
+                "cast_prohibition_covers_attack"
+            );
+            state.combat.as_mut().unwrap().first_strike_done = true;
+            // CR 702.4d: double strike beside first strike still deals
+            // damage in the regular step.
+            let expected = if double_strike {
+                "cast_prohibition_covers_attack"
+            } else {
+                "cast_prohibition_empty_turn"
+            };
+            assert_eq!(kind(&verdict(&state, silence)), expected);
+        }
+    }
+
+    /// CR 120.1 + CR 603.2c: a damage trigger with an amount threshold needs
+    /// that much damage, so "3 or more" earns a one-power attacker no cover,
+    /// while the same trigger with no threshold does.
+    #[test]
+    fn a_damage_threshold_beyond_the_attack_earns_no_cover() {
+        const THRESHOLD: &str =
+            "Whenever Sneaky Scout deals 3 or more damage to an opponent, draw a card.";
+        let (state, silence, scout) =
+            lone_attacker_board(Phase::PreCombatMain, 0, |s: &mut GameScenario| {
+                s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 4, THRESHOLD)
+                    .id()
+            });
+        assert!(
+            state.objects[&scout]
+                .trigger_definitions
+                .iter_unchecked()
+                .any(|entry| entry.definition.damage_amount.is_some()),
+            "reach guard: the threshold parses"
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, |s: &mut GameScenario| {
+                s.add_creature_from_oracle(
+                    P0,
+                    "Sneaky Scout",
+                    1,
+                    4,
+                    "Whenever Sneaky Scout deals damage to an opponent, draw a card.",
+                )
+                .id()
+            }),
+            "cast_prohibition_covers_attack"
+        );
+    }
+
+    /// CR 508.1b + CR 508.3a: an attack trigger whose attack-target filter
+    /// names another kind of target doesn't fire for a lone attack on a
+    /// player: "whenever you attack" narrowed to planeswalkers, or "attacks a
+    /// battle". Once declared, "attacks a player and isn't blocked" pays off
+    /// for an attack on a player and not on a planeswalker.
+    #[test]
+    fn an_attack_trigger_on_another_attack_target_earns_no_cover() {
+        let you_attack = |filter: Option<AttackTargetFilter>| {
+            lone_attack_kind(Phase::PreCombatMain, move |s: &mut GameScenario| {
+                let mut trigger = TriggerDefinition::new(TriggerMode::YouAttack);
+                trigger.attack_target_filter = filter;
+                s.add_enchantment_from_oracle(P0, "Watcher", "")
+                    .with_trigger_definition(trigger);
+                s.add_creature(P0, "Ready Bear", 1, 1).id()
+            })
+        };
+        assert_eq!(you_attack(None), "cast_prohibition_covers_attack");
+        assert_eq!(
+            you_attack(Some(AttackTargetFilter::Player)),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            you_attack(Some(AttackTargetFilter::Planeswalker { subtype: None })),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            lone_attack_kind(Phase::PreCombatMain, |s: &mut GameScenario| {
+                s.add_creature_from_oracle(
+                    P0,
+                    "Sneaky Scout",
+                    1,
+                    1,
+                    "Whenever Sneaky Scout attacks a battle, draw a card.",
+                )
+                .id()
+            }),
+            "cast_prohibition_empty_turn"
+        );
+
+        const AT_A_PLAYER: &str =
+            "Whenever Sneaky Scout attacks a player and isn't blocked, draw a card.";
+        let (mut state, silence, scout) =
+            lone_attacker_board(Phase::DeclareAttackers, 0, |s: &mut GameScenario| {
+                s.add_planeswalker_from_oracle(
+                    P1,
+                    "Their Walker",
+                    "Ajani",
+                    3,
+                    "+1: You gain 1 life.",
+                );
+                s.add_creature_from_oracle(P0, "Sneaky Scout", 1, 1, AT_A_PLAYER)
+                    .id()
+            });
+        let parsed = state.objects[&scout]
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("reach guard: the trigger parses")
+            .definition
+            .clone();
+        assert!(
+            parsed.attack_target_filter == Some(AttackTargetFilter::Player),
+            "reach guard: {:?}",
+            parsed.attack_target_filter
+        );
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_covers_attack"
+        );
+        let walker = *state
+            .battlefield
+            .iter()
+            .find(|id| {
+                state.objects[id]
+                    .card_types
+                    .core_types
+                    .contains(&CoreType::Planeswalker)
+            })
+            .expect("planeswalker");
+        state.combat.as_mut().unwrap().attackers[0].attack_target =
+            AttackTarget::Planeswalker(walker);
+        assert_eq!(
+            kind(&verdict(&state, silence)),
+            "cast_prohibition_empty_turn"
+        );
+
+        // The same unblocked trigger filtered to what the attacker attacks
+        // covers it: a planeswalker, then a battle.
+        let walker_of = |state: &GameState| {
+            *state
+                .battlefield
+                .iter()
+                .find(|id| {
+                    state.objects[id]
+                        .card_types
+                        .core_types
+                        .contains(&CoreType::Planeswalker)
+                })
+                .expect("planeswalker")
+        };
+        for filter in [
+            AttackTargetFilter::Planeswalker { subtype: None },
+            AttackTargetFilter::Battle,
+        ] {
+            let is_battle = filter == AttackTargetFilter::Battle;
+            let mut trigger = parsed.clone();
+            trigger.attack_target_filter = Some(filter);
+            let (mut filtered, silence, _) =
+                lone_attacker_board(Phase::DeclareAttackers, 0, |s: &mut GameScenario| {
+                    s.add_planeswalker_from_oracle(
+                        P1,
+                        "Their Walker",
+                        "Ajani",
+                        3,
+                        "+1: You gain 1 life.",
+                    );
+                    s.add_creature(P0, "Sneaky Scout", 1, 1)
+                        .with_trigger_definition(trigger)
+                        .id()
+                });
+            let attacked = walker_of(&filtered);
+            filtered.combat.as_mut().unwrap().attackers[0].attack_target = if is_battle {
+                AttackTarget::Battle(attacked)
+            } else {
+                AttackTarget::Planeswalker(attacked)
+            };
+            assert_eq!(
+                kind(&verdict(&filtered, silence)),
+                "cast_prohibition_covers_attack"
+            );
+        }
+    }
+
+    /// Makes `payoff`'s first trigger a delayed trigger of its controller's
+    /// waiting for that event this turn (CR 603.7a), as a resolved spell's
+    /// "this turn" trigger would be, and puts `payoff` in the graveyard.
+    fn make_delayed(state: &mut GameState, payoff: ObjectId) {
+        use engine::types::ability::DelayedTriggerCondition;
+        use engine::types::game_state::DelayedTrigger;
+
+        state.battlefield.retain(|id| *id != payoff);
+        let obj = state.objects.get_mut(&payoff).unwrap();
+        obj.zone = Zone::Graveyard;
+        let controller = obj.controller;
+        let trigger = obj
+            .trigger_definitions
+            .iter_unchecked()
+            .next()
+            .expect("parsed trigger")
+            .definition
+            .clone();
+        let resolved = engine::game::ability_utils::build_resolved_from_def(
+            trigger
+                .execute
+                .as_deref()
+                .expect("reach guard: the trigger does something"),
+            payoff,
+            controller,
+        );
+        state.delayed_triggers.push(DelayedTrigger::new(
+            DelayedTriggerCondition::WheneverEvent {
+                trigger: Box::new(trigger),
+                expiry: Default::default(),
+            },
+            Box::new(resolved),
+            controller,
+            payoff,
+            false,
+        ));
+    }
+
+    /// Moves `payoff` to the command zone, an emblem when `is_emblem`.
+    fn make_command_zone(state: &mut GameState, payoff: ObjectId, is_emblem: bool) {
+        state.battlefield.retain(|id| *id != payoff);
+        state.command_zone.push_back(payoff);
+        let obj = state.objects.get_mut(&payoff).unwrap();
+        obj.zone = Zone::Command;
+        obj.is_emblem = is_emblem;
+    }
+
+    /// Silence's verdict on one Plains beside an enchantment of
+    /// `controller`'s with `text`, moved off the battlefield by `place`.
+    fn moved_payoff_kind(
+        controller: engine::types::player::PlayerId,
+        text: &str,
+        place: impl FnOnce(&mut GameState, ObjectId),
+    ) -> &'static str {
+        let (mut state, silence) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        let payoff = create_payoff(&mut state, controller, text);
+        place(&mut state, payoff);
+        kind(&verdict(&state, silence))
+    }
+
+    /// Adds an enchantment of `controller`'s with `text` to `state`.
+    fn create_payoff(
+        state: &mut GameState,
+        controller: engine::types::player::PlayerId,
+        text: &str,
+    ) -> ObjectId {
+        let mut scenario = GameScenario::new();
+        let built_id = scenario
+            .add_enchantment_from_oracle(controller, "Lasting Boon", text)
+            .id();
+        let template = scenario.build().state().objects[&built_id].clone();
+        let id = ObjectId(
+            state
+                .objects
+                .keys()
+                .map(|id| id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        let mut obj = template;
+        obj.id = id;
+        state.objects.insert(id, obj);
+        state.battlefield.push_back(id);
+        id
+    }
+
+    const INSTANT_DRAW: &str = "Whenever you cast an instant spell, draw a card.";
+    const ANY_INSTANT_DRAW: &str = "Whenever a player casts an instant spell, you draw a card.";
+    const INSTANT_COPY: &str = "Whenever you cast an instant spell, copy that spell.";
+
+    /// CR 603.7a + CR 707.10: a delayed trigger of the AI's that draws a card
+    /// on each instant it casts this turn pays off casting Silence, so Silence
+    /// is kept. One that only copies the spell copies a prohibition that
+    /// stops nothing more, and one of an opponent's is theirs, even when the
+    /// AI's own cast sets it off: Silence is rejected into the empty turn.
+    #[test]
+    fn a_delayed_cast_payoff_keeps_the_prohibition() {
+        assert_eq!(
+            moved_payoff_kind(P0, INSTANT_DRAW, make_delayed),
+            "cast_prohibition_cast_payoff"
+        );
+        let (mut state, _) = prohibition_board("Silence", SILENCE_ORACLE, 1, false, false);
+        let copier = create_payoff(&mut state, P0, INSTANT_COPY);
+        make_delayed(&mut state, copier);
+        let resolution = DelayedResolution::read(&state.delayed_triggers[0].ability);
+        assert!(
+            resolution.copies && !resolution.does_more,
+            "reach guard: the trigger only copies the spell"
+        );
+        assert_eq!(
+            moved_payoff_kind(P0, INSTANT_COPY, make_delayed),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            moved_payoff_kind(P1, INSTANT_DRAW, make_delayed),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            moved_payoff_kind(P1, ANY_INSTANT_DRAW, make_delayed),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            moved_payoff_kind(P0, ANY_INSTANT_DRAW, make_delayed),
+            "cast_prohibition_cast_payoff"
+        );
+    }
+
+    /// CR 114.4: an emblem of the AI's that draws a card on each instant it
+    /// casts pays off casting Silence. Another player's emblem, or an object
+    /// of the AI's there that is no emblem and states no command-zone
+    /// function (CR 113.6b), doesn't.
+    #[test]
+    fn a_command_zone_cast_payoff_keeps_the_prohibition() {
+        let emblem = |state: &mut GameState, payoff| make_command_zone(state, payoff, true);
+        let not_emblem = |state: &mut GameState, payoff| make_command_zone(state, payoff, false);
+        assert_eq!(
+            moved_payoff_kind(P0, INSTANT_DRAW, emblem),
+            "cast_prohibition_cast_payoff"
+        );
+        assert_eq!(
+            moved_payoff_kind(P1, INSTANT_DRAW, emblem),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            moved_payoff_kind(P0, INSTANT_DRAW, not_emblem),
+            "cast_prohibition_empty_turn"
+        );
+    }
+
+    const COMBAT_DAMAGE_DRAW: &str =
+        "Whenever a creature you control deals combat damage to a player, draw a card.";
+    const ANY_COMBAT_DAMAGE_DRAW: &str =
+        "Whenever a creature deals combat damage to a player, you draw a card.";
+
+    /// CR 603.7a + CR 510.1a: a lone one-power attacker is too small to cover
+    /// by its damage alone, but a delayed trigger of the AI's that draws on
+    /// its combat damage this turn, or an emblem of the AI's that does,
+    /// earns it Silence's cover. An opponent's delayed trigger or emblem
+    /// draws its controller a card, even on the AI's creature's damage, and
+    /// doesn't.
+    #[test]
+    fn a_delayed_or_emblem_combat_payoff_covers_a_lone_attack() {
+        let lone = |place: &dyn Fn(&mut GameState, ObjectId), controller, text: &str| {
+            let (mut state, silence, _) = lone_attacker_board(Phase::PreCombatMain, 0, |s| {
+                s.add_creature(P0, "Lone Scout", 1, 4).id()
+            });
+            let payoff = create_payoff(&mut state, controller, text);
+            place(&mut state, payoff);
+            kind(&verdict(&state, silence))
+        };
+        let emblem = |state: &mut GameState, payoff| make_command_zone(state, payoff, true);
+        assert_eq!(
+            lone(
+                &|state, payoff| state.battlefield.retain(|id| *id != payoff),
+                P0,
+                COMBAT_DAMAGE_DRAW,
+            ),
+            "cast_prohibition_empty_turn",
+            "reach guard: the lone attacker alone earns no cover"
+        );
+        assert_eq!(
+            lone(&make_delayed, P0, COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone(&emblem, P0, COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_covers_attack"
+        );
+        assert_eq!(
+            lone(&make_delayed, P0, ANY_COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_covers_attack",
+            "reach guard: the AI's own trigger on any creature's damage"
+        );
+        assert_eq!(
+            lone(&make_delayed, P1, ANY_COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_empty_turn"
+        );
+        assert_eq!(
+            lone(&emblem, P1, ANY_COMBAT_DAMAGE_DRAW),
+            "cast_prohibition_empty_turn"
         );
     }
 }

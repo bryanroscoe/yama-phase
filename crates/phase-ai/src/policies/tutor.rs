@@ -1,20 +1,51 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
+use engine::game::casting::{
+    activation_cost_before_target_selection, can_activate_ability_now, can_cast_object_now,
+    can_pay_cost_after_auto_tap, display_alternative_spell_casts, display_spell_cost,
+    object_permits_non_controller_activation, spell_objects_available_to_cast,
+    DisplayAlternativeSpellCast,
+};
+use engine::game::combat::attacker_declaration_pending_for;
+use engine::game::functioning_abilities::{
+    active_trigger_definitions, static_opts_in_to_command_zone,
+};
 use engine::game::game_object::GameObject;
+use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
+use engine::game::turn_control::turn_decision_maker;
+use engine::types::ability::{
+    AbilityDefinition, AbilityKind, CastingPermission, DamageKindFilter, DelayedTriggerCondition,
+    DigSource, Effect, LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation,
+    ResolvedAbility, TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition, TurnGate,
+};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::GameState;
+use engine::types::game_state::{DelayedTrigger, GameState};
 use engine::types::identifiers::ObjectId;
-use engine::types::keywords::Keyword;
+use engine::types::keywords::{Keyword, KeywordKind};
+use engine::types::mana::ManaCost;
+use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::statics::StaticMode;
+use engine::types::triggers::TriggerMode;
+use engine::types::zones::Zone;
+use engine::types::StaticDefinition;
 
+use crate::ability_chain::{collect_chain_effects, collect_scoped_nodes, AbilityScope};
 use crate::deck_knowledge::remaining_deck_view;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
 
 use super::activation::turn_only;
-use super::context::PolicyContext;
+use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
+use super::ritual_sink::{
+    activation_mana_cost, activation_mana_payable_now, cast_trigger_matches,
+    delayed_event_triggers, is_cast_trigger_mode, own_face_alternative_casts,
+    sacrifices_a_source_the_ai_does_not_control, spell_cost_now, sum_mana_costs, too_large_to_scan,
+    CloneBudget, ProbeBudget,
+};
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
 
@@ -80,11 +111,1003 @@ impl TacticalPolicy for TutorPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if top_of_library_tutor_can_wait(ctx) {
+            return PolicyVerdict::preference(
+                -TOP_OF_LIBRARY_TUTOR_HOLD,
+                PolicyReason::new("tutor_hold_for_next_draw"),
+            );
+        }
         PolicyVerdict::Score {
             delta: self.score(ctx),
             reason: PolicyReason::new("tutor_score"),
         }
     }
+}
+
+/// What holding an instant-speed top-of-library tutor is worth on the AI's own
+/// turn, when the card it finds would only sit on the library until the next
+/// draw step.
+const TOP_OF_LIBRARY_TUTOR_HOLD: f64 = 0.6;
+
+/// The most offers in a decision the hold weighs ([`can_draw_this_turn`]).
+const MAX_TUTOR_HOLD_CANDIDATES: usize = 256;
+
+/// The most cards and permanents [`can_draw_this_turn`] scans.
+const MAX_DRAW_SCAN_OBJECTS: usize = 128;
+
+/// How many state copies [`can_draw_this_turn`] may make to tell a card's
+/// alternative casts apart ([`creditable_alternative_casts`]).
+const MAX_TUTOR_STATE_CLONES: u32 = 4;
+
+/// How many auto-pay probes [`can_draw_this_turn`] may make.
+const MAX_AUTO_PAY_PROBES: u32 = 16;
+
+/// Whether casting this tutor now only gives information away: an instant-speed
+/// spell (CR 304.1 / CR 702.8a) whose search (CR 701.23a) puts the card on top
+/// of the library, cast on the AI's own turn once its draw step has begun
+/// (CR 504.1), with no way to draw this turn. The found card waits for the next
+/// draw step either way, so casting it at the end of the turn before the AI's
+/// keeps the mana open and the card hidden in hand until then. In the AI's own
+/// upkeep it is drawn this turn, so it is not held there.
+fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
+    let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
+        return false;
+    };
+    let Some(tutor) = ctx.state.objects.get(object_id) else {
+        return false;
+    };
+    let instant_speed =
+        tutor.card_types.core_types.contains(&CoreType::Instant) || has_flash(tutor);
+    if !instant_speed
+        || turn_decision_maker(ctx.state) != ctx.ai_player
+        || matches!(ctx.state.phase, Phase::Untap | Phase::Upkeep)
+        || !search_puts_card_on_top(tutor)
+    {
+        return false;
+    }
+    !can_draw_this_turn(ctx, tutor)
+}
+
+/// Whether the spell's search ends with the found card on top of the library
+/// rather than in hand or on the battlefield (a top-of-library search).
+fn search_puts_card_on_top(spell: &GameObject) -> bool {
+    let effects: Vec<&Effect> = spell
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .flat_map(collect_chain_effects)
+        .collect();
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::SearchLibrary { .. }))
+        && effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::PutAtLibraryPosition {
+                    position: LibraryPosition::Top,
+                    ..
+                }
+            )
+        })
+        && !effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::ChangeZone {
+                    destination: Zone::Hand | Zone::Battlefield,
+                    ..
+                }
+            )
+        })
+}
+
+/// Whether the AI has a way to get the top card of its library this turn, so
+/// the card the tutor puts there is not stuck until the next draw step. Each
+/// way draws it or reaches it otherwise ([`chain_reaches_top_card`]):
+///
+/// * a spell or ability on the stack that draws the AI a card, anyone's
+///   ([`node_draws_for`]), or that reaches the top card, the AI's own;
+/// * another spell the AI may cast, from its hand or another zone (CR 601.3:
+///   flashback, escape, a permission), by its own face or an alternative
+///   cast (a split or modal double-faced back face, an Adventure or Omen, an
+///   alternative cost), whose cast face does either, has cascade (CR
+///   702.85a), or is a permanent that does either as it enters (CR 603.6a),
+///   castable in this window and payable together with the tutor;
+/// * an ability on a card in hand that does either (cycling, CR 702.29a, or
+///   another hand-activated draw);
+/// * an activated ability on its battlefield that does either and can be
+///   activated now (CR 602.2 + CR 118.3), its mana paid together with the
+///   tutor's;
+/// * a triggered ability that does either and can still trigger later this
+///   turn ([`trigger_can_fire_later_this_turn`]), on its battlefield or on
+///   an object of its in the command zone that functions there (CR 114.4:
+///   an emblem; CR 113.6b + CR 113.6p: a trigger stated to function there).
+///   A spell-cast trigger counts only for another spell the AI can cast
+///   now beside the tutor that sets it off: one the tutor's own cast sets
+///   off goes on the stack above it (CR 603.3) and resolves before the
+///   card is on top;
+/// * a delayed trigger (CR 603.7a), the AI's that does either or anyone's
+///   that draws the AI a card ([`resolved_reaches_top_card`]), that can
+///   still trigger later this turn ([`delayed_fires_later_this_turn`]);
+/// * a permission to cast the top card of its library (CR 601.2a: the card
+///   moves from there to the stack), or, on the AI's own turn before its end
+///   step, to plot it from there (CR 702.170a + CR 702.170f: a main-phase
+///   special action that exiles it), from its battlefield or an emblem.
+///
+/// Every one is the stand-down direction: the tutor is cast as before. So is
+/// running out of time, a state too large to scan ([`too_large_to_scan`]),
+/// more offers than the hold weighs, and more auto-pay probes than it makes.
+fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
+    if too_large_to_scan(ctx) || ctx.decision.candidates.len() > MAX_TUTOR_HOLD_CANDIDATES {
+        return true;
+    }
+    let stack_access = ctx.state.stack.iter().any(|entry| {
+        entry.ability().is_some_and(|ability| {
+            resolved_reaches_top_card(ability, entry.controller, ctx.ai_player)
+        })
+    });
+    if stack_access {
+        return true;
+    }
+    let main_phase = matches!(
+        ctx.state.phase,
+        Phase::PreCombatMain | Phase::PostCombatMain
+    );
+    // CR 601.2f + CR 601.2h: the tutor and the draw spell are paid together,
+    // at their costs now. `available_mana` counts sources, one mana each, so
+    // when that count is short `mana_capacity` reads what every source really
+    // makes (a rock that taps for {C}{C}); an auto-pay probe of the two costs
+    // together then settles colour.
+    let available = crate::zone_eval::available_mana(ctx.state, ctx.ai_player);
+    let capacity = OnceCell::new();
+    let tutor_cost = spell_cost_now(ctx, tutor);
+    let probes = ProbeBudget::new(MAX_AUTO_PAY_PROBES);
+    let castable_beside_tutor = |card: &GameObject, card_cost: &ManaCost| {
+        let total = tutor_cost
+            .mana_value()
+            .saturating_add(card_cost.mana_value());
+        let fits = total <= available
+            || total
+                <= *capacity.get_or_init(|| crate::reach::mana_capacity(ctx.state, ctx.ai_player));
+        fits && (!probes.take(ctx)
+            || can_pay_cost_after_auto_tap(
+                ctx.state,
+                ctx.ai_player,
+                card.id,
+                &sum_mana_costs([&tutor_cost, card_cost]),
+            ))
+    };
+    let own_face_reaches = |card: &GameObject| {
+        face_reaches_top_card(
+            &card.card_types.core_types,
+            card.has_keyword(&Keyword::Cascade),
+            &card.abilities,
+            card.trigger_definitions
+                .iter_unchecked()
+                .map(|entry| &entry.definition),
+            ctx.ai_player,
+        )
+    };
+    // CR 601.3: every card a rule or effect lets the AI cast, from its hand or
+    // elsewhere (flashback, CR 702.34a; escape; a cast permission). A card
+    // outside its hand costs only what the engine charges from there
+    // (`display_spell_cost`), and its non-mana costs must be payable too (CR
+    // 118.3 + CR 119.4: flashback that pays 3 life needs 3 life), which the
+    // engine's castability authority settles.
+    let castable_now = |card: &GameObject| {
+        (main_phase || card.card_types.core_types.contains(&CoreType::Instant) || has_flash(card))
+            && if card.zone == Zone::Hand {
+                castable_beside_tutor(card, &spell_cost_now(ctx, card))
+            } else {
+                display_spell_cost(ctx.state, ctx.ai_player, card.id).is_some_and(|card_cost| {
+                    can_cast_object_now(ctx.state, ctx.ai_player, card.id)
+                        && castable_beside_tutor(card, &card_cost)
+                })
+            }
+    };
+    let own_face_draws = |card: &GameObject| own_face_reaches(card) && castable_now(card);
+    // CR 709.3b + CR 712.8f + CR 715.3b + CR 720.3b: an alternative cast of
+    // an Adventure, an Omen, or the back face of a split or modal
+    // double-faced card has that face's characteristics alone; any other
+    // casts the card's own face ([`creditable_alternative_casts`]). The engine
+    // lists the casts whose non-mana costs the AI can pay, at what each costs
+    // now, and whether each can be cast at instant speed. A card none of whose
+    // faces reaches the top card is passed over before any of that is asked.
+    // When telling its casts apart needs more state copies than the hold
+    // allows, the card is taken to draw: the stand-down direction.
+    let clones = CloneBudget::new(MAX_TUTOR_STATE_CLONES);
+    let alternative_draws = |card: &GameObject| {
+        let own_reaches = own_face_reaches(card);
+        let back_reaches = card.back_face.as_ref().is_some_and(|face| {
+            face_reaches_top_card(
+                &face.card_types.core_types,
+                face.keywords.contains(&Keyword::Cascade),
+                &face.abilities,
+                face.trigger_definitions.iter_unchecked(),
+                ctx.ai_player,
+            )
+        });
+        if !own_reaches && !back_reaches {
+            return false;
+        }
+        creditable_alternative_casts(
+            ctx.state,
+            ctx.ai_player,
+            card,
+            FacesReaching {
+                own: own_reaches,
+                back: back_reaches,
+            },
+            &clones,
+        )
+        .is_none_or(|casts| {
+            casts.iter().any(|alt| {
+                (alt.instant_speed || main_phase) && castable_beside_tutor(card, &alt.mana_cost)
+            })
+        })
+    };
+    // Past `MAX_DRAW_SCAN_OBJECTS` cards and permanents scanned, or out of
+    // time, the rest are taken to draw: the stand-down direction.
+    let scanned = std::cell::Cell::new(0usize);
+    let past_scan_limit = || {
+        scanned.set(scanned.get() + 1);
+        scanned.get() > MAX_DRAW_SCAN_OBJECTS || ctx.deadline_expired()
+    };
+    let mut seen = HashSet::new();
+    let castable: Vec<&GameObject> = spell_objects_available_to_cast(ctx.state, ctx.ai_player)
+        .into_iter()
+        .filter(|&id| id != tutor.id && seen.insert(id))
+        .filter_map(|id| ctx.state.objects.get(&id))
+        .collect();
+    let cast_draw = castable
+        .iter()
+        .any(|card| past_scan_limit() || own_face_draws(card) || alternative_draws(card));
+    if cast_draw {
+        return true;
+    }
+    let hand_draw = ctx
+        .state
+        .players
+        .get(ctx.ai_player.0 as usize)
+        .is_some_and(|player| {
+            player
+                .hand
+                .iter()
+                .filter(|id| **id != tutor.id)
+                .filter_map(|id| ctx.state.objects.get(id))
+                .any(|card| {
+                    past_scan_limit()
+                        || card
+                            .keywords
+                            .iter()
+                            .any(|keyword| matches!(keyword, Keyword::Cycling(_)))
+                        || card
+                            .abilities
+                            .iter()
+                            .filter(|ability| {
+                                ability.kind == AbilityKind::Activated
+                                    && ability.activation_zone == Some(Zone::Hand)
+                            })
+                            .any(|ability| ability_reaches_top_card(ability, ctx.ai_player))
+                })
+        });
+    if hand_draw {
+        return true;
+    }
+    let attacks = AttackWindow {
+        ctx,
+        any: OnceCell::new(),
+    };
+    // CR 601.2i + CR 603.2: a spell-cast trigger of `controller`'s on
+    // `source` fires later this turn on another spell the AI casts now,
+    // beside the tutor, that sets it off.
+    let fires_later = |source: ObjectId, controller: PlayerId, trigger: &TriggerDefinition| {
+        if !is_cast_trigger_mode(&trigger.mode) {
+            return trigger_can_fire_later_this_turn(ctx, source, trigger, &attacks);
+        }
+        castable.iter().any(|card| {
+            past_scan_limit()
+                || (cast_trigger_matches(ctx, source, controller, trigger, card)
+                    && castable_now(card))
+        })
+    };
+    let triggered_draw = |obj: &GameObject, trigger: &TriggerDefinition| {
+        trigger
+            .execute
+            .as_deref()
+            .is_some_and(|ability| ability_reaches_top_card(ability, ctx.ai_player))
+            && fires_later(obj.id, obj.controller, trigger)
+    };
+    let plots_this_turn = ctx.state.active_player == ctx.ai_player
+        && !matches!(ctx.state.phase, Phase::End | Phase::Cleanup);
+    // CR 702.170a + CR 702.170f: plotting from the top of the library is a
+    // special action in the AI's own main phase, so it reaches the tutored
+    // card only on the AI's turn with a main phase left.
+    let casts_from_top = |definition: &StaticDefinition| match definition.mode {
+        StaticMode::TopOfLibraryCastPermission { .. } => true,
+        StaticMode::TopOfLibraryPlotPermission => plots_this_turn,
+        _ => false,
+    };
+    // CR 602.2: another player's permanent counts when it lets the AI
+    // activate one of its abilities; the AI then controls that ability
+    // (CR 113.8), so a "you draw" draws for the AI. Its triggers and statics
+    // stay its controller's.
+    let board_draw = ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| {
+            obj.controller == ctx.ai_player
+                || object_permits_non_controller_activation(ctx.state, ctx.ai_player, obj)
+        })
+        .any(|obj| {
+            if past_scan_limit() {
+                return true;
+            }
+            let activated_draw = obj.abilities.iter().enumerate().any(|(index, ability)| {
+                ability.kind == AbilityKind::Activated
+                    && ability_reaches_top_card(ability, ctx.ai_player)
+                    && activation_payable_beside(ctx, obj, index, &tutor_cost, &probes)
+            });
+            if obj.controller != ctx.ai_player {
+                return activated_draw;
+            }
+            activated_draw
+                || obj
+                    .trigger_definitions
+                    .iter_unchecked()
+                    .any(|entry| triggered_draw(obj, &entry.definition))
+                || obj.static_definitions.iter_unchecked().any(casts_from_top)
+        });
+    if board_draw {
+        return true;
+    }
+    // CR 114.4 + CR 113.6b: in the command zone, an emblem's abilities
+    // function, and another object's only when stated to; the engine's
+    // functioning gate reads which triggers do.
+    let command_zone_draw = ctx
+        .state
+        .command_zone
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player)
+        .any(|obj| {
+            past_scan_limit()
+                || active_trigger_definitions(ctx.state, obj)
+                    .any(|active| triggered_draw(obj, active.definition))
+                || obj
+                    .static_definitions
+                    .iter_unchecked()
+                    .filter(|definition| {
+                        obj.is_emblem || static_opts_in_to_command_zone(definition)
+                    })
+                    .any(casts_from_top)
+        });
+    if command_zone_draw {
+        return true;
+    }
+    ctx.state.delayed_triggers.iter().any(|delayed| {
+        past_scan_limit()
+            || (resolved_reaches_top_card(&delayed.ability, delayed.controller, ctx.ai_player)
+                && delayed_fires_later_this_turn(ctx, delayed, &fires_later))
+    })
+}
+
+/// Whether resolving `ability`, controlled by `controller`, gets `player`
+/// the top card of their library: a node that draws them a card, anyone's
+/// ([`node_draws_for`]), or, when it is `player`'s own, a chain that
+/// reaches the top card otherwise ([`chain_reaches_top_card`]).
+fn resolved_reaches_top_card(
+    ability: &ResolvedAbility,
+    controller: PlayerId,
+    player: PlayerId,
+) -> bool {
+    let nodes = collect_resolved_abilities(ability);
+    nodes.iter().any(|node| node_draws_for(node, player))
+        || (controller == player
+            && chain_reaches_top_card(
+                &nodes
+                    .iter()
+                    .filter(|node| {
+                        scope_reaches_controller(node.player_scope.as_ref(), node.controller)
+                    })
+                    .map(|node| &node.effect)
+                    .collect::<Vec<_>>(),
+                player,
+            ))
+}
+
+/// CR 603.7a: whether `delayed` can still trigger later this turn:
+/// * at the next step or phase, anyone's or its player's, when that step
+///   is still ahead this turn (CR 500.1 order), on the turn it waits for
+///   and no earlier than a turn floor it has;
+/// * at an added phase, taken to come this turn, the stand-down direction;
+///   at a granted turn, never: that turn comes after this one (CR 500.7);
+/// * on an object leaving or entering the battlefield, taken to, the
+///   stand-down direction;
+/// * on an event, when `fires_later` says one of its triggers can.
+fn delayed_fires_later_this_turn(
+    ctx: &PolicyContext<'_>,
+    delayed: &DelayedTrigger,
+    fires_later: &impl Fn(ObjectId, PlayerId, &TriggerDefinition) -> bool,
+) -> bool {
+    let ahead = |phase: &Phase| *phase > ctx.state.phase;
+    match &delayed.condition {
+        DelayedTriggerCondition::AtNextPhase { phase } => ahead(phase),
+        DelayedTriggerCondition::AtNextPhaseForPlayer {
+            phase,
+            player,
+            gate,
+            ..
+        } => {
+            *player == ctx.state.active_player
+                && ahead(phase)
+                && match gate {
+                    TurnGate::None => true,
+                    TurnGate::After(turn) => ctx.state.turn_number > *turn,
+                    TurnGate::AfterCreationTurn => false,
+                }
+        }
+        DelayedTriggerCondition::AtBeginningOfAddedPhase { .. } => true,
+        DelayedTriggerCondition::AtBeginningOfGrantedTurn { .. } => false,
+        DelayedTriggerCondition::WhenLeavesPlay { .. }
+        | DelayedTriggerCondition::WhenDies { .. }
+        | DelayedTriggerCondition::WhenLeavesPlayFiltered { .. }
+        | DelayedTriggerCondition::WhenEntersBattlefield { .. }
+        | DelayedTriggerCondition::WhenDiesOrExiled { .. } => true,
+        DelayedTriggerCondition::WheneverEvent { .. }
+        | DelayedTriggerCondition::WhenNextEvent { .. } => {
+            delayed_event_triggers(&delayed.condition)
+                .any(|trigger| fires_later(delayed.source_id, delayed.controller, trigger))
+        }
+    }
+}
+
+/// CR 602.2 + CR 118.3: whether the AI can activate `obj`'s ability `index`
+/// now (the engine's activation authority: who may activate it, timing,
+/// restrictions, life, taps), but not by sacrificing another player's
+/// permanent (CR 701.21a), with any mana it costs paid together with the tutor's `tutor_cost`,
+/// never by `obj` tapping for it when the cost taps `obj`
+/// ([`activation_mana_payable_now`]). A probe `probes` has no budget for
+/// reads as payable: the stand-down direction.
+fn activation_payable_beside(
+    ctx: &PolicyContext<'_>,
+    obj: &GameObject,
+    index: usize,
+    tutor_cost: &ManaCost,
+    probes: &ProbeBudget,
+) -> bool {
+    if !can_activate_ability_now(ctx.state, ctx.ai_player, obj.id, index) {
+        return false;
+    }
+    let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index);
+    if cost
+        .as_ref()
+        .is_some_and(|cost| sacrifices_a_source_the_ai_does_not_control(ctx, obj, cost))
+    {
+        return false;
+    }
+    let mana = cost.as_ref().and_then(activation_mana_cost);
+    mana.is_none_or(|mana| {
+        !probes.take(ctx)
+            || activation_mana_payable_now(
+                ctx.state,
+                ctx.ai_player,
+                obj.id,
+                index,
+                &sum_mana_costs([tutor_cost, &mana]),
+            )
+    })
+}
+
+/// Which of a card's faces reach the top card ([`face_reaches_top_card`]).
+#[derive(Clone, Copy)]
+struct FacesReaching {
+    own: bool,
+    back: bool,
+}
+
+/// The alternative casts of `card` for `player` that cast a face that
+/// reaches the top card (`reaching`). A face-down cast (CR 702.37b + CR
+/// 702.37c: morph and megamorph; CR 702.168a + CR 702.168b: disguise) is a
+/// 2/2 creature with no name, subtypes or mana cost and no text but
+/// disguise's ward {2} (CR 708.2), so it reaches nothing. Every other
+/// alternative that is not a back face casts the card's own face up —
+/// evoke (CR 702.74a), prototype (CR 702.160a), warp (CR 702.185a), a cast
+/// permission — with its triggers. A card whose own morph, megamorph or
+/// disguise lists the face-down cast is asked again without that keyword,
+/// which drops only that cast. When the keyword comes from another object's
+/// effect the engine cannot tell the face-down cast from the face-up ones,
+/// so none of them is credited; back faces still are.
+///
+/// Telling the casts apart copies the state, at `clones`' expense; none is
+/// copied when every cast casts a reaching face face up. `None` when a copy
+/// is needed and none is left.
+fn creditable_alternative_casts(
+    state: &GameState,
+    player: PlayerId,
+    card: &GameObject,
+    reaching: FacesReaching,
+    clones: &CloneBudget,
+) -> Option<Vec<DisplayAlternativeSpellCast>> {
+    let casts = display_alternative_spell_casts(state, player, card.id);
+    let back_face = card.back_face.is_some();
+    let face_down = !casts.is_empty() && has_effective_face_down_keyword(state, card.id);
+    let every_face_reaches = reaching.own && (reaching.back || !back_face);
+    if !face_down && every_face_reaches {
+        return Some(casts);
+    }
+    // The own face's face-up casts, listed on a copy without its own morph,
+    // megamorph or disguise when it has one.
+    let mut own_face_up = !face_down;
+    let mut face_up_state = None;
+    let mut casts = casts;
+    if face_down && reaching.own {
+        let mut face_up = clones.copy(state)?;
+        if let Some(copy) = face_up.objects.get_mut(&card.id) {
+            let face_down = |keyword: &Keyword| {
+                matches!(
+                    keyword,
+                    Keyword::Morph(_) | Keyword::Megamorph(_) | Keyword::Disguise(_)
+                )
+            };
+            copy.keywords.retain(|keyword| !face_down(keyword));
+            copy.base_keywords.retain(|keyword| !face_down(keyword));
+        }
+        if !has_effective_face_down_keyword(&face_up, card.id) {
+            own_face_up = true;
+            casts = display_alternative_spell_casts(&face_up, player, card.id);
+            face_up_state = Some(face_up);
+        }
+    }
+    if own_face_up && every_face_reaches {
+        return Some(casts);
+    }
+    let listing = face_up_state.as_ref().unwrap_or(state);
+    let own_face = if back_face && !casts.is_empty() {
+        Some(own_face_alternative_casts(
+            listing, player, card.id, clones,
+        )?)
+    } else {
+        None
+    };
+    Some(
+        casts
+            .into_iter()
+            .filter(|alt| match &own_face {
+                Some(own_face) if !own_face.contains(alt) => reaching.back,
+                _ => own_face_up && reaching.own,
+            })
+            .collect(),
+    )
+}
+
+/// Whether `object_id` can be cast face down by a morph, megamorph or
+/// disguise keyword it has, printed or granted.
+fn has_effective_face_down_keyword(state: &GameState, object_id: ObjectId) -> bool {
+    [
+        KeywordKind::Morph,
+        KeywordKind::Megamorph,
+        KeywordKind::Disguise,
+    ]
+    .into_iter()
+    .any(|kind| object_has_effective_keyword_kind(state, object_id, kind))
+}
+
+/// Whether casting a face with these characteristics gets the AI the top
+/// card of its library: cascade (CR 702.85a), a spell ability that draws or
+/// reaches it ([`ability_reaches_top_card`]), or, for a permanent spell, an
+/// enters-the-battlefield trigger of its own that does (CR 603.6a). A land is
+/// played, not cast, so its triggers are not counted.
+fn face_reaches_top_card<'a>(
+    core_types: &[CoreType],
+    cascade: bool,
+    abilities: &[AbilityDefinition],
+    triggers: impl IntoIterator<Item = &'a TriggerDefinition>,
+    controller: PlayerId,
+) -> bool {
+    let permanent = !core_types.contains(&CoreType::Land)
+        && core_types
+            .iter()
+            .any(|core_type| core_type.is_permanent_type());
+    cascade
+        || abilities
+            .iter()
+            .filter(|ability| ability.kind == AbilityKind::Spell)
+            .any(|ability| ability_reaches_top_card(ability, controller))
+        || permanent
+            && triggers.into_iter().any(|trigger| {
+                trigger.mode == TriggerMode::ChangesZone
+                    && trigger.destination == Some(Zone::Battlefield)
+                    && matches!(trigger.valid_card, Some(TargetFilter::SelfRef))
+                    && trigger
+                        .execute
+                        .as_deref()
+                        .is_some_and(|execute| ability_reaches_top_card(execute, controller))
+            })
+}
+
+/// Whether `ability`'s chain, for its `controller`, draws a card or reaches
+/// the top card of the library otherwise ([`chain_reaches_top_card`]).
+fn ability_reaches_top_card(ability: &AbilityDefinition, controller: PlayerId) -> bool {
+    let effects = effects_for_controller(ability, controller);
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Draw { .. }))
+        || chain_reaches_top_card(&effects, controller)
+}
+
+/// The effects of `ability`'s chain done for its `controller`, in every
+/// branch it may take: its sub-abilities, an "otherwise" branch (CR 608.2c)
+/// and each mode (CR 700.2), so a top card reached in either branch of a
+/// reveal counts. A node whose "each player" scope leaves the controller
+/// out (CR 608.2c: "each opponent") acts for other players only
+/// ([`scope_reaches_controller`]).
+fn effects_for_controller(ability: &AbilityDefinition, controller: PlayerId) -> Vec<&Effect> {
+    collect_scoped_nodes(ability, AbilityScope::Potential)
+        .into_iter()
+        .filter(|node| scope_reaches_controller(node.player_scope.as_ref(), controller))
+        .map(|node| &*node.effect)
+        .collect()
+}
+
+/// Whether a node with this "each player" `scope` acts for its `controller`:
+/// with no scope it does, and otherwise when the scope may include the
+/// controller ([`scope_may_include`]).
+fn scope_reaches_controller(scope: Option<&PlayerFilter>, controller: PlayerId) -> bool {
+    scope.is_none_or(|scope| scope_may_include(scope, controller, controller))
+}
+
+/// Whether a chain of effects done for its `controller` gets the top card of
+/// the controller's library into its hand or onto the battlefield, or lets
+/// it cast or play the card, without drawing it:
+///
+/// * a look at the top cards that keeps some in hand or on the battlefield
+///   (`Dig`), or a reveal until a card that does (`RevealUntil`);
+/// * discover (CR 701.57a: the card is cast or put into hand), cascade (CR
+///   702.85a), or a free cast from among cards in the library;
+/// * manifesting (CR 701.40a), manifesting dread (CR 701.62a) or cloaking
+///   (CR 701.58a) the top card: it is put onto the battlefield face down;
+/// * a reveal of the top card (CR 701.20a), or a look with no destination
+///   (`Dig`: the engine leaves the kept cards in place for the instructions
+///   after it, and one that keeps none, a look at or reveal of the top cards
+///   whose count may vary, leaves them all for those instructions to place),
+///   that the chain then gets ([`moves_shown_top_card`]);
+/// * a move from the library to hand or battlefield in a chain that doesn't
+///   search it (a search's move is a tutor's, not the top card's);
+/// * an exile of the top card (`ExileTop`, `ExileFromTopUntil`) that the
+///   chain then gets back ([`recovers_from_exile`]). An exile that nothing
+///   returns, or of another player's library, is not.
+///
+/// A look that puts what it keeps into a zone and keeps no card gets none.
+/// Its callers leave out the effects done for other players only
+/// ([`effects_for_controller`]).
+fn chain_reaches_top_card(effects: &[&Effect], controller: PlayerId) -> bool {
+    let reaches_directly = effects.iter().any(|effect| match effect {
+        Effect::Dig {
+            player,
+            destination: Some(destination),
+            source: DigSource::Library,
+            keep_count,
+            ..
+        } => own_library(player) && kept(destination) && *keep_count != Some(0),
+        Effect::RevealUntil {
+            player,
+            kept_destination,
+            ..
+        } => own_library(player) && kept(kept_destination),
+        Effect::Discover { player, .. } => own_library(player),
+        Effect::Cascade | Effect::ManifestDread => true,
+        Effect::FreeCastFromZones { zones, .. } => zones.contains(&Zone::Library),
+        Effect::Manifest {
+            target,
+            object_source: None,
+            ..
+        }
+        | Effect::Cloak {
+            target,
+            object_source: None,
+            ..
+        } => own_library(target),
+        _ => false,
+    });
+    let shows_top = effects.iter().any(|effect| match effect {
+        Effect::RevealTop { player, .. } => own_library(player),
+        Effect::Dig {
+            player,
+            destination: None,
+            source: DigSource::Library,
+            ..
+        } => own_library(player),
+        _ => false,
+    });
+    let searches = effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::SearchLibrary { .. }));
+    let moves_from_library = |effect: &&Effect| match effect {
+        Effect::ChangeZone {
+            origin: Some(Zone::Library),
+            destination,
+            ..
+        }
+        | Effect::ChangeZoneAll {
+            origin: Some(Zone::Library),
+            destination,
+            ..
+        } => kept(destination),
+        _ => false,
+    };
+    let exiles_top = effects.iter().any(|effect| match effect {
+        Effect::ExileTop {
+            player,
+            position: LibraryPosition::Top,
+            ..
+        }
+        | Effect::ExileFromTopUntil { player, .. } => own_library(player),
+        _ => false,
+    });
+    reaches_directly
+        || shows_top && effects.iter().any(|effect| moves_shown_top_card(effect))
+        || !searches && effects.iter().any(moves_from_library)
+        || exiles_top
+            && effects
+                .iter()
+                .any(|effect| recovers_from_exile(effect, controller))
+}
+
+/// Whether a card put here is the AI's to use: its hand or the battlefield.
+fn kept(zone: &Zone) -> bool {
+    matches!(zone, Zone::Hand | Zone::Battlefield)
+}
+
+/// Whether an effect gets a card a reveal or look left on the library for
+/// the AI: a move of it to hand or battlefield (CR 608.2c: "if it's a land
+/// card, put it onto the battlefield; otherwise, put it into your hand"), a
+/// cast of it or of a copy of it while the ability resolves, or a
+/// permission to play it ([`permission_plays_the_card`]).
+fn moves_shown_top_card(effect: &Effect) -> bool {
+    match effect {
+        Effect::ChangeZone {
+            origin: None | Some(Zone::Library),
+            destination,
+            ..
+        }
+        | Effect::ChangeZoneAll {
+            origin: None | Some(Zone::Library),
+            destination,
+            ..
+        } => kept(destination),
+        // A cast of the source itself, or of a card in another zone, does
+        // not cast the card shown.
+        Effect::CastFromZone { target, .. } => {
+            !matches!(target, TargetFilter::SelfRef)
+                && target
+                    .extract_in_zone()
+                    .is_none_or(|zone| zone == Zone::Library)
+        }
+        Effect::CastCopyOfCard { .. } => true,
+        Effect::GrantCastingPermission {
+            permission,
+            grantee,
+            ..
+        } => permission_plays_the_card(permission, grantee),
+        _ => false,
+    }
+}
+
+/// Whether a permission lets the AI play the card it names from where it
+/// is now. Warp, plot and foretell cast on a later turn (CR 702.185a,
+/// CR 702.170d, CR 702.143d); an Adventure's permission is for the creature
+/// exiled from the stack.
+fn permission_plays_the_card(permission: &CastingPermission, grantee: &PermissionGrantee) -> bool {
+    let plays_now = match permission {
+        CastingPermission::PlayFromExile { .. }
+        | CastingPermission::ExileWithAltCost { .. }
+        | CastingPermission::ExileWithAltAbilityCost { .. } => true,
+        CastingPermission::AdventureCreature
+        | CastingPermission::WarpExile { .. }
+        | CastingPermission::Plotted { .. }
+        | CastingPermission::Foretold { .. } => false,
+    };
+    let to_the_ai = match grantee {
+        PermissionGrantee::AbilityController
+        | PermissionGrantee::ObjectOwner
+        | PermissionGrantee::ObjectExiler => true,
+        PermissionGrantee::ParentTargetController
+        | PermissionGrantee::TriggeringSourceController => false,
+    };
+    plays_now && to_the_ai
+}
+
+/// Whether `player` names the library of the ability's controller.
+fn own_library(player: &TargetFilter) -> bool {
+    matches!(
+        player,
+        TargetFilter::Controller | TargetFilter::SourceController
+    )
+}
+
+/// Whether an effect gets a card the chain exiled back for its `controller`:
+/// a move from exile to hand or battlefield, directly or by a delayed
+/// trigger; a cast of it while the ability resolves ("you may cast that
+/// card", a free cast from among cards in exile); or a permission to play it
+/// from exile.
+fn recovers_from_exile(effect: &Effect, controller: PlayerId) -> bool {
+    match effect {
+        Effect::ChangeZone {
+            origin: Some(Zone::Exile),
+            destination: Zone::Hand | Zone::Battlefield,
+            ..
+        } => true,
+        // A cast of the source itself, or of a card in a zone other than
+        // exile, does not cast the exiled card.
+        Effect::CastFromZone { target, .. } => {
+            !matches!(target, TargetFilter::SelfRef)
+                && target
+                    .extract_in_zone()
+                    .is_none_or(|zone| zone == Zone::Exile)
+        }
+        Effect::FreeCastFromZones { zones, .. } => zones.contains(&Zone::Exile),
+        Effect::CreateDelayedTrigger { effect, .. } => effects_for_controller(effect, controller)
+            .into_iter()
+            .any(|effect| recovers_from_exile(effect, controller)),
+        Effect::GrantCastingPermission {
+            permission,
+            grantee,
+            ..
+        } => permission_plays_the_card(permission, grantee),
+        _ => false,
+    }
+}
+
+/// Whether this node of a stack entry makes `player` draw: a `Draw` whose
+/// recipient is its controller (CR 109.5), each player an "each player" scope
+/// covers (CR 608.2c, [`scope_may_include`]), the player that scope is
+/// visiting, or a player it targets (CR 115.1). A recipient read from the
+/// triggering event or a parent target is not knowable here and counts, the
+/// stand-down direction.
+fn node_draws_for(node: &ResolvedAbility, player: PlayerId) -> bool {
+    let Effect::Draw { target, .. } = &node.effect else {
+        return false;
+    };
+    if let Some(scope) = &node.player_scope {
+        return scope_may_include(scope, node.controller, player);
+    }
+    match target {
+        TargetFilter::Controller | TargetFilter::SelfRef | TargetFilter::SourceController => {
+            node.controller == player
+        }
+        TargetFilter::ScopedPlayer => node.scoped_player.unwrap_or(node.controller) == player,
+        // CR 506.2: the defending player is an opponent of the attacker's
+        // controller.
+        TargetFilter::DefendingPlayer { .. } | TargetFilter::Opponent => node.controller != player,
+        TargetFilter::TriggeringPlayer
+        | TargetFilter::TriggeringSpellController
+        | TargetFilter::TriggeringSourceController
+        | TargetFilter::ParentTargetController
+        | TargetFilter::EventTargetController => true,
+        _ => node
+            .targets
+            .iter()
+            .any(|target| matches!(target, TargetRef::Player(id) if *id == player)),
+    }
+}
+
+/// Whether an "each player" scope on an ability `controller` controls may
+/// include `player`. Opponent-relative scopes never include the controller; a
+/// scope naming a player by the event, a vote, a choice or a target may be
+/// anyone and counts, the stand-down direction.
+fn scope_may_include(scope: &PlayerFilter, controller: PlayerId, player: PlayerId) -> bool {
+    match scope {
+        PlayerFilter::Controller => controller == player,
+        PlayerFilter::All => true,
+        PlayerFilter::HasLostTheGame => false,
+        PlayerFilter::Opponent
+        | PlayerFilter::OpponentLostLife
+        | PlayerFilter::OpponentGainedLife
+        | PlayerFilter::OpponentDealtDamage { .. }
+        | PlayerFilter::OpponentAttacked { .. }
+        | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::OpponentOtherThanTriggering
+        | PlayerFilter::DefendingPlayer => controller != player,
+        PlayerFilter::AllExcept { relation, .. }
+        | PlayerFilter::PerformedActionThisWay { relation, .. }
+        | PlayerFilter::ControlsCount { relation, .. }
+        | PlayerFilter::PlayerAttribute { relation, .. }
+        | PlayerFilter::TrackedSetPossessor { relation, .. } => match relation {
+            PlayerRelation::Controller => controller == player,
+            PlayerRelation::Opponent => controller != player,
+            PlayerRelation::All => true,
+        },
+        PlayerFilter::AnyOf { filters } => filters
+            .iter()
+            .any(|filter| scope_may_include(filter, controller, player)),
+        PlayerFilter::HighestSpeed
+        | PlayerFilter::ZoneChangedThisWay
+        | PlayerFilter::OwnersOfCardsExiledBySource
+        | PlayerFilter::TriggeringPlayer
+        | PlayerFilter::TriggeringSourceController
+        | PlayerFilter::OpponentOfTriggeringPlayer
+        | PlayerFilter::OpponentOfTriggeringPlayerNotAttacked
+        | PlayerFilter::VotedFor { .. }
+        | PlayerFilter::ParentObjectTargetController
+        | PlayerFilter::ChosenPlayer { .. }
+        | PlayerFilter::ParentObjectTargetOwner
+        | PlayerFilter::GrantingObjectCaster
+        | PlayerFilter::TargetPlayer
+        | PlayerFilter::DeclaredPlayers { .. } => true,
+    }
+}
+
+/// CR 508.1 + CR 500.8: which of the AI's creatures can still be declared as
+/// attackers this turn, in this turn's combat or an extra one, as the engine
+/// reads it (`attacker_declaration_pending_for`, CR 508.1a + CR 302.6:
+/// untapped, without defender, and under the AI's control since the turn
+/// began or with haste). Whether any can is read once.
+struct AttackWindow<'c, 's> {
+    ctx: &'c PolicyContext<'s>,
+    any: OnceCell<bool>,
+}
+
+impl AttackWindow<'_, '_> {
+    fn can_attack(&self, creature: ObjectId) -> bool {
+        attacker_declaration_pending_for(self.ctx.state, creature)
+    }
+
+    fn any_can_attack(&self) -> bool {
+        let ctx = self.ctx;
+        *self.any.get_or_init(|| {
+            ctx.state.battlefield.iter().any(|&id| {
+                ctx.state
+                    .objects
+                    .get(&id)
+                    .is_some_and(|creature| creature.controller == ctx.ai_player)
+                    && self.can_attack(id)
+            })
+        })
+    }
+}
+
+/// Whether a triggered ability of the AI's, on `source`, can still trigger
+/// later in its own turn: not one that triggers only during an opponent's
+/// turn, not a step or phase trigger whose step has passed (CR 500.1 order),
+/// not a combat-damage trigger once combat damage is over (CR 510.2), and an
+/// attack trigger (CR 508.3a) only while a creature can still be declared
+/// as an attacker this turn ([`AttackWindow`]): `source` itself for
+/// "whenever this creature attacks", else any creature of the AI's.
+fn trigger_can_fire_later_this_turn(
+    ctx: &PolicyContext<'_>,
+    source: ObjectId,
+    trigger: &TriggerDefinition,
+    attacks: &AttackWindow<'_, '_>,
+) -> bool {
+    if matches!(
+        trigger.constraint,
+        Some(TriggerConstraint::OnlyDuringOpponentsTurn)
+    ) {
+        return false;
+    }
+    let phase = ctx.state.phase;
+    if let Some(step) = trigger.phase {
+        return step > phase;
+    }
+    if matches!(
+        trigger.mode,
+        TriggerMode::Attacks | TriggerMode::AttackersDeclared
+    ) {
+        return if trigger.mode == TriggerMode::Attacks
+            && matches!(trigger.valid_card, Some(TargetFilter::SelfRef))
+        {
+            attacks.can_attack(source)
+        } else {
+            attacks.any_can_attack()
+        };
+    }
+    let combat_damage = matches!(
+        trigger.mode,
+        TriggerMode::DamageDone | TriggerMode::DamageDoneOnce
+    ) && trigger.damage_kind == DamageKindFilter::CombatOnly;
+    !combat_damage || phase <= Phase::CombatDamage
 }
 
 #[cfg(test)]
@@ -124,18 +1147,26 @@ pub(crate) fn score_search_choice_selection(
     let available_mana = crate::zone_eval::available_mana(state, ai_player);
     let intent = crate::eval::strategic_intent(state, ai_player);
     let mana_constrained = materially_mana_constrained_state(state, ai_player);
+    // Each card takes the larger of its two combo bonuses: the rehearsed want
+    // (weighted by how close its combos are and how many share it) and the
+    // static registry's curated near-reachable lines. Either alone may miss a
+    // line the other knows.
     let combo_targets = combo_missing_piece_names(state, ai_player);
 
     let mut scored: Vec<(&str, f64)> = chosen
         .iter()
         .filter_map(|object_id| state.objects.get(object_id))
         .map(|object| {
-            let mut score = tutor_object_score(object, available_mana, intent, mana_constrained);
-            if combo_targets.contains(&object.name.as_str()) {
-                score += COMBO_PIECE_TUTOR_BONUS;
-            } else if let Some(weight) = wanted.get(&object.name.to_lowercase()) {
-                score += COMBO_PIECE_TUTOR_BONUS * weight;
-            }
+            let registry_bonus = if combo_targets.contains(&object.name.as_str()) {
+                COMBO_PIECE_TUTOR_BONUS
+            } else {
+                0.0
+            };
+            let wanted_bonus = wanted
+                .get(&object.name.to_lowercase())
+                .map_or(0.0, |weight| COMBO_PIECE_TUTOR_BONUS * weight);
+            let score = tutor_object_score(object, available_mana, intent, mana_constrained)
+                + registry_bonus.max(wanted_bonus);
             (object.name.as_str(), score)
         })
         .collect();
@@ -818,6 +1849,2146 @@ mod tests {
         assert!(
             piece_score > titan_score,
             "piece={piece_score}, titan={titan_score}"
+        );
+    }
+
+    /// With Heliod on the battlefield the static registry names Walking
+    /// Ballista. A rehearsed want adds its own bonus without erasing the
+    /// registry's, and a card both name takes the larger of the two.
+    #[test]
+    fn each_card_takes_the_larger_of_its_registry_and_rehearsed_bonus() {
+        let mut state = GameState::new_two_player(42);
+        let heliod = create_object(
+            &mut state,
+            CardId(100),
+            PlayerId(0),
+            "Heliod, Sun-Crowned".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&heliod)
+            .unwrap()
+            .card_types
+            .core_types
+            .push(CoreType::Creature);
+        let ballista = create_object(
+            &mut state,
+            CardId(201),
+            PlayerId(0),
+            "Walking Ballista".to_string(),
+            Zone::Library,
+        );
+        let piece = create_object(
+            &mut state,
+            CardId(202),
+            PlayerId(0),
+            "Rehearsed Piece".to_string(),
+            Zone::Library,
+        );
+        for id in [ballista, piece] {
+            state
+                .objects
+                .get_mut(&id)
+                .unwrap()
+                .card_types
+                .core_types
+                .push(CoreType::Creature);
+        }
+        let nothing = HashMap::new();
+        assert!(
+            score_search_choice_selection(&state, PlayerId(0), &[ballista], &nothing)
+                > score_search_choice_selection(&state, PlayerId(0), &[piece], &nothing),
+            "reach guard: without a rehearsal the registry's piece wins"
+        );
+        let score = |card: ObjectId, wanted: &HashMap<String, f64>| {
+            score_search_choice_selection(&state, PlayerId(0), &[card], wanted)
+        };
+        let wanted = HashMap::from([("rehearsed piece".to_string(), 1.0)]);
+        assert!(score(piece, &wanted) > score(piece, &nothing));
+        assert_eq!(
+            score(ballista, &wanted),
+            score(ballista, &nothing),
+            "the registry's bonus stands beside a rehearsed want"
+        );
+        let half = HashMap::from([("walking ballista".to_string(), 0.5)]);
+        assert_eq!(
+            score(ballista, &half),
+            score(ballista, &nothing),
+            "the larger bonus, not the sum and not the rehearsed half"
+        );
+    }
+
+    /// Two rehearsed combos share a card and each is missing two: the shared
+    /// card is wanted more than either combo's own other half, and a search
+    /// takes it.
+    #[test]
+    fn a_card_two_live_combos_share_is_wanted_most() {
+        use crate::combo::plan::PursuitView;
+        use crate::combo::{CatalogCombo, Rehearsal};
+        use crate::session::AiSession;
+
+        let mut state = GameState::new_two_player(42);
+        let [shared, first, second] = [
+            (CardId(400), "Shared Piece"),
+            (CardId(401), "First Piece"),
+            (CardId(402), "Second Piece"),
+        ]
+        .map(|(card_id, name)| {
+            create_object(
+                &mut state,
+                card_id,
+                PlayerId(0),
+                name.to_string(),
+                Zone::Library,
+            )
+        });
+        crate::test_support::register_deck_lists(&mut state, None);
+        let combo = |id: &str, other: &str| CatalogCombo {
+            id: id.to_string(),
+            cards: vec!["Shared Piece".to_string(), other.to_string()],
+        };
+        let wins = || Rehearsal::Wins {
+            with: Vec::new(),
+            cast: Vec::new(),
+            setup: Vec::new(),
+            makes: Vec::new(),
+            finish: Vec::new(),
+        };
+        let session = AiSession::from_game(&state)
+            .with_combos(
+                PlayerId(0),
+                vec![combo("a", "First Piece"), combo("b", "Second Piece")],
+            )
+            .with_rehearsals(
+                PlayerId(0),
+                [("a".to_string(), wins()), ("b".to_string(), wins())],
+            );
+        let wanted = PursuitView::of(&session, PlayerId(0)).wanted(&state, PlayerId(0));
+        assert_eq!(wanted.get("first piece"), Some(&0.5));
+        assert_eq!(wanted.get("second piece"), Some(&0.5));
+        assert!(wanted["shared piece"] > 0.5, "{wanted:?}");
+        assert!(wanted["shared piece"] < 1.0, "still below a last piece");
+
+        let shared_score = score_search_choice_selection(&state, PlayerId(0), &[shared], &wanted);
+        for other in [first, second] {
+            assert!(
+                shared_score
+                    > score_search_choice_selection(&state, PlayerId(0), &[other], &wanted)
+            );
+        }
+    }
+
+    /// A combo whose payoff is also one of its own pieces is still one combo
+    /// missing that card: it is the last piece, not a half shared by two.
+    #[test]
+    fn a_card_a_combo_names_twice_is_counted_once() {
+        use crate::combo::plan::PursuitView;
+        use crate::combo::{CatalogCombo, Rehearsal};
+        use crate::session::AiSession;
+
+        let mut state = GameState::new_two_player(42);
+        create_object(
+            &mut state,
+            CardId(410),
+            PlayerId(0),
+            "Engine Piece".to_string(),
+            Zone::Battlefield,
+        );
+        // Two copies: `Reach::missing` lists the doubled name twice and asks
+        // the library for both.
+        for card_id in [CardId(411), CardId(412)] {
+            create_object(
+                &mut state,
+                card_id,
+                PlayerId(0),
+                "Last Piece".to_string(),
+                Zone::Library,
+            );
+        }
+        crate::test_support::register_deck_lists(&mut state, None);
+        let session = AiSession::from_game(&state)
+            .with_combos(
+                PlayerId(0),
+                vec![CatalogCombo {
+                    id: "c".to_string(),
+                    cards: vec!["Engine Piece".to_string(), "Last Piece".to_string()],
+                }],
+            )
+            .with_rehearsals(
+                PlayerId(0),
+                [(
+                    "c".to_string(),
+                    Rehearsal::Wins {
+                        with: vec!["Last Piece".to_string()],
+                        cast: Vec::new(),
+                        setup: Vec::new(),
+                        makes: Vec::new(),
+                        finish: Vec::new(),
+                    },
+                )],
+            );
+        let wanted = PursuitView::of(&session, PlayerId(0)).wanted(&state, PlayerId(0));
+        assert_eq!(wanted.get("last piece"), Some(&1.0), "{wanted:?}");
+    }
+
+    /// Vampiric Tutor's shape, parsed from its Oracle text, in the AI's hand at
+    /// `phase` of `active`'s turn, with two Swamps and optionally a cantrip.
+    fn top_tutor_board(
+        phase: engine::types::phase::Phase,
+        active: PlayerId,
+        cantrip: bool,
+    ) -> (GameState, ObjectId) {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        if cantrip {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Cantrip", true, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: Vec::new(),
+                    generic: 1,
+                });
+        }
+        let mut state = scenario.build().state().clone();
+        state.active_player = active;
+        state.priority_player = P0;
+        (state, tutor)
+    }
+
+    fn tutor_verdict_kind(state: &GameState, tutor: ObjectId) -> &'static str {
+        let candidate = CandidateAction {
+            action: GameAction::CastSpell {
+                object_id: tutor,
+                card_id: state.objects[&tutor].card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            },
+            metadata: ActionMetadata::for_actor(Some(PlayerId(0)), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority {
+                player: PlayerId(0),
+            },
+            candidates: Vec::new(),
+        };
+        let config = AiConfig::default();
+        let context = crate::context::AiContext::empty(&config.weights);
+        match TutorPolicy.verdict(&PolicyContext {
+            state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: PlayerId(0),
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        }) {
+            PolicyVerdict::Score { reason, .. } | PolicyVerdict::Reject { reason } => reason.kind,
+        }
+    }
+
+    /// An instant top-of-library tutor in the AI's own main phase waits; the
+    /// same card at an opponent's end step, in the AI's own upkeep, or with a
+    /// cantrip to draw the card now is cast.
+    #[test]
+    fn instant_top_of_library_tutor_waits_for_the_turn_before_its_draw() {
+        use engine::types::phase::Phase;
+
+        let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
+        assert!(search_puts_card_on_top(&state.objects[&tutor]));
+        assert_eq!(
+            tutor_verdict_kind(&state, tutor),
+            "tutor_hold_for_next_draw"
+        );
+
+        let (state, tutor) = top_tutor_board(Phase::End, PlayerId(1), false);
+        assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+
+        let (state, tutor) = top_tutor_board(Phase::Upkeep, PlayerId(0), false);
+        assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+
+        let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), true);
+        assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+    }
+
+    /// CR 601.2f: a {2}{U} draw sorcery beside the tutor on a Swamp and two
+    /// Islands. A {1} instant-and-sorcery reducer makes it {1}{U}, castable
+    /// with the two lands the tutor leaves, so the hold is released. Without
+    /// the reducer it costs three and the tutor waits.
+    #[test]
+    fn a_reduced_draw_spell_in_hand_releases_the_hold() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let with_reducer = |reducer: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            if reducer {
+                scenario.add_creature_from_oracle(
+                    P0,
+                    "Reducer",
+                    2,
+                    2,
+                    "Instant and sorcery spells you cast cost {1} less to cast.",
+                );
+            }
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Top Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Black],
+                    generic: 0,
+                })
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Draw Sorcery", false, "Draw two cards.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 2,
+                });
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(with_reducer(true), "tutor_score");
+        assert_eq!(with_reducer(false), "tutor_hold_for_next_draw");
+    }
+
+    /// A Swamp, an Island, and a rock that taps for {C}{C} make four mana
+    /// from three sources: the {B} tutor and a {2}{U} draw sorcery are paid
+    /// together, so the hold is released. With a rock that taps for {C} they
+    /// cost more than the board makes, and with two {C}{C} rocks and no
+    /// Island the {U} is missing, so the tutor waits.
+    #[test]
+    fn a_draw_spell_paid_by_a_multi_mana_source_releases_the_hold() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let verdict = |second_land: ManaColor, rocks: &[&str]| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            scenario.add_basic_land(P0, second_land);
+            for (index, rock) in rocks.iter().enumerate() {
+                scenario.add_artifact_from_oracle(P0, &format!("Rock {index}"), rock);
+            }
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Top Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Black],
+                    generic: 0,
+                })
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Draw Sorcery", false, "Draw two cards.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 2,
+                });
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(
+            verdict(ManaColor::Blue, &["{T}: Add {C}{C}."]),
+            "tutor_score"
+        );
+        assert_eq!(
+            verdict(ManaColor::Blue, &["{T}: Add {C}."]),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            verdict(ManaColor::Black, &["{T}: Add {C}{C}.", "{T}: Add {C}{C}."]),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// The AI's main phase with a Swamp, the top-of-library tutor, and
+    /// `extra` built onto the board. Returns the tutor's verdict.
+    fn top_access_verdict(
+        lands: &[engine::types::mana::ManaColor],
+        extra: impl FnOnce(&mut engine::game::scenario::GameScenario),
+        life: i32,
+    ) -> &'static str {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::ManaCostShard;
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for colour in lands {
+            scenario.add_basic_land(P0, *colour);
+        }
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        extra(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.players[0].life = life;
+        tutor_verdict_kind(&state, tutor)
+    }
+
+    /// CR 603.7a: a permanent with "Pay 1 life: Exile the top card of your
+    /// library face down. Put that card into your hand at the beginning of
+    /// your next end step." gets the tutored card this turn, so the hold is
+    /// released. It is kept when the exiled card never comes back, and when
+    /// the AI has no life to pay (CR 118.3).
+    #[test]
+    fn a_payable_exile_that_returns_the_top_card_releases_the_hold() {
+        use engine::game::scenario::P0;
+        use engine::types::mana::ManaColor;
+
+        const RETURNING: &str = "Pay 1 life: Exile the top card of your library face down. Put that card into your hand at the beginning of your next end step.";
+        let with_permanent = |text: &'static str, life: i32| {
+            top_access_verdict(
+                &[ManaColor::Black],
+                |scenario| {
+                    scenario.add_creature_from_oracle(P0, "Exiler", 1, 1, text);
+                },
+                life,
+            )
+        };
+        assert_eq!(with_permanent(RETURNING, 20), "tutor_score");
+        assert_eq!(
+            with_permanent("Pay 1 life: Exile the top card of your library.", 20),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(with_permanent(RETURNING, 0), "tutor_hold_for_next_draw");
+    }
+
+    /// An impulse draw ("Exile the top card of your library. You may play that
+    /// card this turn.") or a look that keeps a card in hand, castable beside
+    /// the tutor, releases the hold. An exile that grants nothing keeps it,
+    /// and so does an impulse draw or a look the lands cannot pay beside the
+    /// tutor.
+    #[test]
+    fn a_castable_impulse_draw_or_dig_releases_the_hold() {
+        use engine::game::scenario::P0;
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let with_spell = |second_land: ManaColor, text: &'static str| {
+            top_access_verdict(
+                &[ManaColor::Black, second_land],
+                |scenario| {
+                    scenario
+                        .add_spell_to_hand_from_oracle(P0, "Access", true, text)
+                        .with_mana_cost(ManaCost::Cost {
+                            shards: vec![ManaCostShard::Red],
+                            generic: 0,
+                        });
+                },
+                20,
+            )
+        };
+        const IMPULSE: &str =
+            "Exile the top card of your library. You may play that card this turn.";
+        const DIG: &str = "Look at the top two cards of your library. Put one of them into your hand and the other on the bottom of your library.";
+        assert_eq!(with_spell(ManaColor::Red, IMPULSE), "tutor_score");
+        assert_eq!(with_spell(ManaColor::Red, DIG), "tutor_score");
+        assert_eq!(
+            with_spell(ManaColor::Red, "Exile the top card of your library."),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_spell(ManaColor::Black, IMPULSE),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_spell(ManaColor::Black, DIG),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// Vampiric Tutor's shape beside a split card whose `{1}{R}` front deals
+    /// damage and whose `{1}{U}` back half, of `back_type`, has
+    /// `back_effect`, on `lands`, at `phase` of the AI's turn.
+    fn split_card_verdict(
+        lands: &[engine::types::mana::ManaColor],
+        phase: engine::types::phase::Phase,
+        back_type: CoreType,
+        back_effect: Effect,
+    ) -> &'static str {
+        use engine::game::game_object::BackFaceData;
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::card::LayoutKind;
+        use engine::types::mana::ManaCostShard;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        for &color in lands {
+            scenario.add_basic_land(P0, color);
+        }
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        let split = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Front Half",
+                true,
+                "~ deals 2 damage to any target.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 1,
+            })
+            .id();
+        let mut state = scenario.build().state().clone();
+        let mut back = BackFaceData {
+            name: "Back Half".to_string(),
+            mana_cost: ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 1,
+            },
+            layout_kind: Some(LayoutKind::Split),
+            abilities: vec![AbilityDefinition::new(AbilityKind::Spell, back_effect)],
+            ..BackFaceData::default()
+        };
+        back.card_types.core_types.push(back_type);
+        state.objects.get_mut(&split).unwrap().back_face = Some(back);
+        state.active_player = P0;
+        state.priority_player = P0;
+        tutor_verdict_kind(&state, tutor)
+    }
+
+    /// CR 709.3b: a split card is cast as either half, with that half's
+    /// characteristics alone. With a `{1}{U}` instant draw half on a Swamp,
+    /// an Island and a Mountain, the tutor and the draw are paid together,
+    /// so the hold is released. Without the Island the draw half can't be
+    /// paid; a sorcery draw half can't be cast in the AI's end step; and a
+    /// back half that gains life reaches nothing; each keeps the hold.
+    #[test]
+    fn a_split_card_draw_half_releases_the_hold() {
+        use engine::types::mana::ManaColor::{Black, Blue, Red};
+        use engine::types::phase::Phase;
+
+        let draw = || Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target: TargetFilter::Controller,
+        };
+        let main = Phase::PreCombatMain;
+        assert_eq!(
+            split_card_verdict(&[Black, Blue, Red], main, CoreType::Instant, draw()),
+            "tutor_score"
+        );
+        assert_eq!(
+            split_card_verdict(&[Black, Red, Red], main, CoreType::Instant, draw()),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            split_card_verdict(&[Black, Blue, Red], main, CoreType::Sorcery, draw()),
+            "tutor_score"
+        );
+        assert_eq!(
+            split_card_verdict(&[Black, Blue, Red], Phase::End, CoreType::Sorcery, draw()),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            split_card_verdict(&[Black, Blue, Red], Phase::End, CoreType::Instant, draw()),
+            "tutor_score"
+        );
+        assert_eq!(
+            split_card_verdict(
+                &[Black, Blue, Red],
+                main,
+                CoreType::Instant,
+                Effect::GainLife {
+                    amount: QuantityExpr::Fixed { value: 3 },
+                    player: TargetFilter::Controller,
+                },
+            ),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// The tutor beside a creature card with `text` costing `cost`, on
+    /// `lands`, in the AI's main phase: the verdict and the creature.
+    fn creature_card_verdict(
+        lands: &[engine::types::mana::ManaColor],
+        cost: ManaCost,
+        text: &str,
+    ) -> (&'static str, GameState, ObjectId) {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::ManaCostShard;
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for &color in lands {
+            scenario.add_basic_land(P0, color);
+        }
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        let creature = scenario
+            .add_creature_to_hand_from_oracle(P0, "Entering Drawer", 1, 1, text)
+            .with_mana_cost(cost)
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        (tutor_verdict_kind(&state, tutor), state, creature)
+    }
+
+    /// CR 603.6a: a `{1}{U}` creature with "When this creature enters, draw a
+    /// card." gets the top card when it resolves. On a Swamp, an Island and
+    /// a Mountain it is paid beside the tutor, so the hold is released; on a
+    /// Swamp and an Island it isn't, so the tutor waits. An enters trigger
+    /// that gains life, or one for another creature entering, reaches
+    /// nothing, so it keeps the hold.
+    #[test]
+    fn a_castable_creature_that_draws_on_entering_releases_the_hold() {
+        use engine::types::mana::ManaColor::{Black, Blue, Red};
+        use engine::types::mana::ManaCostShard;
+
+        let verdict = |lands: &[engine::types::mana::ManaColor], text: &str| {
+            let cost = ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 1,
+            };
+            creature_card_verdict(lands, cost, text).0
+        };
+        const DRAWS: &str = "When this creature enters, draw a card.";
+        assert_eq!(verdict(&[Black, Blue, Red], DRAWS), "tutor_score");
+        assert_eq!(verdict(&[Black, Blue], DRAWS), "tutor_hold_for_next_draw");
+        assert_eq!(
+            verdict(
+                &[Black, Blue, Red],
+                "When this creature enters, you gain 2 life."
+            ),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            verdict(
+                &[Black, Blue, Red],
+                "Whenever another creature you control enters, draw a card."
+            ),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// Whether `cost` and the tutor's `{B}` can be paid together.
+    fn payable_beside_tutor(state: &GameState, card: ObjectId, cost: &ManaCost) -> bool {
+        use engine::types::mana::ManaCostShard;
+
+        let tutor = ManaCost::Cost {
+            shards: vec![ManaCostShard::Black],
+            generic: 0,
+        };
+        can_pay_cost_after_auto_tap(state, PlayerId(0), card, &sum_mana_costs([&tutor, cost]))
+    }
+
+    /// Whether the engine lists an alternative cast of `card` costing `cost`.
+    fn alternative_listed(state: &GameState, card: ObjectId, cost: &ManaCost) -> bool {
+        display_alternative_spell_casts(state, PlayerId(0), card)
+            .iter()
+            .any(|alt| alt.mana_cost == *cost)
+    }
+
+    /// `{4}{U}`, the creature's own cost in these tests.
+    fn four_and_blue() -> ManaCost {
+        ManaCost::Cost {
+            shards: vec![engine::types::mana::ManaCostShard::Blue],
+            generic: 4,
+        }
+    }
+
+    /// CR 702.37b + CR 702.37c + CR 708.2: a face-down spell is a 2/2
+    /// creature with no text, so it has no enters trigger. A `{4}{U}` creature
+    /// with morph `{3}` and "When this creature enters, draw a card." on a
+    /// Swamp and three Islands can be cast face down for `{3}` beside the
+    /// tutor but not face up, so the tutor waits.
+    #[test]
+    fn a_face_down_cast_does_not_draw_on_entering() {
+        use engine::types::mana::ManaColor::{Black, Blue};
+
+        let (kind, state, creature) = creature_card_verdict(
+            &[Black, Blue, Blue, Blue],
+            four_and_blue(),
+            "Morph {3}\nWhen this creature enters, draw a card.",
+        );
+        let face_down = ManaCost::generic(3);
+        assert!(alternative_listed(&state, creature, &face_down));
+        assert!(payable_beside_tutor(&state, creature, &face_down));
+        assert!(!payable_beside_tutor(&state, creature, &four_and_blue()));
+        assert_eq!(kind, "tutor_hold_for_next_draw");
+    }
+
+    /// CR 702.74a: an evoked creature is cast face up, so its enters trigger
+    /// draws. A `{4}{U}` creature with evoke `{2}{U}` and "When this creature
+    /// enters, draw two cards." on a Swamp and three Islands is paid beside
+    /// the tutor only evoked, which releases the hold. On a Swamp and two
+    /// Islands it can't be, so the tutor waits.
+    #[test]
+    fn an_evoked_creature_draws_on_entering() {
+        use engine::types::mana::ManaColor::{Black, Blue};
+        use engine::types::mana::ManaCostShard;
+
+        const TEXT: &str = "Evoke {2}{U}\nWhen this creature enters, draw two cards.";
+        let evoke = ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 2,
+        };
+        let (kind, state, creature) =
+            creature_card_verdict(&[Black, Blue, Blue, Blue], four_and_blue(), TEXT);
+        assert!(alternative_listed(&state, creature, &evoke));
+        assert!(payable_beside_tutor(&state, creature, &evoke));
+        assert!(!payable_beside_tutor(&state, creature, &four_and_blue()));
+        assert_eq!(kind, "tutor_score");
+        let (kind, _, _) = creature_card_verdict(&[Black, Blue, Blue], four_and_blue(), TEXT);
+        assert_eq!(kind, "tutor_hold_for_next_draw");
+    }
+
+    /// A card with morph `{3}` and evoke `{3}{U}` is credited for its evoked
+    /// cast and not its face-down one (CR 702.37c + CR 702.74a). On a Swamp
+    /// and three Islands only the face-down cast is paid beside the tutor, so
+    /// the tutor waits; with a fourth Island the evoked cast is, so the hold
+    /// is released.
+    #[test]
+    fn a_morph_card_is_credited_for_its_face_up_alternative_only() {
+        use engine::types::mana::ManaColor::{Black, Blue};
+        use engine::types::mana::ManaCostShard;
+
+        const TEXT: &str = "Morph {3}\nEvoke {3}{U}\nWhen this creature enters, draw a card.";
+        let evoke = ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 3,
+        };
+        let (kind, state, creature) =
+            creature_card_verdict(&[Black, Blue, Blue, Blue], four_and_blue(), TEXT);
+        assert!(alternative_listed(&state, creature, &ManaCost::generic(3)));
+        assert!(alternative_listed(&state, creature, &evoke));
+        assert!(!payable_beside_tutor(&state, creature, &evoke));
+        assert_eq!(kind, "tutor_hold_for_next_draw");
+        let (kind, state, creature) =
+            creature_card_verdict(&[Black, Blue, Blue, Blue, Blue], four_and_blue(), TEXT);
+        assert!(payable_beside_tutor(&state, creature, &evoke));
+        assert!(!payable_beside_tutor(&state, creature, &four_and_blue()));
+        assert_eq!(kind, "tutor_score");
+    }
+
+    /// CR 701.57a: discover exiles from the top of the discovering player's
+    /// own library, so a castable spell that has the AI discover releases the
+    /// hold, and one that has an opponent discover does not.
+    #[test]
+    fn only_the_ais_own_discover_releases_the_hold() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::QuantityExpr;
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let with_discover = |player: TargetFilter| {
+            top_access_verdict(
+                &[ManaColor::Black, ManaColor::Red],
+                |scenario| {
+                    scenario
+                        .add_spell_to_hand(P0, "Discoverer", true)
+                        .with_ability(Effect::Discover {
+                            mana_value_limit: QuantityExpr::Fixed { value: 3 },
+                            player,
+                        })
+                        .with_mana_cost(ManaCost::Cost {
+                            shards: vec![ManaCostShard::Red],
+                            generic: 0,
+                        });
+                },
+                20,
+            )
+        };
+        assert_eq!(with_discover(TargetFilter::Controller), "tutor_score");
+        assert_eq!(
+            with_discover(TargetFilter::Opponent),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 602.2b + CR 601.2g: a permanent whose draw ability taps it ("{1},
+    /// {T}, Sacrifice this artifact: Draw a card.") cannot tap for that
+    /// ability's own {1}. Beside a Swamp that pays the {B} tutor, the hold is
+    /// kept; with an Island for the {1} too, it is released.
+    #[test]
+    fn a_draw_that_taps_its_source_is_not_paid_by_that_source() {
+        use engine::game::scenario::P0;
+        use engine::types::mana::ManaColor;
+
+        let with_stone = |lands: &[ManaColor]| {
+            top_access_verdict(
+                lands,
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Stone",
+                        "{T}: Add {C}.\n{1}, {T}, Sacrifice this artifact: Draw a card.",
+                    );
+                },
+                20,
+            )
+        };
+        assert_eq!(with_stone(&[ManaColor::Black]), "tutor_hold_for_next_draw");
+        assert_eq!(
+            with_stone(&[ManaColor::Black, ManaColor::Blue]),
+            "tutor_score"
+        );
+    }
+
+    /// CR 602.2 + CR 113.8: a draw on an opponent's permanent that the AI may
+    /// activate draws for the AI, so beside a tutor both lands pay for it
+    /// releases the hold. One Swamp pays only the tutor; a draw only its
+    /// controller may activate, or one beside an ability the AI may activate
+    /// that draws nothing, isn't the AI's to use; and the AI can't sacrifice
+    /// an opponent's permanent to draw (CR 701.21a): each keeps the hold.
+    #[test]
+    fn an_opponent_s_draw_the_ai_may_activate_releases_the_hold() {
+        use engine::game::scenario::P1;
+        use engine::types::mana::ManaColor;
+
+        const GOAT: &str = "{1}: Draw a card. Gain control of this creature and put a -1/-1 counter on it. Only your opponents may activate this ability and only as a sorcery.";
+        let with_opposing = |lands: &[ManaColor], creature: bool, text: &'static str| {
+            top_access_verdict(
+                lands,
+                |scenario| {
+                    if creature {
+                        scenario.add_creature_from_oracle(P1, "Oft-Nabbed Goat", 1, 1, text);
+                    } else {
+                        scenario.add_artifact_from_oracle(P1, "Shared Relic", text);
+                    }
+                },
+                20,
+            )
+        };
+        let both = [ManaColor::Black, ManaColor::Red];
+        assert_eq!(with_opposing(&both, true, GOAT), "tutor_score");
+        assert_eq!(
+            with_opposing(&[ManaColor::Black], true, GOAT),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_opposing(&both, false, "{1}: Draw a card."),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_opposing(
+                &both,
+                false,
+                "{1}: Draw a card.\n{1}: You gain 1 life. Any player may activate this ability."
+            ),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            with_opposing(
+                &both,
+                false,
+                "{1}: You gain 1 life. Any player may activate this ability.\n{1}: Draw a card. Any player may activate this ability."
+            ),
+            "tutor_score"
+        );
+        assert_eq!(
+            with_opposing(
+                &both,
+                false,
+                "{1}, Sacrifice this artifact: Draw a card. Any player may activate this ability."
+            ),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// A draw on the stack releases the hold when it draws the AI a card,
+    /// whoever controls it: its own draw spell, an opponent's "each player
+    /// draws", an opponent's draw aimed at it. The AI's own draw aimed at an
+    /// opponent does not.
+    #[test]
+    fn a_draw_on_the_stack_releases_the_hold_only_when_the_ai_draws() {
+        use engine::types::ability::{PlayerFilter, QuantityExpr, ResolvedAbility, TargetFilter};
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+        use engine::types::phase::Phase;
+
+        let with_draw = |controller: PlayerId,
+                         target: TargetFilter,
+                         scope: Option<PlayerFilter>,
+                         targets: Vec<TargetRef>| {
+            let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
+            let spell = create_object(
+                &mut state,
+                CardId(500),
+                controller,
+                "Draw Spell".to_string(),
+                Zone::Stack,
+            );
+            let mut ability = ResolvedAbility::new(
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 2 },
+                    target,
+                },
+                targets,
+                spell,
+                controller,
+            );
+            ability.player_scope = scope;
+            state.stack.push_back(StackEntry {
+                id: spell,
+                source_id: spell,
+                controller,
+                kind: StackEntryKind::Spell {
+                    ability: Some(Box::new(ability)),
+                    card_id: CardId(500),
+                    casting_variant: Default::default(),
+                    actual_mana_spent: 0,
+                },
+            });
+            tutor_verdict_kind(&state, tutor)
+        };
+        let (ai, opponent) = (PlayerId(0), PlayerId(1));
+        assert_eq!(
+            with_draw(ai, TargetFilter::Controller, None, Vec::new()),
+            "tutor_score",
+            "the AI's own draw spell"
+        );
+        assert_eq!(
+            with_draw(
+                opponent,
+                TargetFilter::Controller,
+                Some(PlayerFilter::All),
+                Vec::new()
+            ),
+            "tutor_score",
+            "an opponent's each-player draw"
+        );
+        assert_eq!(
+            with_draw(
+                opponent,
+                TargetFilter::Player,
+                None,
+                vec![TargetRef::Player(ai)]
+            ),
+            "tutor_score",
+            "an opponent's draw aimed at the AI"
+        );
+        assert_eq!(
+            with_draw(opponent, TargetFilter::Controller, None, Vec::new()),
+            "tutor_hold_for_next_draw",
+            "an opponent drawing for themself"
+        );
+        assert_eq!(
+            with_draw(
+                ai,
+                TargetFilter::Player,
+                None,
+                vec![TargetRef::Player(opponent)]
+            ),
+            "tutor_hold_for_next_draw",
+            "the AI's draw aimed at an opponent"
+        );
+    }
+
+    /// A draw trigger on the stack reads its recipient from the scope it
+    /// resolves for: a "that player draws" trigger on the AI's draw step
+    /// (Howling Mine's shape) draws for the scoped player, and an
+    /// opponent-relative scope never includes the AI that controls it.
+    #[test]
+    fn a_draw_trigger_on_the_stack_reads_its_scoped_recipient() {
+        use engine::types::ability::{PlayerFilter, QuantityExpr, ResolvedAbility, TargetFilter};
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+        use engine::types::phase::Phase;
+
+        let (ai, opponent) = (PlayerId(0), PlayerId(1));
+        let with_trigger = |controller: PlayerId,
+                            target: TargetFilter,
+                            scoped_player: Option<PlayerId>,
+                            scope: Option<PlayerFilter>| {
+            let (mut state, tutor) = top_tutor_board(Phase::Draw, ai, false);
+            let source = create_object(
+                &mut state,
+                CardId(500),
+                controller,
+                "Draw Engine".to_string(),
+                Zone::Battlefield,
+            );
+            let mut ability = ResolvedAbility::new(
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target,
+                },
+                Vec::new(),
+                source,
+                controller,
+            );
+            ability.scoped_player = scoped_player;
+            ability.player_scope = scope;
+            let id = ObjectId(state.next_object_id);
+            state.next_object_id += 1;
+            state.stack.push_back(StackEntry {
+                id,
+                source_id: source,
+                controller,
+                kind: StackEntryKind::TriggeredAbility {
+                    source_id: source,
+                    ability: Box::new(ability),
+                    condition: None,
+                    trigger_event: None,
+                    description: None,
+                    source_name: "Draw Engine".to_string(),
+                    subject_match_count: None,
+                    damage_total: None,
+                    die_result: None,
+                    provenance: None,
+                },
+            });
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(
+            with_trigger(opponent, TargetFilter::ScopedPlayer, Some(ai), None),
+            "tutor_score",
+            "an opponent's trigger that draws for the AI on its draw step"
+        );
+        assert_eq!(
+            with_trigger(opponent, TargetFilter::ScopedPlayer, Some(opponent), None),
+            "tutor_hold_for_next_draw",
+            "an opponent's trigger that draws for its controller"
+        );
+        assert_eq!(
+            with_trigger(
+                ai,
+                TargetFilter::Controller,
+                None,
+                Some(PlayerFilter::OpponentLostLife)
+            ),
+            "tutor_hold_for_next_draw",
+            "the AI's trigger that draws for opponents"
+        );
+    }
+
+    /// Other ways the card on top is drawn or cast this turn also release the
+    /// hold: a cycling card in hand, a permission to cast from the top of the
+    /// library, and a draw trigger still to come this turn. A trigger whose
+    /// step has passed does not.
+    #[test]
+    fn top_of_library_tutor_is_cast_when_the_card_can_be_reached_this_turn() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::phase::Phase;
+
+        let with_permanent = |phase: Phase, build: &dyn Fn(&mut GameScenario)| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(phase);
+            scenario.add_basic_land(P0, engine::types::mana::ManaColor::Black);
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Top Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::generic(1))
+                .id();
+            build(&mut scenario);
+            let state = scenario.build().state().clone();
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(
+            with_permanent(Phase::PreCombatMain, &|_| {}),
+            "tutor_hold_for_next_draw",
+            "reach guard: nothing else reaches the top card"
+        );
+        assert_eq!(
+            with_permanent(Phase::PreCombatMain, &|scenario| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, "Cycler", 2, 2, "Cycling {2}")
+                    .with_mana_cost(ManaCost::generic(5));
+            }),
+            "tutor_score",
+            "a cycling card in hand"
+        );
+        assert_eq!(
+            with_permanent(Phase::PreCombatMain, &|scenario| {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Top Caster",
+                    "You may cast spells from the top of your library.",
+                );
+            }),
+            "tutor_score",
+            "a permission to cast from the top"
+        );
+        let end_step_drawer = |scenario: &mut GameScenario| {
+            scenario.add_enchantment_from_oracle(
+                P0,
+                "End Step Drawer",
+                "At the beginning of your end step, draw a card.",
+            );
+        };
+        assert_eq!(
+            with_permanent(Phase::PreCombatMain, &end_step_drawer),
+            "tutor_score",
+            "an end-step draw trigger still to come"
+        );
+        let combat_drawer = |scenario: &mut GameScenario| {
+            scenario.add_enchantment_from_oracle(
+                P0,
+                "Combat Drawer",
+                "At the beginning of combat on your turn, draw a card.",
+            );
+        };
+        assert_eq!(
+            with_permanent(Phase::PreCombatMain, &combat_drawer),
+            "tutor_score",
+            "reach guard: a beginning-of-combat draw trigger before combat"
+        );
+        assert_eq!(
+            with_permanent(Phase::PostCombatMain, &combat_drawer),
+            "tutor_hold_for_next_draw",
+            "the beginning of combat has passed"
+        );
+    }
+
+    /// CR 702.170a + CR 702.170f: a permission to plot nonland cards from the
+    /// top of the library, as on Fblthp, Lost on the Range, reaches the
+    /// tutored card in the AI's own main phase, so Vampiric Tutor's shape is
+    /// cast there. In the AI's own end step no main phase is left, and in an
+    /// opponent's main phase whose decisions the AI makes the plot is not the
+    /// AI's own, so the hold stands in both.
+    #[test]
+    fn a_top_of_library_plot_permission_releases_the_hold_in_the_ais_main_phase() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::phase::Phase;
+
+        let verdict = |phase: Phase, active: PlayerId, plotter: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(phase);
+            scenario.add_basic_land(P0, engine::types::mana::ManaColor::Black);
+            let tutor = scenario
+                .add_spell_to_hand_from_oracle(
+                    P0,
+                    "Vampiric Tutor",
+                    true,
+                    "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+                )
+                .with_mana_cost(ManaCost::generic(1))
+                .id();
+            if plotter {
+                scenario.add_creature_from_oracle(
+                    P0,
+                    "Fblthp, Lost on the Range",
+                    1,
+                    1,
+                    "The top card of your library has plot. The plot cost is equal to its mana cost.\nYou may plot nonland cards from the top of your library.",
+                );
+            }
+            let mut state = scenario.build().state().clone();
+            assert_eq!(
+                state
+                    .battlefield
+                    .iter()
+                    .filter_map(|id| state.objects.get(id))
+                    .flat_map(|obj| obj.static_definitions.iter_unchecked())
+                    .any(|definition| matches!(
+                        definition.mode,
+                        StaticMode::TopOfLibraryPlotPermission
+                    )),
+                plotter,
+                "the permission parses"
+            );
+            state.active_player = active;
+            state.turn_decision_controller = Some(P0);
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(
+            verdict(Phase::PreCombatMain, PlayerId(0), false),
+            "tutor_hold_for_next_draw",
+            "reach guard: nothing else reaches the top card"
+        );
+        assert_eq!(
+            verdict(Phase::PreCombatMain, PlayerId(0), true),
+            "tutor_score"
+        );
+        assert_eq!(
+            verdict(Phase::End, PlayerId(0), true),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            verdict(Phase::PreCombatMain, PlayerId(1), true),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 601.3 + CR 702.34a: a draw sorcery in the graveyard with
+    /// "Flashback—{1}{U}, Pay 3 life" is castable from there at its flashback
+    /// cost (CR 601.2f), so beside a Swamp for the {B} tutor and two Islands
+    /// for the {1}{U} it releases the hold. It is kept with one Island, at 2
+    /// life (CR 118.3 + CR 119.4: 3 life can't be paid), and when the card has
+    /// no flashback.
+    #[test]
+    fn a_flashback_draw_in_the_graveyard_releases_the_hold() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::{AbilityCost, QuantityExpr};
+        use engine::types::keywords::FlashbackCost;
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let with_draw_in_graveyard = |islands: usize, life: i32, flashback: bool| {
+            let mut lands = vec![ManaColor::Black];
+            lands.extend(std::iter::repeat_n(ManaColor::Blue, islands));
+            top_access_verdict(
+                &lands,
+                |scenario| {
+                    let mut card = scenario.add_spell_to_graveyard(P0, "Recall", false);
+                    card.with_ability(Effect::Draw {
+                        count: QuantityExpr::Fixed { value: 2 },
+                        target: TargetFilter::Controller,
+                    })
+                    .with_mana_cost(ManaCost::Cost {
+                        shards: vec![ManaCostShard::Blue],
+                        generic: 3,
+                    });
+                    if flashback {
+                        card.with_keyword(Keyword::Flashback(FlashbackCost::NonMana(
+                            AbilityCost::Composite {
+                                costs: vec![
+                                    AbilityCost::Mana {
+                                        cost: ManaCost::Cost {
+                                            shards: vec![ManaCostShard::Blue],
+                                            generic: 1,
+                                        },
+                                    },
+                                    AbilityCost::PayLife {
+                                        amount: QuantityExpr::Fixed { value: 3 },
+                                    },
+                                ],
+                            },
+                        )));
+                    }
+                },
+                life,
+            )
+        };
+        assert_eq!(with_draw_in_graveyard(2, 20, true), "tutor_score");
+        assert_eq!(
+            with_draw_in_graveyard(1, 20, true),
+            "tutor_hold_for_next_draw",
+            "one Island can't pay the {{1}}{{U}} flashback beside the tutor"
+        );
+        assert_eq!(
+            with_draw_in_graveyard(2, 2, true),
+            "tutor_hold_for_next_draw",
+            "2 life can't pay the flashback's 3 life"
+        );
+        assert_eq!(
+            with_draw_in_graveyard(2, 20, false),
+            "tutor_hold_for_next_draw",
+            "without flashback the card can't be cast from the graveyard"
+        );
+    }
+
+    /// The top tutor on a Swamp in `phase` of the AI's turn, beside a 3/3
+    /// creature with `oracle`, the state then changed by `adjust` (given the
+    /// creature).
+    fn creature_board_verdict(
+        phase: engine::types::phase::Phase,
+        oracle: &str,
+        adjust: impl FnOnce(&mut GameState, ObjectId),
+    ) -> &'static str {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        let raider = scenario
+            .add_creature_from_oracle(P0, "Raider", 3, 3, oracle)
+            .id();
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        adjust(&mut state, raider);
+        tutor_verdict_kind(&state, tutor)
+    }
+
+    /// CR 508.3a + CR 608.2c: "whenever this creature attacks, exile the top
+    /// card of each player's library, then you may cast any number of spells
+    /// from among those cards" exiles the AI's own top card too and casts it
+    /// while the trigger resolves, so before combat, with the creature ready
+    /// to attack, it reaches the tutored card and the hold is released. It is
+    /// kept after combat (CR 508.1), when the creature is tapped or arrived
+    /// this turn without haste (CR 508.1a + CR 302.6), and when only each
+    /// opponent's library is exiled.
+    #[test]
+    fn an_attack_trigger_that_casts_the_exiled_top_card_releases_the_hold() {
+        use engine::types::phase::Phase;
+
+        const EACH_PLAYER: &str = "Whenever this creature attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        const EACH_OPPONENT: &str = "Whenever this creature attacks, exile the top card of each opponent's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |_, _| {}),
+            "tutor_score"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PostCombatMain, EACH_PLAYER, |_, _| {}),
+            "tutor_hold_for_next_draw",
+            "attackers have been declared"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |state, raider| {
+                state.objects.get_mut(&raider).unwrap().tapped = true;
+            }),
+            "tutor_hold_for_next_draw",
+            "a tapped creature can't attack"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_PLAYER, |state, raider| {
+                state.objects.get_mut(&raider).unwrap().summoning_sick = true;
+            }),
+            "tutor_hold_for_next_draw",
+            "a creature that arrived this turn can't attack"
+        );
+        assert_eq!(
+            creature_board_verdict(Phase::PreCombatMain, EACH_OPPONENT, |_, _| {}),
+            "tutor_hold_for_next_draw",
+            "only the opponents' libraries are exiled"
+        );
+    }
+
+    /// CR 500.8 + CR 508.1: an extra combat phase still to come this turn
+    /// lets the creature attack after the first combat, so the hold is
+    /// released in the postcombat main phase. "Whenever this creature
+    /// attacks" reads the creature itself: tapped, it keeps the hold beside
+    /// another creature of the AI's that could attack. "Whenever a creature
+    /// you control attacks" reads that other creature, so the same board
+    /// releases the hold.
+    #[test]
+    fn an_attack_trigger_reads_extra_combats_and_its_own_creature() {
+        use engine::types::game_state::ExtraPhase;
+        use engine::types::identifiers::ExtraPhaseId;
+        use engine::types::phase::{Phase, PhaseGroup, TurnSegment};
+
+        const EACH_PLAYER: &str = "Whenever this creature attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        const ANY_ATTACKER: &str = "Whenever a creature you control attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        let tapped_beside_a_ready_creature = |state: &mut GameState, raider: ObjectId| {
+            state.objects.get_mut(&raider).unwrap().tapped = true;
+            let other = create_object(
+                state,
+                CardId(900),
+                PlayerId(0),
+                "Other".to_string(),
+                Zone::Battlefield,
+            );
+            let other = state.objects.get_mut(&other).unwrap();
+            other.card_types.core_types.push(CoreType::Creature);
+            other.summoning_sick = false;
+        };
+        assert_eq!(
+            creature_board_verdict(Phase::PostCombatMain, EACH_PLAYER, |state, _| {
+                state.extra_phases.push(ExtraPhase {
+                    anchor: Phase::PostCombatMain,
+                    segment: TurnSegment::Phase(PhaseGroup::Combat),
+                    attacker_restriction: None,
+                    attacker_restriction_source: None,
+                    id: ExtraPhaseId::default(),
+                });
+            }),
+            "tutor_score"
+        );
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PreCombatMain,
+                EACH_PLAYER,
+                tapped_beside_a_ready_creature
+            ),
+            "tutor_hold_for_next_draw",
+            "the attacking creature is tapped"
+        );
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PreCombatMain,
+                ANY_ATTACKER,
+                tapped_beside_a_ready_creature
+            ),
+            "tutor_score",
+            "another creature of the AI's can attack"
+        );
+    }
+
+    /// A postcombat board the hold otherwise keeps is not scanned when more
+    /// than 256 permanents are on the battlefield, or more than 1024 objects
+    /// in the game: the hold stands down.
+    #[test]
+    fn a_state_too_large_to_scan_stands_the_hold_down() {
+        use engine::types::phase::Phase;
+
+        const EACH_PLAYER: &str = "Whenever this creature attacks, exile the top card of each player's library, then you may cast any number of spells from among those cards without paying their mana costs.";
+        let crowded = |zone: Zone, count: u64| {
+            move |state: &mut GameState, _: ObjectId| {
+                for index in 0..count {
+                    create_object(
+                        state,
+                        CardId(10_000 + index),
+                        PlayerId(1),
+                        format!("Filler {index}"),
+                        zone,
+                    );
+                }
+            }
+        };
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PostCombatMain,
+                EACH_PLAYER,
+                crowded(Zone::Battlefield, 200)
+            ),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PostCombatMain,
+                EACH_PLAYER,
+                crowded(Zone::Battlefield, 260)
+            ),
+            "tutor_score"
+        );
+        assert_eq!(
+            creature_board_verdict(
+                Phase::PostCombatMain,
+                EACH_PLAYER,
+                crowded(Zone::Graveyard, 1100)
+            ),
+            "tutor_score"
+        );
+    }
+
+    /// The top tutor on a Swamp in the AI's precombat main phase beside
+    /// `count` `{U}` instants that draw a card, none payable beside it. Each
+    /// is probed for payment; past sixteen probes the hold stands down.
+    fn unpayable_draws_verdict(count: usize) -> &'static str {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        for index in 0..count {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, &format!("Draw {index}"), true, "Draw a card.")
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 0,
+                });
+        }
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        let started = std::time::Instant::now();
+        let kind = tutor_verdict_kind(&state, tutor);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "bounded: {:?}",
+            started.elapsed()
+        );
+        kind
+    }
+
+    /// CR 601.2h: ten `{U}` draw instants on two Swamps are each probed and
+    /// none pays, so the hold stands; forty, within the scan limit, run past
+    /// the probe budget, and the hold stands down.
+    #[test]
+    fn unpayable_draws_are_probed_within_a_budget() {
+        assert_eq!(unpayable_draws_verdict(10), "tutor_hold_for_next_draw");
+        assert_eq!(unpayable_draws_verdict(40), "tutor_score");
+    }
+
+    /// The top tutor on a Swamp in the AI's precombat main phase, with the
+    /// morph cards `add` puts in hand, read with `offers` copies of its own
+    /// cast offered, and how many state copies the verdict made.
+    fn crowded_hand_verdict(
+        add: impl FnOnce(&mut engine::game::scenario::GameScenario) -> Vec<ObjectId>,
+        offers: usize,
+    ) -> (&'static str, u32) {
+        crowded_hand_verdict_after(add, offers, |_| {})
+    }
+
+    /// [`crowded_hand_verdict`] with `adjust` applied to the built state.
+    fn crowded_hand_verdict_after(
+        add: impl FnOnce(&mut engine::game::scenario::GameScenario) -> Vec<ObjectId>,
+        offers: usize,
+        adjust: impl FnOnce(&mut GameState),
+    ) -> (&'static str, u32) {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Top Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        let morphs = add(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        adjust(&mut state);
+        assert!(
+            morphs
+                .iter()
+                .all(|id| state.objects[id].has_keyword_kind(KeywordKind::Morph)),
+            "reach guard: morph parses"
+        );
+        let action = GameAction::CastSpell {
+            object_id: tutor,
+            card_id: state.objects[&tutor].card_id,
+            targets: Vec::new(),
+            payment_mode: CastPaymentMode::Auto,
+        };
+        let candidate = CandidateAction {
+            action: action.clone(),
+            metadata: ActionMetadata::for_actor(Some(PlayerId(0)), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority {
+                player: PlayerId(0),
+            },
+            candidates: vec![candidate.clone(); offers],
+        };
+        let config = AiConfig::default();
+        let context = crate::context::AiContext::empty(&config.weights);
+        let before = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get);
+        let started = std::time::Instant::now();
+        let verdict = TutorPolicy.verdict(&PolicyContext {
+            state: &state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: PlayerId(0),
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "bounded: {:?}",
+            started.elapsed()
+        );
+        let copies = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get) - before;
+        let kind = match verdict {
+            PolicyVerdict::Score { reason, .. } | PolicyVerdict::Reject { reason } => reason.kind,
+        };
+        (kind, copies)
+    }
+
+    /// Forty morph creatures in hand with no way to reach the top card (an
+    /// enters trigger that gains life) are
+    /// passed over before their casts are asked for, so the hold stands
+    /// without a state copy. Ten morph creatures that draw on entering, the
+    /// lands paying for none of them, need a copy each to tell their face-down
+    /// cast from a face-up one; past four copies the hold stands down. More
+    /// than 128 cards to scan, or more than 256 offers, stand it down with no
+    /// copy.
+    #[test]
+    fn a_crowded_hand_is_weighed_within_bounds() {
+        use engine::game::scenario::P0;
+
+        const GAIN: &str = "Morph {3}\nWhen this creature enters, you gain 1 life.";
+        let morphs = |count: usize, oracle: &'static str| {
+            move |scenario: &mut engine::game::scenario::GameScenario| {
+                (0..count)
+                    .map(|index| {
+                        scenario
+                            .add_creature_to_hand_from_oracle(
+                                P0,
+                                &format!("Morph {index}"),
+                                2,
+                                2,
+                                oracle,
+                            )
+                            .with_mana_cost(ManaCost::generic(9))
+                            .id()
+                    })
+                    .collect()
+            }
+        };
+        assert_eq!(
+            crowded_hand_verdict(morphs(40, GAIN), 1),
+            ("tutor_hold_for_next_draw", 0)
+        );
+        assert_eq!(
+            crowded_hand_verdict(
+                morphs(10, "Morph {3}\nWhen this creature enters, draw a card."),
+                1
+            ),
+            ("tutor_score", MAX_TUTOR_STATE_CLONES)
+        );
+        assert_eq!(
+            crowded_hand_verdict(morphs(130, GAIN), 1),
+            ("tutor_score", 0)
+        );
+        assert_eq!(
+            crowded_hand_verdict(morphs(2, GAIN), MAX_TUTOR_HOLD_CANDIDATES + 1),
+            ("tutor_score", 0)
+        );
+    }
+
+    /// The ten morph creatures that draw on entering need state copies, but
+    /// beside more than 256 delayed triggers, with few objects in the game,
+    /// the state is too large to scan or copy, and the hold stands down
+    /// with no copy.
+    #[test]
+    fn a_state_with_too_many_delayed_triggers_stands_the_hold_down_uncopied() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::{DelayedTriggerCondition, QuantityExpr};
+        use engine::types::phase::Phase;
+
+        let morphs = |scenario: &mut engine::game::scenario::GameScenario| {
+            (0..10)
+                .map(|index| {
+                    scenario
+                        .add_creature_to_hand_from_oracle(
+                            P0,
+                            &format!("Morph {index}"),
+                            2,
+                            2,
+                            "Morph {3}\nWhen this creature enters, draw a card.",
+                        )
+                        .with_mana_cost(ManaCost::generic(9))
+                        .id()
+                })
+                .collect()
+        };
+        let crowd_delayed_triggers = |state: &mut GameState| {
+            let source = state.battlefield[0];
+            let draw = AbilityDefinition::new(
+                AbilityKind::Spell,
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                },
+            );
+            for _ in 0..=super::super::ritual_sink::MAX_DELAYED_TRIGGER_SCAN {
+                let resolved =
+                    engine::game::ability_utils::build_resolved_from_def(&draw, source, P0);
+                state.delayed_triggers.push(DelayedTrigger::new(
+                    DelayedTriggerCondition::AtNextPhase { phase: Phase::End },
+                    Box::new(resolved),
+                    P0,
+                    source,
+                    false,
+                ));
+            }
+            assert!(state.objects.len() < 64, "few objects");
+        };
+        assert_eq!(
+            crowded_hand_verdict_after(morphs, 1, crowd_delayed_triggers),
+            ("tutor_score", 0)
+        );
+    }
+
+    /// CR 603.6a + CR 701.20a: a `{G}{U}` creature with "When this creature
+    /// enters, reveal the top card of your library. If it's a land card, put
+    /// it onto the battlefield. Otherwise, put that card into your hand."
+    /// gets the top card either way. On a Swamp, a Forest and an Island it is
+    /// paid beside the tutor, so the hold is released; on a Swamp and a
+    /// Forest it isn't, so the tutor waits.
+    #[test]
+    fn a_castable_creature_that_reveals_and_keeps_the_top_card_releases_the_hold() {
+        use engine::types::mana::ManaColor::{Black, Blue, Green};
+        use engine::types::mana::ManaCostShard;
+
+        const REVEALS: &str = "When this creature enters, reveal the top card of your library. If it's a land card, put it onto the battlefield. Otherwise, put that card into your hand.";
+        let verdict = |lands: &[engine::types::mana::ManaColor]| {
+            let cost = ManaCost::Cost {
+                shards: vec![ManaCostShard::Green, ManaCostShard::Blue],
+                generic: 0,
+            };
+            creature_card_verdict(lands, cost, REVEALS).0
+        };
+        assert_eq!(verdict(&[Black, Green, Blue]), "tutor_score");
+        assert_eq!(verdict(&[Black, Green]), "tutor_hold_for_next_draw");
+    }
+
+    /// An effect from its JSON form, as the card data writes it.
+    fn effect(json: serde_json::Value) -> Effect {
+        serde_json::from_value(json).expect("reach guard: an effect")
+    }
+
+    /// A spell ability doing `first`, then `then` in its chain.
+    fn chain(first: Effect, then: Option<AbilityDefinition>) -> AbilityDefinition {
+        let mut ability = AbilityDefinition::new(AbilityKind::Spell, first);
+        ability.sub_ability = then.map(Box::new);
+        ability
+    }
+
+    fn reveal_top(player: &str) -> Effect {
+        effect(serde_json::json!({"type": "RevealTop", "player": {"type": player}, "count": 1}))
+    }
+
+    fn move_shown_card(origin: Option<&str>, destination: &str) -> AbilityDefinition {
+        AbilityDefinition::new(
+            AbilityKind::Spell,
+            effect(serde_json::json!({
+                "type": "ChangeZone",
+                "origin": origin,
+                "destination": destination,
+                "target": {"type": "ParentTarget"},
+            })),
+        )
+    }
+
+    fn reaches(ability: &AbilityDefinition) -> bool {
+        ability_reaches_top_card(ability, PlayerId(0))
+    }
+
+    /// CR 701.20a + CR 608.2c: a reveal of the AI's top card that a later
+    /// instruction, or its "otherwise" branch, puts into hand or onto the
+    /// battlefield reaches it. A reveal alone, one the chain puts on the
+    /// bottom or that mills a card, and a reveal of another player's library
+    /// don't.
+    #[test]
+    fn a_reveal_reaches_the_top_card_only_when_the_chain_keeps_it() {
+        assert!(reaches(&chain(
+            reveal_top("Controller"),
+            Some(move_shown_card(None, "Hand"))
+        )));
+        let mut branches = move_shown_card(None, "Graveyard");
+        branches.else_ability = Some(Box::new(move_shown_card(None, "Hand")));
+        assert!(reaches(&chain(reveal_top("Controller"), Some(branches))));
+
+        assert!(!reaches(&chain(reveal_top("Controller"), None)));
+        assert!(!reaches(&chain(
+            reveal_top("Controller"),
+            Some(move_shown_card(Some("Library"), "Library"))
+        )));
+        let mill = AbilityDefinition::new(
+            AbilityKind::Spell,
+            effect(serde_json::json!({
+                "type": "Mill",
+                "count": {"type": "Fixed", "value": 1},
+                "target": {"type": "Controller"},
+                "destination": "Graveyard",
+            })),
+        );
+        assert!(!reaches(&chain(reveal_top("Controller"), Some(mill))));
+        assert!(!reaches(&chain(
+            reveal_top("Opponent"),
+            Some(move_shown_card(None, "Hand"))
+        )));
+    }
+
+    fn dig(destination: Option<&str>, keep: u32) -> Effect {
+        effect(serde_json::json!({
+            "type": "Dig",
+            "player": {"type": "Controller"},
+            "count": {"type": "Fixed", "value": 2},
+            "destination": destination,
+            "keep_count": keep,
+        }))
+    }
+
+    /// A look at the top cards with no destination reaches the top card when
+    /// the chain puts what it shows into hand or onto the battlefield: one
+    /// that keeps some leaves them in place for the chain to move, and one
+    /// that keeps none, a look or reveal whose count may vary, leaves every
+    /// card it shows for the chain to place. A look alone doesn't, and
+    /// neither does one that puts what it keeps into hand and keeps none.
+    #[test]
+    fn a_look_reaches_the_top_card_when_its_kept_cards_are_moved() {
+        assert!(reaches(&chain(
+            dig(None, 1),
+            Some(move_shown_card(None, "Battlefield"))
+        )));
+        assert!(!reaches(&chain(dig(None, 1), None)));
+        assert!(reaches(&chain(
+            dig(None, 0),
+            Some(move_shown_card(None, "Hand"))
+        )));
+        assert!(!reaches(&chain(dig(None, 0), None)));
+        assert!(reaches(&chain(dig(Some("Hand"), 1), None)));
+        assert!(!reaches(&chain(dig(Some("Hand"), 0), None)));
+    }
+
+    /// CR 701.40a + CR 701.62a + CR 701.58a: manifesting, manifesting dread
+    /// or cloaking the top card of the AI's library puts it onto the
+    /// battlefield. Manifesting another card, or another player's top card,
+    /// doesn't reach the AI's.
+    #[test]
+    fn manifesting_or_cloaking_the_top_card_reaches_it() {
+        let face_down = |kind: &str, target: &str, object_source: Option<serde_json::Value>| {
+            chain(
+                effect(serde_json::json!({
+                    "type": kind,
+                    "target": {"type": target},
+                    "count": {"type": "Fixed", "value": 1},
+                    "object_source": object_source,
+                })),
+                None,
+            )
+        };
+        assert!(reaches(&face_down("Manifest", "Controller", None)));
+        assert!(reaches(&face_down("Cloak", "Controller", None)));
+        assert!(reaches(&chain(
+            effect(serde_json::json!({"type": "ManifestDread"})),
+            None
+        )));
+        assert!(!reaches(&face_down("Manifest", "Opponent", None)));
+        assert!(!reaches(&face_down(
+            "Cloak",
+            "Controller",
+            Some(serde_json::json!({"type": "SelfRef"}))
+        )));
+    }
+
+    /// A move from the AI's library into its hand reaches the top card; the
+    /// same move after a search of the library is a tutor's and doesn't.
+    #[test]
+    fn a_move_from_the_library_reaches_the_top_card_unless_it_follows_a_search() {
+        let take = move_shown_card(Some("Library"), "Hand");
+        assert!(reaches(&chain(
+            effect(serde_json::json!({
+                "type": "ChangeZone",
+                "origin": "Library",
+                "destination": "Hand",
+                "target": {"type": "Any"},
+            })),
+            None
+        )));
+        let search = effect(serde_json::json!({
+            "type": "SearchLibrary",
+            "filter": {"type": "Any"},
+        }));
+        assert!(!reaches(&chain(search, Some(take))));
+    }
+
+    const GLIMPSE_OF_NATURE_TEXT: &str =
+        "Whenever you cast a creature spell this turn, draw a card.";
+
+    /// The tutor verdict for Vampiric Tutor's shape, `{B}`, on one Swamp at
+    /// `phase` of the AI's turn, beside the cards `build` adds, once
+    /// `adjust` has changed the built state.
+    fn one_swamp_tutor_verdict(
+        phase: engine::types::phase::Phase,
+        build: impl FnOnce(&mut engine::game::scenario::GameScenario),
+        adjust: impl FnOnce(&mut GameState),
+    ) -> &'static str {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_basic_land(P0, ManaColor::Black);
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Vampiric Tutor",
+                true,
+                "Search your library for a card, then shuffle and put that card on top. You lose 2 life.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id();
+        build(&mut scenario);
+        let mut state = scenario.build().state().clone();
+        adjust(&mut state);
+        tutor_verdict_kind(&state, tutor)
+    }
+
+    /// Installs, as the AI's, a delayed trigger waiting on `condition` that
+    /// resolves `source`'s first ability, or, with no condition, the delayed
+    /// trigger that ability creates.
+    fn install_delayed_trigger(
+        state: &mut GameState,
+        source: ObjectId,
+        condition: Option<DelayedTriggerCondition>,
+    ) {
+        let ability = state.objects[&source].abilities[0].clone();
+        let (condition, effect) = match (condition, ability.effect.as_ref()) {
+            (Some(condition), _) => (condition, Box::new(ability)),
+            (
+                None,
+                Effect::CreateDelayedTrigger {
+                    condition, effect, ..
+                },
+            ) => (condition.clone(), effect.clone()),
+            (None, _) => panic!("reach guard: the spell creates a delayed trigger"),
+        };
+        let resolved =
+            engine::game::ability_utils::build_resolved_from_def(&effect, source, PlayerId(0));
+        state.delayed_triggers.push(DelayedTrigger::new(
+            condition,
+            Box::new(resolved),
+            PlayerId(0),
+            source,
+            false,
+        ));
+    }
+
+    /// The verdict with Glimpse of Nature's delayed trigger installed for
+    /// the AI, beside the creature cards `creatures` adds to its hand.
+    fn glimpse_verdict(
+        creatures: impl FnOnce(&mut engine::game::scenario::GameScenario),
+    ) -> &'static str {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        let glimpse = std::cell::Cell::new(None);
+        one_swamp_tutor_verdict(
+            Phase::PreCombatMain,
+            |scenario| {
+                glimpse.set(Some(
+                    scenario
+                        .add_spell_to_graveyard(P0, "Glimpse of Nature", false)
+                        .from_oracle_text(GLIMPSE_OF_NATURE_TEXT)
+                        .id(),
+                ));
+                creatures(scenario);
+            },
+            |state| install_delayed_trigger(state, glimpse.get().unwrap(), None),
+        )
+    }
+
+    /// CR 603.7a + CR 601.2i: Glimpse of Nature's delayed trigger draws on
+    /// each creature spell the AI casts this turn. Memnite, `{0}`, is cast
+    /// beside the tutor on one Swamp, so the tutored card is drawn and the
+    /// hold is released. With no creature spell, or only a `{1}` one the
+    /// Swamp can't pay beside the tutor, nothing sets it off and the tutor
+    /// waits; its own cast is no creature spell.
+    #[test]
+    fn a_delayed_cast_draw_releases_the_hold_only_with_a_castable_spell() {
+        use engine::game::scenario::P0;
+
+        assert_eq!(
+            glimpse_verdict(|scenario| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, "Memnite", 1, 1, "")
+                    .with_mana_cost(ManaCost::generic(0));
+            }),
+            "tutor_score"
+        );
+        assert_eq!(glimpse_verdict(|_| {}), "tutor_hold_for_next_draw");
+        assert_eq!(
+            glimpse_verdict(|scenario| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, "Bear Cub", 2, 2, "")
+                    .with_mana_cost(ManaCost::generic(1));
+            }),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 603.2 + CR 603.3: a creature-spell draw trigger on the battlefield
+    /// is set off the same way: by Memnite, and not by the tutor alone.
+    #[test]
+    fn a_cast_draw_trigger_needs_another_castable_spell() {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        let verdict = |memnite: bool| {
+            one_swamp_tutor_verdict(
+                Phase::PreCombatMain,
+                |scenario| {
+                    scenario.add_enchantment_from_oracle(
+                        P0,
+                        "Creature Drawer",
+                        "Whenever you cast a creature spell, draw a card.",
+                    );
+                    if memnite {
+                        scenario
+                            .add_creature_to_hand_from_oracle(P0, "Memnite", 1, 1, "")
+                            .with_mana_cost(ManaCost::generic(0));
+                    }
+                },
+                |_| {},
+            )
+        };
+        assert_eq!(verdict(true), "tutor_score");
+        assert_eq!(verdict(false), "tutor_hold_for_next_draw");
+    }
+
+    /// CR 603.7a + CR 500.1: a delayed draw at the next end step releases
+    /// the hold before the end step and not during it; a delayed life gain
+    /// there gets no card and keeps it.
+    #[test]
+    fn a_delayed_end_step_draw_releases_the_hold_before_the_end_step() {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        let verdict = |phase: Phase, text: &str| {
+            let drawer = std::cell::Cell::new(None);
+            one_swamp_tutor_verdict(
+                phase,
+                |scenario| {
+                    drawer.set(Some(
+                        scenario
+                            .add_spell_to_graveyard(P0, "Later Effect", false)
+                            .from_oracle_text(text)
+                            .id(),
+                    ));
+                },
+                |state| {
+                    install_delayed_trigger(
+                        state,
+                        drawer.get().unwrap(),
+                        Some(DelayedTriggerCondition::AtNextPhase { phase: Phase::End }),
+                    )
+                },
+            )
+        };
+        assert_eq!(verdict(Phase::PreCombatMain, "Draw a card."), "tutor_score");
+        assert_eq!(
+            verdict(Phase::End, "Draw a card."),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            verdict(Phase::PreCombatMain, "You gain 1 life."),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// The verdict with a permanent of `controller`'s with `text` moved to
+    /// the command zone, an emblem when `is_emblem`.
+    fn command_zone_verdict(controller: PlayerId, is_emblem: bool, text: &str) -> &'static str {
+        use engine::types::phase::Phase;
+
+        let moved = std::cell::Cell::new(None);
+        one_swamp_tutor_verdict(
+            Phase::PreCombatMain,
+            |scenario| {
+                moved.set(Some(
+                    scenario
+                        .add_enchantment_from_oracle(controller, "Lasting Boon", text)
+                        .id(),
+                ));
+            },
+            |state| {
+                let moved = moved.get().unwrap();
+                state.battlefield.retain(|id| *id != moved);
+                state.command_zone.push_back(moved);
+                let obj = state.objects.get_mut(&moved).unwrap();
+                obj.zone = Zone::Command;
+                obj.is_emblem = is_emblem;
+            },
+        )
+    }
+
+    /// CR 114.4: an emblem of the AI's with a draw trigger still to come
+    /// this turn, or a permission to cast from the top of the library,
+    /// releases the hold. Another player's emblem, or an object of the AI's
+    /// there that is no emblem and states no command-zone function
+    /// (CR 113.6b), doesn't.
+    #[test]
+    fn an_emblem_that_reaches_the_top_card_releases_the_hold() {
+        const END_STEP_DRAW: &str = "At the beginning of your end step, draw a card.";
+        const TOP_CASTS: &str = "You may cast spells from the top of your library.";
+        assert_eq!(
+            command_zone_verdict(PlayerId(0), true, END_STEP_DRAW),
+            "tutor_score"
+        );
+        assert_eq!(
+            command_zone_verdict(PlayerId(0), true, TOP_CASTS),
+            "tutor_score"
+        );
+        assert_eq!(
+            command_zone_verdict(PlayerId(1), true, END_STEP_DRAW),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            command_zone_verdict(PlayerId(0), false, END_STEP_DRAW),
+            "tutor_hold_for_next_draw"
+        );
+        assert_eq!(
+            command_zone_verdict(PlayerId(0), false, TOP_CASTS),
+            "tutor_hold_for_next_draw"
         );
     }
 }
