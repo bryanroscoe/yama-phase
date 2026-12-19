@@ -128,7 +128,7 @@ use engine::types::player::PlayerId;
 use engine::types::replacements::ReplacementEvent;
 use engine::types::resolution::ResolutionFrame;
 use engine::types::triggers::{trigger_mode_observes_mana_event, TriggerMode};
-use engine::types::zones::{ExileCostSourceZone, Zone};
+use engine::types::zones::{EtbTapState, ExileCostSourceZone, Zone};
 use engine::util::Deadline;
 
 use crate::combat_ai;
@@ -167,6 +167,10 @@ const STAGES: usize = 6;
 
 /// Answers tried at one of the seat's prompts.
 const PROMPT_BRANCHES: usize = 5;
+
+/// Lands a line may crack for another land before it holds a resource
+/// ([`fetches_a_land`]): the mana a combo's casts are short of.
+const FETCHES_BEFORE_A_RESOURCE: usize = 2;
 
 /// Repetitions taken from an offer that makes an unbounded resource, for each
 /// point of life the opponents have between them: enough mana to pay an X spell
@@ -2854,6 +2858,14 @@ impl Search<'_> {
                         match (piece(*source_id), holds_resource) {
                             (true, _) => AnswerRank::Piece,
                             (false, true) => AnswerRank::Last,
+                            // A land cracked for another land may make the
+                            // colour the named cards' casts are short of.
+                            (false, false)
+                                if fetches_a_land(state, &action)
+                                    && fetched_lands(state, path) < FETCHES_BEFORE_A_RESOURCE =>
+                            {
+                                AnswerRank::Last
+                            }
                             (false, false) => return None,
                         }
                     }
@@ -3274,6 +3286,56 @@ impl Search<'_> {
         path.rewind(mark);
         false
     }
+}
+
+/// CR 701.23a: whether `action` activates an ability of a land whose effect
+/// searches its controller's own library and puts the card it found onto the
+/// battlefield untapped (a fetch land), so the found land can be tapped for
+/// mana this turn.
+fn fetches_a_land(state: &GameState, action: &GameAction) -> bool {
+    let GameAction::ActivateAbility {
+        source_id,
+        ability_index,
+        ..
+    } = action
+    else {
+        return false;
+    };
+    let Some(source) = state.objects.get(source_id) else {
+        return false;
+    };
+    let Some(ability) = source.abilities.get(*ability_index) else {
+        return false;
+    };
+    let effects = crate::ability_chain::collect_chain_effects(ability);
+    source.card_types.core_types.contains(&CoreType::Land)
+        && effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::SearchLibrary {
+                    target_player: None | Some(TargetFilter::Controller),
+                    ..
+                }
+            )
+        })
+        && effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::ChangeZone {
+                    destination: Zone::Battlefield,
+                    enter_tapped,
+                    ..
+                } if *enter_tapped != EtbTapState::Tapped
+            )
+        })
+}
+
+/// The lands `path` has cracked for another land ([`fetches_a_land`]).
+fn fetched_lands(state: &GameState, path: &Path) -> usize {
+    path.steps
+        .iter()
+        .filter(|step| fetches_a_land(state, &step.action))
+        .count()
 }
 
 /// The mana `player` still owes for the spell it is paying for at a mana
@@ -4218,11 +4280,89 @@ mod tests {
     }
 
     const PACT_AND_ORACLE: [&str; 2] = ["Thassa's Oracle", "Tainted Pact"];
-
     fn distinct_names(count: usize) -> Vec<String> {
         (1..=count)
             .map(|n| format!("Library Card {n:02}"))
             .collect()
+    }
+
+    /// P0 in its first main phase with Thassa's Oracle and Tainted Pact in
+    /// hand and `lands` untapped on the battlefield, over a library of ten
+    /// distinct names and then `bottom`; the card database attached and every
+    /// seat's deck list registered (CR 401.1).
+    fn oracle_pact_lands(lands: &[&str], bottom: &[&str]) -> GameState {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let names = distinct_names(10);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        scenario.with_library_top(P0, &library);
+        scenario.with_library_top(engine::game::scenario::P1, &["Wastes"; 30]);
+        for name in PACT_AND_ORACLE {
+            scenario.add_real_card(P0, name, Zone::Hand, db);
+        }
+        for name in lands {
+            scenario.add_real_card(P0, name, Zone::Battlefield, db);
+        }
+        for name in bottom {
+            scenario.add_real_card(P0, name, Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.all_card_names = db.card_names();
+        state.card_db = Some(crate::test_support::shared_integration_card_db_handle());
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        // A land that enters tapped unless a condition holds (Dragonskull
+        // Summit) is set out untapped, as though it had been played earlier.
+        for id in state.battlefield.clone() {
+            state
+                .objects
+                .get_mut(&id)
+                .expect("on the battlefield")
+                .tapped = false;
+        }
+        state
+    }
+
+    /// CR 701.23a + CR 106.1: Thassa's Oracle ({U}{U}) and Tainted Pact
+    /// ({1}{B}) in hand beside Spirebluff Canal, a Mountain, Dragonskull
+    /// Summit and an uncracked Flooded Strand, Tropical Island in the library:
+    /// the lands out make one blue, so the Oracle is cast only once the Strand
+    /// is cracked for the Island. The line cracks it before it holds anything,
+    /// then walks the library with the Pact and wins with the Oracle. With the
+    /// Island out already, the line needs no fetch.
+    #[test]
+    fn a_line_cracks_a_fetch_land_for_the_colour_its_pieces_are_short_of() {
+        let lands = ["Spirebluff Canal", "Mountain", "Dragonskull Summit"];
+        let fetch = |state: &GameState, steps: &[LineStep]| {
+            steps
+                .iter()
+                .filter(|step| fetches_a_land(state, &step.action))
+                .count()
+        };
+        let mut uncracked = lands.to_vec();
+        uncracked.push("Flooded Strand");
+        let state = oracle_pact_lands(&uncracked, &["Tropical Island"]);
+        let (outcome, _) = search(&state, &PACT_AND_ORACLE);
+        let SearchOutcome::Found(steps) = &outcome else {
+            panic!("no line through the Strand");
+        };
+        assert_eq!(fetch(&state, steps), 1, "the line cracked the Strand");
+        assert!(matches!(
+            replayed(state.clone(), steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
+
+        let mut fetched = lands.to_vec();
+        fetched.push("Tropical Island");
+        let state = oracle_pact_lands(&fetched, &[]);
+        let (outcome, _) = search(&state, &PACT_AND_ORACLE);
+        let SearchOutcome::Found(steps) = &outcome else {
+            panic!("control: no line with the Island out");
+        };
+        assert_eq!(fetch(&state, steps), 0);
     }
 
     /// `state` played on to the first "you may put that card into your hand"
