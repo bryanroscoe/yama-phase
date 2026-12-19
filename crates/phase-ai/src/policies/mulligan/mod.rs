@@ -62,7 +62,8 @@ pub use tokens_wide_keepables::TokensWideKeepablesMulligan;
 pub use tribal_density::TribalDensityMulligan;
 
 pub(crate) use fast_mana::{
-    cheap_mana_sources, has_payable_cost, is_permanent_card, one_land_fast_mana_rocks,
+    cheap_mana_sources, has_payable_cost, is_cheap_mana_source_candidate, is_permanent_card,
+    one_land_fast_mana_rocks,
 };
 
 /// Free reveals one seat takes before the AI declines further ones.

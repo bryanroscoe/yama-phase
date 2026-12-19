@@ -460,6 +460,13 @@ impl Driver<'_, '_> {
                 .filter(|answer| self.issued(state).contains(answer))
             }
             WaitingFor::ChooseManaColor { .. } => self.colour_answer(state),
+            // CR 603.3b: the seat's triggers that fired together (the storm
+            // trigger beside a land's trigger on becoming tapped) go on the
+            // stack in the order the engine offers: the drive does not branch.
+            WaitingFor::OrderTriggers { triggers, .. } => Some(GameAction::OrderTriggers {
+                order: (0..triggers.len()).collect(),
+            })
+            .filter(|answer| self.issued(state).contains(answer)),
             // CR 601.2h: the engine's answer that completes the payment.
             WaitingFor::ManaPayment { .. } => self
                 .issued(state)

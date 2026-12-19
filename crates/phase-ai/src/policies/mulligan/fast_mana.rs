@@ -237,8 +237,9 @@ pub(crate) fn one_land_fast_mana_rocks(hand: &[ObjectId], state: &GameState) -> 
 /// of the hand, the hand must hold:
 ///
 /// - a condition on activating the ability (CR 602.1b: Mox Opal's metalcraft)
-///   holds with every permanent card of the hand and the player's commanders
-///   on the battlefield ([`opening_hand_board`]);
+///   holds with every permanent card of the hand on the battlefield
+///   ([`opening_hand_board`]); a commander starts the game in the command zone
+///   (CR 903.6), not there;
 /// - mana of a color among permanents (Mox Amber) needs a colored (CR 105.2)
 ///   permanent of the filter on that battlefield;
 /// - mana of the colors of a card exiled from the hand as the card enters
@@ -267,12 +268,7 @@ pub(crate) fn cheap_mana_sources(
     // the hand is asked as the hand is counted.
     let candidates: Vec<ObjectId> = cards
         .iter()
-        .filter(|card| {
-            !is_land_source(card)
-                && has_payable_cost(card)
-                && card.mana_cost.mana_value() <= 2
-                && card.abilities.iter().any(is_fast_mana_ability)
-        })
+        .filter(|card| is_cheap_mana_source_candidate(card))
         .map(|card| card.id)
         .collect();
     // A count that read a card a later source spends as it enters (Mox Amber
@@ -292,6 +288,16 @@ pub(crate) fn cheap_mana_sources(
         }
         off_board.extend(newly_spent);
     }
+}
+
+/// Whether `card` is a nonland card cast for a fixed cost of at most two mana
+/// with a fast mana ability: what [`cheap_mana_sources`] counts when the rest
+/// of the hand supplies what that ability needs.
+pub(crate) fn is_cheap_mana_source_candidate(card: &GameObject) -> bool {
+    !is_land_source(card)
+        && has_payable_cost(card)
+        && card.mana_cost.mana_value() <= 2
+        && card.abilities.iter().any(is_fast_mana_ability)
 }
 
 /// [`cheap_mana_sources`]'s count of the hand (`cards`), in order, on the
@@ -1283,27 +1289,24 @@ fn turn_one_board(
 }
 
 /// `player`'s main phase with every permanent card of its opening hand
-/// (`cards`) but those `off_board` (spent as a source enters) and its
-/// commanders on the battlefield, one of each legendary name (CR 704.5j):
-/// what the hand can build over its first turns, where
-/// [`cheap_mana_sources`] asks what a card needs from the rest of the hand.
+/// (`cards`) but those `off_board` (spent as a source enters) on the
+/// battlefield, one of each legendary name (CR 704.5j): what the hand can
+/// build over its first turns, where [`cheap_mana_sources`] asks what a card
+/// needs from the rest of the hand. CR 903.6: the player's commander starts
+/// in the command zone and is cast from there for mana the hand must first
+/// make, so it is not on that battlefield: a card whose mana reads a
+/// permanent there that only the commander supplies is no fast mana to the
+/// opening hand.
 fn opening_hand_board(
     state: &GameState,
     player: PlayerId,
     cards: &[&GameObject],
     off_board: &[ObjectId],
 ) -> GameState {
-    let command_zone = state.command_zone.iter().filter_map(|id| {
-        state
-            .objects
-            .get(id)
-            .filter(|object| object.owner == player && object.is_commander)
-    });
     let permanents = cards
         .iter()
         .copied()
         .filter(|card| !off_board.contains(&card.id))
-        .chain(command_zone)
         .filter(|card| is_permanent_card(card));
     let permanents = one_of_each_legend(permanents)
         .into_iter()
@@ -1995,20 +1998,19 @@ mod tests {
             fast_mana(&["Island", "Mox Opal", "Ornithopter", "Memnite"], None),
             ["Mox Opal"]
         );
-        // CR 105.2: a colored legendary creature or planeswalker, from the
-        // hand or the command zone.
+        // CR 105.2: a colored legendary creature or planeswalker from the
+        // hand. CR 903.6: a commander starts in the command zone, so it is no
+        // legend on the opening hand's battlefield.
         assert!(fast_mana(&["Island", "Mox Amber", "Grizzly Bears"], None).is_empty());
         assert_eq!(
             fast_mana(&["Island", "Mox Amber", "Isamaru, Hound of Konda"], None),
             ["Mox Amber"]
         );
-        assert_eq!(
-            fast_mana(
-                &["Island", "Mox Amber", "Grizzly Bears"],
-                Some("Isamaru, Hound of Konda")
-            ),
-            ["Mox Amber"]
-        );
+        assert!(fast_mana(
+            &["Island", "Mox Amber", "Grizzly Bears"],
+            Some("Isamaru, Hound of Konda")
+        )
+        .is_empty());
         // The colors of a colored card exiled from the hand as it enters.
         assert!(fast_mana(&["Island", "Chrome Mox", "Ornithopter"], None).is_empty());
         assert_eq!(

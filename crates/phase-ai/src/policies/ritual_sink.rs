@@ -162,7 +162,8 @@
 //!   CR 715.3d). Each such total is one more price of the card.
 //! * Storm/prowess payoffs on our own board (a trigger on each spell cast,
 //!   magecraft, prowess) make the cast itself the payoff, independent of what
-//!   the mana buys. That is the last stand-down. One the AI controls off the
+//!   the mana buys; a trigger that only makes mana is none. That is the last
+//!   stand-down. One the AI controls off the
 //!   battlefield, an emblem (CR 114.4), a trigger stated to function in the
 //!   command zone (CR 113.6b), or a delayed trigger left by a spell
 //!   (CR 603.7a) that casting the ritual triggers, keeps it at once; a
@@ -301,6 +302,7 @@ use engine::game::casting::{
 use engine::game::combat::{get_valid_attacker_ids, has_summoning_sickness};
 use engine::game::commander::commander_tax;
 use engine::game::effects::draw::can_draw_at_least_one;
+use engine::game::effects::token::predefined_token_abilities;
 use engine::game::filter::{matches_target_filter, matches_target_filter_for_zone, FilterContext};
 use engine::game::functioning_abilities::{
     active_static_definitions, active_static_definitions_indexed, active_trigger_definitions,
@@ -381,7 +383,7 @@ use crate::ability_chain::{
 };
 use crate::cast_facts::is_cast_family_action;
 use crate::features::mana_ramp::{is_hand_exile_mana_ability, is_ritual_parts};
-use crate::features::spellslinger_prowess::is_cast_payoff_parts;
+use crate::features::spellslinger_prowess::{has_prowess_parts, is_cast_payoff_parts};
 use crate::features::DeckFeatures;
 use crate::tactical_gate::object_pays_off_casts;
 use crate::zone_eval::available_mana;
@@ -2600,7 +2602,7 @@ fn assess_sinks_in(
             .battlefield
             .iter()
             .filter_map(|id| ctx.state.objects.get(id))
-            .any(|obj| obj.controller == ctx.ai_player && object_pays_off_casts(obj))
+            .any(|obj| obj.controller == ctx.ai_player && pays_off_casts_beyond_mana(obj))
     };
     // A sink weighed out of time may be missing or misjudged, so no veto
     // stands then.
@@ -2627,6 +2629,37 @@ fn assess_sinks_in(
         return RitualAssessment::Unassessed;
     }
     RitualAssessment::Unneeded { reach }
+}
+
+/// Prowess, or a cast trigger that pays off more than mana: a trigger that
+/// only adds mana, or only makes tokens whose abilities are all mana
+/// abilities (CR 111.10a: a Treasure), gives a sinkless ritual nothing to
+/// spend it on (CR 603.2).
+fn pays_off_casts_beyond_mana(obj: &GameObject) -> bool {
+    has_prowess_parts(&obj.keywords)
+        || obj
+            .trigger_definitions
+            .iter_unchecked()
+            .map(|entry| &entry.definition)
+            .any(|trigger| is_cast_payoff_parts([trigger]) && !makes_only_mana(trigger))
+}
+
+fn makes_only_mana(trigger: &TriggerDefinition) -> bool {
+    trigger.execute.as_deref().is_some_and(|ability| {
+        collect_chain_effects(ability)
+            .into_iter()
+            .all(|effect| match effect {
+                Effect::Mana { .. } => true,
+                Effect::Token { types, .. } => {
+                    let abilities: Vec<_> = types
+                        .iter()
+                        .flat_map(|subtype| predefined_token_abilities(subtype))
+                        .collect();
+                    !abilities.is_empty() && abilities.iter().all(is_mana_ability)
+                }
+                _ => false,
+            })
+    })
 }
 
 /// CR 608.2n + CR 702.138a: the cards the AI may cast only once the ritual
@@ -16280,6 +16313,30 @@ mod tests {
             verdict(&state, ritual, CardId(1)),
             "ritual_sink_cast_payoff",
         );
+    }
+
+    /// CR 603.2 + CR 111.10a: a cast trigger that only adds mana, or only
+    /// makes a Treasure, gives a sinkless Dark Ritual nothing to spend its
+    /// mana on, so the veto stands. Prowess, damage, or a creature token is
+    /// still the cast's payoff.
+    #[test]
+    fn a_cast_trigger_that_only_makes_mana_is_no_payoff_for_a_sinkless_ritual() {
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |payoff: &str| {
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                scenario.add_real_card(P0, payoff, Zone::Battlefield, db);
+                Vec::new()
+            });
+            verdict_offering(&state, ritual, &offers)
+        };
+        for mana_only in ["Birgi, God of Storytelling", "Storm-Kiln Artist"] {
+            assert_rejected_at(verdict(mana_only), "ritual_no_sink", 3);
+        }
+        for payoff in ["Monastery Swiftspear", "Guttersnipe", "Young Pyromancer"] {
+            assert_neutral(verdict(payoff), "ritual_sink_cast_payoff");
+        }
     }
 
     /// An opponent's cast payoff is not ours — the stand-down must not fire.
