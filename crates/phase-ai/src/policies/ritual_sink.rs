@@ -5419,26 +5419,29 @@ fn front_face_display_spell_cost_in(
 
 /// [`front_face_display_spell_cost`] of the card `id` on `copy`, a copy the
 /// caller already holds, which is set aside from its Adventure in place and
-/// then restored, so it costs no copy of its own.
+/// then restored, so it costs no copy of its own. Its copies are read, and
+/// charged, with the card as it is, before anything on `copy` changes.
 fn front_face_display_spell_cost_on_copy(
     ctx: &PolicyContext<'_>,
     copy: &mut GameState,
     clones: &CloneBudget,
     id: ObjectId,
 ) -> Option<Option<ManaCost>> {
-    let adventure = {
+    let (extra, adventure) = {
         let on_copy = context_on(ctx, copy);
         let Some(card) = copy.objects.get(&id) else {
             return Some(None);
         };
-        if !engine_prices_graveyard_adventure(&on_copy, card) {
-            false
-        } else if casts_from_graveyard_only_as_adventure(&on_copy, card) {
+        let extra = u32::try_from(display_spell_cost_copies(copy, ctx.ai_player, card)?).ok()?;
+        let adventure = engine_prices_graveyard_adventure(&on_copy, card);
+        if adventure && casts_from_graveyard_only_as_adventure(&on_copy, card) {
             return Some(None);
-        } else {
-            true
         }
+        (extra, adventure)
     };
+    if extra > 0 && !clones.spend_many(copy, extra) {
+        return None;
+    }
     let set_aside = match copy.objects.get_mut(&id) {
         Some(card) if adventure => {
             let permissions = card.casting_permissions.clone();
@@ -5448,18 +5451,12 @@ fn front_face_display_spell_cost_on_copy(
         }
         _ => None,
     };
-    let extra = copy.objects.get(&id).map_or(Some(0), |card| {
-        display_spell_cost_copies(copy, ctx.ai_player, card)
-    });
-    let charged = extra.is_some_and(|extra| {
-        extra == 0 || u32::try_from(extra).is_ok_and(|extra| clones.spend_many(copy, extra))
-    });
-    let price = charged.then(|| display_spell_cost(copy, ctx.ai_player, id));
+    let price = display_spell_cost(copy, ctx.ai_player, id);
     if let (Some((back_face, permissions)), Some(card)) = (set_aside, copy.objects.get_mut(&id)) {
         card.back_face = back_face;
         card.casting_permissions = permissions;
     }
-    price
+    Some(price)
 }
 
 /// `ctx` reading `state` instead of the state it was made for.
@@ -5585,8 +5582,9 @@ fn spell_pricing_may_project_on_stack(
 /// spells by as they are cast: its spell filter and affected filter when it
 /// changes their costs (CR 601.2f), how their mana is spent (CR 609.4b) or
 /// how many may be cast (CR 101.2), and its affected filter when it changes
-/// how they may be cast (CR 118.9 + CR 601.3). A static that changes
-/// objects' characteristics reads none.
+/// how, when or whether they may be cast or what they cost (CR 118.9 +
+/// CR 601.3 + CR 101.2). A static that changes objects' characteristics
+/// reads none.
 fn spell_mode_filters<'a>(
     mode: &'a StaticMode,
     affected: Option<&'a TargetFilter>,
@@ -5603,7 +5601,16 @@ fn spell_mode_filters<'a>(
         | StaticMode::TopOfLibraryCastPermission { .. }
         | StaticMode::TopOfLibraryPlotPermission
         | StaticMode::ExileCastPermission { .. }
-        | StaticMode::CastFromHandFree { .. } => [affected, None],
+        | StaticMode::CastFromHandFree { .. }
+        | StaticMode::LinkedCollectionCounterPlayPermission
+        | StaticMode::CastWithFlash
+        | StaticMode::FlashBack
+        | StaticMode::TopOfLibraryHasPlot
+        | StaticMode::CantBeCast { .. }
+        | StaticMode::CantCastFrom { .. }
+        | StaticMode::CantCastDuring { .. }
+        | StaticMode::DefilerCostReduction { .. }
+        | StaticMode::PayLifeAsColoredMana { .. } => [affected, None],
         _ => [None, None],
     }
 }
@@ -38836,6 +38843,17 @@ You can spend mana of any type to cast creature spells.";
         filter
     }
 
+    /// A reduction by `{1}` for creature spells with power 4 or greater.
+    fn power_reduction() -> StaticDefinition {
+        StaticDefinition::new(StaticMode::ModifyCost {
+            mode: CostModifyMode::Reduce,
+            amount: ManaCost::generic(1),
+            spell_filter: Some(power_filter()),
+            dynamic_count: None,
+            reach: CostReductionReach::default(),
+        })
+    }
+
     /// A static of a permanent's in play.
     fn add_static_in_play(state: &mut GameState, definition: StaticDefinition) {
         let source = *state.battlefield.front().expect("a permanent in play");
@@ -38855,7 +38873,7 @@ You can spend mana of any type to cast creature spells.";
     /// creature card, one with warp, and one with dash when the reduction
     /// applies only to a dash cast, or naming them by its affected filter; a
     /// permanent's additional cost, spending
-    /// permission or keyword grant; and a reduction on the card's own other
+    /// permission, flash grant or keyword grant; and a reduction on the card's own other
     /// face. Each way its casts are priced or listed stands down, at no
     /// copy and no projection of the engine's.
     #[test]
@@ -38877,15 +38895,7 @@ You can spend mana of any type to cast creature spells.";
                 CoreType::Sorcery,
             );
         };
-        let reduction = || {
-            StaticDefinition::new(StaticMode::ModifyCost {
-                mode: CostModifyMode::Reduce,
-                amount: ManaCost::generic(1),
-                spell_filter: Some(power_filter()),
-                dynamic_count: None,
-                reach: CostReductionReach::default(),
-            })
-        };
+        let reduction = power_reduction;
         type Adjust = Box<dyn Fn(&mut GameState)>;
         let cases: Vec<(&str, &'static str, Adjust)> = vec![
             (
@@ -38980,6 +38990,16 @@ You can spend mana of any type to cast creature spells.";
                             activation_source_filter: None,
                             concession: ManaSpendPermission::default(),
                         }),
+                    );
+                }),
+            ),
+            (
+                "flash grant",
+                "",
+                Box::new(|state: &mut GameState| {
+                    add_static_in_play(
+                        state,
+                        StaticDefinition::new(StaticMode::CastWithFlash).affected(power_filter()),
                     );
                 }),
             ),
@@ -39230,6 +39250,77 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(printed(&per_type, Some(CoreType::Creature)), (false, false));
     }
 
+    /// CR 601.2a + CR 601.2f + CR 715.3a: a `{9}{B}` creature card in the
+    /// AI's graveyard castable there only as its `{2}{W}` sorcery Adventure,
+    /// beside a permanent's reduction for creature spells with power 4 or
+    /// greater, and one castable there as itself too, with such a reduction
+    /// only on its Adventure, are neither priced nor listed, by any of the
+    /// four ways, at no copy and no projection of the engine's. Without the
+    /// reduction the Adventure-only card has no price of its own, on a copy
+    /// or not, and costs no copy.
+    #[test]
+    fn a_power_filter_beside_a_graveyard_adventure_stands_down() {
+        let adventure_only = |reduced: bool| {
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_creature_to_graveyard(P0, "Adventurer", 9, 9)
+                        .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    grant_graveyard_adventure(state, cost(2, vec![ManaCostShard::White]));
+                    if reduced {
+                        add_static_in_play(state, power_reduction());
+                    }
+                },
+                false,
+                |ctx, cast, _, _| {
+                    let card = &ctx.state.objects[&ids_named(ctx.state, "Adventurer")[0]];
+                    assert!(casts_from_graveyard_only_as_adventure(ctx, card));
+                    if reduced {
+                        return (entry_point_stand_downs(ctx, cast, "Adventurer"), None);
+                    }
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let front = front_face_display_spell_cost(ctx, &cast.clones, card);
+                    let mut copy = ctx.state.clone();
+                    let on_copy = front_face_display_spell_cost_on_copy(
+                        ctx,
+                        &mut copy,
+                        &cast.clones,
+                        card.id,
+                    );
+                    let copies = STATE_COPIES.with(std::cell::Cell::get) - before;
+                    (([false; 4], 0, 0), Some((front, on_copy, copies)))
+                },
+            )
+        };
+        assert_eq!(adventure_only(true), (([true; 4], 0, 0), None));
+        assert_eq!(adventure_only(false).1, Some((Some(None), Some(None), 0)));
+        let dual_route = on_downstream_board(
+            add_graveyard_adventurer,
+            |state| {
+                grant_graveyard_adventure(state, cost(2, vec![ManaCostShard::White]));
+                let adventurer = ids_named(state, "Adventurer")[0];
+                state
+                    .objects
+                    .get_mut(&adventurer)
+                    .unwrap()
+                    .back_face
+                    .as_mut()
+                    .unwrap()
+                    .static_definitions
+                    .push(power_reduction());
+            },
+            false,
+            |ctx, cast, _, _| {
+                let card = &ctx.state.objects[&ids_named(ctx.state, "Adventurer")[0]];
+                assert!(!casts_from_graveyard_only_as_adventure(ctx, card));
+                entry_point_stand_downs(ctx, cast, "Adventurer")
+            },
+        );
+        assert_eq!(dual_route, ([true; 4], 0, 0));
+    }
+
     /// CR 113.6b + CR 611.2c + CR 601.2f: a reduction for creature spells
     /// with power 4 or greater on a card in the AI's graveyard that
     /// functions there, or a keyword grant to such spells a resolved effect
@@ -39239,18 +39330,7 @@ You can spend mana of any type to cast creature spells.";
     /// battlefield, the reduction in the graveyard stands nothing down.
     #[test]
     fn a_power_filter_from_the_graveyard_or_an_effect_stands_down() {
-        let reduction = |functions: bool| {
-            functioning_from_graveyard(
-                StaticDefinition::new(StaticMode::ModifyCost {
-                    mode: CostModifyMode::Reduce,
-                    amount: ManaCost::generic(1),
-                    spell_filter: Some(power_filter()),
-                    dynamic_count: None,
-                    reach: CostReductionReach::default(),
-                }),
-                functions,
-            )
-        };
+        let reduction = |functions: bool| functioning_from_graveyard(power_reduction(), functions);
         let read = |functions: Option<bool>, adjust: &dyn Fn(&mut GameState)| {
             on_downstream_board(
                 |scenario| {
@@ -39292,7 +39372,7 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(read(None, &whole), stood_down);
         assert_eq!(read(None, &bare), stood_down);
         let (stand_downs, _, projections) = read(Some(false), &|_| {});
-        assert_eq!((stand_downs[0], projections), (false, 0));
+        assert_eq!((stand_downs, projections), ([false; 4], 0));
     }
 
     /// CR 601.2f + CR 613.1: a filter reading power on a static that changes
