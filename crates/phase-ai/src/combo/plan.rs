@@ -281,9 +281,9 @@ struct Rehearsed {
     /// The clock ran out before the searches main's rehearsal runs were done,
     /// or one of them spent its work before it had tried every line without
     /// finding the combo's loop ([`SetOut::rehearse`]), and nothing won: the
-    /// outcome shows nothing either way. A payoff pass the
-    /// clock cut off does not cut the rehearsal short: what came before it
-    /// (`Makes`, `NoWin`) stands, as main's answer did.
+    /// outcome shows nothing either way. A payoff pass the clock cut off does
+    /// not cut the rehearsal short: what came before it (`Makes`, `NoWin`)
+    /// stands, as main's answer did.
     cut_short: bool,
 }
 
@@ -1297,10 +1297,10 @@ fn record_rehearsal(
     // A rehearsal the clock cut short before main's own searches were done, or
     // one whose search spent its work first, showed nothing either way
     // ([`Rehearsed::cut_short`]). It is not kept as an answer, so a later turn
-    // may try the combo again. A payoff pass the clock
-    // cuts off still keeps main's answer (`Makes` / `NoWin`), so a later combo is
-    // not starved of rehearsals; a faster machine might have found the payoff's
-    // `Wins`, so that answer can depend on this machine's speed.
+    // may try the combo again. A payoff pass the clock cuts off still keeps
+    // main's answer (`Makes` / `NoWin`), so a later combo is not starved of
+    // rehearsals; a faster machine might have found the payoff's `Wins`, so
+    // that answer can depend on this machine's speed.
     tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, ?turn, "combo rehearsed");
     if let Ok(mut plans) = session.combo_plans.write() {
         let plan = plans.entry(player).or_default();
