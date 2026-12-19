@@ -347,7 +347,7 @@ use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
 use engine::types::card_type::{CardType, CoreType};
 use engine::types::counter::{CounterMatch, CounterType};
-use engine::types::game_state::{GameState, SpellCastRecord};
+use engine::types::game_state::{GameState, NextSpellModifier, SpellCastRecord};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{
     BestowCost, BlitzCost, BuybackCost, DisguiseCost, EvokeCost, FlashbackCost, Keyword,
@@ -534,7 +534,13 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     //    than solving payment, so it can read below the ritual's cost when
     //    the cast is nonetheless legal.
     let available = available_mana(ctx.state, ctx.ai_player);
-    let ritual = RitualCast::new(ritual.id, spell_cost_now(ctx, ritual), output);
+    // The assessment's copies pay for the engine's in pricing the ritual
+    // too; with none left, it is not assessed.
+    let clones = CloneBudget::new(MAX_STATE_CLONES);
+    let Some(cost) = spell_cost_within(ctx, &clones, ritual) else {
+        return RitualAssessment::Unassessed;
+    };
+    let ritual = RitualCast::with_clones(ritual.id, cost, output, clones);
     // CR 601.2h + CR 603.2: paying the ritual's additional cost may pay off
     // by itself.
     if additional_cost_pays_off(ctx, &ritual) {
@@ -1075,8 +1081,13 @@ fn other_burst_mana(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> Bursts {
         {
             continue;
         }
-        let cost = spell_cost_now(ctx, obj);
-        let output = (is_ritual_parts(&obj.card_types.core_types, &obj.abilities)
+        // Not priced with no copy left, its printed cost stands in and its
+        // output is not taken as known.
+        let priced = ritual.budgeted_spell_cost(ctx, obj);
+        let known = priced.is_some();
+        let cost = priced.unwrap_or_else(|| obj.mana_cost.clone());
+        let output = (known
+            && is_ritual_parts(&obj.card_types.core_types, &obj.abilities)
             && obj.additional_cost.is_none()
             && !cost.has_x())
         .then(|| fixed_mana_output(&obj.abilities))
@@ -1491,6 +1502,12 @@ struct RitualCast {
     /// Which special actions' costs a static of the AI's changes
     /// ([`RitualCast::action_cost_changes`]).
     action_costs: OnceCell<ActionCostChanges>,
+    /// The engine's alternative casts of each card asked about now
+    /// ([`RitualCast::listed_alternatives`]).
+    listings: RefCell<HashMap<ObjectId, Option<Vec<DisplayAlternativeSpellCast>>>>,
+    /// The engine's price for each card's own face now
+    /// ([`RitualCast::own_face_cost`]).
+    own_faces: RefCell<HashMap<ObjectId, Option<Option<ManaCost>>>>,
 }
 
 /// What statics on the board, or effects granting them, may let a permanent's
@@ -1550,7 +1567,7 @@ impl ActivationBoard {
     /// The AI's untappers in this window ([`collect_untappers`]), read the
     /// first time a sink that taps its own permanent asks, then kept for
     /// the assessment.
-    fn untappers(&self, ctx: &PolicyContext<'_>, ritual: ObjectId) -> &[Untapper] {
+    fn untappers(&self, ctx: &PolicyContext<'_>, ritual: &RitualCast) -> &[Untapper] {
         self.untappers
             .get_or_init(|| collect_untappers(ctx, self, ritual))
     }
@@ -1691,21 +1708,66 @@ fn modifies_ability_costs(definition: &StaticDefinition) -> bool {
 }
 
 impl RitualCast {
+    #[cfg(test)]
     fn new(id: ObjectId, cost: ManaCost, output: ManaSupply) -> Self {
+        Self::with_clones(id, cost, output, CloneBudget::new(MAX_STATE_CLONES))
+    }
+
+    /// The ritual cast `id` at `cost` adding `output`, with the assessment's
+    /// state copies left in `clones`.
+    fn with_clones(id: ObjectId, cost: ManaCost, output: ManaSupply, clones: CloneBudget) -> Self {
         Self {
             id,
             cost,
             output,
             combat: OnceCell::new(),
             capacity: OnceCell::new(),
-            clones: CloneBudget::new(MAX_STATE_CLONES),
+            clones,
             probes: ProbeBudget::new(MAX_AUTO_PAY_PROBES),
             board_reductions: OnceCell::new(),
             after_ritual: OnceCell::new(),
             activation_board: OnceCell::new(),
             cost_cards: OnceCell::new(),
             action_costs: OnceCell::new(),
+            listings: RefCell::new(HashMap::new()),
+            own_faces: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// The engine's price for `obj`'s own face now, read once in the
+    /// assessment at the expense of its copies
+    /// ([`front_face_display_spell_cost`]); `None` when they are spent.
+    fn own_face_cost(&self, ctx: &PolicyContext<'_>, obj: &GameObject) -> Option<Option<ManaCost>> {
+        if let Some(priced) = self.own_faces.borrow().get(&obj.id) {
+            return priced.clone();
+        }
+        let priced = front_face_display_spell_cost(ctx, &self.clones, obj);
+        self.own_faces.borrow_mut().insert(obj.id, priced.clone());
+        priced
+    }
+
+    /// CR 601.2f: [`RitualCast::own_face_cost`], or the printed cost of a
+    /// card with no price of its own; `None` when the copies are spent.
+    fn budgeted_spell_cost(&self, ctx: &PolicyContext<'_>, obj: &GameObject) -> Option<ManaCost> {
+        self.own_face_cost(ctx, obj)
+            .map(|cost| cost.unwrap_or_else(|| obj.mana_cost.clone()))
+    }
+
+    /// The engine's alternative casts of `obj` now, read once in the
+    /// assessment at the expense of its copies
+    /// ([`bounded_display_alternative_spell_casts`]); `None` when they are
+    /// spent.
+    fn listed_alternatives(
+        &self,
+        ctx: &PolicyContext<'_>,
+        obj: &GameObject,
+    ) -> Option<Vec<DisplayAlternativeSpellCast>> {
+        if let Some(listed) = self.listings.borrow().get(&obj.id) {
+            return listed.clone();
+        }
+        let listed = bounded_display_alternative_spell_casts(ctx, obj, ctx.state, &self.clones);
+        self.listings.borrow_mut().insert(obj.id, listed.clone());
+        listed
     }
 
     /// Which special actions' costs a static of the AI's changes, read once
@@ -2916,7 +2978,7 @@ fn priced_sets_need_the_ritual(
         if ctx.deadline_expired() {
             return ControlFlow::Break(RitualAssessment::Unassessed);
         }
-        let own = effective_sink_cost(ctx, sink);
+        let own = effective_sink_cost(ctx, ritual, sink);
         let Some(warded_prices) = ward_prices(ctx, sink, &own, &warded, reach, colors) else {
             return ControlFlow::Break(RitualAssessment::Unassessed);
         };
@@ -3080,8 +3142,9 @@ struct Untapper {
 fn collect_untappers(
     ctx: &PolicyContext<'_>,
     board: &ActivationBoard,
-    ritual: ObjectId,
+    ritual_cast: &RitualCast,
 ) -> Vec<Untapper> {
+    let ritual = ritual_cast.id;
     let untaps = |ability: &AbilityDefinition| {
         collect_chain_effects(ability)
             .into_iter()
@@ -3153,7 +3216,10 @@ fn collect_untappers(
         else {
             continue;
         };
-        let cost = spell_cost_now(ctx, obj);
+        // Not priced with no copy left, its printed cost stands in.
+        let cost = ritual_cast
+            .budgeted_spell_cost(ctx, obj)
+            .unwrap_or_else(|| obj.mana_cost.clone());
         // CR 118.6: no mana cost is an unpayable cost.
         let unpayable = matches!(cost, ManaCost::NoCost)
             || matches!(
@@ -3423,7 +3489,7 @@ fn untaps_need_the_ritual(
 ) -> bool {
     let board = ritual.activation_board(ctx);
     let untappers: Vec<&Untapper> = board
-        .untappers(ctx, ritual.id)
+        .untappers(ctx, ritual)
         .iter()
         .filter(|untapper| !pass.excluded.contains(&untapper.source))
         .collect();
@@ -4081,8 +4147,10 @@ fn sink_blocks_bounce_recast(ctx: &PolicyContext<'_>, ritual: &RitualCast, sink:
 
 /// CR 601.2f: what a sink costs now, after cost increases and reductions: an
 /// activation's or alternative cast's own cost, or the engine's displayed
-/// cost of a spell, which a cost reducer can bring below its printed cost.
-fn effective_sink_cost(ctx: &PolicyContext<'_>, sink: &Sink) -> ManaCost {
+/// cost of a spell, which a cost reducer can bring below its printed cost,
+/// its copies charged to the ritual's ([`spell_cost_within`]); with none
+/// left, its mana value stands in.
+fn effective_sink_cost(ctx: &PolicyContext<'_>, ritual: &RitualCast, sink: &Sink) -> ManaCost {
     let cost = match &sink.source {
         SinkSource::Activation { mana, .. }
         | SinkSource::ActivationThenFollowUp { mana, .. }
@@ -4093,7 +4161,7 @@ fn effective_sink_cost(ctx: &PolicyContext<'_>, sink: &Sink) -> ManaCost {
             .state
             .objects
             .get(&sink.object)
-            .map(|obj| spell_cost_now(ctx, obj)),
+            .and_then(|obj| ritual.budgeted_spell_cost(ctx, obj)),
     };
     match cost {
         Some(cost @ ManaCost::Cost { .. }) => cost,
@@ -5277,31 +5345,177 @@ fn cast_route_spend_permission(
 }
 
 /// CR 715.3a + CR 715.3b: the engine's price for casting `obj`'s own face
-/// from where it is (`display_spell_cost`), never its Adventure's. The
-/// engine prices a card in the AI's graveyard with a grant to cast its
-/// Adventure there ([`engine_prices_graveyard_adventure`]) at the
-/// Adventure's cost when no cast of its own face is payable, so such a card
-/// castable there only as its Adventure has no price of its own (`Some(None)`),
-/// and one castable there otherwise too is priced on a copy without the
-/// Adventure, at `clones`' expense. `None` when no copy is left.
+/// from where it is (`display_spell_cost`), never its Adventure's, with the
+/// copies the engine makes pricing it ([`display_spell_cost_copies`])
+/// charged to `clones`. The engine prices a card in the AI's graveyard with
+/// a grant to cast its Adventure there
+/// ([`engine_prices_graveyard_adventure`]) at the Adventure's cost when no
+/// cast of its own face is payable, so such a card castable there only as
+/// its Adventure has no price of its own (`Some(None)`), and one castable
+/// there otherwise too is priced on a copy without the Adventure. `None`
+/// when the copies are spent.
 fn front_face_display_spell_cost(
     ctx: &PolicyContext<'_>,
     clones: &CloneBudget,
     obj: &GameObject,
 ) -> Option<Option<ManaCost>> {
+    let extra = u32::try_from(display_spell_cost_copies(ctx.state, obj)).ok()?;
     if !engine_prices_graveyard_adventure(ctx, obj) {
+        if extra > 0 && !clones.spend_many(ctx.state, extra) {
+            return None;
+        }
         return Some(display_spell_cost(ctx.state, ctx.ai_player, obj.id));
     }
     if casts_from_graveyard_only_as_adventure(ctx, obj) {
         return Some(None);
     }
-    let mut front_only = clones.copy(ctx.state)?;
+    let mut front_only = clones.copy_with_extra(ctx.state, extra)?;
     if let Some(card) = front_only.objects.get_mut(&obj.id) {
         card.back_face = None;
         card.casting_permissions
             .retain(|permission| !is_graveyard_adventure_grant(permission));
     }
     Some(display_spell_cost(&front_only, ctx.ai_player, obj.id))
+}
+
+/// [`front_face_display_spell_cost`] of `obj` as it is in `state`.
+fn front_face_display_spell_cost_in(
+    ctx: &PolicyContext<'_>,
+    state: &GameState,
+    clones: &CloneBudget,
+    obj: &GameObject,
+) -> Option<Option<ManaCost>> {
+    let obj = state.objects.get(&obj.id).unwrap_or(obj);
+    front_face_display_spell_cost(&context_on(ctx, state), clones, obj)
+}
+
+/// [`front_face_display_spell_cost`] of the card `id` on `copy`, a copy the
+/// caller already holds, which is set aside from its Adventure in place and
+/// then restored, so it costs no copy of its own.
+fn front_face_display_spell_cost_on_copy(
+    ctx: &PolicyContext<'_>,
+    copy: &mut GameState,
+    clones: &CloneBudget,
+    id: ObjectId,
+) -> Option<Option<ManaCost>> {
+    let adventure = {
+        let on_copy = context_on(ctx, copy);
+        let Some(card) = copy.objects.get(&id) else {
+            return Some(None);
+        };
+        if !engine_prices_graveyard_adventure(&on_copy, card) {
+            false
+        } else if casts_from_graveyard_only_as_adventure(&on_copy, card) {
+            return Some(None);
+        } else {
+            true
+        }
+    };
+    let set_aside = match copy.objects.get_mut(&id) {
+        Some(card) if adventure => {
+            let permissions = card.casting_permissions.clone();
+            card.casting_permissions
+                .retain(|permission| !is_graveyard_adventure_grant(permission));
+            Some((card.back_face.take(), permissions))
+        }
+        _ => None,
+    };
+    let extra = copy
+        .objects
+        .get(&id)
+        .map_or(0, |card| display_spell_cost_copies(copy, card));
+    let charged =
+        extra == 0 || u32::try_from(extra).is_ok_and(|extra| clones.spend_many(copy, extra));
+    let price = charged.then(|| display_spell_cost(copy, ctx.ai_player, id));
+    if let (Some((back_face, permissions)), Some(card)) = (set_aside, copy.objects.get_mut(&id)) {
+        card.back_face = back_face;
+        card.casting_permissions = permissions;
+    }
+    price
+}
+
+/// `ctx` reading `state` instead of the state it was made for.
+fn context_on<'s>(ctx: &PolicyContext<'s>, state: &'s GameState) -> PolicyContext<'s> {
+    PolicyContext {
+        state,
+        decision: ctx.decision,
+        candidate: ctx.candidate,
+        ai_player: ctx.ai_player,
+        config: ctx.config,
+        context: ctx.context,
+        cast_facts: None,
+        search_depth: ctx.search_depth,
+    }
+}
+
+/// How many copies of the state the engine makes pricing `obj`'s own cast
+/// (`display_spell_cost`) beyond any the caller makes: CR 601.2a + CR
+/// 609.4b, one in a graveyard to price it under a graveyard permission's
+/// spend permission or entering terms, when one in play, of its own, of a
+/// card in its owner's graveyard or granted by a resolved effect has them;
+/// and one in a library for each permission to cast it from the top of
+/// the library when two or more may, each priced under its own terms.
+fn display_spell_cost_copies(state: &GameState, obj: &GameObject) -> usize {
+    let effect_definitions = state
+        .transient_continuous_effects
+        .iter()
+        .flat_map(|effect| &effect.modifications)
+        .filter_map(|modification| match modification {
+            ContinuousModification::GrantStaticAbility { definition } => Some(&**definition),
+            _ => None,
+        });
+    let definitions = game_active_statics(state)
+        .map(|(_, definition)| definition)
+        .chain(obj.static_definitions.iter_all())
+        .chain(effect_definitions);
+    match obj.zone {
+        Zone::Graveyard => {
+            let has_terms = |definition: &StaticDefinition| {
+                matches!(
+                    &definition.mode,
+                    StaticMode::GraveyardCastPermission {
+                        mana_spend_permission,
+                        enters_modifications,
+                        ..
+                    } if mana_spend_permission.is_some() || !enters_modifications.is_empty()
+                )
+            };
+            let in_graveyard = state
+                .graveyard_of(obj.owner)
+                .iter()
+                .filter_map(|id| state.objects.get(id))
+                .flat_map(|card| card.static_definitions.iter_all());
+            usize::from(definitions.chain(in_graveyard).any(has_terms))
+        }
+        Zone::Library => {
+            let grants = definitions
+                .filter(|definition| {
+                    matches!(
+                        definition.mode,
+                        StaticMode::TopOfLibraryCastPermission { .. }
+                    )
+                })
+                .count();
+            if grants >= 2 {
+                grants
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// CR 601.2f: [`spell_cost_now`] with the engine's copies pricing it
+/// charged to `clones` ([`front_face_display_spell_cost`]), its own face's
+/// price; `None` when they are spent.
+fn spell_cost_within(
+    ctx: &PolicyContext<'_>,
+    clones: &CloneBudget,
+    obj: &GameObject,
+) -> Option<ManaCost> {
+    front_face_display_spell_cost(ctx, clones, obj)
+        .map(|cost| cost.unwrap_or_else(|| obj.mana_cost.clone()))
 }
 
 /// CR 715.3a: whether the engine reads `obj` as castable as its Adventure
@@ -5373,18 +5587,6 @@ fn casts_from_graveyard_only_as_adventure(ctx: &PolicyContext<'_>, obj: &GameObj
         && !has_relevant_alternative_cast_grant(ctx, obj)
 }
 
-/// CR 601.2a: whether `permission` on `obj` lets the AI cast it from where it
-/// is now, as the engine offers it: an impulse grant to the AI, or one to
-/// cast an Adventure from the graveyard there, from exile or a graveyard,
-/// whose card filter admits `obj`, whose single use isn't spent and whose
-/// once-a-turn source hasn't been used this turn (CR 611.2a), or, for a card
-/// the AI's own ability exiled, which has a collection counter and a source
-/// of that permission the AI controls unused this turn; or a grant of
-/// another cost to the AI or to anyone, whose shared use isn't spent and
-/// whose constraint on a fixed mana value admits `obj` (CR 202.3). A
-/// constraint on a mana value counted on casting and a grant's expiry are
-/// left to the engine and taken to allow it, which can only keep the
-/// ritual.
 /// Whether `obj` has a collection counter on it.
 fn has_collection_counter(obj: &GameObject) -> bool {
     obj.counters
@@ -5409,6 +5611,18 @@ fn live_collection_counter_source(ctx: &PolicyContext<'_>) -> bool {
     })
 }
 
+/// CR 601.2a: whether `permission` on `obj` lets the AI cast it from where it
+/// is now, as the engine offers it: an impulse grant to the AI, or one to
+/// cast an Adventure from the graveyard there, from exile or a graveyard,
+/// whose card filter admits `obj`, whose single use isn't spent and whose
+/// once-a-turn source hasn't been used this turn (CR 611.2a), or, for a card
+/// the AI's own ability exiled, which has a collection counter and a source
+/// of that permission the AI controls unused this turn; or a grant of
+/// another cost to the AI or to anyone, whose shared use isn't spent and
+/// whose constraint on a fixed mana value admits `obj` (CR 202.3). A
+/// constraint on a mana value counted on casting and a grant's expiry are
+/// left to the engine and taken to allow it, which can only keep the
+/// ritual.
 fn object_casting_permission_eligible(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
@@ -5469,7 +5683,14 @@ fn object_casting_permission_eligible(
                     comparator,
                     value: QuantityExpr::Fixed { value },
                 }) => {
-                    let mana_value = i32::try_from(obj.effective_mana_value()).unwrap_or(i32::MAX);
+                    // CR 202.3d + CR 709.3a: a split card's halves together
+                    // off the stack, unless a face was elected for the cast.
+                    let mana_value = if obj.cast_face_committed {
+                        obj.spell_mana_value()
+                    } else {
+                        obj.effective_mana_value()
+                    };
+                    let mana_value = i32::try_from(mana_value).unwrap_or(i32::MAX);
                     comparator.evaluate(mana_value, *value)
                 }
                 Some(CastPermissionConstraint::ManaValue { .. }) | None => true,
@@ -5757,7 +5978,18 @@ fn has_relevant_alternative_cast_grant(ctx: &PolicyContext<'_>, obj: &GameObject
                 _ => false,
             })
     });
-    board || own || from_effect
+    // CR 601.2f: a pending modifier for the AI's next spell giving it a
+    // keyword that casts it another way, or a cast without paying its mana
+    // cost (CR 118.9a), whatever spells it names.
+    let from_pending = ctx.state.pending_next_spell_modifiers.iter().any(|entry| {
+        entry.player == ctx.ai_player
+            && match &entry.modifier {
+                NextSpellModifier::HasKeyword { keyword } => keyword_gives_a_cast(keyword),
+                NextSpellModifier::WithoutPayingManaCost => true,
+                NextSpellModifier::CantBeCountered | NextSpellModifier::CastAsThoughFlash => false,
+            }
+    });
+    board || own || from_effect || from_pending
 }
 
 /// Whether `definition` lets a card in `zone` be cast some way other than
@@ -6268,6 +6500,18 @@ impl CloneBudget {
         Some(copy)
     }
 
+    /// A copy of `state` for a question that copies it `extra` more times
+    /// itself, spending one and `extra`, or `None`, spending none, when fewer
+    /// are left or the state is too large to copy.
+    fn copy_with_extra(&self, state: &GameState, extra: u32) -> Option<GameState> {
+        let left = self.0.get().checked_sub(extra.checked_add(1)?)?;
+        let copy = bounded_state_copy(state)?;
+        self.0.set(left);
+        #[cfg(test)]
+        STATE_COPIES.with(|copies| copies.set(copies.get() + extra));
+        Some(copy)
+    }
+
     /// Spends `count` for a question that copies `state` that many times
     /// itself; `false` when fewer are left or the state is too large to copy.
     fn spend_many(&self, state: &GameState, count: u32) -> bool {
@@ -6463,8 +6707,13 @@ fn spell_sink(
             ritual,
         )
     };
+    // With no copy left to list the card's alternative casts, one at its
+    // printed cost takes any amount of mana.
     let live_alternatives = || {
-        let alternatives = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
+        let Some(alternatives) = pricing.listed_alternatives(ctx) else {
+            unknown.set(true);
+            return Some(((obj.mana_cost.clone(), true), Vec::new()));
+        };
         alternative_face_sink(fitting_alternatives(alternatives), payable_now)
     };
     // An idle own face gives way to a live alternative face; with none, it
@@ -6523,11 +6772,11 @@ fn spell_sink(
             let way = &ways[index];
             let open_ended = has_x || repeatable;
             let alternatives = if cast_offered_now(ctx, obj.id) {
-                Some(display_alternative_spell_casts(
-                    ctx.state,
-                    ctx.ai_player,
-                    obj.id,
-                ))
+                let listed = pricing.listed_alternatives(ctx);
+                if listed.is_none() {
+                    unknown.set(true);
+                }
+                listed
             } else {
                 None
             };
@@ -6768,28 +7017,37 @@ fn ritual_resolution(
     if !delve && !surge && !reduced {
         return Some(RitualResolution::default());
     }
-    let now = spell_cost_now(ctx, obj);
+    // CR 715.3a + CR 715.3b: its own face's price, apart from its Adventure;
+    // one castable from its graveyard only as its Adventure has none for
+    // the ritual to change, so delve and cost changes price no own cast.
+    let own_face = pricing.own_face_cost(ctx)?;
+    let castable_as_itself = !casts_from_graveyard_only_as_adventure(ctx, obj);
+    let now = own_face.unwrap_or_else(|| obj.mana_cost.clone());
     let mut before = now.clone();
     let mut after = now.clone();
     let mut unlocked = Vec::new();
     if surge || reduced {
         let resolved = ritual.after_ritual(ctx)?;
-        if reduced {
-            if let Some(cost) = display_spell_cost(resolved, ctx.ai_player, obj.id) {
+        if reduced && castable_as_itself {
+            if let Some(cost) =
+                front_face_display_spell_cost_in(ctx, resolved, &ritual.clones, obj)?
+            {
                 after = cost;
             }
         }
-        let mut listed_now = display_alternative_spell_casts(ctx.state, ctx.ai_player, obj.id);
-        unlocked = display_alternative_spell_casts(resolved, ctx.ai_player, obj.id)
-            .into_iter()
-            .filter(|alt| match listed_now.iter().position(|now| now == alt) {
-                Some(index) => {
-                    listed_now.swap_remove(index);
-                    false
-                }
-                None => true,
-            })
-            .collect();
+        let mut listed_now = pricing.listed_alternatives(ctx)?;
+        let resolved_obj = resolved.objects.get(&obj.id).unwrap_or(obj);
+        unlocked =
+            bounded_display_alternative_spell_casts(ctx, resolved_obj, resolved, &ritual.clones)?
+                .into_iter()
+                .filter(|alt| match listed_now.iter().position(|now| now == alt) {
+                    Some(index) => {
+                        listed_now.swap_remove(index);
+                        false
+                    }
+                    None => true,
+                })
+                .collect();
     }
     let mut undelved = None;
     if delve {
@@ -6803,7 +7061,7 @@ fn ritual_resolution(
         before = less_generic(&before, fuel.before);
         after = less_generic(&after, fuel.after);
     }
-    let own = (before != now || after != now).then_some(SinkPrice {
+    let own = (castable_as_itself && (before != now || after != now)).then_some(SinkPrice {
         before,
         after,
         undelved,
@@ -7082,7 +7340,16 @@ fn same_card_follow_ups(
         } else {
             let prior = std::slice::from_ref(&own_cast);
             pricing.after_casts(ctx, Zone::Graveyard, &NO_SURCHARGE, prior, |copy, id| {
-                match display_alternative_spell_casts(copy, ctx.ai_player, id).as_slice() {
+                let copy: &GameState = copy;
+                let card = copy.objects.get(&id)?;
+                match bounded_display_alternative_spell_casts(
+                    ctx,
+                    card,
+                    copy,
+                    &pricing.ritual.clones,
+                )?
+                .as_slice()
+                {
                     [only] => Some(only.mana_cost.clone()),
                     _ => None,
                 }
@@ -7664,7 +7931,7 @@ fn creature_after_adventure(
         .push(permission);
     let prior = [spell_cast_record(obj, Some(back), obj.zone)];
     let price = pricing.after_casts(ctx, Zone::Exile, &NO_SURCHARGE, &prior, |copy, id| {
-        display_spell_cost(copy, ctx.ai_player, id)
+        front_face_display_spell_cost_on_copy(ctx, copy, &pricing.ritual.clones, id)?
     });
     if let Some(Some(copy)) = pricing.copy.get() {
         if let Some(card) = copy.borrow_mut().objects.get_mut(&obj.id) {
@@ -7766,8 +8033,6 @@ struct SurchargePricing<'a> {
     /// The card's alternative casts on the copy with each surcharge priced
     /// so far paid, listed once per surcharge.
     raised: RefCell<Vec<(ManaCost, Vec<DisplayAlternativeSpellCast>)>>,
-    /// The engine's price for the card's own face.
-    own_face: OnceCell<Option<Option<ManaCost>>>,
 }
 
 impl<'a> SurchargePricing<'a> {
@@ -7779,16 +8044,22 @@ impl<'a> SurchargePricing<'a> {
             copy: OnceCell::new(),
             plain: OnceCell::new(),
             raised: RefCell::new(Vec::new()),
-            own_face: OnceCell::new(),
         }
     }
 
-    /// The engine's price for the card's own face, read once
-    /// ([`front_face_display_spell_cost`]).
+    /// The engine's alternative casts of the card now
+    /// ([`RitualCast::listed_alternatives`]).
+    fn listed_alternatives(
+        &self,
+        ctx: &PolicyContext<'_>,
+    ) -> Option<Vec<DisplayAlternativeSpellCast>> {
+        self.ritual.listed_alternatives(ctx, self.obj)
+    }
+
+    /// The engine's price for the card's own face now
+    /// ([`RitualCast::own_face_cost`]).
     fn own_face_cost(&self, ctx: &PolicyContext<'_>) -> Option<Option<ManaCost>> {
-        self.own_face
-            .get_or_init(|| front_face_display_spell_cost(ctx, &self.ritual.clones, self.obj))
-            .clone()
+        self.ritual.own_face_cost(ctx, self.obj)
     }
 
     /// Whether a reduction, a floor or an increase that counts something may
@@ -7868,7 +8139,7 @@ impl<'a> SurchargePricing<'a> {
         }
         let mut copy = self.copy(ctx)?;
         raise_own_cost(&mut copy, self.obj.id, way);
-        display_spell_cost(&copy, ctx.ai_player, self.obj.id)
+        front_face_display_spell_cost_on_copy(ctx, &mut copy, &self.ritual.clones, self.obj.id)?
     }
 
     /// CR 118.9d: the alternative cast `alt` of the own face up with `way`
@@ -7941,7 +8212,7 @@ impl<'a> SurchargePricing<'a> {
             return Some(add_surcharge(&printed, way));
         }
         self.after_casts(ctx, zone, way, prior, |copy, id| {
-            display_spell_cost(copy, ctx.ai_player, id)
+            front_face_display_spell_cost_on_copy(ctx, copy, &self.ritual.clones, id)?
         })
     }
 
@@ -7960,7 +8231,7 @@ impl<'a> SurchargePricing<'a> {
         zone: Zone,
         way: &ManaCost,
         prior: &[SpellCastRecord],
-        price: impl FnOnce(&GameState, ObjectId) -> Option<T>,
+        price: impl FnOnce(&mut GameState, ObjectId) -> Option<T>,
     ) -> Option<T> {
         let ai = ctx.ai_player;
         let filtered_reduction = ctx
@@ -7998,10 +8269,10 @@ impl<'a> SurchargePricing<'a> {
         let casts = copy.spells_cast_this_turn_by_player.entry(ai).or_default();
         casts.extend(prior.iter().cloned());
         let price = if zone == home {
-            price(&copy, id)
+            price(&mut copy, id)
         } else {
             move_scratch_card(&mut copy, id, owner, home, zone).and_then(|()| {
-                let price = price(&copy, id);
+                let price = price(&mut copy, id);
                 move_scratch_card(&mut copy, id, owner, zone, home).and(price)
             })
         };
@@ -11228,7 +11499,10 @@ fn keyword_gives_a_cast(keyword: &Keyword) -> bool {
 
 /// The copies the engine may make trying the ways static abilities may
 /// grant `obj` to be cast other than normally: those in play, its own, and
-/// those a resolved effect grants ([`grant_cast_copies`]).
+/// those a resolved effect grants ([`grant_cast_copies`]); and those a
+/// pending next-spell modifier gives (CR 601.2f): a keyword giving a cast
+/// ([`keyword_cast_copies`]) or a cast without paying its mana cost
+/// (CR 118.9a).
 fn alternative_cast_grants(state: &GameState, obj: &GameObject) -> usize {
     let riders = graveyard_rider_kinds(state, obj);
     let board: usize = game_active_statics(state)
@@ -11253,13 +11527,26 @@ fn alternative_cast_grants(state: &GameState, obj: &GameObject) -> usize {
             _ => 0,
         })
         .sum();
-    board + own + from_effects
+    let from_pending: usize = state
+        .pending_next_spell_modifiers
+        .iter()
+        .map(|entry| match &entry.modifier {
+            NextSpellModifier::HasKeyword { keyword } if keyword_gives_a_cast(keyword) => {
+                keyword_cast_copies(keyword)
+            }
+            NextSpellModifier::WithoutPayingManaCost => 1,
+            NextSpellModifier::HasKeyword { .. }
+            | NextSpellModifier::CantBeCountered
+            | NextSpellModifier::CastAsThoughFlash => 0,
+        })
+        .sum();
+    board + own + from_effects + from_pending
 }
 
 /// CR 702.152a + CR 702.103a: the blitz and bestow casts the engine may try
 /// for `obj` under a graveyard permission: each kind it has, printed or
-/// effective, or that a static in play, its own, or a resolved effect may
-/// give it or its spells.
+/// effective, or that a static in play, its own, a resolved effect or a
+/// pending next-spell modifier (CR 601.2f) may give it or its spells.
 fn graveyard_rider_kinds(state: &GameState, obj: &GameObject) -> Vec<KeywordKind> {
     let grants = |definition: &StaticDefinition, kind: KeywordKind| matches!(&definition.mode, StaticMode::CastWithKeyword { keyword } if keyword.kind() == kind);
     [KeywordKind::Blitz, KeywordKind::Bestow]
@@ -11283,6 +11570,12 @@ fn graveyard_rider_kinds(state: &GameState, obj: &GameObject) -> Vec<KeywordKind
                         ContinuousModification::AddKeyword { keyword } => keyword.kind() == kind,
                         _ => false,
                     })
+                || state.pending_next_spell_modifiers.iter().any(|entry| {
+                    matches!(
+                        &entry.modifier,
+                        NextSpellModifier::HasKeyword { keyword } if keyword.kind() == kind
+                    )
+                })
         })
         .collect()
 }
@@ -13033,7 +13326,7 @@ fn downstream_mana_spenders(
                                  read_before: usize,
                                  open_also: bool|
      -> Option<usize> {
-        let listed = bounded_display_alternative_spell_casts(ctx, obj, ctx.state, &ritual.clones)?;
+        let listed = ritual.listed_alternatives(ctx, obj)?;
         if listed.len() > MAX_SPENDER_ALTERNATIVES
             || read_before.saturating_add(listed.len()) > MAX_DOWNSTREAM_ALTERNATIVES
         {
@@ -13106,7 +13399,7 @@ fn downstream_mana_spenders(
             if !casts_from_graveyard_only_as_adventure(ctx, obj) {
                 // With no copy left to price the card's own face apart from
                 // its Adventure, what else may be spent is not known.
-                let Some(front) = front_face_display_spell_cost(ctx, &ritual.clones, obj) else {
+                let Some(front) = ritual.own_face_cost(ctx, obj) else {
                     spenders.open_ended_at(0);
                     return spenders;
                 };
@@ -13194,10 +13487,18 @@ fn downstream_mana_spenders(
             spenders.open_ended_at(0);
             break;
         };
-        let priced_after = castable_after
-            .contains(&obj.id)
-            .then(|| display_spell_cost(after, ctx.ai_player, obj.id))
-            .flatten();
+        let priced_after = if castable_after.contains(&obj.id) {
+            // With no copy left to price it once the ritual has resolved,
+            // what else may be spent is not known.
+            let Some(priced) = front_face_display_spell_cost_in(ctx, after, &ritual.clones, obj)
+            else {
+                spenders.open_ended_at(0);
+                break;
+            };
+            priced
+        } else {
+            None
+        };
         let (cost, open_ended) = match priced_after {
             Some(cost) => (cost, spell_open_ended(obj)),
             None => {
@@ -15393,7 +15694,8 @@ mod tests {
     };
     use engine::types::counter::CounterType;
     use engine::types::game_state::{
-        CastPaymentMode, DelayedTrigger, PendingSpellCostReduction, WaitingFor,
+        CastPaymentMode, DelayedTrigger, PendingNextSpellModifier, PendingSpellCostReduction,
+        WaitingFor,
     };
     use engine::types::identifiers::CardId;
     use engine::types::keywords::Keyword;
@@ -19926,6 +20228,8 @@ You can spend mana of any type to cast creature spells.";
                 activation_board: OnceCell::new(),
                 cost_cards: OnceCell::new(),
                 action_costs: OnceCell::new(),
+                listings: RefCell::new(HashMap::new()),
+                own_faces: RefCell::new(HashMap::new()),
             };
             let started = std::time::Instant::now();
             let assessment = assess_sinks(&ctx, &cast, huge, None);
@@ -20035,6 +20339,8 @@ You can spend mana of any type to cast creature spells.";
             activation_board: OnceCell::new(),
             cost_cards: OnceCell::new(),
             action_costs: OnceCell::new(),
+            listings: RefCell::new(HashMap::new()),
+            own_faces: RefCell::new(HashMap::new()),
         };
         probe(&ctx, &cast)
     }
@@ -20192,8 +20498,9 @@ You can spend mana of any type to cast creature spells.";
     /// more than 128 cards in the graveyard with an activated ability the AI
     /// may activate, leave the ritual unassessed, and kept, with no state
     /// copied. Cards there with no activated ability are not counted. Twenty
-    /// kicked morph creatures in hand use up the eight state copies, and the
-    /// casts the copies can't tell apart keep the ritual.
+    /// kicked morph creatures in hand use up all but one of the eight state
+    /// copies, too few for the next card's, and the casts the copies can't
+    /// tell apart keep the ritual.
     #[test]
     fn a_crowded_window_is_weighed_within_bounds() {
         let board = |cards: usize, oracle: &str| {
@@ -20278,7 +20585,7 @@ You can spend mana of any type to cast creature spells.";
         let (state, ritual, _) = board(20, "Kicker {1}\nMorph {3}");
         let (verdict, copies) = copies_during(&|| verdict_offering(&state, ritual, &[]));
         assert_neutral(verdict, "ritual_sink_present");
-        assert_eq!(copies, MAX_STATE_CLONES);
+        assert_eq!(copies, MAX_STATE_CLONES - 1);
     }
 
     /// An exhausted probe budget keeps the ritual both ways: a set is taken
@@ -36849,30 +37156,43 @@ You can spend mana of any type to cast creature spells.";
         assert_eq!(read, (2, 5, 4, 8));
     }
 
-    /// CR 702.152a: a blitz cast a static gives a card's spells is tried
-    /// under a graveyard permission as one it has: a plain creature in the
-    /// graveyard has no rider until a permanent of the AI's gives creature
-    /// spells blitz, and then its listing charges the copies its surface
-    /// counts.
+    /// CR 702.152a + CR 702.103a + CR 601.2f: a blitz or bestow cast that a
+    /// static or a pending next-spell modifier gives a creature card is tried
+    /// under each graveyard permission as one it has. Under two permissions,
+    /// so the engine lists the rider apart from the printed cast, a `{1}{B}`
+    /// creature card in the graveyard is listed for five copies with no
+    /// rider, ten with blitz given by a static or a pending modifier, whose
+    /// `{2}` cast is listed, and thirteen with bestow pending. One copy
+    /// fewer leaves it unlisted and charges none.
     #[test]
     fn a_granted_rider_is_charged_under_a_graveyard_permission() {
-        let read = |granted: bool| {
+        #[derive(Clone, Copy)]
+        enum Rider {
+            Unlisted,
+            StaticBlitz,
+            PendingBlitz,
+            PendingBestow,
+        }
+        let blitz = || Keyword::Blitz(BlitzCost::Mana(ManaCost::generic(2)));
+        let read = |rider: Rider, left: u32| {
             on_downstream_board(
                 |scenario| {
-                    scenario.add_artifact_from_oracle(
-                        P0,
-                        "Archive",
-                        "You may cast creature spells from your graveyard.",
-                    );
+                    for name in ["Archive", "Second Archive"] {
+                        scenario.add_artifact_from_oracle(
+                            P0,
+                            name,
+                            "You may cast creature spells from your graveyard.",
+                        );
+                    }
                     scenario
                         .add_creature_to_graveyard(P0, "Plain", 2, 2)
                         .with_mana_cost(cost(1, vec![ManaCostShard::Black]));
-                    if granted {
+                    if let Rider::StaticBlitz = rider {
                         scenario
                             .add_artifact_from_oracle(P0, "Blitz Grant", "")
                             .with_static_definition(
                                 StaticDefinition::new(StaticMode::CastWithKeyword {
-                                    keyword: Keyword::Blitz(BlitzCost::Mana(ManaCost::generic(2))),
+                                    keyword: blitz(),
                                 })
                                 .affected(TargetFilter::Typed(
                                     engine::types::ability::TypedFilter::creature(),
@@ -36880,11 +37200,27 @@ You can spend mana of any type to cast creature spells.";
                             );
                     }
                 },
-                |_| {},
+                |state| {
+                    let keyword = match rider {
+                        Rider::PendingBlitz => blitz(),
+                        Rider::PendingBestow => {
+                            Keyword::Bestow(BestowCost::Mana(ManaCost::generic(5)))
+                        }
+                        Rider::Unlisted | Rider::StaticBlitz => return,
+                    };
+                    state
+                        .pending_next_spell_modifiers
+                        .push(PendingNextSpellModifier {
+                            player: AI,
+                            modifier: NextSpellModifier::HasKeyword { keyword },
+                            spell_filter: None,
+                            source_id: None,
+                        });
+                },
                 false,
                 |ctx, cast, _, _| {
                     let plain = &ctx.state.objects[&ids_named(ctx.state, "Plain")[0]];
-                    let surface = alternative_cast_surface(ctx.state, plain);
+                    cast.clones.0.set(left);
                     let before = STATE_COPIES.with(std::cell::Cell::get);
                     let listed = bounded_display_alternative_spell_casts(
                         ctx,
@@ -36892,18 +37228,307 @@ You can spend mana of any type to cast creature spells.";
                         ctx.state,
                         &cast.clones,
                     )
-                    .is_some();
-                    let charged = STATE_COPIES.with(std::cell::Cell::get) - before;
+                    .map(|casts| {
+                        casts
+                            .into_iter()
+                            .map(|cast| cast.mana_cost)
+                            .collect::<Vec<_>>()
+                    });
+                    (listed, STATE_COPIES.with(std::cell::Cell::get) - before)
+                },
+            )
+        };
+        let printed = cost(1, vec![ManaCostShard::Black]);
+        let with_blitz = Some(vec![printed.clone(), ManaCost::generic(2)]);
+        assert_eq!(read(Rider::Unlisted, 4), (None, 0));
+        assert_eq!(read(Rider::Unlisted, 5), (Some(vec![printed.clone()]), 5));
+        assert_eq!(read(Rider::StaticBlitz, 9), (None, 0));
+        assert_eq!(read(Rider::StaticBlitz, 10), (with_blitz.clone(), 10));
+        assert_eq!(read(Rider::PendingBlitz, 9), (None, 0));
+        assert_eq!(read(Rider::PendingBlitz, 10), (with_blitz, 10));
+        assert_eq!(read(Rider::PendingBestow, 12), (None, 0));
+        assert_eq!(read(Rider::PendingBestow, 13), (Some(vec![printed]), 13));
+    }
+
+    /// CR 601.2f + CR 118.9a: a pending next-spell modifier of the AI's that
+    /// gives a keyword casting a card another way, or a cast without paying
+    /// its mana cost, grants a creature card in hand an alternative cast,
+    /// and the copies the engine tries it with are counted; one giving
+    /// another keyword is not, and one of the opponent's grants the AI's
+    /// card nothing.
+    #[test]
+    fn a_pending_next_spell_modifier_grants_alternative_casts() {
+        let read = |player: PlayerId, modifier: Option<NextSpellModifier>| {
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_creature_to_hand(P0, "Held", 2, 2)
+                        .with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    if let Some(modifier) = modifier {
+                        state
+                            .pending_next_spell_modifiers
+                            .push(PendingNextSpellModifier {
+                                player,
+                                modifier,
+                                spell_filter: None,
+                                source_id: None,
+                            });
+                    }
+                },
+                false,
+                |ctx, _, _, _| {
+                    let held = &ctx.state.objects[&ids_named(ctx.state, "Held")[0]];
                     (
-                        graveyard_rider_kinds(ctx.state, plain),
-                        listed,
-                        usize::try_from(charged).unwrap() == surface,
+                        has_relevant_alternative_cast_grant(ctx, held),
+                        alternative_cast_grants(ctx.state, held),
                     )
                 },
             )
         };
-        assert_eq!(read(false), (Vec::new(), true, true));
-        assert_eq!(read(true), (vec![KeywordKind::Blitz], true, true));
+        let keyword = |keyword: Keyword| Some(NextSpellModifier::HasKeyword { keyword });
+        let blitz = Keyword::Blitz(BlitzCost::Mana(ManaCost::generic(2)));
+        let bestow = Keyword::Bestow(BestowCost::Mana(ManaCost::generic(5)));
+        assert_eq!(read(AI, None), (false, 0));
+        assert_eq!(read(AI, keyword(blitz.clone())), (true, 1));
+        assert_eq!(read(AI, keyword(bestow)), (true, 2));
+        assert_eq!(read(AI, keyword(Keyword::Flying)), (false, 0));
+        assert_eq!(
+            read(AI, Some(NextSpellModifier::WithoutPayingManaCost)),
+            (true, 1)
+        );
+        assert!(!read(P1, keyword(blitz)).0);
+    }
+
+    /// A creature permission in the AI's graveyard paying with mana of any
+    /// type, with the payment terms the engine prices a cast under on a
+    /// copy of the state.
+    fn add_termed_creature_permission(scenario: &mut GameScenario) {
+        add_termed_graveyard_permission(
+            scenario,
+            "You may cast creature spells from your graveyard.",
+        );
+    }
+
+    /// The graveyard permission `text`, paying with mana of any type: payment
+    /// terms the engine prices a cast under on a copy of the state.
+    fn add_termed_graveyard_permission(scenario: &mut GameScenario, text: &str) {
+        let mut permission = parsed_static_definition(text);
+        let StaticMode::GraveyardCastPermission {
+            mana_spend_permission,
+            ..
+        } = &mut permission.mode
+        else {
+            panic!("reach guard: the graveyard permission parses");
+        };
+        *mana_spend_permission = Some(ManaSpendPermission::AnyTypeOrColor);
+        scenario
+            .add_artifact_from_oracle(P0, "Termed Archive", "")
+            .with_static_definition(permission);
+    }
+
+    /// CR 601.2a + CR 609.4b + CR 715.3b: the engine prices a card's own
+    /// cast on a copy of the state, at the assessment's expense: in a
+    /// graveyard beside a permission with payment terms, and on top of a
+    /// library under each of two permissions. A `{9}{B}` creature card in the
+    /// graveyard with a sorcery Adventure and a cast of it there, beside a
+    /// creature permission with terms, costs two copies, its own and the
+    /// engine's; a plain creature card there one; one with no terms none;
+    /// and a card on top of the library under two permissions two. One fewer
+    /// leaves it unpriced and charges none.
+    #[test]
+    fn an_own_cast_priced_on_engine_copies_is_charged_for_them() {
+        let read =
+            |stage: &dyn Fn(&mut GameScenario), adventure: bool, name: &'static str, left: u32| {
+                on_downstream_board(
+                    stage,
+                    |state| {
+                        if adventure {
+                            grant_graveyard_adventure(state, cost(3, vec![ManaCostShard::White]));
+                        }
+                    },
+                    false,
+                    |ctx, cast, _, _| {
+                        let card = &ctx.state.objects[&ids_named(ctx.state, name)[0]];
+                        cast.clones.0.set(left);
+                        let before = STATE_COPIES.with(std::cell::Cell::get);
+                        let price = front_face_display_spell_cost(ctx, &cast.clones, card);
+                        (price, STATE_COPIES.with(std::cell::Cell::get) - before)
+                    },
+                )
+            };
+        let adventurer = |scenario: &mut GameScenario| {
+            add_termed_creature_permission(scenario);
+            scenario
+                .add_creature_to_graveyard(P0, "Adventurer", 9, 9)
+                .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+        };
+        assert_eq!(read(&adventurer, true, "Adventurer", 1), (None, 0));
+        assert_eq!(
+            read(&adventurer, true, "Adventurer", 2),
+            (Some(Some(cost(9, vec![ManaCostShard::Black]))), 2)
+        );
+        let plain = |termed: bool| {
+            move |scenario: &mut GameScenario| {
+                if termed {
+                    add_termed_creature_permission(scenario);
+                } else {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Archive",
+                        "You may cast creature spells from your graveyard.",
+                    );
+                }
+                scenario
+                    .add_creature_to_graveyard(P0, "Plain", 2, 2)
+                    .with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+            }
+        };
+        let plain_cost = Some(Some(cost(1, vec![ManaCostShard::Black])));
+        assert_eq!(read(&plain(true), false, "Plain", 0), (None, 0));
+        assert_eq!(
+            read(&plain(true), false, "Plain", 1),
+            (plain_cost.clone(), 1)
+        );
+        assert_eq!(read(&plain(false), false, "Plain", 0), (plain_cost, 0));
+        let library = |scenario: &mut GameScenario| {
+            for name in ["Top Lens", "Open Vault"] {
+                scenario.add_artifact_from_oracle(
+                    P0,
+                    name,
+                    "You may cast spells from the top of your library.",
+                );
+            }
+            add_sign_in_blood_to_library(scenario);
+        };
+        assert_eq!(read(&library, false, "Sign in Blood", 1), (None, 0));
+        assert_eq!(
+            read(&library, false, "Sign in Blood", 2),
+            (Some(Some(cost(0, vec![ManaCostShard::Black; 2]))), 2)
+        );
+    }
+
+    /// CR 702.66a + CR 715.3b + CR 609.4b: a `{9}{B}` creature card with
+    /// delve in the graveyard, castable there as itself and as its `{2}{W}`
+    /// sorcery Adventure, with the ritual one card there to exile once it
+    /// resolves, is paid on a Swamp only when mana of any type may be spent
+    /// on sorcery spells: the creature's delve and its permission pay no
+    /// part of the Adventure. Beside the creature permission it is
+    /// rejected, and beside the sorcery one it is kept.
+    #[test]
+    fn a_delve_graveyard_adventure_takes_no_creature_permission() {
+        let verdict = |text: &'static str| {
+            engine_offered_verdict(
+                &[(ManaColor::Black, 1)],
+                |scenario| {
+                    scenario.add_artifact_from_oracle(P0, "Prism", text);
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Archive",
+                        "You may cast creature spells from your graveyard.",
+                    );
+                    scenario
+                        .add_creature_to_graveyard(P0, "Adventurer", 9, 9)
+                        .from_oracle_text("Delve")
+                        .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    let adventurer = ids_named(state, "Adventurer")[0];
+                    assert!(
+                        object_has_effective_keyword_kind(state, adventurer, KeywordKind::Delve),
+                        "reach guard: delve parses"
+                    );
+                    grant_graveyard_adventure(state, cost(2, vec![ManaCostShard::White]));
+                },
+            )
+        };
+        assert_rejected(
+            verdict("You can spend mana of any type to cast creature spells."),
+            "ritual_no_sink",
+        );
+        assert_neutral(
+            verdict("You can spend mana of any type to cast sorcery spells."),
+            "ritual_sink_present",
+        );
+    }
+
+    /// CR 601.2f + CR 702.33a + CR 715.3b: a `{9}{B}` kicker creature card in
+    /// the graveyard, castable there as itself under a creature permission
+    /// with payment terms and as its `{2}{W}` sorcery Adventure, beside a
+    /// permanent reducing creature spells by `{1}`, is priced kicked for
+    /// `{2}` on the pricing copy without its Adventure: `{10}{B}`, the copy
+    /// and the engine's own copy for the terms charged. With none left
+    /// nothing is copied; with one the copy is made but the terms can't be
+    /// priced. The Adventure listed on the copy takes no creature
+    /// permission.
+    #[test]
+    fn a_reduced_kicker_graveyard_adventure_is_priced_within_the_copies() {
+        let read = |left: u32| {
+            on_downstream_board(
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Prism",
+                        "You can spend mana of any type to cast creature spells.",
+                    );
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Reducer",
+                        "Creature spells you cast cost {1} less to cast.",
+                    );
+                    add_termed_creature_permission(scenario);
+                    scenario
+                        .add_creature_to_graveyard(P0, "Adventurer", 9, 9)
+                        .from_oracle_text("Kicker {2}")
+                        .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    let adventurer = ids_named(state, "Adventurer")[0];
+                    assert!(
+                        matches!(
+                            state.objects[&adventurer].additional_cost,
+                            Some(AdditionalCost::Kicker { .. })
+                        ),
+                        "reach guard: the kicker parses"
+                    );
+                    grant_graveyard_adventure(state, cost(2, vec![ManaCostShard::White]));
+                },
+                false,
+                |ctx, cast, _, _| {
+                    let adventurer = &ctx.state.objects[&ids_named(ctx.state, "Adventurer")[0]];
+                    let pricing = SurchargePricing::for_card(cast, adventurer);
+                    assert!(pricing.reduced(ctx), "reach guard: the reduction applies");
+                    cast.clones.0.set(left);
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let kicked = pricing.spell_cost(
+                        ctx,
+                        &cost(8, vec![ManaCostShard::Black]),
+                        &ManaCost::generic(2),
+                    );
+                    let charged = STATE_COPIES.with(std::cell::Cell::get) - before;
+                    let adventure = pricing.listing(ctx, &ManaCost::generic(2)).map(|casts| {
+                        casts
+                            .into_iter()
+                            .filter(|cast| cast.mana_cost == cost(2, vec![ManaCostShard::White]))
+                            .map(|cast| cast.spend_permission)
+                            .collect::<Vec<_>>()
+                    });
+                    (kicked, charged, adventure)
+                },
+            )
+        };
+        assert_eq!(read(0), (None, 0, None));
+        assert_eq!(read(1).0, None);
+        assert_eq!(read(1).1, 1);
+        assert_eq!(
+            read(MAX_STATE_CLONES),
+            (
+                Some(cost(10, vec![ManaCostShard::Black])),
+                2,
+                Some(vec![None])
+            )
+        );
     }
 
     /// CR 715.3a + CR 715.3b + CR 609.4b: a card cast from its graveyard only
@@ -37238,39 +37863,350 @@ You can spend mana of any type to cast creature spells.";
     }
 
     /// [`a_graveyard_adventure_beside_another_route_takes_no_creature_permission`]
-    /// downstream: on a Swamp Dark Ritual's `{B}{B}{B}` pays a `{B}` tutor
-    /// finding a `{0}` instant adding `{B}{B}`, after which the `{3}{W}`
-    /// Adventure is paid only when mana of any type may be spent on sorcery
-    /// spells.
+    /// downstream: a permission to spend mana of any type on creature spells
+    /// relaxes the `{9}{B}` creature's cost and leaves the `{3}{W}`
+    /// Adventure's, and one on sorcery spells relaxes the Adventure's and
+    /// leaves the creature's.
     #[test]
     fn a_downstream_graveyard_adventure_beside_another_route_takes_no_creature_permission() {
-        let verdict = |text: &'static str| {
-            search_verdict(
-                1,
-                (
-                    false,
-                    DEMONIC_TUTOR_TEXT,
-                    cost(0, vec![ManaCostShard::Black]),
-                ),
+        let costs = |text: &'static str| {
+            on_downstream_board(
                 |scenario| {
                     scenario.add_artifact_from_oracle(P0, "Prism", text);
                     add_graveyard_adventurer(scenario);
-                    scenario
-                        .add_spell_to_library_top(P0, "Found Rite", true)
-                        .from_oracle_text("Add {B}{B}.")
-                        .with_mana_cost(ManaCost::zero());
                 },
                 |state| grant_graveyard_adventure(state, cost(3, vec![ManaCostShard::White])),
+                false,
+                |ctx, cast, pass, excluded| {
+                    let adventurer = ids_named(ctx.state, "Adventurer")[0];
+                    downstream_mana_spenders(ctx, cast, pass, excluded)
+                        .fixed
+                        .into_iter()
+                        .flat_map(|(_, uses)| uses)
+                        .filter(|(id, _)| *id == adventurer)
+                        .map(|(_, cost)| cost)
+                        .collect::<Vec<ManaCost>>()
+                },
             )
         };
+        let creature_face = cost(9, vec![ManaCostShard::Black]);
+        let adventure = cost(3, vec![ManaCostShard::White]);
+        let creature = costs("You can spend mana of any type to cast creature spells.");
+        assert!(creature.contains(&ManaCost::generic(10)), "{creature:?}");
+        assert!(creature.contains(&adventure), "{creature:?}");
+        assert!(!creature.contains(&ManaCost::generic(4)), "{creature:?}");
+        assert!(!creature.contains(&creature_face), "{creature:?}");
+        let sorcery = costs("You can spend mana of any type to cast sorcery spells.");
+        assert!(sorcery.contains(&creature_face), "{sorcery:?}");
+        assert!(sorcery.contains(&ManaCost::generic(4)), "{sorcery:?}");
+        assert!(!sorcery.contains(&adventure), "{sorcery:?}");
+        assert!(!sorcery.contains(&ManaCost::generic(10)), "{sorcery:?}");
+    }
+
+    /// CR 601.2a + CR 609.4b: a `{B}` ritual in the AI's graveyard beside a
+    /// permission to cast instant and sorcery spells there with payment
+    /// terms is priced on a copy the engine makes, at the assessment's
+    /// expense: as another burst, its output is known with that copy left
+    /// and not without it.
+    #[test]
+    fn another_burst_s_price_is_charged_for_the_engine_s_copy() {
+        let read = |left: u32| {
+            on_downstream_board(
+                |scenario| {
+                    add_termed_graveyard_permission(scenario, SPELLS_FROM_GRAVEYARD);
+                    add_grave_rite(scenario);
+                },
+                |_| {},
+                false,
+                |ctx, cast, _, _| {
+                    let rite = ids_named(ctx.state, "Grave Rite")[0];
+                    cast.clones.0.set(left);
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let burst = other_burst_mana(ctx, cast)
+                        .list
+                        .into_iter()
+                        .find(|burst| burst.id == rite)
+                        .map(|burst| (burst.cost, burst.output.map(|output| output.total())));
+                    (burst, STATE_COPIES.with(std::cell::Cell::get) - before)
+                },
+            )
+        };
+        let rite_cost = cost(0, vec![ManaCostShard::Black]);
+        assert_eq!(read(0), (Some((rite_cost.clone(), None)), 0));
+        assert_eq!(read(1), (Some((rite_cost, Some(3))), 1));
+    }
+
+    /// The `{B}` "Add {B}{B}{B}" sorcery in the AI's graveyard.
+    fn add_grave_rite(scenario: &mut GameScenario) {
+        scenario
+            .add_spell_to_graveyard(P0, "Grave Rite", false)
+            .from_oracle_text("Add {B}{B}{B}.")
+            .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+    }
+
+    const SPELLS_FROM_GRAVEYARD: &str =
+        "You may cast instant and sorcery spells from your graveyard.";
+
+    /// The `{B}` sorcery of [`another_burst_s_price_is_charged_for_the_engine_s_copy`]
+    /// as a sink costs `{B}` with the engine's copy left, priced once however
+    /// often it is asked, and its mana value with none.
+    #[test]
+    fn a_sink_s_price_is_charged_for_the_engine_s_copy_once() {
+        let read = |left: u32| {
+            on_downstream_board(
+                |scenario| {
+                    add_termed_graveyard_permission(scenario, SPELLS_FROM_GRAVEYARD);
+                    add_grave_rite(scenario);
+                },
+                |_| {},
+                false,
+                |ctx, cast, _, _| {
+                    let sink = Sink {
+                        kind: "ritual_sink_present",
+                        object: ids_named(ctx.state, "Grave Rite")[0],
+                        source: SinkSource::Spell { offered: false },
+                        mana_value: 4,
+                        demand: SinkDemand::Fixed,
+                        extra_prices: Vec::new(),
+                        consumes: Vec::new(),
+                        own_prices: None,
+                        graveyard: GraveyardUse::Untouched,
+                    };
+                    cast.clones.0.set(left);
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let first = effective_sink_cost(ctx, cast, &sink);
+                    let again = effective_sink_cost(ctx, cast, &sink);
+                    (
+                        first,
+                        again,
+                        STATE_COPIES.with(std::cell::Cell::get) - before,
+                    )
+                },
+            )
+        };
+        let unknown = ManaCost::generic(4);
+        assert_eq!(read(0), (unknown.clone(), unknown, 0));
+        let priced = cost(0, vec![ManaCostShard::Black]);
+        assert_eq!(read(1), (priced.clone(), priced, 1));
+    }
+
+    /// The ritual's own price is charged to the assessment's copies: cast
+    /// from the AI's graveyard under a permission to cast instant and
+    /// sorcery spells there, the verdict copies the state once more when the
+    /// permission has payment terms.
+    #[test]
+    fn the_ritual_s_own_price_is_charged_for_the_engine_s_copy() {
+        let copies = |termed: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            if termed {
+                add_termed_graveyard_permission(&mut scenario, SPELLS_FROM_GRAVEYARD);
+            } else {
+                scenario.add_artifact_from_oracle(P0, "Archive", SPELLS_FROM_GRAVEYARD);
+            }
+            let ritual = scenario
+                .add_spell_to_graveyard(P0, "Dark Ritual", true)
+                .from_oracle_text(DARK_RITUAL_TEXT)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            let state = scenario.build().state().clone();
+            let before = STATE_COPIES.with(std::cell::Cell::get);
+            assert_rejected(verdict_offering(&state, ritual, &[]), "ritual_no_sink");
+            STATE_COPIES.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(copies(false), 1);
+        assert_eq!(copies(true), 2);
+    }
+
+    /// CR 601.2f + CR 715.3b: beside a permanent reducing creature spells by
+    /// `{1}`, what resolving the ritual changes about casting a `{9}{B}`
+    /// creature card in the graveyard, castable there as itself and as its
+    /// `{2}{W}` sorcery Adventure, is read at the assessment's expense: its
+    /// own face now, the state after the ritual, its own face there, and the
+    /// engine's alternative casts of it now and there, thirteen copies in
+    /// all. With twelve it is not known.
+    #[test]
+    fn the_ritual_s_resolution_is_read_within_the_copies() {
+        let read = |left: u32| {
+            on_downstream_board(
+                |scenario| {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Reducer",
+                        "Creature spells you cast cost {1} less to cast.",
+                    );
+                    add_graveyard_adventurer(scenario);
+                },
+                |state| grant_graveyard_adventure(state, cost(2, vec![ManaCostShard::White])),
+                false,
+                |ctx, cast, _, _| {
+                    let adventurer = &ctx.state.objects[&ids_named(ctx.state, "Adventurer")[0]];
+                    let pricing = SurchargePricing::for_card(cast, adventurer);
+                    cast.clones.0.set(left);
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let read = ritual_resolution(ctx, cast, adventurer, &pricing)
+                        .map(|resolution| (resolution.own.is_some(), resolution.unlocked.len()));
+                    (read, STATE_COPIES.with(std::cell::Cell::get) - before)
+                },
+            )
+        };
+        assert_eq!(read(12), (None, 8));
+        assert_eq!(read(13), (Some((false, 0)), 13));
+    }
+
+    /// CR 702.138a + CR 609.4b: an escape card in the AI's graveyard four
+    /// cards short, which the ritual makes five, is priced once the ritual
+    /// has resolved on the engine's copy for a permission with payment terms
+    /// there: with the copy after the ritual and that one left it awaits
+    /// fuel at `{9}{B}`; with only the first, what else may be spent is
+    /// open-ended at no mana.
+    #[test]
+    fn an_escape_card_s_price_after_the_ritual_is_charged_for_the_engine_s_copy() {
+        let read = |left: u32| {
+            on_downstream_board(
+                |scenario| {
+                    add_termed_graveyard_permission(scenario, SPELLS_FROM_GRAVEYARD);
+                    scenario
+                        .add_creature_to_graveyard(P0, "Escaper", 2, 2)
+                        .from_oracle_text(
+                            "Escape—{9}{B}, Exile five other cards from your graveyard.",
+                        )
+                        .with_mana_cost(cost(9, vec![ManaCostShard::Black]));
+                    for _ in 0..4 {
+                        scenario.add_land_to_graveyard(P0, "Swamp");
+                    }
+                },
+                |_| {},
+                false,
+                |ctx, cast, pass, excluded| {
+                    cast.clones.0.set(left);
+                    let before = STATE_COPIES.with(std::cell::Cell::get);
+                    let spenders = downstream_mana_spenders(ctx, cast, pass, excluded);
+                    let awaiting: Vec<ManaCost> = spenders
+                        .awaiting_fuel
+                        .iter()
+                        .map(|awaiting| awaiting.cost.clone())
+                        .collect();
+                    (
+                        awaiting,
+                        spenders.open_ended_min,
+                        STATE_COPIES.with(std::cell::Cell::get) - before,
+                    )
+                },
+            )
+        };
+        assert_eq!(read(1), (Vec::new(), Some(0), 1));
+        assert_eq!(
+            read(2),
+            (vec![cost(9, vec![ManaCostShard::Black])], None, 2)
+        );
+    }
+
+    /// CR 715.3a + CR 702.66a: a `{3}{B}` creature card with delve in the
+    /// graveyard beside three other cards there, castable there only as its
+    /// `{5}{W}` Adventure, has no delved price of its own for the ritual to
+    /// change, and on a Swamp Dark Ritual is rejected; castable there as
+    /// itself too, it is `{B}` now and once the ritual has resolved.
+    #[test]
+    fn a_delve_card_cast_only_as_its_adventure_has_no_delved_price() {
+        let stage = |archive: bool| {
+            move |scenario: &mut GameScenario| {
+                if archive {
+                    scenario.add_artifact_from_oracle(
+                        P0,
+                        "Archive",
+                        "You may cast creature spells from your graveyard.",
+                    );
+                }
+                scenario
+                    .add_creature_to_graveyard(P0, "Adventurer", 3, 3)
+                    .from_oracle_text("Delve")
+                    .with_mana_cost(cost(3, vec![ManaCostShard::Black]));
+                for _ in 0..3 {
+                    scenario.add_land_to_graveyard(P0, "Swamp");
+                }
+            }
+        };
+        let adjust = |state: &mut GameState| {
+            let adventurer = ids_named(state, "Adventurer")[0];
+            assert!(
+                object_has_effective_keyword_kind(state, adventurer, KeywordKind::Delve),
+                "reach guard: delve parses"
+            );
+            grant_graveyard_adventure(state, cost(5, vec![ManaCostShard::White]));
+        };
+        let own = |archive: bool| {
+            on_downstream_board(stage(archive), adjust, false, |ctx, cast, _, _| {
+                let adventurer = &ctx.state.objects[&ids_named(ctx.state, "Adventurer")[0]];
+                let pricing = SurchargePricing::for_card(cast, adventurer);
+                ritual_resolution(ctx, cast, adventurer, &pricing)
+                    .and_then(|resolution| resolution.own)
+                    .map(|own| (own.before, own.after))
+            })
+        };
+        assert_eq!(own(false), None);
+        let delved = cost(0, vec![ManaCostShard::Black]);
+        assert_eq!(own(true), Some((delved.clone(), delved)));
         assert_rejected(
-            verdict("You can spend mana of any type to cast creature spells."),
-            "ritual_sink_unneeded",
+            engine_offered_verdict(&[(ManaColor::Black, 1)], stage(false), adjust),
+            "ritual_no_sink",
         );
-        assert_neutral(
-            verdict("You can spend mana of any type to cast sorcery spells."),
-            "ritual_sink_present",
-        );
+    }
+
+    /// CR 202.3d + CR 709.3a: a split card's halves are taken together off
+    /// the stack, so a grant of another cost to cards of mana value 3 or less
+    /// doesn't count for a `{2}{B}` // `{1}{R}` card in exile, unless a face
+    /// was elected for the cast.
+    #[test]
+    fn an_exile_grant_reads_a_split_card_s_elected_face() {
+        let eligible = |committed: bool| {
+            on_downstream_board(
+                |scenario| {
+                    scenario
+                        .add_spell_to_exile(P0, "Exiled", false)
+                        .with_mana_cost(cost(2, vec![ManaCostShard::Black]));
+                },
+                |state| {
+                    let exiled = ids_named(state, "Exiled")[0];
+                    give_back_face(
+                        state,
+                        exiled,
+                        cost(1, vec![ManaCostShard::Red]),
+                        CoreType::Sorcery,
+                        engine::types::card::LayoutKind::Split,
+                    );
+                    state.objects.get_mut(&exiled).unwrap().cast_face_committed = committed;
+                },
+                false,
+                |ctx, _, _, _| {
+                    let exiled = &ctx.state.objects[&ids_named(ctx.state, "Exiled")[0]];
+                    let grant = CastingPermission::ExileWithAltCost {
+                        source_id: None,
+                        cost_provenance: ExileGrantCostProvenance::Alternative,
+                        cost: ManaCost::zero(),
+                        cast_transformed: false,
+                        constraint: Some(CastPermissionConstraint::ManaValue {
+                            comparator: engine::types::ability::Comparator::LE,
+                            value: QuantityExpr::Fixed { value: 3 },
+                        }),
+                        granted_to: None,
+                        resolution_cleanup: None,
+                        duration: None,
+                        graveyard_replacement: None,
+                        mana_spend_permission: None,
+                        enters_with_counter: None,
+                        enters_with_modifications: Default::default(),
+                        cast_cost_modifier: None,
+                        single_use_group: None,
+                        alt_ability_cost: None,
+                    };
+                    object_casting_permission_eligible(ctx, exiled, &grant)
+                },
+            )
+        };
+        assert!(!eligible(false));
+        assert!(eligible(true));
     }
 
     /// A `{9}{B}` creature in the AI's graveyard, with a permission of the
