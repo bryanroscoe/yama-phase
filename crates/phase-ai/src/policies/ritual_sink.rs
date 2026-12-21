@@ -2644,22 +2644,46 @@ fn pays_off_casts_beyond_mana(obj: &GameObject) -> bool {
             .any(|trigger| is_cast_payoff_parts([trigger]) && !makes_only_mana(trigger))
 }
 
+/// Whether every branch `trigger` may take (CR 608.2c + CR 700.2: its
+/// otherwise branch and each mode too) only adds mana or makes tokens that are
+/// nothing but mana abilities.
 fn makes_only_mana(trigger: &TriggerDefinition) -> bool {
     trigger.execute.as_deref().is_some_and(|ability| {
-        collect_chain_effects(ability)
+        collect_scoped_effects(ability, AbilityScope::Potential)
             .into_iter()
             .all(|effect| match effect {
                 Effect::Mana { .. } => true,
-                Effect::Token { types, .. } => {
-                    let abilities: Vec<_> = types
-                        .iter()
-                        .flat_map(|subtype| predefined_token_abilities(subtype))
-                        .collect();
-                    !abilities.is_empty() && abilities.iter().all(is_mana_ability)
+                Effect::Token {
+                    types,
+                    keywords,
+                    static_abilities,
+                    attach_to,
+                    additional_members,
+                    ..
+                } => {
+                    keywords.is_empty()
+                        && static_abilities.is_empty()
+                        && attach_to.is_none()
+                        && additional_members.is_empty()
+                        && token_is_only_mana_abilities(types)
                 }
                 _ => false,
             })
     })
+}
+
+/// CR 111.10a + CR 111.10c: a noncreature token whose predefined abilities
+/// are all mana abilities (a Treasure, a Gold). A creature token is a body
+/// besides any mana it makes.
+fn token_is_only_mana_abilities(types: &[String]) -> bool {
+    if types.iter().any(|token_type| token_type == "Creature") {
+        return false;
+    }
+    let abilities: Vec<AbilityDefinition> = types
+        .iter()
+        .flat_map(|subtype| predefined_token_abilities(subtype))
+        .collect();
+    !abilities.is_empty() && abilities.iter().all(is_mana_ability)
 }
 
 /// CR 608.2n + CR 702.138a: the cards the AI may cast only once the ritual
@@ -16337,6 +16361,67 @@ mod tests {
         for payoff in ["Monastery Swiftspear", "Guttersnipe", "Young Pyromancer"] {
             assert_neutral(verdict(payoff), "ritual_sink_cast_payoff");
         }
+    }
+
+    /// A token of `types` with no keywords, statics or riders.
+    fn bare_token(types: &[&str]) -> Effect {
+        Effect::Token {
+            name: types.last().copied().unwrap_or_default().to_string(),
+            power: PtValue::Fixed(0),
+            toughness: PtValue::Fixed(0),
+            types: types.iter().map(|t| t.to_string()).collect(),
+            colors: Vec::new(),
+            keywords: Vec::new(),
+            tapped: false,
+            count: QuantityExpr::Fixed { value: 1 },
+            owner: TargetFilter::Controller,
+            attach_to: None,
+            enters_attacking: false,
+            attack_destination: engine::types::ability::TokenAttackDestination::ControllerChooses,
+            enters_blocking: None,
+            supertypes: Vec::new(),
+            static_abilities: Vec::new(),
+            enter_with_counters: Vec::new(),
+            additional_members: Vec::new(),
+        }
+    }
+
+    /// A "whenever you cast a spell" trigger of `ability`.
+    fn cast_trigger(ability: AbilityDefinition) -> TriggerDefinition {
+        TriggerDefinition::new(TriggerMode::SpellCast)
+            .valid_target(TargetFilter::Controller)
+            .execute(ability)
+    }
+
+    /// CR 111.10a + CR 111.10c + CR 608.2c + CR 700.2: a trigger that adds
+    /// mana or makes a Treasure or a Gold makes only mana. A creature token
+    /// (a Treasure creature, an Eldrazi Spawn) is a body as well, and a
+    /// trigger whose otherwise branch or other mode does something else does
+    /// more than make mana.
+    #[test]
+    fn only_mana_and_noncreature_mana_tokens_make_only_mana() {
+        let spell = |effect: Effect| AbilityDefinition::new(AbilityKind::Spell, effect);
+        let red = || fixed_mana_spell(vec![ManaColor::Red]);
+        for only_mana in [
+            red(),
+            spell(bare_token(&["Artifact", "Treasure"])),
+            spell(bare_token(&["Artifact", "Gold"])),
+        ] {
+            assert!(makes_only_mana(&cast_trigger(only_mana)));
+        }
+        for body in [
+            bare_token(&["Artifact", "Creature", "Treasure"]),
+            bare_token(&["Creature", "Eldrazi", "Spawn"]),
+            bare_token(&["Creature", "Eldrazi", "Scion"]),
+        ] {
+            assert!(!makes_only_mana(&cast_trigger(spell(body))));
+        }
+        let mut otherwise = red();
+        otherwise.else_ability = Some(Box::new(spell(Effect::Proliferate)));
+        assert!(!makes_only_mana(&cast_trigger(otherwise)));
+        let mut modal = red();
+        modal.mode_abilities = vec![red(), spell(Effect::Proliferate)];
+        assert!(!makes_only_mana(&cast_trigger(modal)));
     }
 
     /// An opponent's cast payoff is not ours — the stand-down must not fire.

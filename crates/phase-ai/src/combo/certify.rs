@@ -106,6 +106,7 @@ use engine::ai_support::{
 };
 use engine::analysis::ability_graph::AxisKey;
 use engine::analysis::decision_template::ShortcutDecisionSchema;
+use engine::analysis::deck_signals::mana_ramp::target_filter_references_land;
 use engine::analysis::loop_check::{LoopCertificate, ShortcutResponse};
 use engine::analysis::{DecisionTemplate, IterationCount, ResourceAxis, WinKind};
 use engine::game::combat::AttackTarget;
@@ -1075,6 +1076,10 @@ pub(super) struct Path {
     /// a later search dropped. Rewound with the steps.
     found: Vec<ObjectId>,
     found_from: usize,
+    /// The lands the line has cracked for another land ([`fetches_a_land`]),
+    /// counted as each is activated, while its source is still there to read.
+    /// Rewound with the steps.
+    fetches: usize,
 }
 
 /// CR 401.2: an order-free library walk the line completed. Which of its
@@ -1111,6 +1116,7 @@ struct Mark {
     drive_start: Option<usize>,
     found: usize,
     found_from: usize,
+    fetches: usize,
 }
 
 impl Path {
@@ -1125,6 +1131,7 @@ impl Path {
             drive_start: self.drive_start,
             found: self.found.len(),
             found_from: self.found_from,
+            fetches: self.fetches,
         }
     }
 
@@ -1138,6 +1145,7 @@ impl Path {
         self.drive_start = mark.drive_start;
         self.found.truncate(mark.found);
         self.found_from = mark.found_from;
+        self.fetches = mark.fetches;
     }
 
     /// Whether the line played a drive.
@@ -1778,6 +1786,7 @@ impl Search<'_> {
 
     /// Record one of the seat's own actions, taken at `state`.
     fn record(&self, path: &mut Path, state: &GameState, action: &GameAction) {
+        path.fetches += usize::from(fetches_a_land(state, action));
         path.steps.push(LineStep {
             action: action.clone(),
             at: Fingerprint::of(state, self.player),
@@ -2862,7 +2871,7 @@ impl Search<'_> {
                             // colour the named cards' casts are short of.
                             (false, false)
                                 if fetches_a_land(state, &action)
-                                    && fetched_lands(state, path) < FETCHES_BEFORE_A_RESOURCE =>
+                                    && path.fetches < FETCHES_BEFORE_A_RESOURCE =>
                             {
                                 AnswerRank::Last
                             }
@@ -3289,9 +3298,9 @@ impl Search<'_> {
 }
 
 /// CR 701.23a: whether `action` activates an ability of a land whose effect
-/// searches its controller's own library and puts the card it found onto the
-/// battlefield untapped (a fetch land), so the found land can be tapped for
-/// mana this turn.
+/// searches its controller's own library for a land and puts the card it found
+/// onto the battlefield untapped (a fetch land), so the found land can be
+/// tapped for mana this turn.
 fn fetches_a_land(state: &GameState, action: &GameAction) -> bool {
     let GameAction::ActivateAbility {
         source_id,
@@ -3314,8 +3323,9 @@ fn fetches_a_land(state: &GameState, action: &GameAction) -> bool {
                 effect,
                 Effect::SearchLibrary {
                     target_player: None | Some(TargetFilter::Controller),
+                    filter,
                     ..
-                }
+                } if target_filter_references_land(filter)
             )
         })
         && effects.iter().any(|effect| {
@@ -3328,14 +3338,6 @@ fn fetches_a_land(state: &GameState, action: &GameAction) -> bool {
                 } if *enter_tapped != EtbTapState::Tapped
             )
         })
-}
-
-/// The lands `path` has cracked for another land ([`fetches_a_land`]).
-fn fetched_lands(state: &GameState, path: &Path) -> usize {
-    path.steps
-        .iter()
-        .filter(|step| fetches_a_land(state, &step.action))
-        .count()
 }
 
 /// The mana `player` still owes for the spell it is paying for at a mana
@@ -4363,6 +4365,75 @@ mod tests {
             panic!("control: no line with the Island out");
         };
         assert_eq!(fetch(&state, steps), 0);
+    }
+
+    /// A land on P0's battlefield whose one ability searches P0's library for
+    /// a `found` card and puts it onto the battlefield, with the action that
+    /// activates it.
+    fn searching_land(found: &str) -> (GameState, GameAction) {
+        let mut scenario = GameScenario::new();
+        let land = scenario
+            .add_land_from_oracle(
+                P0,
+                "Searching Land",
+                &format!(
+                    "{{T}}, Sacrifice this land: Search your library for {found} card, put it onto the battlefield, then shuffle."
+                ),
+            )
+            .id();
+        let state = scenario.build().state().clone();
+        let action = GameAction::ActivateAbility {
+            source_id: land,
+            ability_index: 0,
+            payment_mode: Default::default(),
+        };
+        (state, action)
+    }
+
+    /// CR 701.23a: a land that searches for a land to put onto the battlefield
+    /// is a fetch land; one that searches for a nonland card is not.
+    #[test]
+    fn a_land_that_searches_for_a_nonland_card_is_no_fetch_land() {
+        let (state, action) = searching_land("a basic land");
+        assert!(fetches_a_land(&state, &action));
+        let (state, action) = searching_land("a creature");
+        assert!(!fetches_a_land(&state, &action));
+    }
+
+    /// CR 111.7 + CR 704.5d: a token fetch land ceases to exist once it is
+    /// sacrificed, but its activation stays counted on the line, and rewinding
+    /// the line takes the count back.
+    #[test]
+    fn a_fetch_from_a_token_that_ceased_to_exist_stays_counted() {
+        let (mut state, action) = searching_land("a basic land");
+        let GameAction::ActivateAbility { source_id, .. } = action else {
+            unreachable!("an activation");
+        };
+        state
+            .objects
+            .get_mut(&source_id)
+            .expect("the land")
+            .is_token = true;
+        let pieces: Vec<String> = Vec::new();
+        let search = Search::new(
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&[]),
+        );
+        let mut path = Path::default();
+        let before = path.mark();
+        search.record(&mut path, &state, &action);
+        state.battlefield.retain(|id| *id != source_id);
+        state.objects.remove(&source_id);
+        assert!(
+            !fetches_a_land(&state, &action),
+            "reach guard: the token is gone"
+        );
+        assert_eq!(path.fetches, 1);
+        path.rewind(before);
+        assert_eq!(path.fetches, 0);
     }
 
     /// `state` played on to the first "you may put that card into your hand"

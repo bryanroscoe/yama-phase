@@ -143,7 +143,9 @@ const MAX_AUTO_PAY_PROBES: u32 = 16;
 /// (CR 504.1), with no way to draw this turn. The found card waits for the next
 /// draw step either way, so casting it at the end of the turn before the AI's
 /// keeps the mana open and the card hidden in hand until then. In the AI's own
-/// upkeep it is drawn this turn, so it is not held there.
+/// upkeep it is drawn this turn, so it is not held there. Only a tutor in hand
+/// is sure to be castable then: one cast from another zone may lean on a
+/// permission that ends with the turn (CR 601.3 + CR 611.2a).
 fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
         return false;
@@ -153,7 +155,8 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     };
     let instant_speed =
         tutor.card_types.core_types.contains(&CoreType::Instant) || has_flash(tutor);
-    if !instant_speed
+    if tutor.zone != Zone::Hand
+        || !instant_speed
         || turn_decision_maker(ctx.state) != ctx.ai_player
         || matches!(ctx.state.phase, Phase::Untap | Phase::Upkeep)
         || !search_puts_card_on_top(tutor)
@@ -2122,6 +2125,58 @@ mod tests {
             PolicyVerdict::Score { .. }
         ));
         let (state, tutor) = top_tutor_board(Phase::End, PlayerId(1), false);
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Score { .. }
+        ));
+    }
+
+    /// CR 601.3 + CR 611.2a: the same tutor exiled with a permission to cast it
+    /// until end of turn is not held, since the permission ends before the turn
+    /// the hold waits for; in hand it is held.
+    #[test]
+    fn a_top_of_library_tutor_cast_from_exile_until_end_of_turn_is_not_held() {
+        use engine::types::ability::PlayFromExileProvenance;
+        use engine::types::ability::{CardPlayMode, CastingPermission, Duration};
+        use engine::types::phase::Phase;
+        use engine::types::statics::CastFrequency;
+        use engine::types::zones::EtbTapState;
+
+        let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Reject { .. }
+        ));
+
+        let mut state = state;
+        engine::game::zones::move_to_zone(&mut state, tutor, Zone::Exile, &mut Vec::new());
+        let exiled = state
+            .objects
+            .get_mut(&tutor)
+            .expect("the tutor keeps its id");
+        assert_eq!(exiled.zone, Zone::Exile, "reach guard");
+        exiled
+            .casting_permissions
+            .push(CastingPermission::PlayFromExile {
+                graveyard_replacement: None,
+                provenance: PlayFromExileProvenance::Impulse,
+                mode: CardPlayMode::Cast,
+                duration: Duration::UntilEndOfTurn,
+                granted_to: PlayerId(0),
+                frequency: CastFrequency::Unlimited,
+                source_id: None,
+                invalidation: None,
+                source_name: None,
+                exiled_by_ability_controller: None,
+                mana_spend_permission: None,
+                card_filter: None,
+                single_use_group: None,
+                single_use: false,
+                cast_cost_modifier: None,
+                alt_ability_cost: None,
+                without_paying_mana_cost: false,
+                land_enter_tapped: EtbTapState::Unspecified,
+            });
         assert!(matches!(
             tutor_verdict(&state, tutor),
             PolicyVerdict::Score { .. }

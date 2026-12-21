@@ -237,7 +237,10 @@ pub(crate) struct DeckPlan {
 /// position a rehearsal can start from (the player's own main phase, the stack
 /// empty, the player to act, loop detection interactive), the player has no
 /// registered deck list, or the player can neither see nor infer a card of one
-/// of the combo's names.
+/// of the combo's names. `None` too when the rehearsal was cut short
+/// ([`Rehearsed::cut_short`]): it showed nothing either way, so a host that
+/// keeps the answer ([`crate::session::AiSession::with_rehearsals`]) leaves
+/// the game to rehearse the combo itself.
 ///
 /// The rehearsal reads only what `player` knows ([`PracticeBase`]), so two games
 /// that differ only in which hidden card is which rehearse alike.
@@ -246,14 +249,19 @@ pub(crate) struct DeckPlan {
 /// [`MAX_PAYOFFS`] permanents as a payoff, where a game's own sets out
 /// [`GAME_SET_OUT_PAYOFFS`].
 pub fn rehearse(state: &GameState, player: PlayerId, combo: &CatalogCombo) -> Option<Rehearsal> {
-    rehearse_within(
-        state,
-        player,
-        combo,
-        RehearsalClock::of(Deadline::none()),
-        MAX_PAYOFFS,
-    )
-    .map(|rehearsed| rehearsed.outcome)
+    host_rehearsal(state, player, combo, RehearsalClock::of(Deadline::none()))
+}
+
+/// [`rehearse`] on `clock`: only a rehearsal that was not cut short answers.
+fn host_rehearsal(
+    state: &GameState,
+    player: PlayerId,
+    combo: &CatalogCombo,
+    clock: RehearsalClock,
+) -> Option<Rehearsal> {
+    rehearse_within(state, player, combo, clock, MAX_PAYOFFS)
+        .filter(|rehearsed| !rehearsed.cut_short)
+        .map(|rehearsed| rehearsed.outcome)
 }
 
 /// The deadlines a rehearsal runs on: one for the searches main's rehearsal
@@ -1075,20 +1083,23 @@ fn next_to_rehearse<'a>(
     {
         return None;
     }
-    let sight = Sight::new(state, player);
-    combos
+    let mut unknown: Vec<&CatalogCombo> = combos
         .iter()
-        .filter(|combo| {
-            !plan.is_some_and(|plan| plan.known.contains_key(&combo.id))
-                && !combo
-                    .cards
-                    .iter()
-                    .all(|card| certify::usable(&sight, player, card))
-        })
-        .min_by_key(|combo| {
-            plan.and_then(|plan| plan.game_tries.get(&combo.id))
-                .copied()
-        })
+        .filter(|combo| !plan.is_some_and(|plan| plan.known.contains_key(&combo.id)))
+        .collect();
+    // A stable sort keeps the catalog order among combos tried as often.
+    unknown.sort_by_key(|combo| {
+        plan.and_then(|plan| plan.game_tries.get(&combo.id))
+            .copied()
+            .unwrap_or(0)
+    });
+    let sight = Sight::new(state, player);
+    unknown.into_iter().find(|combo| {
+        !combo
+            .cards
+            .iter()
+            .all(|card| certify::usable(&sight, player, card))
+    })
 }
 
 /// Rehearse the next combo of `player`'s that is due, and keep what it showed.
@@ -4473,6 +4484,27 @@ mod tests {
             plans[&P0].known
         );
         assert_eq!(plans[&P0].run, 2);
+    }
+
+    /// A host's rehearsal whose search runs out of work answers nothing, so the
+    /// host keeps no `NoWin` that would stop the game rehearsing the combo;
+    /// with its whole work the same rehearsal wins.
+    #[test]
+    fn a_host_rehearsal_that_runs_out_of_work_answers_nothing() {
+        let state = breach_rehearsal_game(|_| {});
+        let breach = combo(
+            "breach",
+            &["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"],
+        );
+        let starved = RehearsalClock {
+            work: 1,
+            ..RehearsalClock::of(Deadline::none())
+        };
+        assert_eq!(host_rehearsal(&state, P0, &breach, starved), None);
+        assert!(matches!(
+            rehearse(&state, P0, &breach),
+            Some(Rehearsal::Wins { .. })
+        ));
     }
 
     /// A combo whose in-game rehearsal ran out of work waits behind one not yet
