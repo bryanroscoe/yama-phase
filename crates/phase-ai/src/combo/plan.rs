@@ -220,6 +220,9 @@ pub(crate) struct DeckPlan {
     last_turn: Option<u32>,
     /// Rehearsals run in this game.
     run: usize,
+    /// Rehearsals run in the game, by the combo's catalog id: a combo whose
+    /// rehearsal showed nothing waits behind those tried fewer times.
+    game_tries: HashMap<String, usize>,
     /// The combos a rehearsal before the first turn has tried, by catalog id:
     /// each is tried there once a game, so a clock that cut one short is not
     /// spent on it again at the next keep decision.
@@ -1056,7 +1059,9 @@ fn set_out_ahead(types: &CardType, cost: &ManaCost, gone_at_end_step: bool) -> b
 
 /// The combo this seat would rehearse now, if one is due: none this turn yet,
 /// fewer than [`MAX_REHEARSALS`] this game, and a combo not yet rehearsed whose
-/// cards are not all out (the live search answers for one that is).
+/// cards are not all out (the live search answers for one that is). Of those,
+/// the one tried fewest times in the game, then the first in the catalog, so a
+/// combo whose rehearsals keep running out of work does not take every turn's.
 fn next_to_rehearse<'a>(
     state: &GameState,
     player: PlayerId,
@@ -1071,13 +1076,19 @@ fn next_to_rehearse<'a>(
         return None;
     }
     let sight = Sight::new(state, player);
-    combos.iter().find(|combo| {
-        !plan.is_some_and(|plan| plan.known.contains_key(&combo.id))
-            && !combo
-                .cards
-                .iter()
-                .all(|card| certify::usable(&sight, player, card))
-    })
+    combos
+        .iter()
+        .filter(|combo| {
+            !plan.is_some_and(|plan| plan.known.contains_key(&combo.id))
+                && !combo
+                    .cards
+                    .iter()
+                    .all(|card| certify::usable(&sight, player, card))
+        })
+        .min_by_key(|combo| {
+            plan.and_then(|plan| plan.game_tries.get(&combo.id))
+                .copied()
+        })
 }
 
 /// Rehearse the next combo of `player`'s that is due, and keep what it showed.
@@ -1311,6 +1322,7 @@ fn record_rehearsal(
             Some(turn) => {
                 plan.last_turn = Some(turn);
                 plan.run += 1;
+                *plan.game_tries.entry(combo.id.clone()).or_default() += 1;
             }
             None => {
                 plan.pregame_tried.insert(combo.id.clone());
@@ -4461,5 +4473,35 @@ mod tests {
             plans[&P0].known
         );
         assert_eq!(plans[&P0].run, 2);
+    }
+
+    /// A combo whose in-game rehearsal ran out of work waits behind one not yet
+    /// tried in the game; once both have been tried as often, the catalog order
+    /// picks again.
+    #[test]
+    fn a_combo_that_ran_out_of_work_waits_behind_one_tried_fewer_times() {
+        let state = breach_rehearsal_game(|_| {});
+        let breach = combo(
+            "breach",
+            &["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"],
+        );
+        let combos = vec![breach.clone(), pact()];
+        let session = AiSession::from_game(&state).with_combos(P0, combos.clone());
+        let out_of_work = || Rehearsed {
+            outcome: Rehearsal::NoWin,
+            cut_short: true,
+        };
+        let due = |turn: u32| {
+            let mut later = state.clone();
+            later.turn_number = turn;
+            next_to_rehearse(&later, P0, &session, &combos).map(|combo| combo.id.clone())
+        };
+        let turn = state.turn_number;
+
+        assert_eq!(due(turn).as_deref(), Some("breach"), "catalog order first");
+        record_rehearsal(&session, P0, &breach, out_of_work(), Some(turn));
+        assert_eq!(due(turn + 1).as_deref(), Some("pact"));
+        record_rehearsal(&session, P0, &pact(), out_of_work(), Some(turn + 1));
+        assert_eq!(due(turn + 2).as_deref(), Some("breach"));
     }
 }

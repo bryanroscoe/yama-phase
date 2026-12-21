@@ -6211,6 +6211,16 @@ fn plan_aware_bottom_cards(
         let mut surplus_land_only = surplus_lands.min(land_only_count);
         let mut surplus_flexible = surplus_lands - surplus_land_only;
         let mut scored = Vec::with_capacity(hand.len());
+        // A cheap mana source the rest of the hand leaves without mana
+        // (CR 602.1b: an activation condition that fails there) is no spell
+        // kept for how soon it is cast. In a deck committed to artifacts an
+        // artifact one still feeds what counts them, so it keeps its value.
+        let artifacts_count =
+            features.artifacts.commitment >= crate::features::artifacts::COMMITMENT_FLOOR;
+        let rock_without_mana = |obj: &engine::game::game_object::GameObject| {
+            crate::policies::mulligan::is_cheap_mana_source_candidate(obj)
+                && !(artifacts_count && obj.card_types.core_types.contains(&CoreType::Artifact))
+        };
 
         // Only the candidate selection POOL excludes the earmarked object.
         for id in hand.iter().copied().filter(|id| Some(*id) != exclude) {
@@ -6251,12 +6261,9 @@ fn plan_aware_bottom_cards(
                     }
                 } else if kept_fast_mana.contains(&id) {
                     (BottomTier::FastMana, intrinsic_value(state, id))
-                } else if unusable.contains(&id)
-                    // Fast mana past the budget, and a cheap mana source the
-                    // rest of the hand leaves without mana (CR 602.1b: an
-                    // activation condition that fails there): neither is a
-                    // spell kept for how soon it is cast.
-                    || crate::policies::mulligan::is_cheap_mana_source_candidate(obj)
+                } else if fast_mana.contains(&id)
+                    || unusable.contains(&id)
+                    || rock_without_mana(obj)
                 {
                     (BottomTier::Ranked, SURPLUS_MANA_KEEP_VALUE)
                 } else {
@@ -16591,6 +16598,11 @@ mod tests {
     /// P1's opening hand of the real cards `names`, then the cards
     /// [`plan_aware_bottom_cards`] puts on the bottom when it owes `count`.
     fn bottomed_names(names: &[&str], count: usize) -> Vec<String> {
+        bottomed_names_in(names, count, &DeckFeatures::default())
+    }
+
+    /// [`bottomed_names`] for a deck with `features`.
+    fn bottomed_names_in(names: &[&str], count: usize, features: &DeckFeatures) -> Vec<String> {
         use engine::game::scenario::GameScenario;
         use engine::game::scenario_db::GameScenarioDbExt;
         let db = crate::test_support::shared_integration_card_db();
@@ -16603,7 +16615,7 @@ mod tests {
             &state,
             PlayerId(1),
             count,
-            &DeckFeatures::default(),
+            features,
             &PlanSnapshot::default(),
             None,
             None,
@@ -16629,6 +16641,29 @@ mod tests {
         assert!(!bottomed_names(&metalcraft, 1)
             .iter()
             .any(|name| name == "Mox Opal"));
+    }
+
+    /// In a deck committed to artifacts, Mox Opal without metalcraft is still
+    /// an artifact the deck counts: it keeps its keep value as a 0-mana spell
+    /// and stays over a costlier spell. The same hand in another deck bottoms
+    /// it first.
+    #[test]
+    fn an_artifact_deck_keeps_a_rock_the_hand_leaves_without_mana() {
+        let hand = [
+            "Island",
+            "Island",
+            "Island",
+            "Mox Opal",
+            "Fierce Guardianship",
+            "Ponder",
+            "Counterspell",
+        ];
+        let mut artifacts = DeckFeatures::default();
+        artifacts.artifacts.commitment = crate::features::artifacts::COMMITMENT_FLOOR;
+        let bottomed = bottomed_names_in(&hand, 1, &artifacts);
+        assert_eq!(bottomed.len(), 1);
+        assert_ne!(bottomed, ["Mox Opal"]);
+        assert_eq!(bottomed_names(&hand, 1), ["Mox Opal"]);
     }
 
     #[test]
