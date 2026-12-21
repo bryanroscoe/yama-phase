@@ -2547,15 +2547,13 @@ fn referenced_object_numbers(state: &GameState) -> HashSet<u64> {
     numbers
 }
 
-/// The rank of a child in the order a node tries them: a pass that pays the
-/// total cost from the pool first, a color choice of mana still owed next,
-/// and a pass that cannot yet pay last. CR 601.2h: the pass is the payment,
-/// so it is kept even when the pool looks short (it may pay life for
-/// Phyrexian mana, CR 107.4f, or finish through the engine's own source
-/// activations); only its turn moves.
+/// The rank of a child in the order a node tries them: the pass first, then a
+/// color choice of mana still owed. CR 601.2h: the pass is the payment, and
+/// finalizing it activates the payer's free sources itself, so the pool alone
+/// can't say whether it pays; trying it first certifies a node as soon as its
+/// floating mana plus those sources cover the cost.
 #[derive(Debug, Clone)]
 struct ChildOrder {
-    pool_pays: bool,
     owed_types: Vec<ManaType>,
 }
 
@@ -2564,39 +2562,19 @@ impl ChildOrder {
         let payer = state.waiting_for.acting_player();
         let remaining = payer
             .and_then(|payer| crate::game::casting::pending_cast_remaining_mana_cost(state, payer));
-        let (pool_pays, owed_types) = match remaining {
-            None => (false, Vec::new()),
-            Some(ManaCost::NoCost) => (true, Vec::new()),
-            Some(ManaCost::Cost { shards, generic }) => {
-                let mut owed = Vec::new();
-                for shard in &shards {
-                    // Ordering only: a symbol paid otherwise adds no type.
-                    let _ = add_shard_mana_types(*shard, &mut owed);
-                }
-                (
-                    generic == 0
-                        && shards.iter().all(|shard| {
-                            crate::game::mana_payment::is_native_phyrexian_shard(*shard)
-                        }),
-                    owed,
-                )
+        let mut owed_types = Vec::new();
+        if let Some(ManaCost::Cost { shards, .. }) = remaining {
+            for shard in &shards {
+                // Ordering only: a symbol paid otherwise adds no type.
+                let _ = add_shard_mana_types(*shard, &mut owed_types);
             }
-            Some(
-                ManaCost::SelfManaCost
-                | ManaCost::SelfManaValue
-                | ManaCost::SelfManaCostReduced { .. },
-            ) => (false, Vec::new()),
-        };
-        Self {
-            pool_pays,
-            owed_types,
         }
+        Self { owed_types }
     }
 
     fn rank(&self, action: &GameAction) -> u8 {
         match action {
-            GameAction::PassPriority if self.pool_pays => 0,
-            GameAction::PassPriority => 3,
+            GameAction::PassPriority => 0,
             GameAction::ChooseManaColor { choice, .. }
                 if mana_choice_types(choice)
                     .iter()
@@ -3043,17 +3021,16 @@ mod tests {
             );
         }
 
-        /// CR 601.2h: a pass that pays the total cost from the pool comes
-        /// first; one that can't yet pay comes last, but stays.
+        /// CR 601.2h: the pass comes first whether or not the pool alone pays,
+        /// since finalizing it taps the payer's free sources.
         #[test]
-        fn a_paying_pass_comes_first_and_an_unpaying_one_last() {
+        fn the_pass_comes_first_whether_or_not_the_pool_pays() {
             let (state, _) = payment_state(
                 vec![ManaCostShard::Red],
                 three_mountains_two_treasures_and_a_dual,
             );
             let order = ChildOrder::of(&state);
-            assert_eq!(order.rank(&GameAction::PassPriority), 3);
-            let mut paid = state.clone();
+            assert_eq!(order.rank(&GameAction::PassPriority), 0);
             let tap = candidates(&state)
                 .into_iter()
                 .find(|action| matches!(
@@ -3061,6 +3038,8 @@ mod tests {
                     GameAction::TapLandForMana { selection } if selection.mana_type == ManaType::Red
                 ))
                 .expect("a red row is offered");
+            assert!(order.rank(&tap) > 0, "a tap follows the pass");
+            let mut paid = state.clone();
             apply_as_current_for_simulation(&mut paid, tap).expect("the tap is legal");
             assert_eq!(ChildOrder::of(&paid).rank(&GameAction::PassPriority), 0);
         }

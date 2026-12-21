@@ -716,36 +716,34 @@ fn r3b_free_sibling_ability_does_not_pay_the_discard_demand() {
         .all(|id| s.objects[id].zone == Zone::Graveyard));
 }
 
-/// Victim of Night costing one {B} per Citanul Stalwart: `stalwarts` = 2 is
-/// the printed-shape {B}{B} of [`victim_of_night`].
-fn stalwart_victim_of_night(sc: &mut GameScenario, stalwarts: usize) -> ObjectId {
-    sc.add_spell_to_hand_from_oracle(P0, "Victim of Night", true, VICTIM_OF_NIGHT)
-        .with_mana_cost(cost(vec![ManaCostShard::Black; stalwarts], 0))
-        .id()
-}
+/// Off-color Mountains that put a payment search past the per-cast bound:
+/// none can pay {B}, but each is a source the witness may try.
+const BOUND_MOUNTAINS: usize = 12;
 
-/// R3-A: `stalwarts` Citanul Stalwarts and `helpers` P0 Grizzly Bears; Victim
-/// of Night costing one {B} per Stalwart; P1's Grizzly Bears.
-fn stalwart_board(
-    stalwarts: usize,
+/// R3-A: two Citanul Stalwarts, `helpers` P0 Grizzly Bears and `mountains`
+/// Mountains; Victim of Night; P1's Grizzly Bears.
+fn twin_stalwart_board(
     helpers: usize,
-) -> (GameRunner, ObjectId, Vec<ObjectId>, ObjectId) {
+    mountains: usize,
+) -> (GameRunner, ObjectId, [ObjectId; 2], ObjectId) {
     let mut sc = GameScenario::new();
     sc.at_phase(Phase::PreCombatMain);
-    let stalwart_ids = (0..stalwarts)
-        .map(|_| {
-            sc.add_creature(P0, "Citanul Stalwart", 1, 1)
-                .from_oracle_text(CITANUL_STALWART)
-                .with_mana_cost(cost(vec![ManaCostShard::Green], 0))
-                .id()
-        })
-        .collect();
+    let mut stalwart = || {
+        sc.add_creature(P0, "Citanul Stalwart", 1, 1)
+            .from_oracle_text(CITANUL_STALWART)
+            .with_mana_cost(cost(vec![ManaCostShard::Green], 0))
+            .id()
+    };
+    let stalwarts = [stalwart(), stalwart()];
     for _ in 0..helpers {
         sc.add_creature(P0, "Grizzly Bears", 2, 2);
     }
+    for _ in 0..mountains {
+        sc.add_basic_land(P0, ManaColor::Red);
+    }
     let target = sc.add_creature(P1, "Grizzly Bears", 2, 2).id();
-    let spell = stalwart_victim_of_night(&mut sc, stalwarts);
-    (sc.build(), spell, stalwart_ids, target)
+    let spell = victim_of_night(&mut sc);
+    (sc.build(), spell, stalwarts, target)
 }
 
 /// R3-A (CR 118.3): with one helper, two Stalwarts can't both tap an untapped
@@ -753,7 +751,7 @@ fn stalwart_board(
 /// second Stalwart has no helper left.
 #[test]
 fn r3a_two_tap_helper_sources_share_one_helper() {
-    let (runner, spell, stalwarts, target) = stalwart_board(2, 1);
+    let (runner, spell, stalwarts, target) = twin_stalwart_board(1, 0);
     let action = auto_cast(&runner, spell);
     assert_generated_not_offered(&runner, &action);
     let mut announced = GameRunner::from_state(runner.state().clone());
@@ -779,12 +777,13 @@ fn r3a_two_tap_helper_sources_share_one_helper() {
     assert_eq!(verdict(&runner, spell, 64), TargetedCastVerdict::NotFound);
 }
 
-/// The bound decides R3-A's positive: three Stalwarts with three helpers pay
-/// {B}{B}{B}, but the "any color" prompts need more than the per-cast bound.
-/// Refused at 64 (no claim), completed at 256; cast by hand it completes.
+/// The bound decides R3-A's positive: two helpers make it payable, but the
+/// "any color" prompts among the off-color Mountains need more than the
+/// per-cast bound. Refused at 64 (no claim), completed at 256; cast by hand
+/// it completes.
 #[test]
-fn r3a_three_helpers_is_the_bound_discriminator() {
-    let (mut runner, spell, stalwarts, target) = stalwart_board(3, 3);
+fn r3a_two_helpers_is_the_bound_discriminator() {
+    let (mut runner, spell, stalwarts, target) = twin_stalwart_board(2, BOUND_MOUNTAINS);
     assert_eq!(TARGETED_CAST_OFFER_MAX_REDUCER_ATTEMPTS, 64);
     let action = auto_cast(&runner, spell);
     assert!(!offered(&runner, &action), "not witnessed within the bound");
@@ -1298,9 +1297,9 @@ enum CopiesBoard {
     /// Two Skirge Familiars; the other copies are discard fodder, so each
     /// cast completes.
     Completable,
-    /// Three Citanul Stalwarts, three helpers and {B}{B}{B} copies: payable,
-    /// but beyond the per-cast bound (see
-    /// `r3a_three_helpers_is_the_bound_discriminator`).
+    /// Two Citanul Stalwarts, two helpers and the off-color Mountains:
+    /// payable, but beyond the per-cast bound (see
+    /// `r3a_two_helpers_is_the_bound_discriminator`).
     BeyondTheBound,
 }
 
@@ -1317,25 +1316,23 @@ fn copies_board(copies: usize, kind: CopiesBoard) -> (GameRunner, Vec<ObjectId>)
             }
         }
         CopiesBoard::BeyondTheBound => {
-            for _ in 0..3 {
+            for _ in 0..2 {
                 sc.add_creature(P0, "Citanul Stalwart", 1, 1)
                     .from_oracle_text(CITANUL_STALWART)
                     .with_mana_cost(cost(vec![ManaCostShard::Green], 0));
             }
-            for _ in 0..3 {
+            for _ in 0..2 {
                 sc.add_creature(P0, "Grizzly Bears", 2, 2);
+            }
+            for _ in 0..BOUND_MOUNTAINS {
+                sc.add_basic_land(P0, ManaColor::Red);
             }
         }
     }
     for i in 0..30 {
         sc.add_creature(P1, &format!("Target {i}"), 2, 2);
     }
-    let spells = (0..copies)
-        .map(|_| match kind {
-            CopiesBoard::Completable => victim_of_night(&mut sc),
-            CopiesBoard::BeyondTheBound => stalwart_victim_of_night(&mut sc, 3),
-        })
-        .collect();
+    let spells = (0..copies).map(|_| victim_of_night(&mut sc)).collect();
     (sc.build(), spells)
 }
 

@@ -627,3 +627,166 @@ fn sources_that_cannot_pay_are_certified_by_replay_without_their_own_search() {
         "{counters:?}: the reducer steps stay near one per root beyond the root wave"
     );
 }
+
+const TREASONOUS_OGRE: &str = "Dethrone (Whenever this creature attacks the player with the most life or tied for most life, put a +1/+1 counter on it.)\nPay 3 life: Add {R}.";
+const WASTES: &str = "{T}: Add {C}.";
+
+/// Two Treasonous Ogres (a repeatable "Pay 3 life: Add {R}" that no automatic
+/// payment activates), `lands`, and a draw spell costing `generic` plus
+/// `shards`, announced in `mode`, with `activations` Ogre activations made.
+fn life_mana_payment_state(
+    lands: impl FnOnce(&mut GameScenario),
+    shards: Vec<ManaCostShard>,
+    generic: u32,
+    mode: CastPaymentMode,
+    activations: usize,
+) -> engine::types::game_state::GameState {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    lands(&mut scenario);
+    let ogres: Vec<_> = (0..2)
+        .map(|_| {
+            scenario
+                .add_creature(P0, "Treasonous Ogre", 2, 3)
+                .from_oracle_text_with_keywords(&["Dethrone"], TREASONOUS_OGRE)
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Red],
+                    generic: 3,
+                })
+                .id()
+        })
+        .collect();
+    let spell = scenario
+        .add_spell_to_hand_from_oracle(P0, "Draw Spell", false, DRAW_ORACLE)
+        .with_mana_cost(ManaCost::Cost { shards, generic })
+        .id();
+    let mut state = scenario.build().state().clone();
+    let card_id = state.objects[&spell].card_id;
+    apply_as_current_for_simulation(
+        &mut state,
+        GameAction::CastSpell {
+            object_id: spell,
+            card_id,
+            targets: vec![],
+            payment_mode: mode,
+        },
+    )
+    .expect("the cast is announced");
+    for ogre in ogres.into_iter().take(activations) {
+        apply_as_current_for_simulation(
+            &mut state,
+            GameAction::ActivateAbility {
+                source_id: ogre,
+                ability_index: 0,
+                payment_mode: CastPaymentMode::Auto,
+            },
+        )
+        .expect("the Ogre pays 3 life for {R}");
+    }
+    assert!(matches!(state.waiting_for, WaitingFor::ManaPayment { .. }));
+    state
+}
+
+fn island(scenario: &mut GameScenario) {
+    scenario.add_basic_land(P0, ManaColor::Blue);
+}
+
+/// The roots of `actions` the batch certified, by source name ("pass" for
+/// `PassPriority`).
+fn certified_roots(
+    state: &engine::types::game_state::GameState,
+    actions: &[GameAction],
+    batch: &engine::ai_support::PaymentContinuationBatch,
+) -> Vec<String> {
+    actions
+        .iter()
+        .zip(&batch.successors)
+        .filter(|(_, accepted)| accepted.is_some())
+        .map(|(action, _)| match action {
+            GameAction::PassPriority => "pass".to_string(),
+            _ => source_name(state, action).expect("a source root"),
+        })
+        .collect()
+}
+
+/// CR 601.2g–h: `{2}{U}` with an Island and two Ogres. Passing finalizes
+/// through the automatic payer, which taps the Island but never pays life, so
+/// each node tries the pass first: Ogre, Ogre, pass certifies both Ogre roots
+/// before any repeated activation runs the bound out. The pass taps free
+/// sources in either payment mode.
+#[test]
+fn a_pass_after_life_paid_mana_certifies_the_repeatable_sources() {
+    for mode in [CastPaymentMode::Auto, CastPaymentMode::Manual] {
+        let state = life_mana_payment_state(island, vec![ManaCostShard::Blue], 2, mode, 0);
+        let (actions, batch, _) = witness_every_candidate(&state);
+        let certified = certified_roots(&state, &actions, &batch);
+        assert_eq!(
+            certified,
+            vec!["Treasonous Ogre", "Treasonous Ogre"],
+            "{mode:?}: both Ogre roots keep a certificate"
+        );
+
+        let state = life_mana_payment_state(island, vec![ManaCostShard::Blue], 2, mode, 1);
+        let (actions, batch, counters) = witness_every_candidate(&state);
+        assert_eq!(
+            batch.status,
+            PaymentContinuationBatchStatus::Complete,
+            "{mode:?}"
+        );
+        assert!(
+            counters.total_attempts <= 3 * (actions.len() - 1),
+            "{counters:?}"
+        );
+        assert_eq!(
+            certified_roots(&state, &actions, &batch),
+            vec!["Island", "Treasonous Ogre", "Treasonous Ogre"],
+            "{mode:?}: with {{R}} floating every source leads to a pass that pays"
+        );
+
+        let state = life_mana_payment_state(island, vec![ManaCostShard::Blue], 2, mode, 2);
+        let (actions, batch, counters) = witness_every_candidate(&state);
+        assert_eq!(
+            batch.status,
+            PaymentContinuationBatchStatus::Complete,
+            "{mode:?}"
+        );
+        assert!(
+            counters.total_attempts <= 2 * (actions.len() - 1),
+            "{counters:?}"
+        );
+        assert!(
+            certified_roots(&state, &actions, &batch)
+                .iter()
+                .any(|root| root == "pass"),
+            "{mode:?}: with {{R}}{{R}} floating the pass taps the Island and pays"
+        );
+    }
+}
+
+/// CR 601.2h + CR 107.4b: `{3}` with two Wastes and two Ogres. Every source
+/// root reaches a pass that pays, inside the bound; the empty-pool pass
+/// can't (two Wastes pay two of three).
+#[test]
+fn an_all_generic_cost_certifies_every_source_with_repeatable_life_mana() {
+    let state = life_mana_payment_state(
+        |scenario| {
+            for _ in 0..2 {
+                scenario.add_land_from_oracle(P0, "Wastes", WASTES);
+            }
+        },
+        vec![],
+        3,
+        CastPaymentMode::Auto,
+        0,
+    );
+    let (actions, batch, counters) = witness_every_candidate(&state);
+    assert_eq!(batch.status, PaymentContinuationBatchStatus::Complete);
+    assert!(
+        counters.total_attempts <= 3 * (actions.len() - 1),
+        "{counters:?}"
+    );
+    assert_eq!(
+        certified_roots(&state, &actions, &batch),
+        vec!["Wastes", "Wastes", "Treasonous Ogre", "Treasonous Ogre"]
+    );
+}
