@@ -22154,6 +22154,9 @@ enum AutoTapActivationOrder {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutoTapFunding {
     Conservative,
+    /// Conservative, but penalized color-locked rows (Ancient Tomb) pay generic
+    /// mana first, which leaves the other sources for a mana activation cost.
+    ConservativePenalizedFirst,
     IndependentSubCosts,
 }
 
@@ -22486,7 +22489,7 @@ fn plan_auto_tap_rows_in_order(
     // even a free Lotus's surplus can be spent on a different source's cost.
     // Unverified costed plans retain the prior conservative funding allowance;
     // independently funded plans are accepted only after the sub-cost proof.
-    let credited_surplus = if funding == AutoTapFunding::Conservative
+    let credited_surplus = if funding != AutoTapFunding::IndependentSubCosts
         && to_tap
             .iter()
             .any(|option| mana_source_has_mana_sub_cost(state, option))
@@ -22654,7 +22657,7 @@ fn plan_auto_tap_rows_in_order(
                     // CR 118.10: a costed source selected for generic demand can
                     // also consume earlier surplus. Revoke that credit before
                     // continuing the same ordered scan for the missing funding.
-                    if funding == AutoTapFunding::Conservative
+                    if funding != AutoTapFunding::IndependentSubCosts
                         && mana_source_has_mana_sub_cost(state, option)
                     {
                         plan.remaining_generic += plan.credited_surplus;
@@ -22672,15 +22675,7 @@ fn plan_auto_tap_rows_in_order(
         remaining_generic,
         credited_surplus,
     };
-    // CR 118.10: a row already chosen for a colored shard may still need mana for
-    // its own activation cost (a Signet). The passes below count generic demand
-    // alone and could tap the source that funds it, so spend penalized
-    // color-locked rows (Ancient Tomb's `{C}{C}`) first and leave the others.
-    let owes_mana_sub_cost = plan
-        .to_tap
-        .iter()
-        .any(|option| mana_source_has_mana_sub_cost(state, option));
-    if owes_mana_sub_cost {
+    if funding == AutoTapFunding::ConservativePenalizedFirst {
         fill_generic(&mut plan, PenalizedColorLockedOrder::PromoteAll);
     } else if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
         // First pay without penalized color-locked rows, sacrifice rows, or
@@ -22949,7 +22944,10 @@ fn choose_auto_tap_plan(
 /// unused sources fund all sub-costs, and execute that proven payment first.
 /// Otherwise use the former scalar estimate for counted rows in every phase;
 /// the resolver still produces their live full output. Fixed/filter-only plans
-/// retain their existing accounting and activation order.
+/// retain their existing accounting and activation order, except where a
+/// penalized color-locked row (Ancient Tomb) could pay instead: avoiding it can
+/// tap the source a sub-cost (a Signet's `{1}`) needs. Such a plan avoids the
+/// penalty only when its sub-costs are proven funded.
 fn plan_all_auto_tap_rows(
     state: &GameState,
     available: &[ManaSourceOption],
@@ -22959,46 +22957,54 @@ fn plan_all_auto_tap_rows(
     floating_mana: bool,
     output_projection: Option<&AutoTapOutput>,
 ) -> AutoTapPlan {
-    let plan = plan_auto_tap_rows(
-        state,
-        available,
-        needs,
-        generic_units,
-        payment_context,
-        AutoTapFunding::Conservative,
-        output_projection,
-    );
+    let plan_with = |funding: AutoTapFunding| {
+        plan_auto_tap_rows(
+            state,
+            available,
+            needs,
+            generic_units,
+            payment_context,
+            funding,
+            output_projection,
+        )
+    };
+    let fundable = |plan: &AutoTapPlan| {
+        plan.covers_cost
+            && planned_mana_sub_costs_fundable(
+                state,
+                available,
+                plan,
+                &mut plan.used_sources.clone(),
+                floating_mana,
+                AutoTapRowPolicy::AllRows,
+                output_projection,
+            )
+    };
+    let mut plan = plan_with(AutoTapFunding::Conservative);
+    if !plan
+        .to_tap
+        .iter()
+        .any(|option| mana_source_has_mana_sub_cost(state, option))
+    {
+        return plan;
+    }
     if !plan
         .to_tap
         .iter()
         .any(|option| counted_single_color_bundle(state, option, output_projection))
-        || !plan
-            .to_tap
-            .iter()
-            .any(|option| mana_source_has_mana_sub_cost(state, option))
     {
-        return plan;
+        let penalized_first = plan_with(AutoTapFunding::ConservativePenalizedFirst);
+        if plan.used_sources == penalized_first.used_sources {
+            return plan;
+        }
+        if fundable(&plan) {
+            plan.activation_order = AutoTapActivationOrder::ManaCostsFirst;
+            return plan;
+        }
+        return penalized_first;
     }
-    let mut expanded = plan_auto_tap_rows(
-        state,
-        available,
-        needs,
-        generic_units,
-        payment_context,
-        AutoTapFunding::IndependentSubCosts,
-        output_projection,
-    );
-    if expanded.covers_cost
-        && planned_mana_sub_costs_fundable(
-            state,
-            available,
-            &expanded,
-            &mut expanded.used_sources.clone(),
-            floating_mana,
-            AutoTapRowPolicy::AllRows,
-            output_projection,
-        )
-    {
+    let mut expanded = plan_with(AutoTapFunding::IndependentSubCosts);
+    if fundable(&expanded) {
         expanded.activation_order = AutoTapActivationOrder::ManaCostsFirst;
         return expanded;
     }
@@ -23015,7 +23021,7 @@ fn plan_all_auto_tap_rows(
         needs,
         generic_units,
         payment_context,
-        AutoTapFunding::Conservative,
+        AutoTapFunding::ConservativePenalizedFirst,
         Some(&scalar_output),
     )
 }
@@ -23201,13 +23207,17 @@ fn planned_mana_sub_costs_fundable(
         // A fixed/filter-only AllRows payment retains free-first execution.
         // Do not claim the empty-pool proof for such a nested mana sub-cost.
         if policy == AutoTapRowPolicy::AllRows
-            && nested.activation_order != AutoTapActivationOrder::ManaCostsFirst
             && nested
                 .to_tap
                 .iter()
                 .any(|option| mana_source_has_mana_sub_cost(state, option))
         {
-            return false;
+            if nested.activation_order != AutoTapActivationOrder::ManaCostsFirst {
+                return false;
+            }
+            // Its planner already proved its own sub-costs, and no sibling row
+            // has one. Proving them again would double the work at each level.
+            continue;
         }
         consumed.extend(nested.used_sources.iter().copied());
         if !planned_mana_sub_costs_fundable(

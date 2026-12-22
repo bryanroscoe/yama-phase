@@ -193,6 +193,28 @@ fn worn_powerstone_in_hand(scenario: &mut GameScenario) -> ObjectId {
         .id()
 }
 
+/// Reflector Mage as a `{1}{W}{U}` creature spell, without its ability.
+fn reflector_mage_in_hand(scenario: &mut GameScenario) -> ObjectId {
+    scenario
+        .add_creature_to_hand(P0, "Reflector Mage", 2, 3)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::Blue],
+            generic: 1,
+        })
+        .id()
+}
+
+/// Flickerwisp as a `{1}{W}{W}` creature spell, without its ability.
+fn flickerwisp_in_hand(scenario: &mut GameScenario) -> ObjectId {
+    scenario
+        .add_creature_to_hand(P0, "Flickerwisp", 3, 1)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::White],
+            generic: 1,
+        })
+        .id()
+}
+
 /// Ancient Tomb's `{C}{C}` costs 2 life. A painless dual covers `{1}` on its
 /// own, so auto-pay taps the dual and never activates the Tomb.
 #[test]
@@ -363,18 +385,50 @@ fn autotap_leaves_mana_for_a_signet_activation_cost_that_pays_colored_mana() {
     scenario
         .add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE)
         .id();
-    let mage = scenario
-        .add_creature_to_hand(P0, "Reflector Mage", 2, 3)
-        .with_mana_cost(ManaCost::Cost {
-            shards: vec![ManaCostShard::White, ManaCostShard::Blue],
-            generic: 1,
-        })
-        .id();
+    let mage = reflector_mage_in_hand(&mut scenario);
 
     let outcome = scenario.build().cast(mage).resolve();
 
     outcome.assert_zone(&[mage], Zone::Battlefield);
     outcome.assert_life_delta(P0, -2);
+}
+
+/// Two Forests fund a `{1}{W}{U}` spell with the Signet: one pays the Signet's
+/// `{1}`, the other the spell's. Ancient Tomb is not needed.
+#[test]
+fn autotap_funds_a_signet_from_basics_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    let mage = reflector_mage_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mage).resolve();
+
+    outcome.assert_zone(&[mage], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// Mystic Gate and two basics pay `{1}{W}{W}` without Ancient Tomb: the Island
+/// pays the Gate's `{W/U}` and the Forest the generic mana.
+#[test]
+fn autotap_funds_a_filter_land_from_basics_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_basic_land(P0, ManaColor::Blue);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_land_from_oracle(P0, "Mystic Gate", MYSTIC_GATE_ORACLE);
+    let spell = flickerwisp_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
 }
 
 /// Mystic Gate makes `{W}{W}` for `{W/U}`, which only the Island can pay, so
@@ -386,13 +440,7 @@ fn autotap_leaves_the_island_for_a_filter_land_activation_cost() {
     scenario.add_basic_land(P0, ManaColor::Blue);
     add_ancient_tomb(&mut scenario);
     scenario.add_land_from_oracle(P0, "Mystic Gate", MYSTIC_GATE_ORACLE);
-    let spell = scenario
-        .add_creature_to_hand(P0, "Flickerwisp", 3, 1)
-        .with_mana_cost(ManaCost::Cost {
-            shards: vec![ManaCostShard::White, ManaCostShard::White],
-            generic: 1,
-        })
-        .id();
+    let spell = flickerwisp_in_hand(&mut scenario);
 
     let outcome = scenario.build().cast(spell).resolve();
 
