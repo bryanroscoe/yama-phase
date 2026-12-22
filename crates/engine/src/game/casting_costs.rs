@@ -22322,6 +22322,32 @@ fn plan_auto_tap_rows(
     )
 }
 
+/// CR 614.1: whether a replacement effect applies to noncombat damage that
+/// `source_id` would deal to its controller.
+fn damage_to_controller_would_be_replaced(
+    state: &GameState,
+    source_id: ObjectId,
+    amount: u32,
+) -> bool {
+    state.objects.get(&source_id).is_some_and(|source| {
+        let damage = crate::types::proposed_event::ProposedEvent::Damage {
+            source_id,
+            target: TargetRef::Player(source.controller),
+            amount,
+            is_combat: false,
+            source_name: None,
+            source_incarnation: None,
+            applied: HashSet::new(),
+        };
+        !super::replacement::find_applicable_replacements(
+            state,
+            &damage,
+            super::replacement::replacement_registry(),
+        )
+        .is_empty()
+    })
+}
+
 /// Plan which of `available` (sorted by `collect_sorted_auto_tap_source_options`)
 /// pay `needs` plus `generic_units` generic mana. CR 107.4h: snow stays a
 /// separate provenance requirement even when a bundle has unused units.
@@ -22619,12 +22645,17 @@ fn plan_auto_tap_rows_in_order(
             option_units_for_context(option, payment_context, output_projection).len()
         }
     };
-    // The life the rows' activations cost, `None` when one has no fixed amount.
+    // The life the rows' activations cost, `None` when one has no fixed amount
+    // or a replacement effect could change its damage.
     let life_cost = |rows: &[ManaSourceOption]| -> Option<u32> {
         rows.iter()
             .map(|option| match option.penalty {
-                mana_sources::ManaSourcePenalty::DealsDamageOnResolution { fixed_amount }
-                | mana_sources::ManaSourcePenalty::PaysLifeOnActivation { fixed_amount } => {
+                mana_sources::ManaSourcePenalty::DealsDamageOnResolution { fixed_amount } => {
+                    fixed_amount.map(u32::from).filter(|&amount| {
+                        !damage_to_controller_would_be_replaced(state, option.object_id, amount)
+                    })
+                }
+                mana_sources::ManaSourcePenalty::PaysLifeOnActivation { fixed_amount } => {
                     fixed_amount.map(u32::from)
                 }
                 mana_sources::ManaSourcePenalty::None

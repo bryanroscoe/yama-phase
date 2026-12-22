@@ -111,6 +111,8 @@ const AZORIUS_SIGNET_ORACLE: &str = "{1}, {T}: Add {W}{U}.";
 const GLITTERING_STOCKPILE_ORACLE: &str = "{T}: Add {R}. Put a stash counter on this artifact.\n\
     {T}, Sacrifice this artifact: Add X mana of any one color, where X is the number of stash \
     counters on this artifact.";
+const FURNACE_OF_RATH_ORACLE: &str = "If a source would deal damage to a permanent or player, \
+    it deals double that damage to that permanent or player instead.";
 const MYSTIC_GATE_ORACLE: &str = "{T}: Add {C}.\n{W/U}, {T}: Add {W}{W}, {W}{U}, or {U}{U}.";
 const ENDLESS_ONE_ORACLE: &str = "This creature enters with X +1/+1 counters on it.";
 
@@ -473,6 +475,26 @@ fn autotap_spends_ancient_tomb_before_two_pay_life_lands_for_the_same_life() {
     for confluence in confluences {
         assert!(!outcome.state().objects[&confluence].tapped);
     }
+}
+
+/// Furnace of Rath doubles Ancient Tomb's damage but not the life Mana
+/// Confluence costs, so the Confluences pay `{2}` for less life.
+#[test]
+fn autotap_spends_pay_life_lands_when_ancient_tomb_damage_is_doubled() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_enchantment_from_oracle(P0, "Furnace of Rath", FURNACE_OF_RATH_ORACLE);
+    let tomb = add_ancient_tomb(&mut scenario);
+    for _ in 0..2 {
+        scenario.add_land_from_oracle(P0, "Mana Confluence", MANA_CONFLUENCE_ORACLE);
+    }
+    let mind_stone = mind_stone_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mind_stone).resolve();
+
+    outcome.assert_zone(&[mind_stone], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+    assert!(!outcome.state().objects[&tomb].tapped);
 }
 
 /// Glittering Stockpile's stash counter is no life cost, so it and a Forest pay
