@@ -108,6 +108,7 @@ const AETHER_SPELLBOMB_ORACLE: &str = "{U}, Sacrifice this artifact: Return targ
 to its owner's hand.\n{1}, Sacrifice this artifact: Draw a card.";
 const ELDRAZI_SPAWN_ORACLE: &str = "Sacrifice this creature: Add {C}.";
 const AZORIUS_SIGNET_ORACLE: &str = "{1}, {T}: Add {W}{U}.";
+const MYSTIC_GATE_ORACLE: &str = "{T}: Add {C}.\n{W/U}, {T}: Add {W}{W}, {W}{U}, or {U}{U}.";
 const ENDLESS_ONE_ORACLE: &str = "This creature enters with X +1/+1 counters on it.";
 
 /// A dual land whose only mana ability is intrinsic to its two basic land types.
@@ -348,6 +349,95 @@ fn autotap_does_not_count_a_signet_activation_cost_as_generic_mana() {
     assert!(outcome.state().objects[&forest].tapped);
     assert!(!outcome.state().objects[&signet].tapped);
     assert_eq!(outcome.state().players[0].mana_pool.total(), 0);
+}
+
+/// Azorius Signet pays `{W}{U}` and needs `{1}` of its own, so a `{1}{W}{U}`
+/// spell needs three mana from the lands and the Signet together. Ancient Tomb's
+/// `{C}{C}` pays one generic mana and helps fund the Signet.
+#[test]
+fn autotap_leaves_mana_for_a_signet_activation_cost_that_pays_colored_mana() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    add_ancient_tomb(&mut scenario);
+    scenario
+        .add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE)
+        .id();
+    let mage = scenario
+        .add_creature_to_hand(P0, "Reflector Mage", 2, 3)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::Blue],
+            generic: 1,
+        })
+        .id();
+
+    let outcome = scenario.build().cast(mage).resolve();
+
+    outcome.assert_zone(&[mage], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+}
+
+/// Mystic Gate makes `{W}{W}` for `{W/U}`, which only the Island can pay, so
+/// Ancient Tomb pays the generic mana and the Island stays free for the Gate.
+#[test]
+fn autotap_leaves_the_island_for_a_filter_land_activation_cost() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Blue);
+    add_ancient_tomb(&mut scenario);
+    scenario.add_land_from_oracle(P0, "Mystic Gate", MYSTIC_GATE_ORACLE);
+    let spell = scenario
+        .add_creature_to_hand(P0, "Flickerwisp", 3, 1)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::White],
+            generic: 1,
+        })
+        .id();
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+}
+
+/// Two pay-life lands cost the same 2 life as one Ancient Tomb. The Tomb pays
+/// Mind Stone's `{2}` alone and leaves both five-color lands untapped.
+#[test]
+fn autotap_spends_ancient_tomb_before_two_pay_life_lands_for_the_same_life() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let tomb = add_ancient_tomb(&mut scenario);
+    let confluences = [(); 2].map(|()| {
+        scenario
+            .add_land_from_oracle(P0, "Mana Confluence", MANA_CONFLUENCE_ORACLE)
+            .id()
+    });
+    let mind_stone = mind_stone_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mind_stone).resolve();
+
+    outcome.assert_zone(&[mind_stone], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+    assert!(outcome.state().objects[&tomb].tapped);
+    for confluence in confluences {
+        assert!(!outcome.state().objects[&confluence].tapped);
+    }
+}
+
+/// One pay-life land costs 1 life for `{1}`, less than Ancient Tomb's 2.
+#[test]
+fn autotap_spends_a_pay_life_land_before_ancient_tomb_for_one_generic() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_land_from_oracle(P0, "Mana Confluence", MANA_CONFLUENCE_ORACLE);
+    let sol_ring = sol_ring_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(sol_ring).resolve();
+
+    outcome.assert_zone(&[sol_ring], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -1);
+    assert!(!outcome.state().objects[&tomb].tapped);
 }
 
 /// Hall of the Bandit Lord's `{C}` costs 3 life to activate. A single-mana

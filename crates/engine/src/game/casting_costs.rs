@@ -22616,6 +22616,20 @@ fn plan_auto_tap_rows_in_order(
             option_units_for_context(option, payment_context, output_projection).len()
         }
     };
+    // The life the rows' activations cost, `None` when one has no fixed amount.
+    let life_cost = |rows: &[ManaSourceOption]| -> Option<u32> {
+        rows.iter()
+            .map(|option| match option.penalty {
+                mana_sources::ManaSourcePenalty::None => Some(0),
+                mana_sources::ManaSourcePenalty::DealsDamageOnResolution { fixed_amount }
+                | mana_sources::ManaSourcePenalty::PaysLifeOnActivation { fixed_amount } => {
+                    fixed_amount.map(u32::from)
+                }
+                mana_sources::ManaSourcePenalty::HasIrreversibleContinuation
+                | mana_sources::ManaSourcePenalty::Sacrifices => None,
+            })
+            .sum()
+    };
     let fill_generic = |plan: &mut GenericPlan, order: PenalizedColorLockedOrder<'_>| {
         for class in 0u8..=3 {
             if plan.remaining_generic == 0 {
@@ -22658,18 +22672,27 @@ fn plan_auto_tap_rows_in_order(
         remaining_generic,
         credited_surplus,
     };
-    if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
-        // At most three linear passes. First pay without penalized color-locked
-        // rows, sacrifice rows, or rows with a mana activation cost. If that
-        // falls short, promote multi-mana
-        // penalized color-locked rows (Ancient Tomb's `{C}{C}`) in source order
-        // until their extra mana covers the shortfall, and pay with those spent
-        // first and the other skipped rows still unused: one penalty then pays
-        // two or more generic. A single-mana penalized row (Hall of the Bandit
-        // Lord), a sacrifice row (Crystal Vein's `{C}{C}` included), or a row
-        // with a mana activation cost is never promoted. If that still falls
-        // short, rank every penalized color-locked row in class 2 and let the
-        // held rows pay.
+    // CR 118.10: a row already chosen for a colored shard may still need mana for
+    // its own activation cost (a Signet). The passes below count generic demand
+    // alone and could tap the source that funds it, so spend penalized
+    // color-locked rows (Ancient Tomb's `{C}{C}`) first and leave the others.
+    let owes_mana_sub_cost = plan
+        .to_tap
+        .iter()
+        .any(|option| mana_source_has_mana_sub_cost(state, option));
+    if owes_mana_sub_cost {
+        fill_generic(&mut plan, PenalizedColorLockedOrder::PromoteAll);
+    } else if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
+        // First pay without penalized color-locked rows, sacrifice rows, or
+        // rows with a mana activation cost. If that falls short, promote
+        // multi-mana penalized color-locked rows (Ancient Tomb's `{C}{C}`) in
+        // source order until their extra mana covers the shortfall, and pay
+        // with those spent first and the other skipped rows still unused: one
+        // penalty then pays two or more generic. A single-mana penalized row
+        // (Hall of the Bandit Lord), a sacrifice row (Crystal Vein's `{C}{C}`
+        // included), or a row with a mana activation cost is never promoted. If
+        // that still falls short, rank every penalized color-locked row in
+        // class 2 and let the held rows pay.
         let first_new_row = plan.to_tap.len();
         let plan_with = |order: PenalizedColorLockedOrder<'_>| {
             let mut candidate = plan.clone();
@@ -22678,7 +22701,37 @@ fn plan_auto_tap_rows_in_order(
         };
         let first_pass = plan_with(PenalizedColorLockedOrder::SkipAll);
         plan = if first_pass.remaining_generic == 0 {
-            first_pass
+            // Pay-life lands can cost as much life as the multi-mana penalized
+            // row they stand in for. Promote such a row while the plan then taps
+            // fewer sources for no more life.
+            let mut best = first_pass;
+            let mut promoted = HashSet::new();
+            for option in available {
+                let life = life_cost(&best.to_tap[first_new_row..]);
+                if life == Some(0) {
+                    break;
+                }
+                if best.used_sources.contains(&option.object_id)
+                    || !penalized_color_locked(option)
+                    || held_for_last_pass(option)
+                    || generic_width(option) < 2
+                {
+                    continue;
+                }
+                promoted.insert(option.object_id);
+                let candidate = plan_with(PenalizedColorLockedOrder::PromoteSet(&promoted));
+                let no_more_life = life_cost(&candidate.to_tap[first_new_row..])
+                    .is_some_and(|cost| life.is_none_or(|life| cost <= life));
+                if candidate.remaining_generic == 0
+                    && candidate.to_tap.len() < best.to_tap.len()
+                    && no_more_life
+                {
+                    best = candidate;
+                } else {
+                    promoted.remove(&option.object_id);
+                }
+            }
+            best
         } else {
             let shortfall = first_pass.remaining_generic;
             let first_pass_width: HashMap<ObjectId, usize> = first_pass.to_tap[first_new_row..]
