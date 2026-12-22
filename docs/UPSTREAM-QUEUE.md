@@ -36,9 +36,9 @@ reproduction and absence of duplicate open upstream PRs before opening.
 
 | PR | Candidate commit(s) | Status | Notes / Pre-PR checks |
 |---|---|---|---|
-| 1 | `fix(parser): "exile all the cards from your hand" is the whole hand` | **approved** | Opened as `phase-rs/phase#12026` — approved at `a215d11f87` (merge-queue run failed on unrelated Frontend coverage timeout; awaiting re-enqueue) |
-| 5 | `fix(engine): The Lord of Pain targets a player other than the caster` + `Preserve the all-player domain of retained another-player choices` | **opened** | Opened as `phase-rs/phase#12073` (`Fix The Lord of Pain`, `80956129`), 22/22 CI green; addressing maintainer review F1 (retarget trigger-event context) & F2 (Cruel Entertainment two-target assertion + trigger-context guard) |
-| 6 | 11 `fix(llm):` commits (`show eliminated players as eliminated in the position`, `say which stack entries are abilities, with their text`, `show summoning sickness only on creatures it restricts`, `describe a delve payment as delve, not convoke`, `name the spell, ability or trigger a decision belongs to`, `say which optional cost is offered and how often it was paid`, `show tokens, copies and the command zone in the position`, `print keywords, counters and type lines as a player reads them`, `name a granted activated ability by its keyword and cost`, `say what pending abilities will do and what they target`, `tell a token and a copy from their namesake card in option labels`) | **in progress** | Running on `truemed-server`; auditing each against current upstream `crates/phase-llm/` and keeping changes inside `crates/phase-llm/` via `DerivedViews` |
+| 1 | `fix(parser): "exile all the cards from your hand" is the whole hand` | **merged** | `phase-rs/phase#12026`, merged `2026-12-11` |
+| 5 | `fix(engine): The Lord of Pain targets a player other than the caster` + `Preserve the all-player domain of retained another-player choices` | **merged** | `phase-rs/phase#12073`, merged `2026-12-14` |
+| 6 | 11 `fix(llm):` commits (`show eliminated players as eliminated in the position`, `say which stack entries are abilities, with their text`, `show summoning sickness only on creatures it restricts`, `describe a delve payment as delve, not convoke`, `name the spell, ability or trigger a decision belongs to`, `say which optional cost is offered and how often it was paid`, `show tokens, copies and the command zone in the position`, `print keywords, counters and type lines as a player reads them`, `name a granted activated ability by its keyword and cost`, `say what pending abilities will do and what they target`, `tell a token and a copy from their namesake card in option labels`) | **in progress** | Auditing each against current upstream `crates/phase-llm/` and keeping changes inside `crates/phase-llm/` via `DerivedViews` |
 
 ### Wave 2 (PRs 8–12 — coherent engine subsystem bundles)
 
@@ -48,7 +48,7 @@ reproduction and absence of duplicate open upstream PRs before opening.
 | 9 | Repeatable optional cost & minimum-X offer/decline pricing (`price an X offer at its stated minimum X`, `offer a repeatable cost's payment only while the total is payable`, `price a repeatable cost's committed total by the authority that offered it`) | ready | Inspect open upstream `#11110` for any overlap before opening |
 | 10 | Surviving-player & active-team post-resolution priority (`give post-resolution priority to a surviving seat`, `preserve active-team priority after a representative leaves`, `retain the living active seat for priority`, `Keep reset priority prompts on the surviving recipient`) | ready | Cohesive multiplayer elimination / priority bundle |
 | 11 | Mana announcement probes within enclosing announcement (`probe mana payments within their enclosing announcement`, `require filter probes to preserve the outer action boundary`, `Settle intrinsic mana probe frames through the completed-frame collector`) | work | Upstream `#11944` (`7c38619418`) superseded the `exact_mana_ability_successors` / `settle_exact_mana_ability_prompts` rewrite; verify only the remaining `CastOffer` / `ModeChoice` prompt transition in `exact_cast_payment_mana_successors` against `upstream/main` |
-| 12 | `fix(engine): a land's costed "Add one mana of any color" activates when chosen` | evidence | Study Hall; inspect open upstream `#11896` (Overflowing Basin) first and defer if subsumed or conflicting |
+| 12 | `fix(engine): a land's costed "Add one mana of any color" activates when chosen` | evidence | Study Hall; upstream `#11896` (Overflowing Basin) merged `2026-12-15`: check whether it already covers this |
 
 ### Wave 3 (Remaining Rules & Parser queue + non-combo `phase-ai` policies)
 
@@ -103,7 +103,7 @@ All four preserve behavior according to prior review. Each needs fresh benchmark
 
 ## Blocked / Do-Not-Duplicate upstream items
 
-- `fix(engine): "each creature deals damage to itself" damages each source` — **do not submit**: open upstream PR `#11972` already implements this.
+- `fix(engine): "each creature deals damage to itself" damages each source` — **do not submit**: upstream `#11972` (merged `2026-12-16`) already implements this.
 - `fix(engine): decide layer-4 dependency on the board (CR 613.8)` — **blocked (protected architecture)**: waiting on upstream issue `#10560` to receive the maintainer `accepted` label; still needs incremental-pass test and reduced per-pair state clones before submission.
 - **Tracked upstream issues:** `#10560` (CR 613.8 layer-4 dependency), `#10563` (Creative Technique recast), `#10732` (Overgrowth bonus mana), `#10803` (draft common counts, addressed by open upstream PR `#11873`).
 
@@ -140,9 +140,9 @@ All four preserve behavior according to prior review. Each needs fresh benchmark
 
 ### Dropped/skipped & reduced in the 2026-12-10 sync (onto `79f0411376`)
 
-- **Skipped:** `fix(engine): build the forge feature against the current types` (`Sac<N/...>`) — upstream issue `#9634` and open PR `#12064` remove the dead `forge` feature.
+- **Skipped:** `fix(engine): build the forge feature against the current types` (`Sac<N/...>`) — upstream issue `#9634` and PR `#12064` (merged `2026-12-11`) remove the dead `forge` feature.
 
-- **Dropped/verified fixed upstream:** `fix(engine): tap a source before sacrificing it to its own activation` (Hashep Oasis non-X) — superseded by upstream `#10568` (`7674c4bda1`), confirmed passing on fresh `upstream/main` (`c719b8243b`).
+- **Dropped/verified fixed upstream:** `fix(engine): tap a source before sacrificing it to its own activation` (Hashep Oasis non-X) — superseded by upstream `#10568` (`7674c4bda1`), confirmed passing on fresh `upstream/main` (`c719b8243b`). The fork commit and its test are still in the stack.
 - **Reduced in reconciliation:** `fix(engine): probe mana payments within their enclosing announcement` + `Settle intrinsic mana probe frames through the completed-frame collector` — `exact_mana_ability_successors` and `settle_exact_mana_ability_prompts` were superseded by upstream `#11944` (`7c38619418`), keeping only `exact_cast_payment_mana_successors`'s transition from `CastOffer` / `ModeChoice` prompts on the witness clone.
 - **Dropped:** `perf(engine): build the sorted card-name list once per database and share it` — superseded by upstream `#11980` (`bdad105ccc`, `CardDatabase::card_names()` returning `Arc<[String]>`). Remaining fork callers were updated to `card_names()`.
 - **Dropped:** `fork: keep two legacy-compat tripwires open through v0.141` — superseded by upstream `#11831` (`f55f627721`).
