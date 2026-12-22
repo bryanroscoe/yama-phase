@@ -21232,7 +21232,10 @@ fn auto_tap_mana_sources_inner(
         AutoTapRowPolicy::Choose => state
             .active_auto_tap_row_policy
             .unwrap_or(AutoTapRowPolicy::Choose),
-        AutoTapRowPolicy::WithoutAvoidableDrawbacks | AutoTapRowPolicy::AllRows => row_policy,
+        AutoTapRowPolicy::WithoutAvoidableDrawbacks
+        | AutoTapRowPolicy::AllRows
+        | AutoTapRowPolicy::AllRowsManaCostsFirst
+        | AutoTapRowPolicy::AllRowsPenalizedFirst => row_policy,
     };
 
     // CR 601.2g: A player may spend mana from their mana pool to pay costs.
@@ -21433,15 +21436,7 @@ fn auto_tap_mana_sources_inner(
     // The row policy is decided once for the whole payment and inherited by every
     // nested mana sub-cost payment, so sibling sub-costs are funded under the plan
     // that was verified for them together.
-    let (
-        AutoTapPlan {
-            mut to_tap,
-            used_sources,
-            activation_order,
-            ..
-        },
-        nested_row_policy,
-    ) = residual_plans
+    let mut chosen_plan = residual_plans
         .into_inner()
         .into_iter()
         .find(|(chosen, _)| *chosen == residual)
@@ -21483,6 +21478,91 @@ fn auto_tap_mana_sources_inner(
             });
             plan
         });
+    // Avoiding a penalized source can tap the one a sub-cost needs (the Forest a
+    // Signet's `{1}` needs beside Ancient Tomb). Such a plan has to pay the cost
+    // in a trial before it is used.
+    if row_policy == AutoTapRowPolicy::Choose && chosen_plan.1 == AutoTapRowPolicy::AllRows {
+        let plan_under = |policy: AutoTapRowPolicy| {
+            choose_auto_tap_plan(
+                state,
+                available,
+                &needs,
+                generic as usize + deferred_generic,
+                effective_ctx,
+                policy,
+                floating_mana,
+                output_projection,
+            )
+        };
+        let avoids_penalized_source = || {
+            let penalized_first = plan_under(AutoTapRowPolicy::AllRowsPenalizedFirst).0;
+            penalized_first.covers_cost
+                && penalized_first.used_sources != chosen_plan.0.used_sources
+        };
+        let has_sub_cost = chosen_plan
+            .0
+            .to_tap
+            .iter()
+            .any(|option| mana_source_has_mana_sub_cost(state, option));
+        if has_sub_cost && avoids_penalized_source() {
+            let pays_cost = |policy: &AutoTapRowPolicy| {
+                let mut trial = state.clone();
+                let mut trial_events = Vec::new();
+                auto_tap_mana_sources_inner(
+                    &mut trial,
+                    player,
+                    cost,
+                    &mut trial_events,
+                    deprioritize_source,
+                    excluded_sources,
+                    excluded_penalty,
+                    payment_context,
+                    sub_cost_demand,
+                    source_cache,
+                    resume,
+                    parent,
+                    *policy,
+                );
+                if super::casting::mana_ability_cost_payment_is_paused(&trial) {
+                    return true;
+                }
+                super::triggers::settle_echo_bonuses_for_preview(&mut trial, &trial_events);
+                let permissions =
+                    super::static_abilities::build_cost_permission_context_for_payment(
+                        &trial,
+                        player,
+                        mana_spend_permission,
+                        effective_ctx,
+                    );
+                trial.players.iter().any(|p| {
+                    p.id == player
+                        && mana_payment::can_pay_for_spell(
+                            &p.mana_pool,
+                            cost,
+                            effective_ctx,
+                            permissions,
+                        )
+                })
+            };
+            let policy = [
+                AutoTapRowPolicy::AllRows,
+                AutoTapRowPolicy::AllRowsManaCostsFirst,
+            ]
+            .into_iter()
+            .find(pays_cost)
+            .unwrap_or(AutoTapRowPolicy::AllRowsPenalizedFirst);
+            chosen_plan = plan_under(policy);
+        }
+    }
+    let (
+        AutoTapPlan {
+            mut to_tap,
+            used_sources,
+            activation_order,
+            ..
+        },
+        nested_row_policy,
+    ) = chosen_plan;
 
     // Phase 3: activate each selected mana source.
     //
@@ -22154,6 +22234,9 @@ enum AutoTapActivationOrder {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutoTapFunding {
     Conservative,
+    /// Conservative, but penalized color-locked rows (Ancient Tomb) pay generic
+    /// mana first, which leaves the other sources for a mana activation cost.
+    ConservativePenalizedFirst,
     IndependentSubCosts,
 }
 
@@ -22317,6 +22400,32 @@ fn plan_auto_tap_rows(
         funding,
         output_projection,
     )
+}
+
+/// CR 614.1: whether a replacement effect applies to noncombat damage that
+/// `source_id` would deal to its controller.
+fn damage_to_controller_would_be_replaced(
+    state: &GameState,
+    source_id: ObjectId,
+    amount: u32,
+) -> bool {
+    state.objects.get(&source_id).is_some_and(|source| {
+        let damage = crate::types::proposed_event::ProposedEvent::Damage {
+            source_id,
+            target: TargetRef::Player(source.controller),
+            amount,
+            is_combat: false,
+            source_name: None,
+            source_incarnation: None,
+            applied: HashSet::new(),
+        };
+        !super::replacement::find_applicable_replacements(
+            state,
+            &damage,
+            super::replacement::replacement_registry(),
+        )
+        .is_empty()
+    })
 }
 
 /// Plan which of `available` (sorted by `collect_sorted_auto_tap_source_options`)
@@ -22486,7 +22595,7 @@ fn plan_auto_tap_rows_in_order(
     // even a free Lotus's surplus can be spent on a different source's cost.
     // Unverified costed plans retain the prior conservative funding allowance;
     // independently funded plans are accepted only after the sub-cost proof.
-    let credited_surplus = if funding == AutoTapFunding::Conservative
+    let credited_surplus = if funding != AutoTapFunding::IndependentSubCosts
         && to_tap
             .iter()
             .any(|option| mana_source_has_mana_sub_cost(state, option))
@@ -22616,6 +22725,25 @@ fn plan_auto_tap_rows_in_order(
             option_units_for_context(option, payment_context, output_projection).len()
         }
     };
+    // The life the rows' activations cost, `None` when one has no fixed amount
+    // or a replacement effect could change its damage.
+    let life_cost = |rows: &[ManaSourceOption]| -> Option<u32> {
+        rows.iter()
+            .map(|option| match option.penalty {
+                mana_sources::ManaSourcePenalty::DealsDamageOnResolution { fixed_amount } => {
+                    fixed_amount.map(u32::from).filter(|&amount| {
+                        !damage_to_controller_would_be_replaced(state, option.object_id, amount)
+                    })
+                }
+                mana_sources::ManaSourcePenalty::PaysLifeOnActivation { fixed_amount } => {
+                    fixed_amount.map(u32::from)
+                }
+                mana_sources::ManaSourcePenalty::None
+                | mana_sources::ManaSourcePenalty::HasIrreversibleContinuation
+                | mana_sources::ManaSourcePenalty::Sacrifices => Some(0),
+            })
+            .sum()
+    };
     let fill_generic = |plan: &mut GenericPlan, order: PenalizedColorLockedOrder<'_>| {
         for class in 0u8..=3 {
             if plan.remaining_generic == 0 {
@@ -22640,7 +22768,7 @@ fn plan_auto_tap_rows_in_order(
                     // CR 118.10: a costed source selected for generic demand can
                     // also consume earlier surplus. Revoke that credit before
                     // continuing the same ordered scan for the missing funding.
-                    if funding == AutoTapFunding::Conservative
+                    if funding != AutoTapFunding::IndependentSubCosts
                         && mana_source_has_mana_sub_cost(state, option)
                     {
                         plan.remaining_generic += plan.credited_surplus;
@@ -22658,18 +22786,19 @@ fn plan_auto_tap_rows_in_order(
         remaining_generic,
         credited_surplus,
     };
-    if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
-        // At most three linear passes. First pay without penalized color-locked
-        // rows, sacrifice rows, or rows with a mana activation cost. If that
-        // falls short, promote multi-mana
-        // penalized color-locked rows (Ancient Tomb's `{C}{C}`) in source order
-        // until their extra mana covers the shortfall, and pay with those spent
-        // first and the other skipped rows still unused: one penalty then pays
-        // two or more generic. A single-mana penalized row (Hall of the Bandit
-        // Lord), a sacrifice row (Crystal Vein's `{C}{C}` included), or a row
-        // with a mana activation cost is never promoted. If that still falls
-        // short, rank every penalized color-locked row in class 2 and let the
-        // held rows pay.
+    if funding == AutoTapFunding::ConservativePenalizedFirst {
+        fill_generic(&mut plan, PenalizedColorLockedOrder::PromoteAll);
+    } else if plan.remaining_generic > 0 && available.iter().any(penalized_color_locked) {
+        // First pay without penalized color-locked rows, sacrifice rows, or
+        // rows with a mana activation cost. If that falls short, promote
+        // multi-mana penalized color-locked rows (Ancient Tomb's `{C}{C}`) in
+        // source order until their extra mana covers the shortfall, and pay
+        // with those spent first and the other skipped rows still unused: one
+        // penalty then pays two or more generic. A single-mana penalized row
+        // (Hall of the Bandit Lord), a sacrifice row (Crystal Vein's `{C}{C}`
+        // included), or a row with a mana activation cost is never promoted. If
+        // that still falls short, rank every penalized color-locked row in
+        // class 2 and let the held rows pay.
         let first_new_row = plan.to_tap.len();
         let plan_with = |order: PenalizedColorLockedOrder<'_>| {
             let mut candidate = plan.clone();
@@ -22678,7 +22807,36 @@ fn plan_auto_tap_rows_in_order(
         };
         let first_pass = plan_with(PenalizedColorLockedOrder::SkipAll);
         plan = if first_pass.remaining_generic == 0 {
-            first_pass
+            // Pay-life lands can cost as much life as the multi-mana penalized
+            // row they stand in for. Promote such a row while the plan then taps
+            // fewer sources for no more life.
+            let mut best = first_pass;
+            let mut promoted = HashSet::new();
+            for option in available {
+                let Some(life @ 1..) = life_cost(&best.to_tap[first_new_row..]) else {
+                    break;
+                };
+                if best.used_sources.contains(&option.object_id)
+                    || !penalized_color_locked(option)
+                    || held_for_last_pass(option)
+                    || generic_width(option) < 2
+                {
+                    continue;
+                }
+                promoted.insert(option.object_id);
+                let candidate = plan_with(PenalizedColorLockedOrder::PromoteSet(&promoted));
+                let no_more_life =
+                    life_cost(&candidate.to_tap[first_new_row..]).is_some_and(|cost| cost <= life);
+                if candidate.remaining_generic == 0
+                    && candidate.to_tap.len() < best.to_tap.len()
+                    && no_more_life
+                {
+                    best = candidate;
+                } else {
+                    promoted.remove(&option.object_id);
+                }
+            }
+            best
         } else {
             let shortfall = first_pass.remaining_generic;
             let first_pass_width: HashMap<ObjectId, usize> = first_pass.to_tap[first_new_row..]
@@ -22770,6 +22928,12 @@ pub(crate) enum AutoTapRowPolicy {
     WithoutAvoidableDrawbacks,
     /// Every row: the planner without drawback avoidance.
     AllRows,
+    /// `AllRows`, activating the rows that have a mana cost first, while unused
+    /// sources can still pay it. Its sub-costs use `AllRows`.
+    AllRowsManaCostsFirst,
+    /// `AllRows`, spending penalized color-locked rows (Ancient Tomb) on generic
+    /// mana first. Its sub-costs use `AllRows`.
+    AllRowsPenalizedFirst,
 }
 
 /// CR 601.2g + CR 605.3b: Choose which mana-source rows auto-pay activates, and
@@ -22833,6 +22997,23 @@ fn choose_auto_tap_plan(
     };
     match policy {
         AutoTapRowPolicy::AllRows => all_rows(),
+        AutoTapRowPolicy::AllRowsManaCostsFirst => {
+            let (mut plan, sub_cost_policy) = all_rows();
+            plan.activation_order = AutoTapActivationOrder::ManaCostsFirst;
+            (plan, sub_cost_policy)
+        }
+        AutoTapRowPolicy::AllRowsPenalizedFirst => (
+            plan_auto_tap_rows(
+                state,
+                available,
+                needs,
+                generic_units,
+                payment_context,
+                AutoTapFunding::ConservativePenalizedFirst,
+                output_projection,
+            ),
+            AutoTapRowPolicy::AllRows,
+        ),
         AutoTapRowPolicy::Choose => {
             let Some(rows) =
                 rows_without_avoidable_drawback_combinations(state, available, output_projection)
@@ -23140,7 +23321,11 @@ fn planned_mana_sub_costs_fundable(
                 AutoTapFunding::Conservative,
                 output_projection,
             ),
-            AutoTapRowPolicy::Choose => unreachable!("funding uses a selected row policy"),
+            AutoTapRowPolicy::Choose
+            | AutoTapRowPolicy::AllRowsManaCostsFirst
+            | AutoTapRowPolicy::AllRowsPenalizedFirst => {
+                unreachable!("funding uses a sub-cost row policy")
+            }
         };
         if !nested.covers_cost {
             return false;

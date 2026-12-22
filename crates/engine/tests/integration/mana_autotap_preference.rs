@@ -2,7 +2,7 @@ use engine::game::effects::token::predefined_token_abilities;
 use engine::game::scenario::{GameScenario, P0};
 use engine::types::events::GameEvent;
 use engine::types::identifiers::ObjectId;
-use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType};
+use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
 
@@ -108,6 +108,13 @@ const AETHER_SPELLBOMB_ORACLE: &str = "{U}, Sacrifice this artifact: Return targ
 to its owner's hand.\n{1}, Sacrifice this artifact: Draw a card.";
 const ELDRAZI_SPAWN_ORACLE: &str = "Sacrifice this creature: Add {C}.";
 const AZORIUS_SIGNET_ORACLE: &str = "{1}, {T}: Add {W}{U}.";
+const BOROS_SIGNET_ORACLE: &str = "{1}, {T}: Add {R}{W}.";
+const GLITTERING_STOCKPILE_ORACLE: &str = "{T}: Add {R}. Put a stash counter on this artifact.\n\
+    {T}, Sacrifice this artifact: Add X mana of any one color, where X is the number of stash \
+    counters on this artifact.";
+const FURNACE_OF_RATH_ORACLE: &str = "If a source would deal damage to a permanent or player, \
+    it deals double that damage to that permanent or player instead.";
+const MYSTIC_GATE_ORACLE: &str = "{T}: Add {C}.\n{W/U}, {T}: Add {W}{W}, {W}{U}, or {U}{U}.";
 const ENDLESS_ONE_ORACLE: &str = "This creature enters with X +1/+1 counters on it.";
 
 /// A dual land whose only mana ability is intrinsic to its two basic land types.
@@ -189,6 +196,32 @@ fn worn_powerstone_in_hand(scenario: &mut GameScenario) -> ObjectId {
     scenario
         .add_artifact_to_hand_from_oracle(P0, "Worn Powerstone", WORN_POWERSTONE_ORACLE)
         .with_mana_cost(ManaCost::generic(3))
+        .id()
+}
+
+/// Reflector Mage as a `{1}{W}{U}` creature spell, without its ability.
+fn reflector_mage_in_hand(scenario: &mut GameScenario) -> ObjectId {
+    scenario
+        .add_creature_to_hand(P0, "Reflector Mage", 2, 3)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::Blue],
+            generic: 1,
+        })
+        .id()
+}
+
+fn floating_mana(mana_type: ManaType) -> ManaUnit {
+    ManaUnit::new(mana_type, ObjectId(9_999), false, vec![])
+}
+
+/// Flickerwisp as a `{1}{W}{W}` creature spell, without its ability.
+fn flickerwisp_in_hand(scenario: &mut GameScenario) -> ObjectId {
+    scenario
+        .add_creature_to_hand(P0, "Flickerwisp", 3, 1)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::White],
+            generic: 1,
+        })
         .id()
 }
 
@@ -348,6 +381,245 @@ fn autotap_does_not_count_a_signet_activation_cost_as_generic_mana() {
     assert!(outcome.state().objects[&forest].tapped);
     assert!(!outcome.state().objects[&signet].tapped);
     assert_eq!(outcome.state().players[0].mana_pool.total(), 0);
+}
+
+/// Azorius Signet pays `{W}{U}` and needs `{1}` of its own, so a `{1}{W}{U}`
+/// spell needs three mana from the lands and the Signet together. Ancient Tomb's
+/// `{C}{C}` pays one generic mana and helps fund the Signet.
+#[test]
+fn autotap_leaves_mana_for_a_signet_activation_cost_that_pays_colored_mana() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    add_ancient_tomb(&mut scenario);
+    scenario
+        .add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE)
+        .id();
+    let mage = reflector_mage_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mage).resolve();
+
+    outcome.assert_zone(&[mage], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+}
+
+/// Two Forests fund a `{1}{W}{U}` spell with the Signet: one pays the Signet's
+/// `{1}`, the other the spell's. Ancient Tomb is not needed.
+#[test]
+fn autotap_funds_a_signet_from_basics_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    let mage = reflector_mage_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mage).resolve();
+
+    outcome.assert_zone(&[mage], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// With `{W}` floating, the Forest and the Signet pay the rest of Reflector Mage.
+#[test]
+fn autotap_funds_a_signet_from_a_basic_when_white_mana_is_floating() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    let mage = reflector_mage_in_hand(&mut scenario);
+    scenario.with_mana_pool(P0, vec![floating_mana(ManaType::White)]);
+
+    let outcome = scenario.build().cast(mage).resolve();
+
+    outcome.assert_zone(&[mage], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// With `{G}` floating, a `{2}{W}{U}` spell needs both of the Signet's mana and
+/// one more, so the Forest cannot also cover the Signet's `{1}`. Ancient Tomb can.
+#[test]
+fn autotap_leaves_mana_for_a_signet_activation_cost_when_green_mana_is_floating() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    let spell = scenario
+        .add_creature_to_hand(P0, "Four-Mana Creature", 2, 3)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::Blue],
+            generic: 2,
+        })
+        .id();
+    scenario.with_mana_pool(P0, vec![floating_mana(ManaType::Green)]);
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+}
+
+/// Two Forests fund both Signets, whose four mana pay Ral Zarek's `{2}{U}{R}`.
+#[test]
+fn autotap_funds_two_signets_from_basics_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    scenario.add_artifact_from_oracle(P0, "Boros Signet", BOROS_SIGNET_ORACLE);
+    let spell = scenario
+        .add_creature_to_hand(P0, "Four-Mana Creature", 2, 3)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue, ManaCostShard::Red],
+            generic: 2,
+        })
+        .id();
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// The Forests pay for the Signet, and the Signet's mana pays for Mystic Gate.
+#[test]
+fn autotap_funds_a_filter_land_through_a_signet_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    scenario.add_land_from_oracle(P0, "Mystic Gate", MYSTIC_GATE_ORACLE);
+    let spell = flickerwisp_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// Mystic Gate and two basics pay `{1}{W}{W}` without Ancient Tomb: the Island
+/// pays the Gate's `{W/U}` and the Forest the generic mana.
+#[test]
+fn autotap_funds_a_filter_land_from_basics_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_basic_land(P0, ManaColor::Blue);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_land_from_oracle(P0, "Mystic Gate", MYSTIC_GATE_ORACLE);
+    let spell = flickerwisp_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// Mystic Gate makes `{W}{W}` for `{W/U}`, which only the Island can pay, so
+/// Ancient Tomb pays the generic mana and the Island stays free for the Gate.
+#[test]
+fn autotap_leaves_the_island_for_a_filter_land_activation_cost() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Blue);
+    add_ancient_tomb(&mut scenario);
+    scenario.add_land_from_oracle(P0, "Mystic Gate", MYSTIC_GATE_ORACLE);
+    let spell = flickerwisp_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+}
+
+/// Two pay-life lands cost the same 2 life as one Ancient Tomb. The Tomb pays
+/// Mind Stone's `{2}` alone and leaves both five-color lands untapped.
+#[test]
+fn autotap_spends_ancient_tomb_before_two_pay_life_lands_for_the_same_life() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let tomb = add_ancient_tomb(&mut scenario);
+    let confluences = [(); 2].map(|()| {
+        scenario
+            .add_land_from_oracle(P0, "Mana Confluence", MANA_CONFLUENCE_ORACLE)
+            .id()
+    });
+    let mind_stone = mind_stone_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mind_stone).resolve();
+
+    outcome.assert_zone(&[mind_stone], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+    assert!(outcome.state().objects[&tomb].tapped);
+    for confluence in confluences {
+        assert!(!outcome.state().objects[&confluence].tapped);
+    }
+}
+
+/// Furnace of Rath doubles Ancient Tomb's damage but not the life Mana
+/// Confluence costs, so the Confluences pay `{2}` for less life.
+#[test]
+fn autotap_spends_pay_life_lands_when_ancient_tomb_damage_is_doubled() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_enchantment_from_oracle(P0, "Furnace of Rath", FURNACE_OF_RATH_ORACLE);
+    let tomb = add_ancient_tomb(&mut scenario);
+    for _ in 0..2 {
+        scenario.add_land_from_oracle(P0, "Mana Confluence", MANA_CONFLUENCE_ORACLE);
+    }
+    let mind_stone = mind_stone_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mind_stone).resolve();
+
+    outcome.assert_zone(&[mind_stone], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// Glittering Stockpile's stash counter is no life cost, so it and a Forest pay
+/// `{2}` before Ancient Tomb deals 2 damage.
+#[test]
+fn autotap_spends_a_counter_adding_artifact_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_artifact_from_oracle(P0, "Glittering Stockpile", GLITTERING_STOCKPILE_ORACLE);
+    let tomb = add_ancient_tomb(&mut scenario);
+    let mind_stone = mind_stone_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mind_stone).resolve();
+
+    outcome.assert_zone(&[mind_stone], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// One pay-life land costs 1 life for `{1}`, less than Ancient Tomb's 2.
+#[test]
+fn autotap_spends_a_pay_life_land_before_ancient_tomb_for_one_generic() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_land_from_oracle(P0, "Mana Confluence", MANA_CONFLUENCE_ORACLE);
+    let sol_ring = sol_ring_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(sol_ring).resolve();
+
+    outcome.assert_zone(&[sol_ring], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -1);
+    assert!(!outcome.state().objects[&tomb].tapped);
 }
 
 /// Hall of the Bandit Lord's `{C}` costs 3 life to activate. A single-mana
