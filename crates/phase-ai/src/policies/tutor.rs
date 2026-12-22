@@ -21,7 +21,7 @@ use engine::types::ability::{
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::{DelayedTrigger, GameState};
+use engine::types::game_state::{DelayedTrigger, GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{Keyword, KeywordKind};
 use engine::types::mana::ManaCost;
@@ -32,7 +32,9 @@ use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 use engine::types::StaticDefinition;
 
-use crate::ability_chain::{collect_chain_effects, collect_scoped_nodes, AbilityScope};
+use crate::ability_chain::{
+    collect_chain_effects, collect_scoped_effects, collect_scoped_nodes, AbilityScope,
+};
 use crate::deck_knowledge::remaining_deck_view;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
@@ -164,6 +166,78 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
         return false;
     }
     !can_draw_this_turn(ctx, tutor)
+        && !hand_may_be_lost_before_next_turn(ctx)
+        && castable_before_next_turn(ctx, tutor.id)
+}
+
+/// CR 101.2 + CR 601.3: whether the tutor can still be cast in the window the
+/// hold waits for, the end step of the turn before the AI's next one (CR
+/// 102.1: another player is active then). The engine's castability authority
+/// reads that position, so a rule that lets the AI cast only at sorcery speed
+/// or only during its own turn keeps the tutor from waiting.
+fn castable_before_next_turn(ctx: &PolicyContext<'_>, tutor: ObjectId) -> bool {
+    let mut window = ctx.state.clone();
+    window.active_player = engine::game::players::previous_player(ctx.state, ctx.ai_player);
+    window.priority_player = ctx.ai_player;
+    window.phase = Phase::End;
+    window.waiting_for = WaitingFor::Priority {
+        player: ctx.ai_player,
+    };
+    window.stack.clear();
+    can_cast_object_now(&window, ctx.ai_player, tutor)
+}
+
+/// Whether the AI's hand may be taken before the turn the hold waits for: a
+/// spell or ability on the stack, a delayed trigger, or a battlefield trigger
+/// at the beginning of a step (CR 603.2b) whose effects discard (CR 701.9a)
+/// or move cards out of a hand. Whose hand is not read: holding then is the
+/// risk, and casting now is the stand-down direction.
+fn hand_may_be_lost_before_next_turn(ctx: &PolicyContext<'_>) -> bool {
+    let takes_a_hand = |effect: &Effect| {
+        matches!(
+            effect,
+            Effect::Discard { .. }
+                | Effect::DiscardCard { .. }
+                | Effect::ChangeZone {
+                    origin: Some(Zone::Hand),
+                    ..
+                }
+                | Effect::ChangeZoneAll {
+                    origin: Some(Zone::Hand),
+                    ..
+                }
+        )
+    };
+    let resolved_takes_a_hand = |ability: &ResolvedAbility| {
+        collect_resolved_abilities(ability)
+            .iter()
+            .any(|node| takes_a_hand(&node.effect))
+    };
+    let on_stack = ctx
+        .state
+        .stack
+        .iter()
+        .any(|entry| entry.ability().is_some_and(resolved_takes_a_hand));
+    let delayed = ctx
+        .state
+        .delayed_triggers
+        .iter()
+        .any(|delayed| resolved_takes_a_hand(&delayed.ability));
+    let step_trigger = ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .flat_map(|object| object.trigger_definitions.iter_unchecked())
+        .any(|entry| {
+            entry.definition.phase.is_some()
+                && entry.definition.execute.as_deref().is_some_and(|ability| {
+                    collect_scoped_effects(ability, AbilityScope::Potential)
+                        .into_iter()
+                        .any(takes_a_hand)
+                })
+        });
+    on_stack || delayed || step_trigger
 }
 
 /// Whether the spell's search ends with the found card on top of the library
@@ -2037,6 +2111,16 @@ mod tests {
         active: PlayerId,
         cantrip: bool,
     ) -> (GameState, ObjectId) {
+        top_tutor_board_with(phase, active, cantrip, |_| {})
+    }
+
+    /// [`top_tutor_board`] with `stage` adding more to the scenario.
+    fn top_tutor_board_with(
+        phase: engine::types::phase::Phase,
+        active: PlayerId,
+        cantrip: bool,
+        stage: impl FnOnce(&mut engine::game::scenario::GameScenario),
+    ) -> (GameState, ObjectId) {
         use engine::game::scenario::{GameScenario, P0};
         use engine::types::mana::{ManaColor, ManaCostShard};
 
@@ -2064,6 +2148,7 @@ mod tests {
                     generic: 1,
                 });
         }
+        stage(&mut scenario);
         let mut state = scenario.build().state().clone();
         state.active_player = active;
         state.priority_player = P0;
@@ -2125,6 +2210,101 @@ mod tests {
             PolicyVerdict::Score { .. }
         ));
         let (state, tutor) = top_tutor_board(Phase::End, PlayerId(1), false);
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Score { .. }
+        ));
+    }
+
+    /// CR 101.2 + CR 601.3: an opponent's permanent that lets the AI cast
+    /// only at sorcery speed or only during its own turn keeps the tutor from
+    /// being cast at the end of the turn before the AI's, so it is not held.
+    #[test]
+    fn a_tutor_the_ai_could_not_cast_at_the_end_of_the_turn_is_not_held() {
+        use engine::game::scenario::P1;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::phase::Phase;
+
+        let db = crate::test_support::shared_integration_card_db();
+        for restriction in [
+            "Teferi, Time Raveler",
+            "Dosan the Falling Leaf",
+            "City of Solitude",
+        ] {
+            let (state, tutor) =
+                top_tutor_board_with(Phase::PreCombatMain, PlayerId(0), false, |scenario| {
+                    scenario.add_real_card(P1, restriction, Zone::Battlefield, db);
+                });
+            assert!(
+                matches!(tutor_verdict(&state, tutor), PolicyVerdict::Score { .. }),
+                "{restriction}"
+            );
+        }
+    }
+
+    const DISCARD_AT_END: &str = "At the beginning of your end step, discard your hand.";
+
+    /// CR 603.2b + CR 701.9a: a trigger at the beginning of the end step that
+    /// discards the AI's hand would take the held tutor before it could be
+    /// cast, so the tutor is not held: neither while the trigger waits on the
+    /// battlefield nor once it is on the stack. One that gains life is no
+    /// such risk.
+    #[test]
+    fn a_tutor_the_hand_may_lose_before_the_next_turn_is_not_held() {
+        use engine::game::ability_utils::build_resolved_from_def;
+        use engine::game::scenario::P0;
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+        use engine::types::phase::Phase;
+
+        let with_trigger = |phase: Phase, text: &'static str| {
+            let mut skullcap = None;
+            let (state, tutor) = top_tutor_board_with(phase, PlayerId(0), false, |scenario| {
+                skullcap = Some(scenario.add_artifact_from_oracle(P0, "Skullcap", text).id());
+            });
+            (state, tutor, skullcap.expect("staged"))
+        };
+
+        let (state, tutor, _) = with_trigger(Phase::PreCombatMain, DISCARD_AT_END);
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Score { .. }
+        ));
+        let (state, tutor, _) = with_trigger(
+            Phase::PreCombatMain,
+            "At the beginning of your end step, you gain 1 life.",
+        );
+        assert!(
+            matches!(tutor_verdict(&state, tutor), PolicyVerdict::Reject { .. }),
+            "reach guard: a step trigger that keeps the hand changes nothing"
+        );
+
+        let (mut state, tutor, skullcap) = with_trigger(Phase::End, DISCARD_AT_END);
+        let discard = state.objects[&skullcap].trigger_definitions[0]
+            .definition
+            .execute
+            .as_deref()
+            .cloned()
+            .expect("the trigger has an effect");
+        state.battlefield.retain(|id| *id != skullcap);
+        let entry = ObjectId(state.next_object_id);
+        state.next_object_id += 1;
+        state.stack.push_back(StackEntry {
+            id: entry,
+            source_id: skullcap,
+            controller: P0,
+            kind: StackEntryKind::TriggeredAbility {
+                source_id: skullcap,
+                ability: Box::new(build_resolved_from_def(&discard, skullcap, P0)),
+                condition: None,
+                trigger_event: None,
+                description: None,
+                source_name: "Skullcap".to_string(),
+                subject_match_count: None,
+                damage_total: None,
+                die_result: None,
+                provenance: None,
+            },
+        });
         assert!(matches!(
             tutor_verdict(&state, tutor),
             PolicyVerdict::Score { .. }

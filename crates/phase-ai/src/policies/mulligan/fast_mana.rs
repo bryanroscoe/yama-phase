@@ -1292,21 +1292,30 @@ fn turn_one_board(
 /// (`cards`) but those `off_board` (spent as a source enters) on the
 /// battlefield, one of each legendary name (CR 704.5j): what the hand can
 /// build over its first turns, where [`cheap_mana_sources`] asks what a card
-/// needs from the rest of the hand. CR 903.6: the player's commander starts
-/// in the command zone and is cast from there for mana the hand must first
-/// make, so it is not on that battlefield: a card whose mana reads a
-/// permanent there that only the commander supplies is no fast mana to the
-/// opening hand.
+/// needs from the rest of the hand. CR 903.6 + CR 903.8: the player's
+/// commander starts in the command zone and is cast from there for mana the
+/// hand must first make, so it is on that battlefield only when it costs
+/// nothing to cast: a card whose mana reads a permanent there that only a
+/// commander with a mana cost supplies is no fast mana to the opening hand.
 fn opening_hand_board(
     state: &GameState,
     player: PlayerId,
     cards: &[&GameObject],
     off_board: &[ObjectId],
 ) -> GameState {
+    let free_commanders = state.command_zone.iter().filter_map(|id| {
+        state.objects.get(id).filter(|object| {
+            object.owner == player
+                && object.is_commander
+                && has_payable_cost(object)
+                && object.mana_cost.mana_value() == 0
+        })
+    });
     let permanents = cards
         .iter()
         .copied()
         .filter(|card| !off_board.contains(&card.id))
+        .chain(free_commanders)
         .filter(|card| is_permanent_card(card));
     let permanents = one_of_each_legend(permanents)
         .into_iter()
@@ -1999,8 +2008,9 @@ mod tests {
             ["Mox Opal"]
         );
         // CR 105.2: a colored legendary creature or planeswalker from the
-        // hand. CR 903.6: a commander starts in the command zone, so it is no
-        // legend on the opening hand's battlefield.
+        // hand. CR 903.6 + CR 903.8: a commander starts in the command zone,
+        // so it is a legend on the opening hand's battlefield only when it
+        // costs nothing to cast.
         assert!(fast_mana(&["Island", "Mox Amber", "Grizzly Bears"], None).is_empty());
         assert_eq!(
             fast_mana(&["Island", "Mox Amber", "Isamaru, Hound of Konda"], None),
@@ -2011,6 +2021,13 @@ mod tests {
             Some("Isamaru, Hound of Konda")
         )
         .is_empty());
+        assert_eq!(
+            fast_mana(
+                &["Island", "Mox Amber", "Grizzly Bears"],
+                Some("Rograkh, Son of Rohgahh")
+            ),
+            ["Mox Amber"]
+        );
         // The colors of a colored card exiled from the hand as it enters.
         assert!(fast_mana(&["Island", "Chrome Mox", "Ornithopter"], None).is_empty());
         assert_eq!(

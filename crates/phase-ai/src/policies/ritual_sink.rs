@@ -303,7 +303,10 @@ use engine::game::combat::{get_valid_attacker_ids, has_summoning_sickness};
 use engine::game::commander::commander_tax;
 use engine::game::effects::draw::can_draw_at_least_one;
 use engine::game::effects::token::predefined_token_abilities;
-use engine::game::filter::{matches_target_filter, matches_target_filter_for_zone, FilterContext};
+use engine::game::filter::{
+    matches_target_filter, matches_target_filter_for_zone, matches_type_filter_against_face,
+    FilterContext,
+};
 use engine::game::functioning_abilities::{
     active_static_definitions, active_static_definitions_indexed, active_trigger_definitions,
     battlefield_active_statics, game_active_statics, game_functioning_statics,
@@ -347,6 +350,7 @@ use engine::types::ability::{
     TriggerDefinitionRef, TriggerEntry, TriggerLimitSpend, EXILE_COST_ANY_NUMBER, EXILE_COST_X,
 };
 use engine::types::actions::GameAction;
+use engine::types::card::CardFace;
 use engine::types::card::LayoutKind;
 use engine::types::card_type::{CardType, CoreType};
 use engine::types::counter::{CounterMatch, CounterType};
@@ -602,9 +606,11 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     // 9. CR 116.2: a special action whose mana cost the engine reads only as
     //    it is paid may spend the ritual's mana. CR 707.10: a delayed trigger
     //    that copies the ritual adds mana no pass counted, which may buy
-    //    whatever else is live.
+    //    whatever else is live, and so does a cast trigger of the AI's that
+    //    only makes mana (CR 603.2).
     if unpriced_special_action_may_be_taken(ctx)
-        || (off_board_payoffs.copies && live_non_producer(ctx, &ritual))
+        || ((off_board_payoffs.copies || cast_trigger_adds_uncounted_mana(ctx, ritual.id))
+            && live_non_producer(ctx, &ritual))
     {
         return RitualAssessment::Unassessed;
     }
@@ -2602,7 +2608,7 @@ fn assess_sinks_in(
             .battlefield
             .iter()
             .filter_map(|id| ctx.state.objects.get(id))
-            .any(|obj| obj.controller == ctx.ai_player && pays_off_casts_beyond_mana(obj))
+            .any(|obj| obj.controller == ctx.ai_player && pays_off_casts_beyond_mana(ctx, obj))
     };
     // A sink weighed out of time may be missing or misjudged, so no veto
     // stands then.
@@ -2633,21 +2639,113 @@ fn assess_sinks_in(
 
 /// Prowess, or a cast trigger that pays off more than mana: a trigger that
 /// only adds mana, or only makes tokens whose abilities are all mana
-/// abilities (CR 111.10a: a Treasure), gives a sinkless ritual nothing to
+/// abilities (CR 111.10a: a Treasure) and whose entering triggers nothing of
+/// the AI's ([`entering_token_pays_off`]), gives a sinkless ritual nothing to
 /// spend it on (CR 603.2).
-fn pays_off_casts_beyond_mana(obj: &GameObject) -> bool {
+fn pays_off_casts_beyond_mana(ctx: &PolicyContext<'_>, obj: &GameObject) -> bool {
     has_prowess_parts(&obj.keywords)
         || obj
             .trigger_definitions
             .iter_unchecked()
             .map(|entry| &entry.definition)
-            .any(|trigger| is_cast_payoff_parts([trigger]) && !makes_only_mana(trigger))
+            .any(|trigger| {
+                is_cast_payoff_parts([trigger])
+                    && !makes_only_mana(trigger, |types| entering_token_pays_off(ctx, types))
+            })
+}
+
+/// CR 603.2 + CR 106.4: whether a cast trigger on a permanent the AI controls
+/// fires on `ritual` and only makes mana, which adds mana no pass counted.
+fn cast_trigger_adds_uncounted_mana(ctx: &PolicyContext<'_>, ritual: ObjectId) -> bool {
+    let Some(spell) = ctx.state.objects.get(&ritual) else {
+        return false;
+    };
+    ctx.state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player)
+        .any(|obj| {
+            obj.trigger_definitions
+                .iter_unchecked()
+                .map(|entry| &entry.definition)
+                .any(|trigger| {
+                    cast_trigger_matches(ctx, obj.id, obj.controller, trigger, spell)
+                        && makes_only_mana(trigger, |types| entering_token_pays_off(ctx, types))
+                })
+        })
+}
+
+/// CR 111.1 + CR 603.6a: whether a token of `types` entering under the AI's
+/// control would trigger a permanent the AI controls ("whenever an artifact
+/// you control enters", "whenever you create a token"), which makes the
+/// token more than its mana. A filter shape read here only by its types and
+/// controller is taken to admit the token.
+fn entering_token_pays_off(ctx: &PolicyContext<'_>, types: &[String]) -> bool {
+    let token = token_face(types);
+    let admits = |filter: &TargetFilter| filter_may_admit_own_token(filter, &token);
+    ctx.state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player)
+        .flat_map(|obj| obj.trigger_definitions.iter_unchecked())
+        .map(|entry| &entry.definition)
+        .any(|trigger| {
+            let enters = match trigger.mode {
+                TriggerMode::TokenCreated | TriggerMode::TokenCreatedOnce => true,
+                TriggerMode::ChangesZone | TriggerMode::ChangesZoneAll => {
+                    trigger.destination == Some(Zone::Battlefield)
+                }
+                _ => false,
+            };
+            enters && trigger.valid_card.as_ref().is_none_or(admits)
+        })
+}
+
+/// The type line of a token of `types`, split as token creation splits it
+/// into card types and subtypes (CR 205.1).
+fn token_face(types: &[String]) -> CardFace {
+    let mut face = CardFace::default();
+    for token_type in types {
+        match token_type.parse::<CoreType>() {
+            Ok(core_type) => face.card_type.core_types.push(core_type),
+            Err(_) => face.card_type.subtypes.push(token_type.clone()),
+        }
+    }
+    face
+}
+
+/// Whether `filter` may match a token of `token`'s types that the AI
+/// controls: its types must match and its controller must not be an
+/// opponent. Other filter shapes are taken to match.
+fn filter_may_admit_own_token(filter: &TargetFilter, token: &CardFace) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => {
+            typed.controller != Some(ControllerRef::Opponent)
+                && typed
+                    .type_filters
+                    .iter()
+                    .all(|type_filter| matches_type_filter_against_face(token, type_filter))
+        }
+        TargetFilter::Or { filters } => filters
+            .iter()
+            .any(|inner| filter_may_admit_own_token(inner, token)),
+        TargetFilter::And { filters } => filters
+            .iter()
+            .all(|inner| filter_may_admit_own_token(inner, token)),
+        _ => true,
+    }
 }
 
 /// Whether every branch `trigger` may take (CR 608.2c + CR 700.2: its
 /// otherwise branch and each mode too) only adds mana or makes tokens that are
-/// nothing but mana abilities.
-fn makes_only_mana(trigger: &TriggerDefinition) -> bool {
+/// nothing but mana abilities and whose entering `token_pays_off` does not
+/// answer for.
+fn makes_only_mana(
+    trigger: &TriggerDefinition,
+    token_pays_off: impl Fn(&[String]) -> bool,
+) -> bool {
     trigger.execute.as_deref().is_some_and(|ability| {
         collect_scoped_effects(ability, AbilityScope::Potential)
             .into_iter()
@@ -2666,6 +2764,7 @@ fn makes_only_mana(trigger: &TriggerDefinition) -> bool {
                         && attach_to.is_none()
                         && additional_members.is_empty()
                         && token_is_only_mana_abilities(types)
+                        && !token_pays_off(types)
                 }
                 _ => false,
             })
@@ -16363,6 +16462,52 @@ mod tests {
         }
     }
 
+    /// CR 603.2 + CR 106.4: a cast trigger that only makes mana still adds
+    /// mana the sink passes never counted, so with a spell in hand that only
+    /// that mana pays for, the ritual is not assessed.
+    #[test]
+    fn a_mana_only_cast_trigger_leaves_a_ritual_unassessed_beside_a_live_spell() {
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |mana_only: Option<&str>| {
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                if let Some(name) = mana_only {
+                    scenario.add_real_card(P0, name, Zone::Battlefield, db);
+                }
+                scenario.add_real_card(P0, "Lightning Bolt", Zone::Hand, db);
+                Vec::new()
+            });
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert!(
+            matches!(verdict(None), PolicyVerdict::Reject { .. }),
+            "reach guard: {{B}}{{B}}{{B}} alone does not cast the spell"
+        );
+        for mana_only in ["Birgi, God of Storytelling", "Storm-Kiln Artist"] {
+            assert_neutral(verdict(Some(mana_only)), "ritual_sink_unassessed");
+        }
+    }
+
+    /// CR 111.10a + CR 603.6a: a Treasure that enters where an artifact
+    /// entering triggers the AI's permanent is more than its mana, so the
+    /// cast trigger that makes it pays off the ritual's cast.
+    #[test]
+    fn a_mana_token_whose_entering_triggers_pays_off_a_sinkless_ritual() {
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            scenario.add_real_card(P0, "Storm-Kiln Artist", Zone::Battlefield, db);
+            scenario.add_real_card(P0, "Reckless Fireweaver", Zone::Battlefield, db);
+            Vec::new()
+        });
+        assert_neutral(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_sink_cast_payoff",
+        );
+    }
+
     /// A token of `types` with no keywords, statics or riders.
     fn bare_token(types: &[&str]) -> Effect {
         Effect::Token {
@@ -16407,21 +16552,73 @@ mod tests {
             spell(bare_token(&["Artifact", "Treasure"])),
             spell(bare_token(&["Artifact", "Gold"])),
         ] {
-            assert!(makes_only_mana(&cast_trigger(only_mana)));
+            assert!(makes_only_mana(&cast_trigger(only_mana), |_| false));
         }
         for body in [
             bare_token(&["Artifact", "Creature", "Treasure"]),
             bare_token(&["Creature", "Eldrazi", "Spawn"]),
             bare_token(&["Creature", "Eldrazi", "Scion"]),
         ] {
-            assert!(!makes_only_mana(&cast_trigger(spell(body))));
+            assert!(!makes_only_mana(&cast_trigger(spell(body)), |_| false));
         }
         let mut otherwise = red();
         otherwise.else_ability = Some(Box::new(spell(Effect::Proliferate)));
-        assert!(!makes_only_mana(&cast_trigger(otherwise)));
+        assert!(!makes_only_mana(&cast_trigger(otherwise), |_| false));
         let mut modal = red();
         modal.mode_abilities = vec![red(), spell(Effect::Proliferate)];
-        assert!(!makes_only_mana(&cast_trigger(modal)));
+        assert!(!makes_only_mana(&cast_trigger(modal), |_| false));
+    }
+
+    /// A token that is more than its mana abilities, or that comes with a
+    /// rider, makes more than mana: a keyword, a static ability, an
+    /// attachment, another token made with it, a non-mana predefined ability
+    /// beside a mana one (CR 111.10b: a Food), or an entering that pays off.
+    #[test]
+    fn a_mana_token_with_anything_more_makes_more_than_mana() {
+        let treasure = || bare_token(&["Artifact", "Treasure"]);
+        let only_mana = |token: Effect, token_pays_off: bool| {
+            makes_only_mana(
+                &cast_trigger(AbilityDefinition::new(AbilityKind::Spell, token)),
+                |_| token_pays_off,
+            )
+        };
+        assert!(only_mana(treasure(), false), "reach guard");
+        assert!(!only_mana(treasure(), true));
+
+        let mut more = Vec::new();
+        let mut token = treasure();
+        if let Effect::Token { keywords, .. } = &mut token {
+            keywords.push(Keyword::Flying);
+        }
+        more.push(token);
+        let mut token = treasure();
+        if let Effect::Token {
+            static_abilities, ..
+        } = &mut token
+        {
+            static_abilities.push(StaticDefinition::new(StaticMode::CantBeBlocked));
+        }
+        more.push(token);
+        let mut token = treasure();
+        if let Effect::Token { attach_to, .. } = &mut token {
+            *attach_to = Some(TargetFilter::Controller);
+        }
+        more.push(token);
+        let mut token = treasure();
+        if let Effect::Token {
+            additional_members, ..
+        } = &mut token
+        {
+            additional_members.extend(engine::types::ability::TokenCreationMember::new(
+                bare_token(&["Artifact", "Clue"]),
+            ));
+        }
+        more.push(token);
+        more.push(bare_token(&["Artifact", "Treasure", "Food"]));
+        more.push(bare_token(&["Artifact", "Clue"]));
+        for token in more {
+            assert!(!only_mana(token.clone(), false), "{token:?}");
+        }
     }
 
     /// An opponent's cast payoff is not ours — the stand-down must not fire.

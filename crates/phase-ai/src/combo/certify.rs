@@ -1494,11 +1494,17 @@ impl Search<'_> {
     }
 
     pub(super) fn is_piece(&self, state: &GameState, id: ObjectId) -> bool {
-        state.objects.get(&id).is_some_and(|object| {
-            self.pieces
-                .iter()
-                .any(|piece| piece.eq_ignore_ascii_case(&object.name))
-        })
+        state
+            .objects
+            .get(&id)
+            .is_some_and(|object| self.names_piece(&object.name))
+    }
+
+    /// Whether `name` is one of the combo's pieces.
+    pub(super) fn names_piece(&self, name: &str) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| piece.eq_ignore_ascii_case(name))
     }
 
     /// Whether `name` is one of the line's finishers ([`Self::finishers`]).
@@ -1506,6 +1512,14 @@ impl Search<'_> {
         self.finishers
             .iter()
             .any(|(finisher, _)| finisher.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether `name` is one of the line's finishers that finishes as `kind`
+    /// does, or one whose way of finishing is not known.
+    pub(super) fn finishes_as(&self, name: &str, kind: FinishKind) -> bool {
+        self.finishers.iter().any(|(finisher, of)| {
+            finisher.eq_ignore_ascii_case(name) && of.is_none_or(|of| of == kind)
+        })
     }
 
     /// The names no escape cost may exile: the combo's pieces and the line's
@@ -2958,8 +2972,11 @@ impl Search<'_> {
         if replay.is_some() {
             self.ledger.replays += 1;
         }
-        let demand = matches!(state.waiting_for, WaitingFor::ChooseManaColor { .. })
-            .then(|| self.colour_demand(state, &visible));
+        let demand = matches!(state.waiting_for, WaitingFor::ChooseManaColor { .. }).then(|| {
+            self.colour_demand(state, &visible, &|name| {
+                self.names_piece(name) || self.is_finisher(name)
+            })
+        });
         let kept: Vec<GameAction> = ranked.iter().map(|(_, action)| action.clone()).collect();
         let played = if at_priority {
             Vec::new()
@@ -3098,9 +3115,9 @@ impl Search<'_> {
         holds < began
     }
 
-    /// CR 106.4: the coloured mana the named pieces and the line's finishers
-    /// ask for, in WUBRG order:
-    /// the coloured symbols of each piece's mana cost where the seat could
+    /// CR 106.4: the coloured mana the cards `reads` names ask for, in WUBRG
+    /// order:
+    /// the coloured symbols of each one's mana cost where the seat could
     /// cast it from (any zone it owns it in but the battlefield, the library
     /// and the stack), and of its activated abilities' costs where it controls
     /// it on the battlefield. CR 406.3: only cards whose identity the seat can
@@ -3109,16 +3126,13 @@ impl Search<'_> {
         &self,
         state: &GameState,
         visible: &dyn Fn(ObjectId) -> bool,
+        reads: &dyn Fn(&str) -> bool,
     ) -> [u32; 5] {
         let mut demand = [0u32; 5];
-        let pieces = state.objects.values().filter(|object| {
-            visible(object.id)
-                && (self
-                    .pieces
-                    .iter()
-                    .any(|piece| piece.eq_ignore_ascii_case(&object.name))
-                    || self.is_finisher(&object.name))
-        });
+        let pieces = state
+            .objects
+            .values()
+            .filter(|object| visible(object.id) && reads(&object.name));
         for object in pieces {
             let costs: Vec<&ManaCost> = match object.zone {
                 Zone::Library | Zone::Stack => continue,
@@ -5879,6 +5893,42 @@ mod tests {
                 "{mana}, Oracle at {at}: the line wins"
             );
         }
+    }
+
+    /// CR 106.4 + CR 104.2b: with Lion's Eye Diamond out and a card in the
+    /// graveyard that only makes an opponent draw (white, as the storm spell is
+    /// blue), the drive that mills the seat's own library makes blue with the
+    /// Diamond each time: the other card finishes no line of an empty own
+    /// library, so its colour asks for nothing.
+    #[test]
+    fn a_self_mill_drive_makes_the_storm_spells_colour() {
+        let finish = [ORACLE.to_string()];
+        let mut state = led_table(&library_with(ORACLE, 10, 20));
+        let db = crate::test_support::shared_integration_card_db();
+        let face = db.get_face_by_name("Bargain").expect("in the fixture");
+        let bargain =
+            engine::game::deck_loading::create_object_from_card_face(&mut state, face, P0);
+        engine::game::zones::move_to_zone(&mut state, bargain, Zone::Graveyard, &mut Vec::new());
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        let search = drive_search(&state, &BREACH_LED, FinishRule::Reserved(&finish));
+        let SearchOutcome::Found(steps) = &search.outcome else {
+            panic!("no line");
+        };
+        let start = search.drive_start.expect("the line drove");
+        let colours: Vec<&ManaChoice> = steps[start..]
+            .iter()
+            .filter_map(|step| match step.action() {
+                GameAction::ChooseManaColor { choice, .. } => Some(choice),
+                _ => None,
+            })
+            .collect();
+        assert!(!colours.is_empty(), "reach guard: the drive made mana");
+        assert!(
+            colours
+                .iter()
+                .all(|choice| **choice == ManaChoice::SingleColor(ManaType::Blue)),
+            "{colours:?}"
+        );
     }
 
     /// CR 603.3b + CR 702.40a: with Lotus Petal out and City of Brass

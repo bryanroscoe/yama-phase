@@ -52,6 +52,7 @@ use super::certify::{
     choice_demand, is_unfiltered_graveyard_fodder_prompt, library_sizes, own_offer, LineStep, Path,
     Search,
 };
+use super::payoff::FinishKind;
 use super::plan::{LibraryAccount, Sight};
 
 /// The work one drive may bill.
@@ -681,21 +682,38 @@ impl Driver<'_, '_> {
         })
     }
 
-    /// CR 106.4: the colour the pieces and finishers ask for most.
+    /// CR 106.4: the colour the drive spends next. Before its aim is met that
+    /// is what the pieces ask for (the storm spell it casts again), then what
+    /// the aim's finishers ask for; once the aim is met, the finishers first.
+    /// A finisher that finishes another way asks for nothing: a card that
+    /// makes each opponent draw does not win once the seat's own library is
+    /// empty.
     fn colour_answer(&self, state: &GameState) -> Option<GameAction> {
         let visible = engine::ai_support::visible_identity_test(state, self.seat());
-        let demand = self.search.colour_demand(state, &visible);
+        let kind = match self.aim {
+            Aim::Own => FinishKind::EmptyLibrary,
+            Aim::Opponents { .. } => FinishKind::ForcedDraw,
+        };
+        let pieces = self
+            .search
+            .colour_demand(state, &visible, &|name| self.search.names_piece(name));
+        let finishers = self
+            .search
+            .colour_demand(state, &visible, &|name| self.search.finishes_as(name, kind));
+        let (first, then) = if self.aim_met(state) {
+            (finishers, pieces)
+        } else {
+            (pieces, finishers)
+        };
+        let rank = |answer: &GameAction| match answer {
+            GameAction::ChooseManaColor { choice, .. } => {
+                Some((choice_demand(&first, choice), choice_demand(&then, choice)))
+            }
+            _ => None,
+        };
         let issued = self.issued(state);
-        let best = issued
-            .iter()
-            .filter_map(|answer| match answer {
-                GameAction::ChooseManaColor { choice, .. } => Some(choice_demand(&demand, choice)),
-                _ => None,
-            })
-            .max()?;
-        issued.into_iter().find(|answer| {
-            matches!(answer, GameAction::ChooseManaColor { choice, .. } if choice_demand(&demand, choice) == best)
-        })
+        let best = issued.iter().filter_map(rank).max()?;
+        issued.into_iter().find(|answer| rank(answer) == Some(best))
     }
 
     /// The first move, in the drive's order, that plays to the seat's next
