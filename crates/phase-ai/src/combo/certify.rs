@@ -5931,6 +5931,48 @@ mod tests {
         );
     }
 
+    /// CR 106.4 + CR 121.4: once the drive has milled the opponent out, the
+    /// finisher's colour comes first. Underworld Breach and the Diamond out,
+    /// Brain Freeze and Wheel of Fortune ("Each player discards their hand,
+    /// then draws seven cards.", `{2}{R}`) in hand, and Islands the only
+    /// lands: the Diamond makes blue for the storm spell, then red for the
+    /// Wheel, and the line wins.
+    #[test]
+    fn a_drive_whose_aim_is_met_makes_the_finishers_colour() {
+        let state = breach_table_on(
+            2,
+            &["Brain Freeze", "Wheel of Fortune"],
+            &["Underworld Breach", "Lion's Eye Diamond"],
+            &["Wastes"; 30],
+            9,
+            &["Island"; 5],
+        );
+        let search = drive_search(&state, &BREACH_LED, FinishRule::Reserved(&[]));
+        let SearchOutcome::Found(steps) = &search.outcome else {
+            panic!("no line");
+        };
+        let start = search.drive_start.expect("the line drove");
+        let colours: Vec<&ManaChoice> = steps[start..]
+            .iter()
+            .filter_map(|step| match step.action() {
+                GameAction::ChooseManaColor { choice, .. } => Some(choice),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            colours.contains(&&ManaChoice::SingleColor(ManaType::Blue)),
+            "reach guard: the storm spell's colour first: {colours:?}"
+        );
+        assert!(
+            colours.contains(&&ManaChoice::SingleColor(ManaType::Red)),
+            "{colours:?}"
+        );
+        assert!(matches!(
+            replayed(state, steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
+    }
+
     /// CR 603.3b + CR 702.40a: with Lotus Petal out and City of Brass
     /// ("Whenever City of Brass becomes tapped, it deals 1 damage to you.") the
     /// seat's only blue land, Brain Freeze is cast with the City tapped, and

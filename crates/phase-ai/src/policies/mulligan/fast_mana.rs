@@ -239,7 +239,8 @@ pub(crate) fn one_land_fast_mana_rocks(hand: &[ObjectId], state: &GameState) -> 
 /// - a condition on activating the ability (CR 602.1b: Mox Opal's metalcraft)
 ///   holds with every permanent card of the hand on the battlefield
 ///   ([`opening_hand_board`]); a commander starts the game in the command zone
-///   (CR 903.6), not there;
+///   (CR 903.6) and is there only when it is cast for nothing (CR 903.8: a
+///   payable mana cost of `{0}`);
 /// - mana of a color among permanents (Mox Amber) needs a colored (CR 105.2)
 ///   permanent of the filter on that battlefield;
 /// - mana of the colors of a card exiled from the hand as the card enters
@@ -2062,6 +2063,31 @@ mod tests {
             ),
             ["Arcane Signet"]
         );
+    }
+
+    /// CR 118.6 + CR 202.1b: a commander with no mana cost has an unpayable
+    /// one, so it is no legend on the opening hand's battlefield though its
+    /// mana value is 0, as a `{0}` commander's is.
+    #[test]
+    fn a_commander_with_no_mana_cost_is_not_on_the_opening_board() {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        let hand: Vec<ObjectId> = ["Island", "Mox Amber", "Grizzly Bears"]
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Hand, db))
+            .collect();
+        let commander = scenario.add_real_card(P0, "Rograkh, Son of Rohgahh", Zone::Command, db);
+        let mut state = scenario.build().state().clone();
+        state.objects.get_mut(&commander).unwrap().is_commander = true;
+        let fast_mana = |state: &GameState| -> Vec<String> {
+            cheap_mana_sources(&hand, state, P0)
+                .into_iter()
+                .map(|id| name_of(state, id).to_string())
+                .collect()
+        };
+        assert_eq!(fast_mana(&state), ["Mox Amber"], "reach guard: {{0}}");
+        state.objects.get_mut(&commander).unwrap().mana_cost = ManaCost::NoCost;
+        assert!(fast_mana(&state).is_empty());
     }
 
     #[test]

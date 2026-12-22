@@ -13,11 +13,14 @@ use engine::game::functioning_abilities::{
 };
 use engine::game::game_object::GameObject;
 use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
+use engine::game::triggers::phase_trigger_scoped_to_turn_of;
 use engine::game::turn_control::turn_decision_maker;
+use engine::game::turns::projected_turn_order;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, CastingPermission, DamageKindFilter, DelayedTriggerCondition,
-    DigSource, Effect, LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation,
-    ResolvedAbility, TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition, TurnGate,
+    AbilityDefinition, AbilityKind, CastingPermission, ControllerRef, DamageKindFilter,
+    DelayedTriggerCondition, DigSource, Effect, LibraryPosition, PermissionGrantee, PlayerFilter,
+    PlayerRelation, ResolvedAbility, TargetFilter, TargetRef, TriggerConstraint, TriggerDefinition,
+    TurnGate,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -32,9 +35,7 @@ use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 use engine::types::StaticDefinition;
 
-use crate::ability_chain::{
-    collect_chain_effects, collect_scoped_effects, collect_scoped_nodes, AbilityScope,
-};
+use crate::ability_chain::{collect_chain_effects, collect_scoped_nodes, AbilityScope};
 use crate::deck_knowledge::remaining_deck_view;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
@@ -132,12 +133,18 @@ const MAX_TUTOR_HOLD_CANDIDATES: usize = 256;
 /// The most cards and permanents [`can_draw_this_turn`] scans.
 const MAX_DRAW_SCAN_OBJECTS: usize = 128;
 
-/// How many state copies [`can_draw_this_turn`] may make to tell a card's
-/// alternative casts apart ([`creditable_alternative_casts`]).
+/// How many state copies the hold may make: [`can_draw_this_turn`] to tell a
+/// card's alternative casts apart ([`creditable_alternative_casts`]), then
+/// the turn projection and the end-step position the tutor is cast in
+/// ([`castable_in_window`]).
 const MAX_TUTOR_STATE_CLONES: u32 = 4;
 
 /// How many auto-pay probes [`can_draw_this_turn`] may make.
 const MAX_AUTO_PAY_PROBES: u32 = 16;
+
+/// The most objects, triggers and instructions [`hand_may_be_lost_before`]
+/// reads.
+const MAX_HAND_LOSS_SCAN_NODES: usize = 512;
 
 /// Whether casting this tutor now only gives information away: an instant-speed
 /// spell (CR 304.1 / CR 702.8a) whose search (CR 701.23a) puts the card on top
@@ -165,79 +172,305 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     {
         return false;
     }
-    !can_draw_this_turn(ctx, tutor)
-        && !hand_may_be_lost_before_next_turn(ctx)
-        && castable_before_next_turn(ctx, tutor.id)
+    let clones = CloneBudget::new(MAX_TUTOR_STATE_CLONES);
+    if can_draw_this_turn(ctx, tutor, &clones) {
+        return false;
+    }
+    let Some(turns) = turns_before_next_own_turn(ctx, &clones) else {
+        return false;
+    };
+    !hand_may_be_lost_before(ctx, &turns) && castable_in_window(ctx, tutor.id, &turns, &clones)
+}
+
+/// CR 103.1 + CR 500.7 + CR 500.11: the players whose turns come before the
+/// AI's next one, in the order the engine projects (its turn direction and
+/// shared turns), starting with this turn's player when it is not the AI's
+/// own turn (the AI controls another's, CR 723.1); the last is the player
+/// whose end step the hold waits for. `None`, the stand-down direction, when
+/// an extra or skipped turn is pending, when the AI's own turn comes straight
+/// after this one or past the projection, or when the projection's state
+/// copy is not allowed (`clones`) or the verdict is out of time.
+fn turns_before_next_own_turn(
+    ctx: &PolicyContext<'_>,
+    clones: &CloneBudget,
+) -> Option<Vec<PlayerId>> {
+    let state = ctx.state;
+    if !state.extra_turns.is_empty()
+        || state.turns_to_skip.iter().any(|&turns| turns > 0)
+        || ctx.deadline_expired()
+        || !clones.spend_many(state, 1)
+    {
+        return None;
+    }
+    let order = projected_turn_order(state, state.players.len() + 1);
+    let (&current, later) = order.split_first()?;
+    let next_own = later.iter().position(|&player| player == ctx.ai_player)?;
+    let this_turn = (current != ctx.ai_player).then_some(current);
+    let turns: Vec<PlayerId> = this_turn
+        .into_iter()
+        .chain(later[..next_own].iter().copied())
+        .collect();
+    (!turns.is_empty()).then_some(turns)
 }
 
 /// CR 101.2 + CR 601.3: whether the tutor can still be cast in the window the
-/// hold waits for, the end step of the turn before the AI's next one (CR
-/// 102.1: another player is active then). The engine's castability authority
-/// reads that position, so a rule that lets the AI cast only at sorcery speed
-/// or only during its own turn keeps the tutor from waiting.
-fn castable_before_next_turn(ctx: &PolicyContext<'_>, tutor: ObjectId) -> bool {
-    let mut window = ctx.state.clone();
-    window.active_player = engine::game::players::previous_player(ctx.state, ctx.ai_player);
+/// hold waits for, the end step of the last of `turns` (CR 102.1: that
+/// player is active then). The engine's castability authority reads that
+/// position, so a rule that lets the AI cast only at sorcery speed or only
+/// during its own turn keeps the tutor from waiting. CR 106.4 + CR 500.5:
+/// the AI's mana pool has emptied by then; mana an effect would keep is not
+/// counted, the stand-down direction. Without a state copy left (`clones`)
+/// or out of time, the tutor is cast now.
+fn castable_in_window(
+    ctx: &PolicyContext<'_>,
+    tutor: ObjectId,
+    turns: &[PlayerId],
+    clones: &CloneBudget,
+) -> bool {
+    let Some(&window_player) = turns.last() else {
+        return false;
+    };
+    if ctx.deadline_expired() {
+        return false;
+    }
+    let Some(mut window) = clones.copy(ctx.state) else {
+        return false;
+    };
+    window.active_player = window_player;
     window.priority_player = ctx.ai_player;
     window.phase = Phase::End;
     window.waiting_for = WaitingFor::Priority {
         player: ctx.ai_player,
     };
     window.stack.clear();
+    if let Some(player) = window
+        .players
+        .iter_mut()
+        .find(|player| player.id == ctx.ai_player)
+    {
+        player.mana_pool.clear();
+    }
     can_cast_object_now(&window, ctx.ai_player, tutor)
 }
 
-/// Whether the AI's hand may be taken before the turn the hold waits for: a
-/// spell or ability on the stack, a delayed trigger, or a battlefield trigger
-/// at the beginning of a step (CR 603.2b) whose effects discard (CR 701.9a)
-/// or move cards out of a hand. Whose hand is not read: holding then is the
-/// risk, and casting now is the stand-down direction.
-fn hand_may_be_lost_before_next_turn(ctx: &PolicyContext<'_>) -> bool {
-    let takes_a_hand = |effect: &Effect| {
-        matches!(
-            effect,
-            Effect::Discard { .. }
-                | Effect::DiscardCard { .. }
-                | Effect::ChangeZone {
-                    origin: Some(Zone::Hand),
-                    ..
-                }
-                | Effect::ChangeZoneAll {
-                    origin: Some(Zone::Hand),
-                    ..
-                }
-        )
+/// Whether the AI's hand may be taken before the window the hold waits for,
+/// the end step of the last of `turns`: by a spell or ability on the stack,
+/// a delayed trigger that may trigger before the AI's next turn
+/// ([`delayed_may_trigger_before_next_own_turn`]), or a trigger at the
+/// beginning of a step (CR 603.2b) still ahead this turn or in one of
+/// `turns` ([`step_trigger_fires_before`]), whose effects discard (CR
+/// 701.9a) or move cards out of the AI's hand ([`effect_takes_hand_of`]).
+/// Past [`MAX_HAND_LOSS_SCAN_NODES`] read, or out of time, the hand is taken
+/// to be at risk: the stand-down direction.
+fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool {
+    let ai = ctx.ai_player;
+    let read = std::cell::Cell::new(0usize);
+    let past_scan_limit = || {
+        read.set(read.get() + 1);
+        read.get() > MAX_HAND_LOSS_SCAN_NODES || ctx.deadline_expired()
     };
-    let resolved_takes_a_hand = |ability: &ResolvedAbility| {
-        collect_resolved_abilities(ability)
-            .iter()
-            .any(|node| takes_a_hand(&node.effect))
+    let resolved_takes_hand = |root: &ResolvedAbility| {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if past_scan_limit()
+                || effect_takes_hand_of(
+                    &node.effect,
+                    PlayerNaming {
+                        scope: node.player_scope.as_ref(),
+                        controller: node.controller,
+                        scoped_player: node.scoped_player,
+                        targets: Some(&node.targets),
+                    },
+                    ai,
+                )
+            {
+                return true;
+            }
+            pending.extend(
+                [&node.sub_ability, &node.else_ability]
+                    .into_iter()
+                    .flatten()
+                    .map(|next| &**next),
+            );
+        }
+        false
+    };
+    let definition_takes_hand = |root: &AbilityDefinition, controller: PlayerId| {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if past_scan_limit()
+                || effect_takes_hand_of(
+                    &node.effect,
+                    PlayerNaming {
+                        scope: node.player_scope.as_ref(),
+                        controller,
+                        scoped_player: None,
+                        targets: None,
+                    },
+                    ai,
+                )
+            {
+                return true;
+            }
+            // CR 608.2c + CR 700.2: the otherwise branch and each mode too.
+            pending.extend(
+                [&node.sub_ability, &node.else_ability]
+                    .into_iter()
+                    .flatten()
+                    .map(|next| &**next)
+                    .chain(node.mode_abilities.iter()),
+            );
+        }
+        false
     };
     let on_stack = ctx
         .state
         .stack
         .iter()
-        .any(|entry| entry.ability().is_some_and(resolved_takes_a_hand));
-    let delayed = ctx
-        .state
-        .delayed_triggers
-        .iter()
-        .any(|delayed| resolved_takes_a_hand(&delayed.ability));
-    let step_trigger = ctx
-        .state
+        .any(|entry| entry.ability().is_some_and(resolved_takes_hand));
+    if on_stack {
+        return true;
+    }
+    let delayed = ctx.state.delayed_triggers.iter().any(|delayed| {
+        delayed_may_trigger_before_next_own_turn(ctx, delayed)
+            && resolved_takes_hand(&delayed.ability)
+    });
+    if delayed {
+        return true;
+    }
+    ctx.state
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
-        .flat_map(|object| object.trigger_definitions.iter_unchecked())
-        .any(|entry| {
-            entry.definition.phase.is_some()
-                && entry.definition.execute.as_deref().is_some_and(|ability| {
-                    collect_scoped_effects(ability, AbilityScope::Potential)
-                        .into_iter()
-                        .any(takes_a_hand)
+        .any(|object| {
+            past_scan_limit()
+                || object.trigger_definitions.iter_unchecked().any(|entry| {
+                    let definition = &entry.definition;
+                    past_scan_limit()
+                        || (definition.phase.is_some_and(|phase| {
+                            step_trigger_fires_before(
+                                ctx,
+                                definition,
+                                object.controller,
+                                phase,
+                                turns,
+                            )
+                        }) && definition.execute.as_deref().is_some_and(|ability| {
+                            definition_takes_hand(ability, object.controller)
+                        }))
                 })
-        });
-    on_stack || delayed || step_trigger
+        })
+}
+
+/// CR 603.2b: whether a trigger of `controller`'s at the beginning of `phase`
+/// triggers before the AI's next turn: later in this turn, or in one of
+/// `turns`, on a turn the engine scopes it to.
+fn step_trigger_fires_before(
+    ctx: &PolicyContext<'_>,
+    definition: &TriggerDefinition,
+    controller: PlayerId,
+    phase: Phase,
+    turns: &[PlayerId],
+) -> bool {
+    let scoped_to = |active: PlayerId| {
+        phase_trigger_scoped_to_turn_of(ctx.state, definition, controller, active)
+    };
+    (phase > ctx.state.phase && scoped_to(ctx.state.active_player))
+        || turns.iter().any(|&active| scoped_to(active))
+}
+
+/// CR 603.7a: whether a delayed trigger may trigger before the AI's next
+/// turn. One waiting for a step of the AI's own next turn waits past the
+/// hold's window unless that step is still ahead this turn; any other may
+/// trigger before it.
+fn delayed_may_trigger_before_next_own_turn(
+    ctx: &PolicyContext<'_>,
+    delayed: &DelayedTrigger,
+) -> bool {
+    match &delayed.condition {
+        DelayedTriggerCondition::AtNextPhaseForPlayer { phase, player, .. }
+            if *player == ctx.ai_player =>
+        {
+            ctx.state.active_player == ctx.ai_player && *phase > ctx.state.phase
+        }
+        _ => true,
+    }
+}
+
+/// Who an instruction is done for and who it may name: its controller, its
+/// "each player" scope (CR 608.2c) and the player that scope is visiting,
+/// and the players it targets (CR 115.1), `None` before they are chosen.
+#[derive(Clone, Copy)]
+struct PlayerNaming<'a> {
+    scope: Option<&'a PlayerFilter>,
+    controller: PlayerId,
+    scoped_player: Option<PlayerId>,
+    targets: Option<&'a [TargetRef]>,
+}
+
+impl PlayerNaming<'_> {
+    /// Whether the player `target` names may be `player`
+    /// ([`named_player_may_be`]), else whether a player it targets may be.
+    fn may_be(&self, target: &TargetFilter, player: PlayerId) -> bool {
+        named_player_may_be(
+            target,
+            self.scope,
+            self.controller,
+            self.scoped_player,
+            player,
+        )
+        .unwrap_or_else(|| self.targets_may_name(player))
+    }
+
+    /// Whether a player the instruction targets may be `player`: a target
+    /// not yet chosen, or none that is a player, may be anyone, the
+    /// stand-down direction.
+    fn targets_may_name(&self, player: PlayerId) -> bool {
+        self.targets.is_none_or(|targets| {
+            targets_player(targets, player)
+                || !targets
+                    .iter()
+                    .any(|target| matches!(target, TargetRef::Player(_)))
+        })
+    }
+
+    /// Whether the hand a filter for cards in a hand names may be `player`'s:
+    /// one its controller names ("your hand", "an opponent's hand", a
+    /// targeted player's), any for a filter that names none.
+    fn hand_may_be(&self, target: &TargetFilter, player: PlayerId) -> bool {
+        if let Some(scope) = self.scope {
+            return scope_may_include(scope, self.controller, player);
+        }
+        let TargetFilter::Typed(typed) = target else {
+            return true;
+        };
+        match typed.controller {
+            Some(ControllerRef::You) => self.controller == player,
+            Some(ControllerRef::Opponent) => self.controller != player,
+            Some(ControllerRef::TargetPlayer | ControllerRef::TargetOpponent) => {
+                self.targets_may_name(player)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// CR 701.9a + CR 400.1: whether `effect` may take cards out of `player`'s
+/// hand: a discard by a player it may name, or a move of cards out of a
+/// hand, its origin or a zone its filter names (as resolution reads them,
+/// `change_zone_all_origin_zones`), whose owner it may name.
+fn effect_takes_hand_of(effect: &Effect, naming: PlayerNaming<'_>, player: PlayerId) -> bool {
+    match effect {
+        Effect::Discard { target, .. } | Effect::DiscardCard { target, .. } => {
+            naming.may_be(target, player)
+        }
+        Effect::ChangeZone { origin, target, .. }
+        | Effect::ChangeZoneAll { origin, target, .. } => {
+            (*origin == Some(Zone::Hand) || target.extract_zones().contains(&Zone::Hand))
+                && naming.hand_may_be(target, player)
+        }
+        _ => false,
+    }
 }
 
 /// Whether the spell's search ends with the found card on top of the library
@@ -308,7 +541,7 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 /// Every one is the stand-down direction: the tutor is cast as before. So is
 /// running out of time, a state too large to scan ([`too_large_to_scan`]),
 /// more offers than the hold weighs, and more auto-pay probes than it makes.
-fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
+fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject, clones: &CloneBudget) -> bool {
     if too_large_to_scan(ctx) || ctx.decision.candidates.len() > MAX_TUTOR_HOLD_CANDIDATES {
         return true;
     }
@@ -386,7 +619,6 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
     // faces reaches the top card is passed over before any of that is asked.
     // When telling its casts apart needs more state copies than the hold
     // allows, the card is taken to draw: the stand-down direction.
-    let clones = CloneBudget::new(MAX_TUTOR_STATE_CLONES);
     let alternative_draws = |card: &GameObject| {
         let own_reaches = own_face_reaches(card);
         let back_reaches = card.back_face.as_ref().is_some_and(|face| {
@@ -409,7 +641,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
                 own: own_reaches,
                 back: back_reaches,
             },
-            &clones,
+            clones,
         )
         .is_none_or(|casts| {
             casts.iter().any(|alt| {
@@ -1033,36 +1265,61 @@ fn recovers_from_exile(effect: &Effect, controller: PlayerId) -> bool {
 }
 
 /// Whether this node of a stack entry makes `player` draw: a `Draw` whose
-/// recipient is its controller (CR 109.5), each player an "each player" scope
-/// covers (CR 608.2c, [`scope_may_include`]), the player that scope is
-/// visiting, or a player it targets (CR 115.1). A recipient read from the
-/// triggering event or a parent target is not knowable here and counts, the
-/// stand-down direction.
+/// recipient may be `player` ([`named_player_may_be`]), or a player it
+/// targets (CR 115.1).
 fn node_draws_for(node: &ResolvedAbility, player: PlayerId) -> bool {
     let Effect::Draw { target, .. } = &node.effect else {
         return false;
     };
-    if let Some(scope) = &node.player_scope {
-        return scope_may_include(scope, node.controller, player);
+    named_player_may_be(
+        target,
+        node.player_scope.as_ref(),
+        node.controller,
+        node.scoped_player,
+        player,
+    )
+    .unwrap_or_else(|| targets_player(&node.targets, player))
+}
+
+/// Whether the player `target` names, on an instruction `controller`
+/// controls with this "each player" `scope` visiting `scoped_player`, may be
+/// `player`: its controller (CR 109.5), each player the scope covers (CR
+/// 608.2c, [`scope_may_include`]), the player it is visiting, or an
+/// opponent. A player read from the triggering event or a parent target is
+/// not knowable here and counts, the stand-down direction. `None` when only
+/// the players the instruction targets (CR 115.1) say.
+fn named_player_may_be(
+    target: &TargetFilter,
+    scope: Option<&PlayerFilter>,
+    controller: PlayerId,
+    scoped_player: Option<PlayerId>,
+    player: PlayerId,
+) -> Option<bool> {
+    if let Some(scope) = scope {
+        return Some(scope_may_include(scope, controller, player));
     }
     match target {
         TargetFilter::Controller | TargetFilter::SelfRef | TargetFilter::SourceController => {
-            node.controller == player
+            Some(controller == player)
         }
-        TargetFilter::ScopedPlayer => node.scoped_player.unwrap_or(node.controller) == player,
+        TargetFilter::ScopedPlayer => Some(scoped_player.unwrap_or(controller) == player),
         // CR 506.2: the defending player is an opponent of the attacker's
         // controller.
-        TargetFilter::DefendingPlayer { .. } | TargetFilter::Opponent => node.controller != player,
+        TargetFilter::DefendingPlayer { .. } | TargetFilter::Opponent => Some(controller != player),
         TargetFilter::TriggeringPlayer
         | TargetFilter::TriggeringSpellController
         | TargetFilter::TriggeringSourceController
         | TargetFilter::ParentTargetController
-        | TargetFilter::EventTargetController => true,
-        _ => node
-            .targets
-            .iter()
-            .any(|target| matches!(target, TargetRef::Player(id) if *id == player)),
+        | TargetFilter::EventTargetController => Some(true),
+        _ => None,
     }
+}
+
+/// Whether `targets` names `player`.
+fn targets_player(targets: &[TargetRef], player: PlayerId) -> bool {
+    targets
+        .iter()
+        .any(|target| matches!(target, TargetRef::Player(id) if *id == player))
 }
 
 /// Whether an "each player" scope on an ability `controller` controls may
@@ -2121,10 +2378,26 @@ mod tests {
         cantrip: bool,
         stage: impl FnOnce(&mut engine::game::scenario::GameScenario),
     ) -> (GameState, ObjectId) {
-        use engine::game::scenario::{GameScenario, P0};
+        top_tutor_board_in(
+            engine::game::scenario::GameScenario::new(),
+            phase,
+            active,
+            cantrip,
+            stage,
+        )
+    }
+
+    /// [`top_tutor_board_with`] in `scenario`'s game.
+    fn top_tutor_board_in(
+        mut scenario: engine::game::scenario::GameScenario,
+        phase: engine::types::phase::Phase,
+        active: PlayerId,
+        cantrip: bool,
+        stage: impl FnOnce(&mut engine::game::scenario::GameScenario),
+    ) -> (GameState, ObjectId) {
+        use engine::game::scenario::P0;
         use engine::types::mana::{ManaColor, ManaCostShard};
 
-        let mut scenario = GameScenario::new();
         scenario.at_phase(phase);
         scenario.add_basic_land(P0, ManaColor::Black);
         scenario.add_basic_land(P0, ManaColor::Black);
@@ -2305,6 +2578,234 @@ mod tests {
                 provenance: None,
             },
         });
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Score { .. }
+        ));
+    }
+
+    /// `ability`, controlled by `controller` from `source`, on top of the
+    /// stack as a triggered ability.
+    fn push_on_stack(
+        state: &mut GameState,
+        source: ObjectId,
+        controller: PlayerId,
+        ability: ResolvedAbility,
+    ) {
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+
+        let entry = ObjectId(state.next_object_id);
+        state.next_object_id += 1;
+        state.stack.push_back(StackEntry {
+            id: entry,
+            source_id: source,
+            controller,
+            kind: StackEntryKind::TriggeredAbility {
+                source_id: source,
+                ability: Box::new(ability),
+                condition: None,
+                trigger_event: None,
+                description: None,
+                source_name: "Source".to_string(),
+                subject_match_count: None,
+                damage_total: None,
+                die_result: None,
+                provenance: None,
+            },
+        });
+    }
+
+    /// `effect` resolved as an ability `controller` controls from the first
+    /// permanent on the battlefield, aimed at `targets`.
+    fn resolved(
+        state: &GameState,
+        effect: Effect,
+        controller: PlayerId,
+        targets: Vec<TargetRef>,
+    ) -> (ObjectId, ResolvedAbility) {
+        let source = state.battlefield[0];
+        let mut ability = engine::game::ability_utils::build_resolved_from_def(
+            &AbilityDefinition::new(AbilityKind::Spell, effect),
+            source,
+            controller,
+        );
+        ability.targets = targets;
+        (source, ability)
+    }
+
+    /// CR 400.1 + CR 406.1: an opponent's spell on the stack that exiles the
+    /// cards in a targeted player's hand takes the held tutor when it targets
+    /// the AI, whether it names the hand as the origin of the move or among
+    /// the zones its filter reads (exiling from that player's hand and
+    /// graveyard alike); aimed at the opponent's own hand, it does not.
+    #[test]
+    fn an_exile_from_the_ais_hand_on_the_stack_is_not_held_through() {
+        use engine::game::scenario::{P0, P1};
+        use engine::types::phase::Phase;
+
+        let verdict = |origin: Option<&str>, filter_zones: &[&str], target: PlayerId| {
+            let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, P0, false);
+            let properties: Vec<serde_json::Value> = if filter_zones.is_empty() {
+                Vec::new()
+            } else {
+                vec![serde_json::json!({"type": "InAnyZone", "zones": filter_zones})]
+            };
+            let exile = effect(serde_json::json!({
+                "type": "ChangeZoneAll",
+                "origin": origin,
+                "destination": "Exile",
+                "target": {
+                    "type": "Typed",
+                    "type_filters": [],
+                    "controller": "TargetPlayer",
+                    "properties": properties,
+                },
+            }));
+            let (source, ability) = resolved(&state, exile, P1, vec![TargetRef::Player(target)]);
+            push_on_stack(&mut state, source, P1, ability);
+            tutor_verdict(&state, tutor)
+        };
+        for (origin, zones) in [(Some("Hand"), &[][..]), (None, &["Hand", "Graveyard"][..])] {
+            assert!(
+                matches!(verdict(origin, zones, P0), PolicyVerdict::Score { .. }),
+                "{origin:?} {zones:?}"
+            );
+            assert!(
+                matches!(verdict(origin, zones, P1), PolicyVerdict::Reject { .. }),
+                "{origin:?} {zones:?}: the opponent's hand"
+            );
+        }
+    }
+
+    /// CR 103.1: four players with the turn order reversed take their turns
+    /// P0, P3, P2, P1, so the turn before the AI's next is P1's, and P1's
+    /// Grand Abolisher ("During your turn, your opponents can't cast
+    /// spells...") keeps the tutor from being cast then: it is not held. In
+    /// the usual order that turn is P3's, and the tutor is held.
+    #[test]
+    fn reversed_turn_order_reads_the_turn_before_the_ais_next_one() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::phase::{Phase, TurnDirection};
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |direction: TurnDirection| {
+            let (mut state, tutor) = top_tutor_board_in(
+                GameScenario::new_n_player(4, 7),
+                Phase::PreCombatMain,
+                P0,
+                false,
+                |scenario| {
+                    scenario.add_real_card(PlayerId(1), "Grand Abolisher", Zone::Battlefield, db);
+                },
+            );
+            state.turn_direction = direction;
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(
+            verdict(TurnDirection::Normal),
+            PolicyVerdict::Reject { .. }
+        ));
+        assert!(matches!(
+            verdict(TurnDirection::Reversed),
+            PolicyVerdict::Score { .. }
+        ));
+    }
+
+    /// CR 109.5 + CR 603.2b: a step trigger that discards its controller's
+    /// hand takes the AI's only when the AI controls it, so the opponent's
+    /// leaves the tutor held; and a discard on the stack aimed at the opponent
+    /// leaves it held, where one aimed at the AI does not.
+    #[test]
+    fn a_hand_loss_that_is_not_the_ais_leaves_the_tutor_held() {
+        use engine::game::scenario::{P0, P1};
+        use engine::types::phase::Phase;
+
+        let (state, tutor) = top_tutor_board_with(Phase::PreCombatMain, P0, false, |scenario| {
+            scenario.add_artifact_from_oracle(P1, "Skullcap", DISCARD_AT_END);
+        });
+        assert!(matches!(
+            tutor_verdict(&state, tutor),
+            PolicyVerdict::Reject { .. }
+        ));
+
+        let discard_at = |target: PlayerId| {
+            let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, P0, false);
+            let discard = effect(serde_json::json!({
+                "type": "Discard",
+                "count": {"type": "Fixed", "value": 2},
+                "target": {"type": "Player"},
+                "random": true,
+            }));
+            let (source, ability) = resolved(&state, discard, P0, vec![TargetRef::Player(target)]);
+            push_on_stack(&mut state, source, P0, ability);
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(discard_at(P1), PolicyVerdict::Reject { .. }));
+        assert!(
+            matches!(discard_at(P0), PolicyVerdict::Score { .. }),
+            "reach guard: aimed at the AI"
+        );
+    }
+
+    /// CR 603.7a: a delayed trigger that discards the AI's hand at the
+    /// beginning of the AI's own next upkeep comes after the end step the hold
+    /// waits for, so the tutor is held; one at the beginning of the next end
+    /// step comes before it, and the tutor is cast now.
+    #[test]
+    fn a_delayed_hand_loss_after_the_window_leaves_the_tutor_held() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::{DelayedTriggerCondition, TurnGate};
+        use engine::types::phase::Phase;
+
+        let verdict = |condition: DelayedTriggerCondition| {
+            let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, P0, false);
+            let discard = effect(serde_json::json!({
+                "type": "Discard",
+                "count": {"type": "Fixed", "value": 7},
+                "target": {"type": "Controller"},
+            }));
+            let (source, ability) = resolved(&state, discard, P0, Vec::new());
+            state.delayed_triggers.push(DelayedTrigger::new(
+                condition,
+                Box::new(ability),
+                P0,
+                source,
+                true,
+            ));
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(
+            verdict(DelayedTriggerCondition::AtNextPhaseForPlayer {
+                phase: Phase::Upkeep,
+                player: P0,
+                gate: TurnGate::None,
+                binding: Default::default(),
+            }),
+            PolicyVerdict::Reject { .. }
+        ));
+        assert!(matches!(
+            verdict(DelayedTriggerCondition::AtNextPhase { phase: Phase::End }),
+            PolicyVerdict::Score { .. }
+        ));
+    }
+
+    /// CR 106.4 + CR 500.5: mana in the AI's pool now has emptied by the end
+    /// step the hold waits for. With both Swamps tapped and `{B}` floating,
+    /// the tutor could not be paid for then, so it is cast now.
+    #[test]
+    fn a_tutor_only_floating_mana_pays_for_is_not_held() {
+        use engine::game::scenario::P0;
+        use engine::types::mana::{ManaType, ManaUnit};
+        use engine::types::phase::Phase;
+
+        let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, P0, false);
+        for id in state.battlefield.clone() {
+            state.objects.get_mut(&id).unwrap().tapped = true;
+        }
+        state.players[0]
+            .mana_pool
+            .add(ManaUnit::new(ManaType::Black, ObjectId(0), false, vec![]));
         assert!(matches!(
             tutor_verdict(&state, tutor),
             PolicyVerdict::Score { .. }
@@ -3728,8 +4229,9 @@ mod tests {
 
     /// Forty morph creatures in hand with no way to reach the top card (an
     /// enters trigger that gains life) are
-    /// passed over before their casts are asked for, so the hold stands
-    /// without a state copy. Ten morph creatures that draw on entering, the
+    /// passed over before their casts are asked for, so the hold stands on
+    /// two state copies: the turn projection and the end-step position the
+    /// tutor is cast in. Ten morph creatures that draw on entering, the
     /// lands paying for none of them, need a copy each to tell their face-down
     /// cast from a face-up one; past four copies the hold stands down. More
     /// than 128 cards to scan, or more than 256 offers, stand it down with no
@@ -3759,7 +4261,7 @@ mod tests {
         };
         assert_eq!(
             crowded_hand_verdict(morphs(40, GAIN), 1),
-            ("tutor_hold_for_next_draw", 0)
+            ("tutor_hold_for_next_draw", 2)
         );
         assert_eq!(
             crowded_hand_verdict(
