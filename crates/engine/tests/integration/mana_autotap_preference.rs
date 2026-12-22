@@ -108,6 +108,7 @@ const AETHER_SPELLBOMB_ORACLE: &str = "{U}, Sacrifice this artifact: Return targ
 to its owner's hand.\n{1}, Sacrifice this artifact: Draw a card.";
 const ELDRAZI_SPAWN_ORACLE: &str = "Sacrifice this creature: Add {C}.";
 const AZORIUS_SIGNET_ORACLE: &str = "{1}, {T}: Add {W}{U}.";
+const BOROS_SIGNET_ORACLE: &str = "{1}, {T}: Add {R}{W}.";
 const GLITTERING_STOCKPILE_ORACLE: &str = "{T}: Add {R}. Put a stash counter on this artifact.\n\
     {T}, Sacrifice this artifact: Add X mana of any one color, where X is the number of stash \
     counters on this artifact.";
@@ -421,8 +422,7 @@ fn autotap_funds_a_signet_from_basics_before_ancient_tomb() {
     assert!(!outcome.state().objects[&tomb].tapped);
 }
 
-/// With `{W}` floating, the Signet makes one more mana than Reflector Mage still
-/// needs. That covers its `{1}`, so the Forest and the Signet pay the rest.
+/// With `{W}` floating, the Forest and the Signet pay the rest of Reflector Mage.
 #[test]
 fn autotap_funds_a_signet_from_a_basic_when_white_mana_is_floating() {
     let mut scenario = GameScenario::new();
@@ -462,6 +462,50 @@ fn autotap_leaves_mana_for_a_signet_activation_cost_when_green_mana_is_floating(
 
     outcome.assert_zone(&[spell], Zone::Battlefield);
     outcome.assert_life_delta(P0, -2);
+}
+
+/// Two Forests fund both Signets, whose four mana pay Ral Zarek's `{2}{U}{R}`.
+#[test]
+fn autotap_funds_two_signets_from_basics_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    scenario.add_artifact_from_oracle(P0, "Boros Signet", BOROS_SIGNET_ORACLE);
+    let spell = scenario
+        .add_creature_to_hand(P0, "Four-Mana Creature", 2, 3)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue, ManaCostShard::Red],
+            generic: 2,
+        })
+        .id();
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// The Forests pay for the Signet, and the Signet's mana pays for Mystic Gate.
+#[test]
+fn autotap_funds_a_filter_land_through_a_signet_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    scenario.add_land_from_oracle(P0, "Mystic Gate", MYSTIC_GATE_ORACLE);
+    let spell = flickerwisp_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
 }
 
 /// Mystic Gate and two basics pay `{1}{W}{W}` without Ancient Tomb: the Island
