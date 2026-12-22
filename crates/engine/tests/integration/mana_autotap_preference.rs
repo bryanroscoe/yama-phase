@@ -108,6 +108,9 @@ const AETHER_SPELLBOMB_ORACLE: &str = "{U}, Sacrifice this artifact: Return targ
 to its owner's hand.\n{1}, Sacrifice this artifact: Draw a card.";
 const ELDRAZI_SPAWN_ORACLE: &str = "Sacrifice this creature: Add {C}.";
 const AZORIUS_SIGNET_ORACLE: &str = "{1}, {T}: Add {W}{U}.";
+const GLITTERING_STOCKPILE_ORACLE: &str = "{T}: Add {R}. Put a stash counter on this artifact.\n\
+    {T}, Sacrifice this artifact: Add X mana of any one color, where X is the number of stash \
+    counters on this artifact.";
 const MYSTIC_GATE_ORACLE: &str = "{T}: Add {C}.\n{W/U}, {T}: Add {W}{W}, {W}{U}, or {U}{U}.";
 const ENDLESS_ONE_ORACLE: &str = "This creature enters with X +1/+1 counters on it.";
 
@@ -470,6 +473,24 @@ fn autotap_spends_ancient_tomb_before_two_pay_life_lands_for_the_same_life() {
     for confluence in confluences {
         assert!(!outcome.state().objects[&confluence].tapped);
     }
+}
+
+/// Glittering Stockpile's stash counter is no life cost, so it and a Forest pay
+/// `{2}` before Ancient Tomb deals 2 damage.
+#[test]
+fn autotap_spends_a_counter_adding_artifact_before_ancient_tomb() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    scenario.add_artifact_from_oracle(P0, "Glittering Stockpile", GLITTERING_STOCKPILE_ORACLE);
+    let tomb = add_ancient_tomb(&mut scenario);
+    let mind_stone = mind_stone_in_hand(&mut scenario);
+
+    let outcome = scenario.build().cast(mind_stone).resolve();
+
+    outcome.assert_zone(&[mind_stone], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
 }
 
 /// One pay-life land costs 1 life for `{1}`, less than Ancient Tomb's 2.

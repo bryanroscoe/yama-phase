@@ -22623,13 +22623,13 @@ fn plan_auto_tap_rows_in_order(
     let life_cost = |rows: &[ManaSourceOption]| -> Option<u32> {
         rows.iter()
             .map(|option| match option.penalty {
-                mana_sources::ManaSourcePenalty::None => Some(0),
                 mana_sources::ManaSourcePenalty::DealsDamageOnResolution { fixed_amount }
                 | mana_sources::ManaSourcePenalty::PaysLifeOnActivation { fixed_amount } => {
                     fixed_amount.map(u32::from)
                 }
-                mana_sources::ManaSourcePenalty::HasIrreversibleContinuation
-                | mana_sources::ManaSourcePenalty::Sacrifices => None,
+                mana_sources::ManaSourcePenalty::None
+                | mana_sources::ManaSourcePenalty::HasIrreversibleContinuation
+                | mana_sources::ManaSourcePenalty::Sacrifices => Some(0),
             })
             .sum()
     };
@@ -22702,10 +22702,9 @@ fn plan_auto_tap_rows_in_order(
             let mut best = first_pass;
             let mut promoted = HashSet::new();
             for option in available {
-                let life = life_cost(&best.to_tap[first_new_row..]);
-                if life == Some(0) {
+                let Some(life @ 1..) = life_cost(&best.to_tap[first_new_row..]) else {
                     break;
-                }
+                };
                 if best.used_sources.contains(&option.object_id)
                     || !penalized_color_locked(option)
                     || held_for_last_pass(option)
@@ -22715,8 +22714,8 @@ fn plan_auto_tap_rows_in_order(
                 }
                 promoted.insert(option.object_id);
                 let candidate = plan_with(PenalizedColorLockedOrder::PromoteSet(&promoted));
-                let no_more_life = life_cost(&candidate.to_tap[first_new_row..])
-                    .is_some_and(|cost| life.is_none_or(|life| cost <= life));
+                let no_more_life =
+                    life_cost(&candidate.to_tap[first_new_row..]).is_some_and(|cost| cost <= life);
                 if candidate.remaining_generic == 0
                     && candidate.to_tap.len() < best.to_tap.len()
                     && no_more_life
