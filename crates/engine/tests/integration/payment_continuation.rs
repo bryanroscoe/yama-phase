@@ -496,7 +496,9 @@ fn culling_the_weak_payment_state() -> engine::types::game_state::GameState {
         .act(GameAction::SelectCards {
             cards: vec![fodder],
         })
-        .expect("CR 601.2b: the sacrifice is chosen before the mana window");
+        .expect(
+            "CR 601.2b announces the additional cost; the engine asks which creature to sacrifice before the mana window",
+        );
     runner.state().clone()
 }
 
