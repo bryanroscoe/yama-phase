@@ -2,7 +2,7 @@ use engine::game::effects::token::predefined_token_abilities;
 use engine::game::scenario::{GameScenario, P0};
 use engine::types::events::GameEvent;
 use engine::types::identifiers::ObjectId;
-use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType};
+use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
 
@@ -207,6 +207,10 @@ fn reflector_mage_in_hand(scenario: &mut GameScenario) -> ObjectId {
             generic: 1,
         })
         .id()
+}
+
+fn floating_mana(mana_type: ManaType) -> ManaUnit {
+    ManaUnit::new(mana_type, ObjectId(9_999), false, vec![])
 }
 
 /// Flickerwisp as a `{1}{W}{W}` creature spell, without its ability.
@@ -415,6 +419,49 @@ fn autotap_funds_a_signet_from_basics_before_ancient_tomb() {
     outcome.assert_zone(&[mage], Zone::Battlefield);
     outcome.assert_life_delta(P0, 0);
     assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// With `{W}` floating, the Signet makes one more mana than Reflector Mage still
+/// needs. That covers its `{1}`, so the Forest and the Signet pay the rest.
+#[test]
+fn autotap_funds_a_signet_from_a_basic_when_white_mana_is_floating() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    let tomb = add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    let mage = reflector_mage_in_hand(&mut scenario);
+    scenario.with_mana_pool(P0, vec![floating_mana(ManaType::White)]);
+
+    let outcome = scenario.build().cast(mage).resolve();
+
+    outcome.assert_zone(&[mage], Zone::Battlefield);
+    outcome.assert_life_delta(P0, 0);
+    assert!(!outcome.state().objects[&tomb].tapped);
+}
+
+/// With `{G}` floating, a `{2}{W}{U}` spell needs both of the Signet's mana and
+/// one more, so the Forest cannot also cover the Signet's `{1}`. Ancient Tomb can.
+#[test]
+fn autotap_leaves_mana_for_a_signet_activation_cost_when_green_mana_is_floating() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_basic_land(P0, ManaColor::Green);
+    add_ancient_tomb(&mut scenario);
+    scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+    let spell = scenario
+        .add_creature_to_hand(P0, "Four-Mana Creature", 2, 3)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White, ManaCostShard::Blue],
+            generic: 2,
+        })
+        .id();
+    scenario.with_mana_pool(P0, vec![floating_mana(ManaType::Green)]);
+
+    let outcome = scenario.build().cast(spell).resolve();
+
+    outcome.assert_zone(&[spell], Zone::Battlefield);
+    outcome.assert_life_delta(P0, -2);
 }
 
 /// Mystic Gate and two basics pay `{1}{W}{W}` without Ancient Tomb: the Island

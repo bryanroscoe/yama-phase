@@ -22976,8 +22976,8 @@ fn choose_auto_tap_plan(
 /// the resolver still produces their live full output. Fixed/filter-only plans
 /// retain their existing accounting and activation order, except where a
 /// penalized color-locked row (Ancient Tomb) could pay instead: avoiding it can
-/// tap the source a sub-cost (a Signet's `{1}`) needs. Such a plan avoids the
-/// penalty only when its sub-costs are proven funded.
+/// tap the source a sub-cost (a Signet's `{1}`) needs. From an empty pool, such a
+/// plan avoids the penalty only when its sub-costs are proven funded.
 fn plan_all_auto_tap_rows(
     state: &GameState,
     available: &[ManaSourceOption],
@@ -23010,6 +23010,28 @@ fn plan_all_auto_tap_rows(
                 output_projection,
             )
     };
+    // The funding proof needs an empty pool. With mana floating, the plan's own
+    // mana beyond the cost it pays has to cover its sub-costs instead.
+    let surplus_covers_sub_costs = |plan: &AutoTapPlan| {
+        let produced: usize = plan
+            .to_tap
+            .iter()
+            .map(|option| {
+                option_units_for_context(option, payment_context, output_projection).len()
+            })
+            .sum();
+        let sub_costs: usize = plan
+            .to_tap
+            .iter()
+            .filter_map(|option| {
+                let object = state.objects.get(&option.object_id)?;
+                let ability = object.abilities.get(option.ability_index?)?;
+                mana_abilities::mana_sub_cost_of(&ability.cost)
+            })
+            .map(|sub_cost| sub_cost.mana_value() as usize)
+            .sum();
+        plan.covers_cost && produced >= needs.len() + generic_units + sub_costs
+    };
     let mut plan = plan_with(AutoTapFunding::Conservative);
     if !plan
         .to_tap
@@ -23029,6 +23051,9 @@ fn plan_all_auto_tap_rows(
         }
         if fundable(&plan) {
             plan.activation_order = AutoTapActivationOrder::ManaCostsFirst;
+            return plan;
+        }
+        if floating_mana && surplus_covers_sub_costs(&plan) {
             return plan;
         }
         return penalized_first;
@@ -23051,7 +23076,11 @@ fn plan_all_auto_tap_rows(
         needs,
         generic_units,
         payment_context,
-        AutoTapFunding::ConservativePenalizedFirst,
+        if floating_mana {
+            AutoTapFunding::Conservative
+        } else {
+            AutoTapFunding::ConservativePenalizedFirst
+        },
         Some(&scalar_output),
     )
 }
