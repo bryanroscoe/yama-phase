@@ -1941,7 +1941,10 @@ impl ComboRoles<'_> {
         if named(&self.payoffs) {
             return Some(PieceRole::Payoff);
         }
-        (card.zone == Zone::Hand && !self.finds(card).is_empty()).then_some(PieceRole::Tutor)
+        // CR 701.25a: a tutor in the library is one the seat is looking at now
+        // (a surveil or a dig), so it can still be kept.
+        let can_be_cast_later = matches!(card.zone, Zone::Hand | Zone::Library);
+        (can_be_cast_later && !self.finds(card).is_empty()).then_some(PieceRole::Tutor)
     }
 
     /// The missing cards `card`'s library search (CR 701.23a) can find, tested

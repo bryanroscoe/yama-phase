@@ -1621,6 +1621,36 @@ fn a_seat_keeps_a_combo_piece_on_top_when_it_surveils() {
     assert_eq!(control, Vec::<String>::new());
 }
 
+/// CR 701.25a: Consider looks at Demonic Tutor ("Search your library for a card, put that card
+/// into your hand") while both halves of the combo are missing. The card scalar mills it; a seat
+/// putting the combo together keeps it on top.
+#[test]
+fn a_seat_keeps_a_tutor_for_a_missing_piece_on_top_when_it_surveils() {
+    let db = integration_card_db();
+    let mut board = Board::with_real_p0_library(
+        &db,
+        &[
+            "Demonic Tutor",
+            "Basalt Monolith",
+            "Power Artifact",
+            "Walking Ballista",
+            "Wastes",
+        ],
+    );
+    let consider = board.hand("Consider");
+    board.lands("Island", 1);
+    board.knows_its_deck();
+    let mut runner = board.runner();
+    drop(runner.cast(consider).commit());
+    pass_until(
+        &mut runner,
+        |waiting| matches!(waiting, WaitingFor::SurveilChoice { player, .. } if *player == P0),
+    );
+    let (pursuing, control) = selected_with_and_without(runner.state());
+    assert_eq!(pursuing, vec!["Demonic Tutor".to_string()]);
+    assert_eq!(control, Vec::<String>::new());
+}
+
 /// P0's board for the sacrifice tests: Walking Ballista with one +1/+1 counter (the combo's
 /// payoff, already cast) beside a Hill Giant, Basalt Monolith and Power Artifact still in the
 /// library.
