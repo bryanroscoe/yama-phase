@@ -2,9 +2,10 @@
 //!
 //! The engine is the sole authority for mana spending restrictions, payment
 //! ordering, and the nested mana-ability state machine. This module therefore
-//! never estimates capacity or infers payable colors: it accepts an AI edge
-//! only after bounded reducer simulation reaches the matching root's real stack
-//! finalization.
+//! accepts an AI edge only after bounded reducer simulation reaches the
+//! matching root's real stack finalization. Ordering and pruning
+//! (`PaymentPruning`) only choose which branches the search spends its bound
+//! on; they never certify a payment.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -16,7 +17,7 @@ use crate::game::game_object::GameObject;
 use crate::game::mana_payment::ShardRequirement;
 use crate::types::ability::{
     AbilityCost, AbilityDefinition, AbilityKind, DelayedTriggerCondition, Effect, ManaProduction,
-    QuantityExpr, SacrificeCost, TargetFilter,
+    QuantityExpr, ResolvedAbility, SacrificeCost, TargetFilter, TargetRef,
 };
 use crate::types::actions::GameAction;
 use crate::types::card_type::CoreType;
@@ -32,7 +33,6 @@ use crate::types::identifiers::{CardId, ObjectId, ObjectIncarnationRef};
 use crate::types::mana::{ManaCost, ManaCostShard, ManaSourceOutput, ManaSourcePenalty, ManaType};
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
-use crate::types::ReplacementEvent;
 
 /// Maximum non-cancellation roots the bounded batch can safely enumerate.
 pub const PAYMENT_CONTINUATION_MAX_ROOTS: usize = 64;
@@ -1918,13 +1918,15 @@ fn pending_matches_root(pending: &PendingCast, root: &PaymentContinuationRoot) -
 /// from the decision's state. [`PaymentPruning::capture`] checks every
 /// assumption the pruning rests on; any doubt leaves the search exhaustive.
 ///
-/// A step is *pure* when it activates a mana ability whose only costs are
-/// `{T}` and sacrificing its own source, whose only effect is adding mana, and
-/// that nothing on the battlefield watches (or its color choice that finishes
-/// such an activation). A pure step touches its own source and its
-/// controller's mana pool and nothing else, so pure steps commute, and one
-/// whose mana can pay nothing still owed can be dropped from any path that
-/// finalizes the payment: the path without it finalizes too.
+/// A step is *pure* when it activates a mana ability whose only cost is `{T}`,
+/// whose only effect adds a fixed amount of mana that reads nothing outside
+/// its source, that has no condition or activation restriction, and that
+/// nothing watches (or its color choice that finishes such an activation). A
+/// pure step only taps its own source and adds to its controller's mana pool:
+/// no object changes zones and no count another source reads changes, so pure
+/// steps commute, and one whose mana can pay nothing still owed can be dropped
+/// from any path that finalizes the payment: the path without it finalizes
+/// too.
 #[derive(Debug, Clone)]
 struct PaymentPruning {
     payer: PlayerId,
@@ -1953,9 +1955,9 @@ impl PaymentPruning {
     ///   CR 614.1a), and no trigger watches tapping or mana (CR 106.12a +
     ///   CR 605.1b + CR 701.26a), on the battlefield, in the command zone, or
     ///   as a delayed trigger;
-    /// - each of the payer's mana abilities pays only with `{T}`, sacrifices,
-    ///   discards, life, and mana that has no generic part, so tapping a source
-    ///   or adding mana changes no other activation's cost.
+    /// - each of the payer's mana abilities pays only with `{T}`, sacrificing
+    ///   its own source, discards, life, and mana that has no generic part, so
+    ///   tapping a source or adding mana changes no other activation's cost.
     fn capture(state: &GameState, root: &PaymentContinuationRoot) -> Option<Self> {
         let PaymentContinuationRoot::Spell {
             object_id, payer, ..
@@ -2101,12 +2103,11 @@ impl PaymentPruning {
     }
 
     /// An upper bound on the useful mana the payer can have: the useful mana
-    /// in their pool, and for each of their sources the most its `{T}`
-    /// abilities could add (CR 118.3: they share the one tap) plus what each
-    /// of its abilities that sacrifices the source without tapping it could
-    /// add, counting only abilities that can add a useful type. `None` when a
-    /// mana ability can be activated more than once (no `{T}` and no
-    /// sacrifice of its source) or adds an amount that isn't fixed.
+    /// in their pool, and for each of their untapped sources the most its
+    /// `{T}` abilities could add (CR 118.3: they share the one tap), counting
+    /// only abilities that can add a useful type. `None` when a mana ability
+    /// costs anything but `{T}` (it may be activated again, or its sacrifice
+    /// may trigger more mana) or adds an amount that isn't fixed.
     fn useful_supply(&self, state: &GameState) -> Option<u32> {
         let player = state.players.iter().find(|seat| seat.id == self.payer)?;
         let mut supply = player
@@ -2127,7 +2128,6 @@ impl PaymentPruning {
                             .is_some_and(|mana_type| self.useful.contains(&mana_type))
                     }),
             );
-            let mut from_sacrifice = 0;
             for ability in object.abilities.iter().filter(|ability| {
                 ability.kind == AbilityKind::Activated
                     && crate::types::ability::is_mana_ability(ability)
@@ -2135,20 +2135,7 @@ impl PaymentPruning {
                 let Effect::Mana { produced, .. } = &*ability.effect else {
                     return None;
                 };
-                let taps = crate::types::ability::cost_has_component(&ability.cost, |cost| {
-                    matches!(cost, AbilityCost::Tap)
-                });
-                let sacrifices_source =
-                    crate::types::ability::cost_has_component(&ability.cost, |cost| {
-                        matches!(
-                            cost,
-                            AbilityCost::Sacrifice(SacrificeCost {
-                                target: TargetFilter::SelfRef,
-                                ..
-                            })
-                        )
-                    });
-                if (!taps && !sacrifices_source)
+                if !matches!(ability.cost, Some(AbilityCost::Tap))
                     || ability.sub_ability.is_some()
                     || ability.else_ability.is_some()
                 {
@@ -2161,16 +2148,11 @@ impl PaymentPruning {
                 if !self.useful(&types) {
                     continue;
                 }
-                if taps {
-                    most_from_tap = most_from_tap.max(count);
-                } else {
-                    from_sacrifice += count;
-                }
+                most_from_tap = most_from_tap.max(count);
             }
-            if object.tapped {
-                most_from_tap = 0;
+            if !object.tapped {
+                supply += most_from_tap;
             }
-            supply += most_from_tap + from_sacrifice;
         }
         Some(supply)
     }
@@ -2250,9 +2232,10 @@ fn pruning_window(state: &GameState, payer: PlayerId) -> bool {
 }
 
 /// CR 106.12a + CR 106.12b + CR 605.1b + CR 614.1a: whether anything can
-/// change what activating a mana ability does: a replacement effect that
-/// modifies mana production, or a trigger that watches tapping or mana, on a
-/// permanent, in the command zone, or as a delayed trigger.
+/// change what activating a mana ability does: a replacement effect that may
+/// modify mana production (wherever the engine's own lookup finds one), or a
+/// trigger that watches tapping or mana, on a permanent, in the command zone,
+/// or as a delayed trigger.
 fn mana_observed_or_replaced(state: &GameState) -> bool {
     let watches = |trigger: &crate::types::ability::TriggerDefinition| {
         crate::game::mana_sources::trigger_mode_observes_mana_activation(&trigger.mode)
@@ -2267,11 +2250,8 @@ fn mana_observed_or_replaced(state: &GameState) -> bool {
                 .trigger_definitions
                 .iter_all()
                 .any(|entry| watches(entry.definition()))
-                || object
-                    .replacement_definitions
-                    .iter_all()
-                    .any(|replacement| replacement.event == ReplacementEvent::ProduceMana)
         })
+        || crate::game::replacement::produced_mana_may_be_replaced(state)
         || state
             .delayed_triggers
             .iter()
@@ -2345,27 +2325,28 @@ fn add_activation_cost_mana_types(cost: &AbilityCost, useful: &mut Vec<ManaType>
     }
 }
 
-/// CR 605.1a: a mana ability whose only costs are `{T}` and sacrificing its
-/// own source, whose only effect adds mana, and that harms no one.
+/// CR 605.1a + CR 602.1b: a mana ability whose only cost is `{T}`, whose only
+/// effect adds a fixed amount of mana read from nothing outside its source,
+/// with no condition or activation restriction, and that harms no one. A
+/// sacrifice is never pure: the object leaving the battlefield can change what
+/// another source adds (a count of creatures or of the graveyard) and can
+/// trigger abilities.
 fn pure_mana_ability(ability: &AbilityDefinition) -> bool {
     ability.kind == AbilityKind::Activated
         && crate::types::ability::is_mana_ability(ability)
-        && matches!(&*ability.effect, Effect::Mana { .. })
+        && matches!(&*ability.effect, Effect::Mana { produced, .. } if fixed_mana_count(produced).is_some())
         && ability.sub_ability.is_none()
         && ability.else_ability.is_none()
-        && ability
-            .cost
-            .as_ref()
-            .is_some_and(crate::game::mana_abilities::cost_component_choice_free)
-        && matches!(
-            crate::game::mana_sources::mana_ability_penalty(ability),
-            ManaSourcePenalty::None | ManaSourcePenalty::Sacrifices
-        )
+        && ability.condition.is_none()
+        && ability.activation_restrictions.is_empty()
+        && matches!(ability.cost, Some(AbilityCost::Tap))
+        && crate::game::mana_sources::mana_ability_penalty(ability) == ManaSourcePenalty::None
 }
 
 /// The mana types a pure step can add, or `None` when `action` isn't a pure
-/// step: a `{T}`/self-sacrifice mana ability of a permanent `payer` controls,
-/// adding mana and nothing else. CR 305.6: a land's intrinsic ability is pure.
+/// step: a `{T}` mana ability of a permanent `payer` controls, adding a fixed
+/// amount of mana and nothing else. CR 305.6: a land's intrinsic ability is
+/// pure.
 fn pure_step_mana_types(
     state: &GameState,
     payer: PlayerId,
@@ -2449,47 +2430,80 @@ fn fixed_mana_count(produced: &ManaProduction) -> Option<u32> {
     }
 }
 
-/// Mana sources `payer` controls that no game rule can tell apart: same
-/// name, same characteristics and state as one another, untapped, with no
-/// counters, attachments, or pairing, and named by nothing else the payment
-/// can read (the spell being cast, the stack, a delayed trigger, a
-/// continuous effect, a mana pool, a resumable payment). Each maps to the
-/// lowest id of its class; a source with no twin maps to itself.
+/// The most classes of one name kept, which bounds the comparisons each
+/// source costs; a source past it is a class of its own.
+const MAX_CLASSES_PER_NAME: usize = 4;
+
+/// Mana sources `payer` controls that no game rule can tell apart during the
+/// payment ([`interchangeable_candidate`]): same name, characteristics, and
+/// state as one another, and named by nothing else the payment can read
+/// ([`referenced_object_ids`]). Each maps to the lowest id of its class; a
+/// source with no twin maps to itself.
 fn interchangeable_mana_sources(state: &GameState, payer: PlayerId) -> HashMap<ObjectId, ObjectId> {
-    let referenced = referenced_object_numbers(state);
-    let mut ids: Vec<ObjectId> = state.battlefield.iter().copied().collect();
+    let referenced = referenced_object_ids(state);
+    let mut ids: Vec<ObjectId> = state
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|id| {
+            !referenced.contains(id)
+                && state
+                    .objects
+                    .get(id)
+                    .is_some_and(|object| interchangeable_candidate(object, payer))
+        })
+        .collect();
     ids.sort_unstable();
-    let mut representatives: Vec<ObjectId> = Vec::new();
+    let mut representatives: HashMap<&str, Vec<ObjectId>> = HashMap::new();
     let mut classes = HashMap::new();
     for id in ids {
-        let Some(object) = state.objects.get(&id) else {
-            continue;
-        };
-        if object.controller != payer
-            || object.tapped
-            || object.face_down
-            || !object.counters.is_empty()
-            || !object.attachments.is_empty()
-            || object.attached_to.is_some()
-            || object.paired_with.is_some()
-            || referenced.contains(&id.0)
-            || object.abilities.iter().any(|ability| {
-                !ability.activation_restrictions.is_empty() || ability.condition.is_some()
-            })
-        {
-            continue;
-        }
-        let representative = representatives
+        let object = &state.objects[&id];
+        let named = representatives.entry(object.name.as_str()).or_default();
+        let representative = named
             .iter()
             .copied()
-            .find(|candidate| same_but_for_identity(&state.objects[candidate], object))
-            .unwrap_or_else(|| {
-                representatives.push(id);
-                id
-            });
+            .find(|candidate| same_but_for_identity(&state.objects[candidate], object));
+        let representative = representative.unwrap_or_else(|| {
+            if named.len() < MAX_CLASSES_PER_NAME {
+                named.push(id);
+            }
+            id
+        });
         classes.insert(id, representative);
     }
     classes
+}
+
+/// An untapped mana source `payer` controls whose every mana ability is pure
+/// (CR 305.6: a land of a basic land type has its intrinsic one), so what it
+/// adds reads nothing outside it, with no counters, attachments, or pairing
+/// and no ability under a condition or activation restriction.
+fn interchangeable_candidate(object: &GameObject, payer: PlayerId) -> bool {
+    let intrinsic =
+        object.card_types.core_types.contains(&CoreType::Land)
+            && object.card_types.subtypes.iter().any(|subtype| {
+                crate::game::mana_payment::land_subtype_to_mana_type(subtype).is_some()
+            });
+    let mut mana_abilities = object
+        .abilities
+        .iter()
+        .filter(|ability| {
+            ability.kind == AbilityKind::Activated
+                && crate::types::ability::is_mana_ability(ability)
+        })
+        .peekable();
+    object.controller == payer
+        && !object.tapped
+        && !object.face_down
+        && object.counters.is_empty()
+        && object.attachments.is_empty()
+        && object.attached_to.is_none()
+        && object.paired_with.is_none()
+        && (intrinsic || mana_abilities.peek().is_some())
+        && mana_abilities.all(pure_mana_ability)
+        && object.abilities.iter().all(|ability| {
+            ability.activation_restrictions.is_empty() && ability.condition.is_none()
+        })
 }
 
 /// Whether `object` equals `representative` once its identity (object and
@@ -2506,45 +2520,76 @@ fn same_but_for_identity(representative: &GameObject, object: &GameObject) -> bo
     renamed == *representative
 }
 
-/// Every number in the parts of `state` that can name an object outside the
-/// object itself and that a payment can read. A false hit only withholds a
-/// source from deduplication.
-fn referenced_object_numbers(state: &GameState) -> HashSet<u64> {
-    fn collect(value: &serde_json::Value, numbers: &mut HashSet<u64>) {
-        match value {
-            serde_json::Value::Number(number) => {
-                if let Some(number) = number.as_u64() {
-                    numbers.insert(number);
-                }
-            }
-            serde_json::Value::Array(values) => {
-                values.iter().for_each(|value| collect(value, numbers))
-            }
-            serde_json::Value::Object(map) => {
-                map.values().for_each(|value| collect(value, numbers))
-            }
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
+/// The objects named outside the objects themselves by what a payment can
+/// read: the spell being cast and its targets, stack entries and their
+/// targets, delayed triggers, transient continuous effects, linked exiles
+/// (CR 607.2a: what a linked ability adds can depend on its exiled card),
+/// lands tapped for mana, a pending mana ability, and mana pool sources. A
+/// source named here is no one's twin. This only narrows deduplication: a
+/// reference it misses can cost a branch, never certify a payment.
+fn referenced_object_ids(state: &GameState) -> HashSet<ObjectId> {
+    fn ability_ids(ability: &ResolvedAbility, ids: &mut HashSet<ObjectId>) {
+        ids.insert(ability.source_id);
+        for target in &ability.targets {
+            if let TargetRef::Object(id) = target {
+                ids.insert(*id);
             }
         }
+        for next in [&ability.sub_ability, &ability.else_ability]
+            .into_iter()
+            .flatten()
+        {
+            ability_ids(next, ids);
+        }
     }
-    let mut numbers = HashSet::new();
-    for value in [
-        serde_json::to_value(&state.pending_cast),
-        serde_json::to_value(&state.stack),
-        serde_json::to_value(&state.delayed_triggers),
-        serde_json::to_value(&state.transient_continuous_effects),
-        serde_json::to_value(&state.waiting_for),
-        serde_json::to_value(&state.lands_tapped_for_mana),
-    ]
-    .into_iter()
-    .flatten()
+    let mut ids = HashSet::new();
+    if let Some(pending) = state.pending_cast.as_deref() {
+        ids.insert(pending.object_id);
+        ability_ids(&pending.ability, &mut ids);
+    }
+    for entry in &state.stack {
+        ids.insert(entry.id);
+        ids.insert(entry.source_id);
+        if let Some(ability) = entry.ability() {
+            ability_ids(ability, &mut ids);
+        }
+    }
+    for delayed in &state.delayed_triggers {
+        ids.insert(delayed.source_id);
+        ability_ids(&delayed.ability, &mut ids);
+    }
+    for effect in &state.transient_continuous_effects {
+        ids.insert(effect.source_id);
+        ids.extend(
+            [
+                effect.affected_recipient,
+                effect.duration_subject,
+                effect.granting_object,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|reference| reference.object_id),
+        );
+        if let TargetFilter::SpecificObject { id } = effect.affected {
+            ids.insert(id);
+        }
+    }
+    for link in &state.exile_links {
+        ids.insert(link.source_id);
+        ids.insert(link.exiled_id);
+    }
+    ids.extend(state.lands_tapped_for_mana.values().flatten().copied());
+    if let WaitingFor::ChooseManaColor {
+        context: ManaChoiceContext::ManaAbility(pending),
+        ..
+    } = &state.waiting_for
     {
-        collect(&value, &mut numbers);
+        ids.insert(pending.source_id);
     }
     for seat in &state.players {
-        numbers.extend(seat.mana_pool.shapes().map(|(shape, _)| shape.source_id.0));
+        ids.extend(seat.mana_pool.shapes().map(|(shape, _)| shape.source_id));
     }
-    numbers
+    ids
 }
 
 /// The rank of a child in the order a node tries them: the pass first, then a
@@ -2559,10 +2604,12 @@ struct ChildOrder {
 
 impl ChildOrder {
     fn of(state: &GameState) -> Self {
-        let payer = state.waiting_for.acting_player();
-        let remaining = payer
-            .and_then(|payer| crate::game::casting::pending_cast_remaining_mana_cost(state, payer));
         let mut owed_types = Vec::new();
+        // Only a color choice reads what is owed.
+        let WaitingFor::ChooseManaColor { player, .. } = &state.waiting_for else {
+            return Self { owed_types };
+        };
+        let remaining = crate::game::casting::pending_cast_remaining_mana_cost(state, *player);
         if let Some(ManaCost::Cost { shards, .. }) = remaining {
             for shard in &shards {
                 // Ordering only: a symbol paid otherwise adds no type.
@@ -2677,7 +2724,7 @@ impl PaymentContinuationRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ability::{Effect, ResolvedAbility};
+    use crate::types::ability::Effect;
     use crate::types::game_state::PendingSacrificeCostCompletion;
     use crate::types::resolution::OptionalEffectFrame;
 
@@ -2929,6 +2976,8 @@ mod tests {
             ids
         }
 
+        /// Identical Mountains share a class; a Treasure has none, since its
+        /// sacrifice is never a pure step.
         #[test]
         fn identical_untapped_sources_share_a_class_and_others_do_not() {
             let (state, ids) = payment_state(
@@ -2939,13 +2988,14 @@ mod tests {
             let class = |id: ObjectId| pruning.classes[&id];
             assert_eq!(class(ids[1]), class(ids[0]));
             assert_eq!(class(ids[2]), class(ids[0]));
-            assert_eq!(class(ids[4]), class(ids[3]));
-            assert_ne!(class(ids[3]), class(ids[0]));
+            assert!(!pruning.classes.contains_key(&ids[3]));
+            assert!(!pruning.classes.contains_key(&ids[4]));
             assert_eq!(class(ids[5]), ids[5], "the dual has no twin");
         }
 
         /// CR 107.4a: only red pays `{R}{R}`, so the dual's black row goes;
-        /// the three Mountains are one class, so one of them stays.
+        /// the three Mountains are one class, so one of them stays. Both
+        /// Treasures stay: a sacrifice isn't pure, so it is never deduplicated.
         #[test]
         fn children_drop_useless_rows_and_interchangeable_twins() {
             let (state, ids) = payment_state(
@@ -2963,7 +3013,7 @@ mod tests {
                 .filter(|action| source(action).is_some_and(|id| ids[3..5].contains(&id)))
                 .count();
             assert_eq!(mountains, 1);
-            assert_eq!(treasures, 1);
+            assert_eq!(treasures, 2);
             assert!(kept.iter().any(|action| matches!(
                 action,
                 GameAction::TapLandForMana { selection }
@@ -3168,6 +3218,142 @@ mod tests {
                 assert!(pruning.useful.contains(&mana_type), "{mana_type:?}");
             }
             assert!(!pruning.useful.contains(&ManaType::Green));
+        }
+
+        fn activation(state: &GameState, source_id: ObjectId) -> GameAction {
+            candidates(state)
+                .into_iter()
+                .find(|action| source(action) == Some(source_id))
+                .expect("the source's mana ability is offered")
+        }
+
+        /// CR 607.2a: an exile linked to one of two otherwise identical sources
+        /// can change what that one adds, so they are not one class.
+        #[test]
+        fn a_linked_exile_splits_otherwise_identical_sources() {
+            let (mut state, ids) = payment_state(vec![ManaCostShard::Red], |scenario| {
+                (0..2)
+                    .map(|_| {
+                        scenario
+                            .add_artifact_from_oracle(P0, "Mana Rock", "{T}: Add {R}.")
+                            .id()
+                    })
+                    .collect()
+            });
+            let pruning = capture(&state).expect("a plain board can be pruned");
+            assert_eq!(
+                pruning.classes[&ids[1]], pruning.classes[&ids[0]],
+                "reach: the unlinked rocks are one class"
+            );
+            state.exile_links.push(crate::types::game_state::ExileLink {
+                exiled_id: ObjectId(9_000),
+                source_id: ids[1],
+                kind: crate::types::game_state::ExileLinkKind::TrackedBySource,
+                supplier: None,
+            });
+            let pruning = capture(&state).expect("a linked exile keeps pruning on");
+            assert!(!pruning.classes.contains_key(&ids[1]));
+            assert_eq!(pruning.classes[&ids[0]], ids[0]);
+        }
+
+        const BLOOD_PET: &str = "Sacrifice this creature: Add {B}.";
+        const DEATHBLOOM_RITUALIST: &str = "{T}: Add X mana of any one color, where X is the number of creature cards in your graveyard.";
+        const MAYHEM_DEVIL: &str =
+            "Whenever a player sacrifices a permanent, this creature deals 1 damage to any target.";
+        const CIRCLE_OF_DREAMS_DRUID: &str = "{T}: Add {G} for each creature you control.";
+
+        /// With `{G}{G}` owed and a creature card in the graveyard, sacrificing
+        /// the `{B}` source raises what the graveyard-counting source adds to
+        /// `{G}{G}`. A sacrifice is never a pure step, with or without a
+        /// sacrifice trigger on the board, so its `{B}` is never pruned.
+        #[test]
+        fn a_self_sacrifice_is_never_a_pure_step() {
+            for devil in [false, true] {
+                let (state, ids) = payment_state(vec![ManaCostShard::Green; 2], |scenario| {
+                    scenario.add_creature_to_graveyard(P0, "Grizzly Bears", 2, 2);
+                    if devil {
+                        scenario.add_creature_from_oracle(P0, "Mayhem Devil", 3, 3, MAYHEM_DEVIL);
+                    }
+                    vec![
+                        scenario
+                            .add_creature_from_oracle(P0, "Blood Pet", 1, 1, BLOOD_PET)
+                            .id(),
+                        scenario
+                            .add_creature_from_oracle(
+                                P0,
+                                "Deathbloom Ritualist",
+                                3,
+                                3,
+                                DEATHBLOOM_RITUALIST,
+                            )
+                            .id(),
+                    ]
+                });
+                let pruning = capture(&state).expect("nothing watches mana here");
+                let sacrifice = activation(&state, ids[0]);
+                assert_eq!(pure_step_mana_types(&state, P0, &sacrifice), None);
+                assert!(
+                    pruning
+                        .prune_children(&state, candidates(&state))
+                        .contains(&sacrifice),
+                    "devil {devil}: the sacrifice stays a child"
+                );
+                assert!(!pruning.source_is_dead(&state, &sacrifice));
+            }
+        }
+
+        /// A source that adds one mana per creature adds more before a
+        /// creature is sacrificed than after, so tapping it is not a pure
+        /// step and no path through it is collapsed.
+        #[test]
+        fn a_source_that_counts_the_board_is_not_a_pure_step() {
+            let (state, ids) = payment_state(vec![ManaCostShard::Green; 2], |scenario| {
+                vec![
+                    scenario
+                        .add_creature_from_oracle(
+                            P0,
+                            "Circle of Dreams Druid",
+                            1,
+                            1,
+                            CIRCLE_OF_DREAMS_DRUID,
+                        )
+                        .id(),
+                    scenario
+                        .add_creature_from_oracle(P0, "Blood Pet", 1, 1, BLOOD_PET)
+                        .id(),
+                ]
+            });
+            let pruning = capture(&state).expect("nothing watches mana here");
+            let druid = activation(&state, ids[0]);
+            assert_eq!(pure_step_mana_types(&state, P0, &druid), None);
+            assert_eq!(pruning.root_steps(&state, &druid), None);
+            assert!(!pruning.classes.contains_key(&ids[0]));
+        }
+
+        /// CR 106.12b + CR 614.1a: a floating replacement that makes a land's
+        /// mana black, with `{B}` owed, is found by the engine's own lookup, so
+        /// there is no pruning and the Forest isn't dropped as useless.
+        #[test]
+        fn a_floating_mana_replacement_turns_pruning_off() {
+            let (mut state, ids) = payment_state(vec![ManaCostShard::Black], |scenario| {
+                vec![scenario.add_basic_land(P0, ManaColor::Green)]
+            });
+            let pruning = capture(&state).expect("a plain board can be pruned");
+            assert!(
+                pruning.source_is_dead(&state, &activation(&state, ids[0])),
+                "reach: without the replacement the Forest can't pay {{B}}"
+            );
+            state.pending_damage_replacements.push(
+                crate::types::ability::ReplacementDefinition::new(
+                    crate::types::ReplacementEvent::ProduceMana,
+                )
+                .mana_modification(
+                    crate::types::ability::ManaModification::ReplaceWith {
+                        mana_type: ManaType::Black,
+                    },
+                ),
+            );
+            assert!(capture(&state).is_none());
         }
     }
 }

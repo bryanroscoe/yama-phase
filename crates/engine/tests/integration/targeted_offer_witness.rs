@@ -807,6 +807,18 @@ fn r3a_two_helpers_is_the_bound_discriminator() {
     assert_eq!(runner.state().objects[&target].zone, Zone::Graveyard);
 }
 
+/// Without the off-color Mountains, the same payable board is witnessed inside
+/// the per-cast bound and offered.
+#[test]
+fn r3a_two_helpers_alone_complete_inside_the_bound() {
+    let (runner, spell, _, _) = twin_stalwart_board(2, 0);
+    assert!(offered(&runner, &auto_cast(&runner, spell)));
+    assert_eq!(
+        verdict(&runner, spell, TARGETED_CAST_OFFER_MAX_REDUCER_ATTEMPTS),
+        TargetedCastVerdict::Completed
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Output read after the source's own cost (R5, R10-R13, R15) and
 // mid-payment legality (R14, R16)

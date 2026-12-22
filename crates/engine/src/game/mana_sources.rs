@@ -1158,14 +1158,34 @@ fn sizing_resolutions(
 /// The sizing resolution that adds the most mana, with that amount. An
 /// any-one-color amount that reads the color chosen for it is sized by its
 /// best color (`planned_gross_mana`).
-/// CR 106.5 + CR 106.7 + CR 305.6: whether `object`, were it a permanent
-/// `controller` controls, has a mana ability that would add mana in `state` as
-/// it is now. A land of a basic land type has its intrinsic ability; any other
-/// mana ability counts only when its sized output is positive and its type set
-/// is defined (a land that adds what an opponent's lands could produce adds
-/// nothing while no opponent controls a land). The object may be in any zone:
-/// the census such an ability reads is the battlefield's.
-pub(crate) fn object_would_add_mana(
+fn largest_sizing_resolution(
+    state: &GameState,
+    ability: &AbilityDefinition,
+    object_id: ObjectId,
+    controller: PlayerId,
+) -> Option<(ResolvedAbility, u32)> {
+    sizing_resolutions(state, ability, object_id, controller)
+        .into_iter()
+        .filter_map(|resolved| {
+            let resolved = mana_abilities::apply_condition_instead_mana_swap(state, &resolved);
+            let Effect::Mana { produced, .. } = &resolved.effect else {
+                return None;
+            };
+            let gross = planned_gross_mana(produced, state, &resolved);
+            Some((resolved, gross))
+        })
+        .max_by_key(|(_, gross)| *gross)
+}
+
+/// CR 106.5 + CR 106.7 + CR 305.6: whether `object`, were it an untapped
+/// permanent `controller` controls, could add mana now by tapping alone. A land
+/// of a basic land type has its intrinsic ability; any other mana ability
+/// counts only when it is activated, costs exactly `{T}`, has no condition or
+/// activation restriction (CR 602.1b), and its sized output is positive with a
+/// defined type set (a land that adds what an opponent's lands could produce
+/// adds nothing while no opponent controls a land). The object may be in any
+/// zone: the census such an ability reads is the battlefield's.
+pub(crate) fn object_taps_for_mana_now(
     state: &GameState,
     object: &crate::game::game_object::GameObject,
     controller: PlayerId,
@@ -1178,12 +1198,21 @@ pub(crate) fn object_would_add_mana(
             .any(|subtype| mana_payment::land_subtype_to_mana_type(subtype).is_some());
     intrinsic
         || object.abilities.iter().any(|ability| {
-            let Effect::Mana { produced, .. } = &*ability.effect else {
-                return false;
-            };
-            largest_sizing_resolution(state, ability, object.id, controller)
-                .is_some_and(|(_, gross)| gross > 0)
-                && !mana_options_from_production(state, controller, object.id, produced).is_empty()
+            ability.kind == AbilityKind::Activated
+                && crate::types::ability::is_mana_ability(ability)
+                && ability.condition.is_none()
+                && ability.activation_restrictions.is_empty()
+                && matches!(ability.cost, Some(AbilityCost::Tap))
+                && largest_sizing_resolution(state, ability, object.id, controller).is_some_and(
+                    |(resolved, gross)| {
+                        let Effect::Mana { produced, .. } = &resolved.effect else {
+                            return false;
+                        };
+                        gross > 0
+                            && !mana_options_from_production(state, controller, object.id, produced)
+                                .is_empty()
+                    },
+                )
         })
 }
 
@@ -1202,25 +1231,6 @@ pub(crate) fn trigger_mode_observes_mana_activation(mode: &TriggerMode) -> bool 
             | TriggerMode::ManaAbilityProduced
             | TriggerMode::ManaExpend
     )
-}
-
-fn largest_sizing_resolution(
-    state: &GameState,
-    ability: &AbilityDefinition,
-    object_id: ObjectId,
-    controller: PlayerId,
-) -> Option<(ResolvedAbility, u32)> {
-    sizing_resolutions(state, ability, object_id, controller)
-        .into_iter()
-        .filter_map(|resolved| {
-            let resolved = mana_abilities::apply_condition_instead_mana_swap(state, &resolved);
-            let Effect::Mana { produced, .. } = &resolved.effect else {
-                return None;
-            };
-            let gross = planned_gross_mana(produced, state, &resolved);
-            Some((resolved, gross))
-        })
-        .max_by_key(|(_, gross)| *gross)
 }
 
 fn live_mana_output_units(

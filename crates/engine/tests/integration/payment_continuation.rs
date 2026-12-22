@@ -790,3 +790,32 @@ fn an_all_generic_cost_certifies_every_source_with_repeatable_life_mana() {
         vec!["Wastes", "Wastes", "Treasonous Ogre", "Treasonous Ogre"]
     );
 }
+
+const BLOOD_PET: &str = "Sacrifice this creature: Add {B}.";
+const DEATHBLOOM_RITUALIST: &str =
+    "{T}: Add X mana of any one color, where X is the number of creature cards in your graveyard.";
+
+/// CR 601.2g–h: `{G}{G}` with a creature card in the graveyard. Sacrificing
+/// Blood Pet adds a `{B}` that pays nothing, but it puts a second creature
+/// card in the graveyard, so Deathbloom Ritualist then adds `{G}{G}`: the
+/// sacrifice root is certified. Tapping the Ritualist first adds only `{G}`,
+/// and the later sacrifice can't raise it, so that root never is (proving so
+/// through every color choice can outrun the bound).
+#[test]
+fn a_sacrifice_that_raises_another_sources_mana_is_certified() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_creature_to_graveyard(P0, "Grizzly Bears", 2, 2);
+    scenario.add_creature_from_oracle(P0, "Blood Pet", 1, 1, BLOOD_PET);
+    scenario.add_creature_from_oracle(P0, "Deathbloom Ritualist", 3, 3, DEATHBLOOM_RITUALIST);
+    let spell = scenario
+        .add_spell_to_hand_from_oracle(P0, "Green Spell", true, DRAW_ORACLE)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Green, ManaCostShard::Green],
+            generic: 0,
+        })
+        .id();
+    let state = cast_manually(scenario.build(), spell);
+    let (actions, batch, _) = witness_every_candidate(&state);
+    assert_eq!(certified_roots(&state, &actions, &batch), vec!["Blood Pet"]);
+}

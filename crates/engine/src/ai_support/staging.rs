@@ -254,9 +254,10 @@ fn practice_lands(state: &GameState, player: PlayerId, setup: &PracticeSetup<'_>
 }
 
 /// A land the practice position can tap for mana and nothing else: one that
-/// would add mana in `state` as it is now (CR 106.5 + CR 106.7: a land that adds
-/// what an opponent's lands could produce adds nothing while no opponent
-/// controls a land), and that has no trigger watching it tap or make mana
+/// would add mana by tapping alone in `state` as it is now (no other cost, no
+/// unmet condition or restriction; CR 106.5 + CR 106.7: a land that adds what
+/// an opponent's lands could produce adds nothing while no opponent controls a
+/// land), and that has no trigger watching it tap or make mana
 /// (CR 106.12a + CR 605.1b + CR 701.26a), which would put an ability on the
 /// stack or change a life total in the middle of a rehearsal.
 fn clean_practice_land(
@@ -264,7 +265,7 @@ fn clean_practice_land(
     land: &crate::game::game_object::GameObject,
     player: PlayerId,
 ) -> bool {
-    crate::game::mana_sources::object_would_add_mana(state, land, player)
+    crate::game::mana_sources::object_taps_for_mana_now(state, land, player)
         && !land.trigger_definitions.iter_all().any(|entry| {
             crate::game::mana_sources::trigger_mode_observes_mana_activation(
                 &entry.definition().mode,
@@ -313,6 +314,33 @@ mod tests {
             .from_oracle_text(CITY_OF_BRASS)
             .id();
         (city, orchard, dual)
+    }
+
+    /// A land whose mana ability has an unmet activation restriction, or costs
+    /// mana besides `{T}`, can't add mana by tapping alone: the clean dual comes
+    /// first though both precede it in the library.
+    #[test]
+    fn practice_lands_take_a_clean_dual_before_restricted_and_mana_costed_lands() {
+        const TEMPLE_OF_THE_FALSE_GOD: &str =
+            "{T}: Add {C}{C}. Activate only if you control five or more lands.";
+        const DARKWATER_CATACOMBS: &str = "{1}, {T}: Add {U}{B}.";
+        let mut scenario = GameScenario::new();
+        let dual = scenario
+            .add_land_to_library_top(P0, "Volcanic Island")
+            .with_subtypes(vec!["Island", "Mountain"])
+            .from_oracle_text(DUAL)
+            .id();
+        let catacombs = scenario
+            .add_land_to_library_top(P0, "Darkwater Catacombs")
+            .from_oracle_text(DARKWATER_CATACOMBS)
+            .id();
+        let temple = scenario
+            .add_land_to_library_top(P0, "Temple of the False God")
+            .from_oracle_text(TEMPLE_OF_THE_FALSE_GOD)
+            .id();
+        let runner = scenario.build();
+        let order = practice_lands(runner.state(), P0, &no_setup());
+        assert_eq!(order, vec![dual, temple, catacombs]);
     }
 
     #[test]
