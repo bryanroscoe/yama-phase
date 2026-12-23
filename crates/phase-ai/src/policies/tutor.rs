@@ -13,6 +13,8 @@ use engine::game::functioning_abilities::{
 use engine::game::game_object::GameObject;
 use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
 use engine::game::mana_abilities::is_mana_ability;
+use engine::game::players::is_turn_player;
+use engine::game::static_abilities::additional_land_drops;
 use engine::game::triggers::phase_trigger_scoped_to_turn_of;
 use engine::game::turn_control::turn_decision_maker;
 use engine::game::turns::projected_turn_order;
@@ -20,7 +22,7 @@ use engine::types::ability::{
     AbilityDefinition, AbilityKind, CastingPermission, ControllerRef, CostCategory,
     DamageKindFilter, DelayedTriggerCondition, DigSource, Effect, LibraryPosition,
     PermissionGrantee, PlayerFilter, PlayerRelation, ResolvedAbility, TargetFilter, TargetRef,
-    TriggerConstraint, TriggerDefinition, TurnGate,
+    TriggerDefinition, TurnGate, TypeFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -316,6 +318,12 @@ fn castable_in_window(
     };
     let later_turn = turns.len() > 1 || window_player != ctx.state.active_player;
     if later_turn && !end_this_turn(&mut window) {
+        return false;
+    }
+    // CR 514.2 + CR 305.7: an effect ending at cleanup (a basic land type
+    // set until end of turn) may give a land back the mana ability it lost,
+    // so the window's board is read again before the engine is asked.
+    if ctx.deadline_expired() || controls_mana_paid_mana_ability(&window, ctx.ai_player) {
         return false;
     }
     window.active_player = window_player;
@@ -919,10 +927,7 @@ fn can_draw_this_turn(
     if hand_draw {
         return true;
     }
-    let attacks = AttackWindow {
-        ctx,
-        any: OnceCell::new(),
-    };
+    let later = LaterThisTurn::new(ctx);
     // CR 601.2i + CR 603.2: a spell-cast trigger fires later this turn on
     // another spell the AI casts now, after the tutor, that sets it off.
     let fires_later = |trigger: SourcedTrigger<'_>| {
@@ -931,7 +936,7 @@ fn can_draw_this_turn(
                 ctx,
                 trigger.source,
                 trigger.definition,
-                &attacks,
+                &later,
             );
         }
         castable.iter().any(|card| {
@@ -985,34 +990,31 @@ fn can_draw_this_turn(
             false
         };
     // CR 603.2 + CR 603.2b: another player's trigger that makes the AI draw
-    // later this turn: at the beginning of a step still ahead, on this turn's
-    // active player when the engine scopes it to this turn; on an attack or
-    // combat damage still to come this turn ([`combat_trigger_can_fire_later`],
-    // CR 508.3a + CR 510.3a); or on a spell the AI casts after the tutor
-    // ("that player" is the caster).
+    // later this turn, when the engine scopes it to this turn
+    // ([`phase_trigger_scoped_to_turn_of`]): at the beginning of a step still
+    // ahead, on this turn's active player; on an attack, combat damage or a
+    // land play still to come this turn ([`event_trigger_can_fire_later`]);
+    // or on a spell the AI casts after the tutor ("that player" is the
+    // caster).
     let others_trigger_draws = |trigger: SourcedTrigger<'_>| {
         let definition = trigger.definition;
         let Some(ability) = definition.execute.as_deref() else {
             return false;
         };
+        let active = ctx.state.active_player;
+        if !phase_trigger_scoped_to_turn_of(ctx.state, definition, trigger.controller, active) {
+            return false;
+        }
         if is_cast_trigger_mode(&definition.mode) {
             return draws_for_ai(ability, trigger.controller, None) && fires_later(trigger);
         }
-        let active = ctx.state.active_player;
-        if let Some(fires) =
-            combat_trigger_can_fire_later(ctx, trigger.source, definition, &attacks)
-        {
+        if let Some(fires) = event_trigger_can_fire_later(ctx, trigger.source, definition, &later) {
             return fires && draws_for_ai(ability, trigger.controller, Some(active));
         }
-        definition.phase.is_some_and(|phase| {
-            phase > ctx.state.phase
-                && phase_trigger_scoped_to_turn_of(
-                    ctx.state,
-                    definition,
-                    trigger.controller,
-                    active,
-                )
-        }) && draws_for_ai(ability, trigger.controller, Some(active))
+        definition
+            .phase
+            .is_some_and(|phase| phase > ctx.state.phase)
+            && draws_for_ai(ability, trigger.controller, Some(active))
     };
     let plots_this_turn = ctx.state.active_player == ctx.ai_player
         && !matches!(ctx.state.phase, Phase::End | Phase::Cleanup);
@@ -1830,24 +1832,39 @@ fn scope_may_include(scope: &PlayerFilter, controller: PlayerId, player: PlayerI
     }
 }
 
+/// What the AI may still do this turn that sets off a trigger, read without
+/// copying the state, each answer once.
+///
 /// CR 508.1 + CR 500.8: which of the AI's creatures can still be declared as
 /// attackers this turn, in this turn's combat or an extra one, as the engine
 /// reads it (`attacker_declaration_pending_for`, CR 508.1a + CR 302.6:
 /// untapped, without defender, and under the AI's control since the turn
-/// began or with haste). Whether any can is read once.
-struct AttackWindow<'c, 's> {
+/// began or with haste).
+///
+/// CR 305.1 + CR 305.2a + CR 505.6b: whether the AI can still play a land
+/// from its hand this turn ([`Self::can_play_land`]).
+struct LaterThisTurn<'c, 's> {
     ctx: &'c PolicyContext<'s>,
-    any: OnceCell<bool>,
+    any_attacker: OnceCell<bool>,
+    land_play: OnceCell<bool>,
 }
 
-impl AttackWindow<'_, '_> {
+impl<'c, 's> LaterThisTurn<'c, 's> {
+    fn new(ctx: &'c PolicyContext<'s>) -> Self {
+        Self {
+            ctx,
+            any_attacker: OnceCell::new(),
+            land_play: OnceCell::new(),
+        }
+    }
+
     fn can_attack(&self, creature: ObjectId) -> bool {
         attacker_declaration_pending_for(self.ctx.state, creature)
     }
 
     fn any_can_attack(&self) -> bool {
         let ctx = self.ctx;
-        *self.any.get_or_init(|| {
+        *self.any_attacker.get_or_init(|| {
             ctx.state.battlefield.iter().any(|&id| {
                 ctx.state
                     .objects
@@ -1857,64 +1874,153 @@ impl AttackWindow<'_, '_> {
             })
         })
     }
+
+    /// Whether creatures are attacking in this turn's combat.
+    fn attacking_now(&self) -> bool {
+        self.ctx
+            .state
+            .combat
+            .as_ref()
+            .is_some_and(|combat| !combat.attackers.is_empty())
+    }
+
+    /// CR 305.1 + CR 305.2a + CR 505.6b: whether the AI can still play a land
+    /// this turn: its turn, a main phase now or still ahead, fewer lands
+    /// played than its turn allows (with those statics add, CR 305.2), and a
+    /// land card in its hand, either face. An effect that stops a land play
+    /// is not read, nor are lands it may play from elsewhere. Past
+    /// [`MAX_DRAW_SCAN_OBJECTS`] cards, or out of time, it is taken to: the
+    /// stand-down direction.
+    fn can_play_land(&self) -> bool {
+        let ctx = self.ctx;
+        *self.land_play.get_or_init(|| {
+            let state = ctx.state;
+            if !is_turn_player(state, ctx.ai_player) || state.phase > Phase::PostCombatMain {
+                return false;
+            }
+            let Some(player) = state.players.iter().find(|p| p.id == ctx.ai_player) else {
+                return false;
+            };
+            let played = if state.format_config.topology().has_shared_team_turns() {
+                player.lands_played_this_turn
+            } else {
+                state.lands_played_this_turn
+            };
+            let allowed = state
+                .max_lands_per_turn
+                .saturating_add(additional_land_drops(state, ctx.ai_player));
+            if played >= allowed {
+                return false;
+            }
+            player.hand.iter().enumerate().any(|(scanned, id)| {
+                scanned >= MAX_DRAW_SCAN_OBJECTS
+                    || ctx.deadline_expired()
+                    || state.objects.get(id).is_some_and(|card| {
+                        card.card_types.core_types.contains(&CoreType::Land)
+                            || card.back_face.as_ref().is_some_and(|face| {
+                                face.card_types.core_types.contains(&CoreType::Land)
+                            })
+                    })
+            })
+        })
+    }
 }
 
 /// Whether a triggered ability of the AI's, on `source`, can still trigger
-/// later in its own turn: not one that triggers only during an opponent's
-/// turn, not a step or phase trigger whose step has passed (CR 500.1 order),
-/// not a combat-damage trigger once combat damage is over (CR 510.2), and an
-/// attack trigger (CR 508.3a) only while a creature can still be declared
-/// as an attacker this turn ([`AttackWindow`]): `source` itself for
-/// "whenever this creature attacks", else any creature of the AI's.
+/// later in its own turn: not one scoped to another player's turn
+/// ([`phase_trigger_scoped_to_turn_of`]), not a step or phase trigger whose
+/// step has passed (CR 500.1 order), and an attack, combat-damage or
+/// land-play trigger only while what sets it off is still to come
+/// ([`event_trigger_can_fire_later`]).
 fn trigger_can_fire_later_this_turn(
     ctx: &PolicyContext<'_>,
     source: ObjectId,
     trigger: &TriggerDefinition,
-    attacks: &AttackWindow<'_, '_>,
+    later: &LaterThisTurn<'_, '_>,
 ) -> bool {
-    if matches!(
-        trigger.constraint,
-        Some(TriggerConstraint::OnlyDuringOpponentsTurn)
-    ) {
+    if !phase_trigger_scoped_to_turn_of(ctx.state, trigger, ctx.ai_player, ctx.state.active_player)
+    {
         return false;
     }
     if let Some(step) = trigger.phase {
         return step > ctx.state.phase;
     }
-    combat_trigger_can_fire_later(ctx, source, trigger, attacks).unwrap_or(true)
+    event_trigger_can_fire_later(ctx, source, trigger, later).unwrap_or(true)
 }
 
-/// Whether an attack trigger (CR 508.3a) or a combat-damage trigger (CR
-/// 510.3a) on `source` can still trigger later this turn: an attack trigger
-/// only while a creature can still be declared as an attacker this turn
-/// ([`AttackWindow`]), `source` itself for "whenever this creature attacks",
-/// else any creature of the AI's; a combat-damage trigger until combat
-/// damage is over (CR 510.2). `None` for any other trigger.
-fn combat_trigger_can_fire_later(
+/// Whether a trigger on `source` set off by an attack, by combat damage or by
+/// a land play can still trigger later this turn ([`LaterThisTurn`]). `None`
+/// for any other trigger.
+///
+/// * CR 508.3a + CR 508.3d: an attack trigger, while a creature can still be
+///   declared as an attacker: `source` itself for "whenever this creature
+///   attacks", else any creature of the AI's.
+/// * CR 508.3f + CR 509.3g: "attack and aren't blocked", while blockers are
+///   still to be declared: a creature can still attack, or creatures attack
+///   and the declare blockers step is ahead.
+/// * CR 510.2: a combat-damage trigger, until combat damage is over. CR
+///   506.2 + CR 510.1d: one that needs `source` itself to deal the damage,
+///   on a creature of a player whose turn it isn't, can be set off only as
+///   that creature blocks, dealing damage to an attacking creature: so only
+///   while an attack is to come or under way, and not when the damage must
+///   be dealt to a player, planeswalker or battle.
+/// * CR 305.1: a land-play trigger, while the AI can still play a land.
+fn event_trigger_can_fire_later(
     ctx: &PolicyContext<'_>,
     source: ObjectId,
     trigger: &TriggerDefinition,
-    attacks: &AttackWindow<'_, '_>,
+    later: &LaterThisTurn<'_, '_>,
 ) -> Option<bool> {
-    if matches!(
-        trigger.mode,
-        TriggerMode::Attacks | TriggerMode::AttackersDeclared
-    ) {
-        return Some(
-            if trigger.mode == TriggerMode::Attacks
-                && matches!(trigger.valid_card, Some(TargetFilter::SelfRef))
-            {
-                attacks.can_attack(source)
-            } else {
-                attacks.any_can_attack()
-            },
-        );
-    }
-    let combat_damage = matches!(
-        trigger.mode,
+    match trigger.mode {
+        TriggerMode::Attacks if matches!(trigger.valid_card, Some(TargetFilter::SelfRef)) => {
+            Some(later.can_attack(source))
+        }
+        TriggerMode::Attacks | TriggerMode::AttackersDeclared | TriggerMode::YouAttack => {
+            Some(later.any_can_attack())
+        }
+        TriggerMode::YouAttackUnblocked => Some(
+            later.any_can_attack()
+                || (ctx.state.phase < Phase::DeclareBlockers && later.attacking_now()),
+        ),
         TriggerMode::DamageDone | TriggerMode::DamageDoneOnce
-    ) && trigger.damage_kind == DamageKindFilter::CombatOnly;
-    combat_damage.then_some(ctx.state.phase <= Phase::CombatDamage)
+            if trigger.damage_kind == DamageKindFilter::CombatOnly =>
+        {
+            if ctx.state.phase > Phase::CombatDamage {
+                return Some(false);
+            }
+            let blocks_only = matches!(trigger.valid_source, Some(TargetFilter::SelfRef))
+                && ctx
+                    .state
+                    .objects
+                    .get(&source)
+                    .is_some_and(|obj| !is_turn_player(ctx.state, obj.controller));
+            Some(
+                !blocks_only
+                    || ((later.any_can_attack() || later.attacking_now())
+                        && trigger
+                            .valid_target
+                            .as_ref()
+                            .is_none_or(may_be_an_attacking_creature)),
+            )
+        }
+        TriggerMode::LandPlayed => Some(later.can_play_land()),
+        _ => None,
+    }
+}
+
+/// Whether a combat-damage trigger's recipient filter may name an attacking
+/// creature: not one naming only players (CR 102.1), nor only planeswalkers
+/// or battles. Any other filter may, the stand-down direction.
+fn may_be_an_attacking_creature(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Or { filters } => filters.iter().any(may_be_an_attacking_creature),
+        TargetFilter::Typed(typed) if !typed.type_filters.is_empty() => {
+            !typed.type_filters.iter().all(|type_filter| {
+                matches!(type_filter, TypeFilter::Planeswalker | TypeFilter::Battle)
+            })
+        }
+        other => !other.is_player_scope(),
+    }
 }
 
 #[cfg(test)]
@@ -6651,7 +6757,7 @@ mod tests {
         assert_eq!(verdict("Giant Growth"), "tutor_hold_for_next_draw");
     }
 
-    /// CR 508.3a + CR 603.2: an opponent's Curse of Verbosity on themself
+    /// CR 508.3b + CR 603.2: an opponent's Curse of Verbosity on themself
     /// makes each opponent attacking them draw (its trigger, on an
     /// enchantment of theirs attached to them). In the AI's precombat main
     /// phase with a creature that can attack, the AI may draw the tutored
@@ -6702,5 +6808,242 @@ mod tests {
             verdict(Phase::PreCombatMain, false),
             "tutor_hold_for_next_draw"
         );
+    }
+
+    /// CR 305.7 + CR 514.2: Graven Cairns made Islands until end of turn have
+    /// only the Island's mana ability now, so the board passes the hold's
+    /// filter-land read, and Mystical Tutor is paid from one of them. In the
+    /// window, after this turn's cleanup, they are filter lands again, and the
+    /// engine's read of the tutor there would try paying it through them,
+    /// past the hold's charge. So the window's board is read again before the
+    /// engine is asked: the tutor is cast now, and the engine makes no more
+    /// copies than the hold charged.
+    #[test]
+    fn a_filter_ability_returning_at_cleanup_is_read_before_the_window() {
+        use engine::game::perf_counters::take_cost_snapshot;
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::ability::{BasicLandType, ContinuousModification, Duration};
+        use engine::types::mana::ManaColor;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..12 {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        }
+        let cairns: Vec<ObjectId> = (0..4)
+            .map(|_| scenario.add_real_card(P0, "Graven Cairns", Zone::Battlefield, db))
+            .collect();
+        let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        for &land in &cairns {
+            state.add_transient_continuous_effect(
+                land,
+                P0,
+                Duration::UntilEndOfTurn,
+                TargetFilter::SpecificObject { id: land },
+                vec![ContinuousModification::SetBasicLandType {
+                    land_type: BasicLandType::Island,
+                }],
+                None,
+            );
+        }
+        engine::game::layers::flush_layers(&mut state);
+        assert!(
+            !controls_mana_paid_mana_ability(&state, P0),
+            "reach guard: as Islands the lands have no filter ability now"
+        );
+        assert!(
+            can_cast_object_now(&state, P0, tutor),
+            "reach guard: an Island pays for the tutor now"
+        );
+        let mut after_cleanup = state.clone();
+        assert!(end_this_turn(&mut after_cleanup));
+        assert!(
+            controls_mana_paid_mana_ability(&after_cleanup, P0),
+            "reach guard: after cleanup the filter abilities are back"
+        );
+        after_cleanup.phase = Phase::End;
+        let unbounded_before = take_cost_snapshot().state_copies;
+        let _ = can_cast_object_now(&after_cleanup, P0, tutor);
+        let unbounded = take_cost_snapshot().state_copies - unbounded_before;
+        assert!(
+            unbounded > u64::from(MAX_TUTOR_STATE_CLONES),
+            "reach guard: the engine's read after cleanup copies the state {unbounded} times"
+        );
+
+        let charged_before = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get);
+        let made_before = take_cost_snapshot().state_copies;
+        let kind = tutor_verdict_kind(&state, tutor);
+        let made = take_cost_snapshot().state_copies - made_before;
+        let charged =
+            super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get) - charged_before;
+        assert_eq!(kind, "tutor_score");
+        assert!(made <= u64::from(charged), "{made} made, {charged} charged");
+        assert!(made < unbounded);
+    }
+
+    /// CR 508.3d + CR 508.3f + CR 603.2: an opponent's Coveted Jewel ("one or
+    /// more creatures an opponent controls attack you and aren't blocked,
+    /// that player draws three cards") or Firemane Commando ("another player
+    /// attacks with two or more creatures, they draw a card") makes the AI
+    /// draw when it attacks. In the AI's precombat main phase with a creature
+    /// that can attack, Mystical Tutor is cast now; after combat or with no
+    /// creature to attack with, it is held. A trigger the engine scopes to
+    /// its controller's own turn can't fire in the AI's, so it holds too.
+    #[test]
+    fn an_opponents_you_attack_draw_trigger_releases_the_hold() {
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::ability::TriggerConstraint;
+        use engine::types::mana::ManaColor;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |card: &str, phase: Phase, attacker: bool, own_turn_only: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(phase);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let source = scenario.add_real_card(P1, card, Zone::Battlefield, db);
+            let bear = attacker.then(|| scenario.add_creature(P0, "Bear", 2, 2).id());
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            let obj = state.objects.get_mut(&source).unwrap();
+            assert!(
+                obj.trigger_definitions
+                    .iter_unchecked()
+                    .any(|entry| matches!(
+                        entry.definition.mode,
+                        TriggerMode::YouAttack | TriggerMode::YouAttackUnblocked
+                    )),
+                "reach guard: {card} has an attack trigger"
+            );
+            if own_turn_only {
+                for entry in std::sync::Arc::make_mut(&mut obj.trigger_definitions.0) {
+                    entry.definition.constraint = Some(TriggerConstraint::OnlyDuringYourTurn);
+                }
+            }
+            if let Some(bear) = bear {
+                assert_eq!(
+                    attacker_declaration_pending_for(&state, bear),
+                    phase == Phase::PreCombatMain,
+                    "reach guard: the creature can attack only before combat"
+                );
+            }
+            tutor_verdict_kind(&state, tutor)
+        };
+        for card in ["Coveted Jewel", "Firemane Commando"] {
+            assert_eq!(
+                verdict(card, Phase::PreCombatMain, true, false),
+                "tutor_score",
+                "{card}"
+            );
+            assert_eq!(
+                verdict(card, Phase::PostCombatMain, true, false),
+                "tutor_hold_for_next_draw",
+                "{card}"
+            );
+            assert_eq!(
+                verdict(card, Phase::PreCombatMain, false, false),
+                "tutor_hold_for_next_draw",
+                "{card}"
+            );
+            assert_eq!(
+                verdict(card, Phase::PreCombatMain, true, true),
+                "tutor_hold_for_next_draw",
+                "{card}"
+            );
+        }
+    }
+
+    /// CR 510.1d + CR 603.2: an opponent's Diviner Spirit ("deals combat
+    /// damage to a player, each player draws that many cards") can deal
+    /// combat damage in the AI's turn only by blocking, and then only to an
+    /// attacking creature, so its trigger can't make the AI draw this turn:
+    /// Mystical Tutor is held beside a creature of the AI's that can attack.
+    /// The same trigger set off by combat damage to anything could fire as
+    /// it blocks, so it releases the hold while the AI can attack.
+    #[test]
+    fn an_opponents_creature_dealing_combat_damage_to_a_player_holds_in_the_ais_turn() {
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |any_recipient: bool, attacker: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let spirit = scenario.add_real_card(P1, "Diviner Spirit", Zone::Battlefield, db);
+            if attacker {
+                scenario.add_creature(P0, "Bear", 2, 2);
+            }
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            let obj = state.objects.get_mut(&spirit).unwrap();
+            for entry in std::sync::Arc::make_mut(&mut obj.trigger_definitions.0) {
+                assert!(
+                    entry.definition.mode == TriggerMode::DamageDone
+                        && matches!(entry.definition.valid_source, Some(TargetFilter::SelfRef))
+                        && matches!(entry.definition.valid_target, Some(TargetFilter::Player)),
+                    "reach guard: its own combat damage to a player"
+                );
+                if any_recipient {
+                    entry.definition.valid_target = None;
+                }
+            }
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(verdict(false, true), "tutor_hold_for_next_draw");
+        assert_eq!(verdict(true, true), "tutor_score");
+        assert_eq!(verdict(true, false), "tutor_hold_for_next_draw");
+    }
+
+    /// CR 305.1 + CR 305.2a + CR 603.2: Horn of Greed ("whenever a player
+    /// plays a land, that player draws a card"), the opponent's or the AI's,
+    /// makes the AI draw this turn when it can still play a land from its
+    /// hand: Mystical Tutor is cast now. With its land play already made, or
+    /// no land in hand, it is held.
+    #[test]
+    fn a_land_play_draw_trigger_releases_the_hold_only_with_a_land_to_play() {
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |horn_owner: PlayerId, land_in_hand: bool, lands_played: u8| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            scenario.add_real_card(horn_owner, "Horn of Greed", Zone::Battlefield, db);
+            if land_in_hand {
+                scenario.add_land_to_hand(P0, "Island");
+            }
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.lands_played_this_turn = lands_played;
+            tutor_verdict_kind(&state, tutor)
+        };
+        for owner in [P1, P0] {
+            assert_eq!(verdict(owner, true, 0), "tutor_score", "{owner:?}");
+            assert_eq!(
+                verdict(owner, true, 1),
+                "tutor_hold_for_next_draw",
+                "{owner:?}"
+            );
+            assert_eq!(
+                verdict(owner, false, 0),
+                "tutor_hold_for_next_draw",
+                "{owner:?}"
+            );
+        }
     }
 }
