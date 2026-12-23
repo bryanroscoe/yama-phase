@@ -24,12 +24,15 @@ use engine::types::ability::{
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::{DelayedTrigger, GameState, WaitingFor};
+use engine::types::game_state::{
+    DelayedTrigger, GameState, StackEntry, StackEntryKind, WaitingFor,
+};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{Keyword, KeywordKind};
 use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::replacements::ReplacementEvent;
 use engine::types::statics::StaticMode;
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
@@ -142,8 +145,8 @@ const MAX_TUTOR_STATE_CLONES: u32 = 4;
 /// How many auto-pay probes [`can_draw_this_turn`] may make.
 const MAX_AUTO_PAY_PROBES: u32 = 16;
 
-/// The most objects, triggers and instructions [`hand_may_be_lost_before`]
-/// reads.
+/// The most objects, triggers and instructions
+/// [`waiting_may_be_disrupted_before`] reads.
 const MAX_HAND_LOSS_SCAN_NODES: usize = 512;
 
 /// Whether casting this tutor now only gives information away: an instant-speed
@@ -183,7 +186,8 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     let Some(turns) = turns_before_next_own_turn(ctx, &clones) else {
         return false;
     };
-    !hand_may_be_lost_before(ctx, &turns) && castable_in_window(ctx, tutor.id, &turns, &clones)
+    !waiting_may_be_disrupted_before(ctx, &turns)
+        && castable_in_window(ctx, tutor.id, &turns, &clones)
 }
 
 /// CR 103.1 + CR 500.7 + CR 500.11: the players whose turns come before the
@@ -257,16 +261,20 @@ fn castable_in_window(
     can_cast_object_now(&window, ctx.ai_player, tutor)
 }
 
-/// Whether the AI's hand may be taken before the window the hold waits for,
-/// the end step of the last of `turns`: by a spell or ability on the stack,
-/// a delayed trigger that may trigger before the AI's next turn
-/// ([`delayed_may_trigger_before_next_own_turn`]), or a trigger at the
-/// beginning of a step (CR 603.2b) still ahead this turn or in one of
-/// `turns` ([`step_trigger_turns_before`]), whose effects discard (CR
-/// 701.9a) or move cards out of the AI's hand ([`effect_takes_hand_of`]).
-/// Past [`MAX_HAND_LOSS_SCAN_NODES`] read, or out of time, the hand is taken
+/// Whether waiting may cost the tutor before the window the hold waits for,
+/// the end step of the last of `turns`:
+/// * the AI's hand may be taken by a spell or ability on the stack, a
+///   delayed trigger that may trigger before the AI's next turn
+///   ([`delayed_may_trigger_before_next_own_turn`]), or a trigger at the
+///   beginning of a step (CR 603.2b) still ahead this turn or in one of
+///   `turns` ([`step_trigger_turns_before`]), whose effects discard (CR
+///   701.9a) or move cards out of the AI's hand ([`effect_takes_hand_of`]);
+/// * a permanent spell on the stack may, once it resolves, disrupt the
+///   later search or cast ([`permanent_spell_disrupts_tutoring`]).
+///
+/// Past [`MAX_HAND_LOSS_SCAN_NODES`] read, or out of time, the wait is taken
 /// to be at risk: the stand-down direction.
-fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool {
+fn waiting_may_be_disrupted_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool {
     let ai = ctx.ai_player;
     let read = std::cell::Cell::new(0usize);
     let past_scan_limit = || {
@@ -341,11 +349,11 @@ fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool 
             }
             false
         };
-    let on_stack = ctx
-        .state
-        .stack
-        .iter()
-        .any(|entry| entry.ability().is_some_and(resolved_takes_hand));
+    let on_stack = ctx.state.stack.iter().any(|entry| {
+        past_scan_limit()
+            || entry.ability().is_some_and(resolved_takes_hand)
+            || permanent_spell_disrupts_tutoring(ctx, entry, &past_scan_limit)
+    });
     if on_stack {
         return true;
     }
@@ -378,6 +386,57 @@ fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool 
                         .any(|active| definition_takes_hand(ability, object.controller, active))
                 })
         })
+}
+
+/// CR 608.3 + CR 701.23a + CR 601.3: whether `entry` is a permanent spell
+/// that, once it resolves onto the battlefield, may disrupt the tutor's
+/// search or its cast at the window: a static that forbids, narrows or
+/// takes over a search, a replacement on a card a search finds, or a static
+/// that forbids or limits casting. Read whoever controls the spell, the
+/// stand-down direction. Each static and replacement read counts toward
+/// `past_scan_limit`.
+fn permanent_spell_disrupts_tutoring(
+    ctx: &PolicyContext<'_>,
+    entry: &StackEntry,
+    past_scan_limit: &impl Fn() -> bool,
+) -> bool {
+    if !matches!(entry.kind, StackEntryKind::Spell { .. }) {
+        return false;
+    }
+    let Some(spell) = ctx.state.objects.get(&entry.id) else {
+        return false;
+    };
+    if !spell
+        .card_types
+        .core_types
+        .iter()
+        .any(|core_type| core_type.is_permanent_type())
+    {
+        return false;
+    }
+    let static_disrupts = |definition: &StaticDefinition| {
+        past_scan_limit()
+            || matches!(
+                definition.mode,
+                StaticMode::CantSearchLibrary { .. }
+                    | StaticMode::RestrictLibrarySearchToTop { .. }
+                    | StaticMode::ControlPlayersDuringOwnLibrarySearch { .. }
+                    | StaticMode::CantBeCast { .. }
+                    | StaticMode::CantCastFrom { .. }
+                    | StaticMode::CantCastDuring { .. }
+                    | StaticMode::PerTurnCastLimit { .. }
+            )
+    };
+    spell
+        .static_definitions
+        .iter_unchecked()
+        .any(static_disrupts)
+        || spell
+            .replacement_definitions
+            .iter_unchecked()
+            .any(|replacement| {
+                past_scan_limit() || replacement.event == ReplacementEvent::SearchFound
+            })
 }
 
 /// CR 603.2b: the active players of the turns before the AI's next one in
@@ -3033,6 +3092,54 @@ mod tests {
             verdict(Some("Birgi, God of Storytelling")),
             PolicyVerdict::Reject { .. }
         ));
+    }
+
+    /// CR 608.3 + CR 701.23a: Opposition Agent ("You control your opponents
+    /// while they're searching their libraries. While an opponent is
+    /// searching their library, they exile each card they find.") flashed
+    /// in by the opponent would take over the search once it resolves, so
+    /// Mystical Tutor is cast in response rather than held; with Memnite on
+    /// the stack instead, nothing changes the later search, and it is held.
+    #[test]
+    fn a_pending_search_disruption_releases_the_tutor_hold() {
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::{StackEntry, StackEntryKind};
+        use engine::types::mana::ManaColor;
+        use engine::types::phase::Phase;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |pending: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let spell = scenario.add_real_card(P1, pending, Zone::Hand, db);
+            let mut state = scenario.build().state().clone();
+            state.players[1].hand.retain(|id| *id != spell);
+            let object = state.objects.get_mut(&spell).unwrap();
+            object.zone = Zone::Stack;
+            let card_id = object.card_id;
+            state.stack.push_back(StackEntry {
+                id: spell,
+                source_id: spell,
+                controller: P1,
+                kind: StackEntryKind::Spell {
+                    card_id,
+                    ability: None,
+                    casting_variant: Default::default(),
+                    actual_mana_spent: 0,
+                },
+            });
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(
+            verdict("Opposition Agent"),
+            PolicyVerdict::Score { .. }
+        ));
+        assert!(matches!(verdict("Memnite"), PolicyVerdict::Reject { .. }));
     }
 
     /// CR 601.2i + CR 603.2: the tutor is the turn's first spell, so a

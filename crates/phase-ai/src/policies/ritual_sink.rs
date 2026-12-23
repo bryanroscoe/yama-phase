@@ -2794,6 +2794,8 @@ impl<'a> OwnTokenTriggers<'a> {
 /// * its entering sets off one of the AI's triggers (CR 603.6a);
 /// * it is sacrificed to its own mana ability (a Treasure, CR 111.10a), and
 ///   that sets off one of the AI's triggers (CR 603.10a + CR 701.21a);
+/// * it lowers the cost of a spell the AI may cast
+///   ([`token_lowers_a_spell_cost`]);
 /// * a static of the AI's counts it ([`entering_token_changes_own_permanents`]).
 ///
 /// A trigger's filter is read only by its types and controller and taken to
@@ -2818,10 +2820,67 @@ fn mana_token_pays_off(
     if ctx.deadline_expired() {
         return None;
     }
-    if sets_off_a_trigger {
+    if sets_off_a_trigger || token_lowers_a_spell_cost(ctx, &token)? {
         return Some(true);
     }
     entering_token_changes_own_permanents(ctx, &token, clones)
+}
+
+/// CR 601.2f + CR 702.41a: whether a mana token of `token`'s type line under
+/// the AI's control lowers the cost of a spell the AI may cast: the spell's
+/// affinity for a type the token has, or a cost reduction that counts
+/// objects the token is among, on that spell or on a permanent the AI
+/// controls. A count's filter is read as [`filter_may_admit_own_token`]
+/// reads it. `None` out of time or past [`MAX_SINK_SCAN_OBJECTS`] spells.
+fn token_lowers_a_spell_cost(ctx: &PolicyContext<'_>, token: &CardFace) -> Option<bool> {
+    let counts_the_token = |definition: &StaticDefinition| match &definition.mode {
+        StaticMode::ModifyCost {
+            mode: CostModifyMode::Reduce,
+            dynamic_count: Some(QuantityRef::ObjectCount { filter }),
+            ..
+        } => filter_may_admit_own_token(filter, token),
+        _ => false,
+    };
+    let spells = spell_objects_available_to_cast(ctx.state, ctx.ai_player);
+    if spells.len() > MAX_SINK_SCAN_OBJECTS {
+        return None;
+    }
+    for spell in spells.iter().filter_map(|id| ctx.state.objects.get(id)) {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        let affinity = spell.keywords.iter().any(|keyword| {
+            matches!(keyword, Keyword::Affinity(typed)
+                if typed_filter_may_admit_own_token(typed, token))
+        });
+        if affinity
+            || spell
+                .static_definitions
+                .iter_unchecked()
+                .any(counts_the_token)
+        {
+            return (!ctx.deadline_expired()).then_some(true);
+        }
+    }
+    for obj in ctx
+        .state
+        .battlefield
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player)
+    {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        if obj
+            .static_definitions
+            .iter_unchecked()
+            .any(counts_the_token)
+        {
+            return (!ctx.deadline_expired()).then_some(true);
+        }
+    }
+    (!ctx.deadline_expired()).then_some(false)
 }
 
 /// CR 111.10a: whether a token of `types` has a predefined mana ability
@@ -2931,13 +2990,7 @@ fn token_face(types: &[String]) -> CardFace {
 fn filter_may_admit_own_token(filter: &TargetFilter, token: &CardFace) -> bool {
     match filter {
         TargetFilter::SelfRef | TargetFilter::SpecificObject { .. } => false,
-        TargetFilter::Typed(typed) => {
-            typed.controller != Some(ControllerRef::Opponent)
-                && typed
-                    .type_filters
-                    .iter()
-                    .all(|type_filter| matches_type_filter_against_face(token, type_filter))
-        }
+        TargetFilter::Typed(typed) => typed_filter_may_admit_own_token(typed, token),
         TargetFilter::Or { filters } => filters
             .iter()
             .any(|inner| filter_may_admit_own_token(inner, token)),
@@ -2946,6 +2999,16 @@ fn filter_may_admit_own_token(filter: &TargetFilter, token: &CardFace) -> bool {
             .all(|inner| filter_may_admit_own_token(inner, token)),
         _ => true,
     }
+}
+
+/// [`filter_may_admit_own_token`] for a typed filter: the token's types must
+/// match and its controller must not be an opponent.
+fn typed_filter_may_admit_own_token(typed: &engine::types::TypedFilter, token: &CardFace) -> bool {
+    typed.controller != Some(ControllerRef::Opponent)
+        && typed
+            .type_filters
+            .iter()
+            .all(|type_filter| matches_type_filter_against_face(token, type_filter))
 }
 
 /// Whether every branch `trigger` may take (CR 608.2c + CR 700.2: its
@@ -17096,6 +17159,51 @@ mod tests {
             verdict_offering(&state, ritual, &offers),
             "ritual_no_sink",
             3,
+        );
+    }
+
+    /// CR 601.2f + CR 702.41a: a Treasure lowers by one the cost of Myr
+    /// Enforcer ("Affinity for artifacts") in hand, or of each spell under a
+    /// permanent whose cost reduction counts artifacts, so the Treasure is
+    /// more than its mana and the sinkless ritual's cast pays off. Beside a
+    /// spell of the same cost with no such reduction, the Treasure is only
+    /// mana the passes did not count, and the ritual is left unassessed.
+    #[test]
+    fn a_treasure_that_lowers_a_spell_cost_pays_off_a_sinkless_ritual() {
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |stage: &dyn Fn(&mut GameScenario)| {
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                add_treasure_maker(scenario);
+                stage(scenario);
+                Vec::new()
+            });
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(
+            verdict(&|scenario| {
+                scenario.add_real_card(P0, "Myr Enforcer", Zone::Hand, db);
+            }),
+            "ritual_sink_cast_payoff",
+        );
+        assert_neutral(
+            verdict(&|scenario| {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Foundry",
+                    "Spells you cast cost {1} less to cast for each artifact you control.",
+                );
+            }),
+            "ritual_sink_cast_payoff",
+        );
+        assert_neutral(
+            verdict(&|scenario| {
+                scenario
+                    .add_creature_to_hand_from_oracle(P0, "Plain Enforcer", 7, 7, "")
+                    .with_mana_cost(cost(7, Vec::new()));
+            }),
+            "ritual_sink_unassessed",
         );
     }
 
