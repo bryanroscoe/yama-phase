@@ -50,7 +50,7 @@ use super::ritual_sink::{
     activation_mana_cost, activation_mana_payable_now, cast_trigger_matches,
     delayed_event_triggers, is_cast_trigger_mode, own_cast_triggers_on, own_face_alternative_casts,
     sacrifices_a_source_the_ai_does_not_control, spell_cost_now, sum_mana_costs, too_large_to_scan,
-    CloneBudget, ProbeBudget, SourcedTrigger,
+    CastTriggerReach, CloneBudget, ProbeBudget, SourcedTrigger,
 };
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
@@ -177,8 +177,10 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     }
     let clones = CloneBudget::new(MAX_TUTOR_STATE_CLONES);
     // CR 603.2 + CR 702.108a: a cast trigger of the AI's that does more than
-    // make mana, or prowess, pays off casting the tutor now.
-    if own_cast_triggers_on(ctx, tutor, &clones).is_none_or(|payoffs| payoffs.beyond_mana)
+    // make mana, or prowess, pays off casting the tutor now, whether on the
+    // battlefield, in the command zone or delayed (CR 114.4 + CR 603.7a).
+    if own_cast_triggers_on(ctx, tutor, CastTriggerReach::OffBattlefieldToo, &clones)
+        .is_none_or(|payoffs| payoffs.beyond_mana)
         || can_draw_this_turn(ctx, tutor, &clones)
     {
         return false;
@@ -3091,6 +3093,98 @@ mod tests {
         assert!(matches!(
             verdict(Some("Birgi, God of Storytelling")),
             PolicyVerdict::Reject { .. }
+        ));
+    }
+
+    /// CR 114.4 + CR 603.7a: an emblem's "whenever you cast a spell" damage
+    /// trigger, or a delayed trigger of the AI's that deals the same damage,
+    /// fires on Mystical Tutor's cast, so the tutor is cast now rather than
+    /// held. An emblem whose trigger only adds mana, or fires only on
+    /// creature spells, and a card in the command zone that is no emblem and
+    /// whose trigger functions only on the battlefield, leave it held; so
+    /// does a delayed trigger that only adds mana.
+    #[test]
+    fn an_emblem_or_delayed_cast_trigger_releases_the_tutor_hold() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::ability::DelayedTriggerCondition;
+        use engine::types::mana::ManaColor;
+        use engine::types::phase::Phase;
+
+        #[derive(Clone, Copy)]
+        enum Place {
+            Emblem,
+            CommandZoneCard,
+            Delayed,
+        }
+        const DAMAGE: &str = "Whenever you cast a spell, Payoff deals 5 damage to any target.";
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |oracle: &str, place: Place| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let payoff = scenario
+                .add_enchantment_from_oracle(P0, "Payoff", oracle)
+                .id();
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            let trigger = state.objects[&payoff]
+                .trigger_definitions
+                .get(0)
+                .expect("reach guard: the trigger parses")
+                .definition
+                .clone();
+            match place {
+                Place::Emblem | Place::CommandZoneCard => {
+                    state.battlefield.retain(|id| *id != payoff);
+                    state.command_zone.push_back(payoff);
+                    let obj = state.objects.get_mut(&payoff).unwrap();
+                    obj.zone = Zone::Command;
+                    obj.is_emblem = matches!(place, Place::Emblem);
+                }
+                Place::Delayed => {
+                    let execute = trigger.execute.as_deref().unwrap().clone();
+                    let resolved =
+                        engine::game::ability_utils::build_resolved_from_def(&execute, payoff, P0);
+                    state.delayed_triggers.push(DelayedTrigger::new(
+                        DelayedTriggerCondition::WheneverEvent {
+                            trigger: Box::new(trigger),
+                            expiry: Default::default(),
+                        },
+                        Box::new(resolved),
+                        P0,
+                        payoff,
+                        false,
+                    ));
+                    state
+                        .objects
+                        .get_mut(&payoff)
+                        .unwrap()
+                        .trigger_definitions
+                        .clear();
+                }
+            }
+            tutor_verdict(&state, tutor)
+        };
+        let held = |oracle: &str, place: Place| {
+            matches!(verdict(oracle, place), PolicyVerdict::Reject { .. })
+        };
+        assert!(matches!(
+            verdict(DAMAGE, Place::Emblem),
+            PolicyVerdict::Score { .. }
+        ));
+        assert!(matches!(
+            verdict(DAMAGE, Place::Delayed),
+            PolicyVerdict::Score { .. }
+        ));
+        assert!(held(DAMAGE, Place::CommandZoneCard));
+        assert!(held("Whenever you cast a spell, add {R}.", Place::Emblem));
+        assert!(held("Whenever you cast a spell, add {R}.", Place::Delayed));
+        assert!(held(
+            "Whenever you cast a creature spell, Payoff deals 5 damage to any target.",
+            Place::Emblem
         ));
     }
 

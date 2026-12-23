@@ -1784,13 +1784,13 @@ impl RitualCast {
     }
 
     /// [`own_cast_triggers_on`] for the ritual, read once in the assessment,
-    /// for every pass and step 9 alike; `None` out of time.
+    /// for every pass and step 9 alike; `None` out of time. Its payoffs off
+    /// the battlefield are read before ([`off_battlefield_cast_payoffs`]).
     fn cast_trigger_payoffs(&self, ctx: &PolicyContext<'_>) -> Option<CastTriggerPayoffs> {
         *self.cast_triggers.get_or_init(|| {
-            ctx.state
-                .objects
-                .get(&self.id)
-                .and_then(|spell| own_cast_triggers_on(ctx, spell, &self.clones))
+            ctx.state.objects.get(&self.id).and_then(|spell| {
+                own_cast_triggers_on(ctx, spell, CastTriggerReach::Battlefield, &self.clones)
+            })
         })
     }
 
@@ -2662,8 +2662,18 @@ fn assess_sinks_in(
     RitualAssessment::Unneeded { reach }
 }
 
-/// What the cast triggers of permanents the AI controls make of a spell's
-/// cast ([`own_cast_triggers_on`]).
+/// Which of the AI's cast triggers [`own_cast_triggers_on`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CastTriggerReach {
+    /// Those of permanents it controls.
+    Battlefield,
+    /// Those, its triggers that function in the command zone (CR 114.4 +
+    /// CR 113.6b) and its delayed triggers (CR 603.7a).
+    OffBattlefieldToo,
+}
+
+/// What the AI's cast triggers make of a spell's cast
+/// ([`own_cast_triggers_on`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct CastTriggerPayoffs {
     /// Prowess, or a cast trigger the spell sets off that pays off more than
@@ -2674,19 +2684,25 @@ pub(super) struct CastTriggerPayoffs {
     uncounted_mana: bool,
 }
 
-/// CR 603.2 + CR 106.4 + CR 111.10a: what the cast triggers of permanents
-/// the AI controls make of its cast of `spell`. A trigger `spell` sets off
+/// CR 603.2 + CR 106.4 + CR 111.10a: what the AI's cast triggers `reach`
+/// names make of its cast of `spell`. A trigger `spell` sets off
 /// ([`cast_trigger_matches`]) that only adds mana, or only makes tokens
 /// whose abilities are all mana abilities (a Treasure) and that are nothing
 /// more to the AI than their mana ([`mana_token_pays_off`]), only makes
 /// mana; any other, or prowess, pays off more. Each token's types are
-/// weighed once, however many triggers make it. `None` out of time or when
-/// a token could not be weighed within `clones`.
+/// weighed once, however many triggers make it. `None` out of time, when a
+/// token could not be weighed within `clones`, or past
+/// [`MAX_SINK_SCAN_OBJECTS`] objects in the command zone or delayed
+/// triggers off the battlefield.
 pub(super) fn own_cast_triggers_on(
     ctx: &PolicyContext<'_>,
     spell: &GameObject,
+    reach: CastTriggerReach,
     clones: &CloneBudget,
 ) -> Option<CastTriggerPayoffs> {
+    if reach == CastTriggerReach::OffBattlefieldToo && off_battlefield_scan_too_large(ctx.state) {
+        return None;
+    }
     let token_triggers = OwnTokenTriggers::read(ctx)?;
     let token_answers: RefCell<HashMap<Vec<String>, bool>> = RefCell::new(HashMap::new());
     let unweighed = Cell::new(false);
@@ -2703,28 +2719,59 @@ pub(super) fn own_cast_triggers_on(
         answer
     };
     let mut payoffs = CastTriggerPayoffs::default();
-    for obj in ctx
-        .state
-        .battlefield
-        .iter()
-        .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|obj| obj.controller == ctx.ai_player)
-    {
+    let mut count = |only_mana: bool| {
+        if only_mana {
+            payoffs.uncounted_mana = true;
+        } else {
+            payoffs.beyond_mana = true;
+        }
+    };
+    let own = |obj: &&GameObject| obj.controller == ctx.ai_player;
+    let object = |id: &ObjectId| ctx.state.objects.get(id);
+    for obj in ctx.state.battlefield.iter().filter_map(object).filter(own) {
         if ctx.deadline_expired() {
             return None;
         }
-        payoffs.beyond_mana |= has_prowess_parts(&obj.keywords);
+        if has_prowess_parts(&obj.keywords) {
+            count(false);
+        }
         for entry in obj.trigger_definitions.iter_unchecked() {
             if ctx.deadline_expired() {
                 return None;
             }
-            if !cast_trigger_matches(ctx, SourcedTrigger::on(obj, entry), spell, None) {
+            if cast_trigger_matches(ctx, SourcedTrigger::on(obj, entry), spell, None) {
+                count(makes_only_mana(&entry.definition, token_pays_off));
+            }
+        }
+    }
+    if reach == CastTriggerReach::OffBattlefieldToo {
+        // CR 114.4 + CR 113.6b: the command zone's own gate holds for each
+        // of its objects.
+        for obj in ctx.state.command_zone.iter().filter_map(object).filter(own) {
+            for active in active_trigger_definitions(ctx.state, obj) {
+                if ctx.deadline_expired() {
+                    return None;
+                }
+                if cast_trigger_matches(ctx, SourcedTrigger::active(obj, &active), spell, None) {
+                    count(makes_only_mana(active.definition, token_pays_off));
+                }
+            }
+        }
+        // CR 603.7a: a delayed trigger of the AI's waiting for a spell cast.
+        for delayed in &ctx.state.delayed_triggers {
+            if ctx.deadline_expired() {
+                return None;
+            }
+            if delayed.controller != ctx.ai_player {
                 continue;
             }
-            if makes_only_mana(&entry.definition, token_pays_off) {
-                payoffs.uncounted_mana = true;
-            } else {
-                payoffs.beyond_mana = true;
+            let matches = delayed_event_triggers(&delayed.condition).any(|trigger| {
+                let sourced =
+                    SourcedTrigger::detached(delayed.source_id, delayed.controller, trigger);
+                cast_trigger_matches(ctx, sourced, spell, None)
+            });
+            if matches {
+                count(resolution_makes_only_mana(&delayed.ability, token_pays_off));
             }
         }
     }
@@ -3022,26 +3069,60 @@ fn makes_only_mana(
     trigger.execute.as_deref().is_some_and(|ability| {
         collect_scoped_effects(ability, AbilityScope::Potential)
             .into_iter()
-            .all(|effect| match effect {
-                Effect::Mana { .. } => true,
-                Effect::Token {
-                    types,
-                    keywords,
-                    static_abilities,
-                    attach_to,
-                    additional_members,
-                    ..
-                } => {
-                    keywords.is_empty()
-                        && static_abilities.is_empty()
-                        && attach_to.is_none()
-                        && additional_members.is_empty()
-                        && token_is_only_mana_abilities(types)
-                        && !token_pays_off(types)
-                }
-                _ => false,
-            })
+            .all(|effect| effect_makes_only_mana(effect, &token_pays_off))
     })
+}
+
+/// [`makes_only_mana`] for a delayed trigger's ability: `root` and each
+/// instruction after it, otherwise branches included (CR 608.2c). One with a
+/// coin flip's branches, or past [`MAX_STACK_ENTRY_NODES`] instructions, is
+/// taken to do more.
+fn resolution_makes_only_mana(
+    root: &ResolvedAbility,
+    token_pays_off: impl Fn(&[String]) -> bool,
+) -> bool {
+    let mut pending = vec![root];
+    let mut read = 0;
+    while let Some(node) = pending.pop() {
+        read += 1;
+        if read > MAX_STACK_ENTRY_NODES
+            || node.coin_branches.is_some()
+            || !effect_makes_only_mana(&node.effect, &token_pays_off)
+        {
+            return false;
+        }
+        pending.extend(
+            [&node.sub_ability, &node.else_ability]
+                .into_iter()
+                .flatten()
+                .map(|next| &**next),
+        );
+    }
+    true
+}
+
+/// Whether `effect` only adds mana or makes tokens that are nothing but mana
+/// abilities and whose entering `token_pays_off` does not answer for.
+fn effect_makes_only_mana(effect: &Effect, token_pays_off: &impl Fn(&[String]) -> bool) -> bool {
+    match effect {
+        Effect::Mana { .. } => true,
+        Effect::Token {
+            types,
+            keywords,
+            static_abilities,
+            attach_to,
+            additional_members,
+            ..
+        } => {
+            keywords.is_empty()
+                && static_abilities.is_empty()
+                && attach_to.is_none()
+                && additional_members.is_empty()
+                && token_is_only_mana_abilities(types)
+                && !token_pays_off(types)
+        }
+        _ => false,
+    }
 }
 
 /// CR 111.10a + CR 111.10c: a noncreature token whose predefined abilities
@@ -9657,9 +9738,7 @@ fn off_battlefield_cast_payoffs(
     ctx: &PolicyContext<'_>,
     ritual: &GameObject,
 ) -> Option<OffBoardCastPayoffs> {
-    if ctx.state.command_zone.len() > MAX_SINK_SCAN_OBJECTS
-        || ctx.state.delayed_triggers.len() > MAX_SINK_SCAN_OBJECTS
-    {
+    if off_battlefield_scan_too_large(ctx.state) {
         return None;
     }
     let mut payoffs = OffBoardCastPayoffs {
@@ -9701,6 +9780,13 @@ fn off_battlefield_cast_payoffs(
         payoffs.pays_off |= resolution.does_more && delayed.controller == ctx.ai_player;
     }
     (!ctx.deadline_expired()).then_some(payoffs)
+}
+
+/// Whether the command zone or the delayed triggers hold more than
+/// [`MAX_SINK_SCAN_OBJECTS`] to read for cast payoffs off the battlefield.
+fn off_battlefield_scan_too_large(state: &GameState) -> bool {
+    state.command_zone.len() > MAX_SINK_SCAN_OBJECTS
+        || state.delayed_triggers.len() > MAX_SINK_SCAN_OBJECTS
 }
 
 /// CR 114.4 + CR 113.6b: whether `obj`, in the command zone, pays off its
@@ -17267,8 +17353,13 @@ mod tests {
         });
         let payoffs = |expired: bool| {
             in_policy_context(&state, ritual, expired, |ctx| {
-                own_cast_triggers_on(ctx, &state.objects[&ritual], &CloneBudget::new(1))
-                    .map(|p| p.beyond_mana)
+                own_cast_triggers_on(
+                    ctx,
+                    &state.objects[&ritual],
+                    CastTriggerReach::Battlefield,
+                    &CloneBudget::new(1),
+                )
+                .map(|p| p.beyond_mana)
             })
         };
         assert_eq!(payoffs(false), Some(true));
