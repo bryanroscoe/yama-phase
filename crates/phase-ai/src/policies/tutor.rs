@@ -360,18 +360,18 @@ fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool 
         .any(|object| {
             past_scan_limit()
                 || object.trigger_definitions.iter_unchecked().any(|entry| {
+                    // Every trigger read counts, one no turn ahead sets off too.
+                    if past_scan_limit() {
+                        return true;
+                    }
                     let definition = &entry.definition;
                     let (Some(phase), Some(ability)) =
                         (definition.phase, definition.execute.as_deref())
                     else {
-                        return past_scan_limit();
+                        return false;
                     };
-                    step_trigger_turns_before(ctx, definition, object.controller, phase, turns).any(
-                        |active| {
-                            past_scan_limit()
-                                || definition_takes_hand(ability, object.controller, active)
-                        },
-                    )
+                    step_trigger_turns_before(ctx, definition, object.controller, phase, turns)
+                        .any(|active| definition_takes_hand(ability, object.controller, active))
                 })
         })
 }
@@ -2941,6 +2941,55 @@ mod tests {
         assert!(matches!(verdict(450, 0), PolicyVerdict::Reject { .. }));
         assert!(matches!(verdict(0, 100), PolicyVerdict::Reject { .. }));
         assert!(matches!(verdict(450, 100), PolicyVerdict::Score { .. }));
+    }
+
+    /// Every battlefield trigger the hand scan reads counts toward its node
+    /// limit, a step trigger no turn ahead sets off too. A permanent with
+    /// 100 "at the beginning of your upkeep" triggers, read in the AI's main
+    /// phase, fits the limit and the tutor is held; with 600 it passes the
+    /// limit, and the tutor is cast now.
+    #[test]
+    fn skipped_step_triggers_count_toward_the_hand_scan_limit() {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        let verdict = |triggers: usize| {
+            let mut gains = None;
+            let (mut state, tutor) =
+                top_tutor_board_with(Phase::PreCombatMain, P0, false, |scenario| {
+                    gains = Some(
+                        scenario
+                            .add_enchantment_from_oracle(
+                                P0,
+                                "Upkeep Gains",
+                                "At the beginning of your upkeep, you gain 1 life.",
+                            )
+                            .id(),
+                    );
+                });
+            let gains = gains.unwrap();
+            let object = state.objects.get_mut(&gains).unwrap();
+            let entry = object
+                .trigger_definitions
+                .iter_unchecked()
+                .next()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                entry.definition.phase,
+                Some(Phase::Upkeep),
+                "reach guard: a step trigger"
+            );
+            for _ in 1..triggers {
+                object.trigger_definitions.push(entry.clone());
+            }
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(verdict(100), PolicyVerdict::Reject { .. }));
+        assert!(matches!(
+            verdict(MAX_HAND_LOSS_SCAN_NODES + 100),
+            PolicyVerdict::Score { .. }
+        ));
     }
 
     /// CR 601.2i + CR 603.2: the tutor is the turn's first spell, so a

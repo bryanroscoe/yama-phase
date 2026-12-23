@@ -2635,6 +2635,7 @@ fn assess_sinks_in(
     if sinks.is_empty() {
         return match pays_off_casts() {
             None => RitualAssessment::Unassessed,
+            Some(true) if ctx.deadline_expired() => RitualAssessment::Unassessed,
             Some(true) => RitualAssessment::Needed("ritual_sink_cast_payoff"),
             Some(false) if untaps_need_the_ritual(ctx, ritual, pass, &[]) => {
                 RitualAssessment::Needed("ritual_sink_untap_repeat")
@@ -2648,13 +2649,12 @@ fn assess_sinks_in(
     }
     // A storm or prowess payoff makes the cast itself the value, whatever the
     // mana buys.
-    match pays_off_casts() {
-        None => return RitualAssessment::Unassessed,
-        Some(true) => return RitualAssessment::Needed("ritual_sink_cast_payoff"),
-        Some(false) => {}
-    }
-    if ctx.deadline_expired() {
+    let payoff = pays_off_casts();
+    if payoff.is_none() || ctx.deadline_expired() {
         return RitualAssessment::Unassessed;
+    }
+    if payoff == Some(true) {
+        return RitualAssessment::Needed("ritual_sink_cast_payoff");
     }
     RitualAssessment::Unneeded { reach }
 }
@@ -2703,6 +2703,9 @@ fn own_cast_triggers_on(ctx: &PolicyContext<'_>, spell: &GameObject) -> Option<C
         }
         payoffs.beyond_mana |= has_prowess_parts(&obj.keywords);
         for entry in obj.trigger_definitions.iter_unchecked() {
+            if ctx.deadline_expired() {
+                return None;
+            }
             if !cast_trigger_matches(ctx, SourcedTrigger::on(obj, entry), spell, None) {
                 continue;
             }
@@ -2713,7 +2716,7 @@ fn own_cast_triggers_on(ctx: &PolicyContext<'_>, spell: &GameObject) -> Option<C
             }
         }
     }
-    Some(payoffs)
+    (!ctx.deadline_expired()).then_some(payoffs)
 }
 
 /// CR 111.1 + CR 603.6a: the triggers of permanents the AI controls that a
@@ -2729,23 +2732,24 @@ fn own_token_entry_triggers<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'a Trigg
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|obj| obj.controller == ctx.ai_player)
     {
-        if ctx.deadline_expired() {
-            return None;
+        for entry in obj.trigger_definitions.iter_unchecked() {
+            if ctx.deadline_expired() {
+                return None;
+            }
+            let trigger = &entry.definition;
+            let set_off_by_entering = match trigger.mode {
+                TriggerMode::TokenCreated | TriggerMode::TokenCreatedOnce => true,
+                TriggerMode::ChangesZone | TriggerMode::ChangesZoneAll => {
+                    trigger.destination == Some(Zone::Battlefield)
+                }
+                _ => false,
+            };
+            if set_off_by_entering {
+                triggers.push(trigger);
+            }
         }
-        triggers.extend(
-            obj.trigger_definitions
-                .iter_unchecked()
-                .map(|entry| &entry.definition)
-                .filter(|trigger| match trigger.mode {
-                    TriggerMode::TokenCreated | TriggerMode::TokenCreatedOnce => true,
-                    TriggerMode::ChangesZone | TriggerMode::ChangesZoneAll => {
-                        trigger.destination == Some(Zone::Battlefield)
-                    }
-                    _ => false,
-                }),
-        );
     }
-    Some(triggers)
+    (!ctx.deadline_expired()).then_some(triggers)
 }
 
 /// CR 111.1 + CR 603.6a: whether a token of `types` entering under the AI's
@@ -9639,9 +9643,11 @@ pub(super) fn cast_trigger_matches(
     let filter_context = FilterContext::from_source_with_controller(source, controller);
     is_cast_trigger_mode(&definition.mode)
         && caster_named
+        // CR 601.2a + CR 400.11: a copy made outside the game is cast from no
+        // zone; the zone it is in only stages it.
         && definition
             .spell_cast_origin
-            .matches_cast_origin(Some(spell.zone))
+            .matches_cast_origin((!spell.created_outside_game).then_some(spell.zone))
         && definition.valid_card.as_ref().is_none_or(|filter| {
             matches_target_filter(ctx.state, spell.id, filter, &filter_context)
         })
@@ -16908,34 +16914,90 @@ mod tests {
             Vec::new()
         });
         let payoffs = |expired: bool| {
-            let candidate = CandidateAction {
-                action: offer_cast(&state, ritual),
-                metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
-            };
-            let decision = AiDecisionContext {
-                waiting_for: WaitingFor::Priority { player: AI },
-                candidates: Vec::new(),
-            };
-            let config = AiConfig::default();
-            let mut context = AiContext::empty(&config.weights);
-            if expired {
-                context.deadline = engine::util::Deadline::after(0);
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            let ctx = PolicyContext {
-                state: &state,
-                decision: &decision,
-                candidate: &candidate,
-                ai_player: AI,
-                config: &config,
-                context: &context,
-                cast_facts: None,
-                search_depth: crate::policies::context::SearchDepth::Root,
-            };
-            own_cast_triggers_on(&ctx, &state.objects[&ritual]).map(|p| p.beyond_mana)
+            in_policy_context(&state, ritual, expired, |ctx| {
+                own_cast_triggers_on(ctx, &state.objects[&ritual]).map(|p| p.beyond_mana)
+            })
         };
         assert_eq!(payoffs(false), Some(true));
         assert_eq!(payoffs(true), None);
+    }
+
+    /// `read` in the context of casting `ritual` on `state`, `expired`
+    /// putting the verdict out of time.
+    fn in_policy_context<R>(
+        state: &GameState,
+        ritual: ObjectId,
+        expired: bool,
+        read: impl FnOnce(&PolicyContext<'_>) -> R,
+    ) -> R {
+        let candidate = CandidateAction {
+            action: offer_cast(state, ritual),
+            metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+        };
+        let decision = AiDecisionContext {
+            waiting_for: WaitingFor::Priority { player: AI },
+            candidates: Vec::new(),
+        };
+        let config = AiConfig::default();
+        let mut context = AiContext::empty(&config.weights);
+        if expired {
+            context.deadline = engine::util::Deadline::after(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        read(&PolicyContext {
+            state,
+            decision: &decision,
+            candidate: &candidate,
+            ai_player: AI,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: crate::policies::context::SearchDepth::Root,
+        })
+    }
+
+    /// CR 601.2a + CR 400.11: a trigger on casting a spell from exile is set
+    /// off by a spell cast from exile, but not by a copy made outside the
+    /// game that is only staged there, which is cast from no zone.
+    #[test]
+    fn a_copy_made_outside_the_game_is_cast_from_no_zone() {
+        let mut watcher = None;
+        let (mut state, ritual, _) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            watcher = Some(
+                scenario
+                    .add_enchantment_from_oracle(
+                        P0,
+                        "Exile Watcher",
+                        "Whenever you cast a spell from exile, draw a card.",
+                    )
+                    .id(),
+            );
+            Vec::new()
+        });
+        let watcher = watcher.unwrap();
+        state.players[0].hand.retain(|id| *id != ritual);
+        state.exile.push_back(ritual);
+        state.objects.get_mut(&ritual).unwrap().zone = Zone::Exile;
+        let sets_off = |state: &GameState| {
+            in_policy_context(state, ritual, false, |ctx| {
+                let watcher = &state.objects[&watcher];
+                let entry = watcher.trigger_definitions.iter_unchecked().next().unwrap();
+                assert_eq!(
+                    entry.definition.spell_cast_origin,
+                    engine::types::ability::OriginConstraint::Equals(Zone::Exile),
+                    "reach guard: the trigger names exile"
+                );
+                cast_trigger_matches(
+                    ctx,
+                    SourcedTrigger::on(watcher, entry),
+                    &state.objects[&ritual],
+                    None,
+                )
+            })
+        };
+        assert!(sets_off(&state));
+        state.objects.get_mut(&ritual).unwrap().created_outside_game = true;
+        assert!(!sets_off(&state));
     }
 
     /// A token of `types` with no keywords, statics or riders.
