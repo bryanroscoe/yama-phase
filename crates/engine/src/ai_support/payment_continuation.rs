@@ -19,8 +19,8 @@ use crate::types::ability::{
     filter_grammar_any, player_filter_grammar_any, quantity_expr_grammar_any,
     quantity_ref_grammar_any, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
     ContinuousModification, DelayedTriggerCondition, Duration, Effect, FilterGrammarNode,
-    FilterProp, ManaProduction, QuantityExpr, QuantityRef, SacrificeCost, StaticDefinition,
-    TargetFilter,
+    FilterProp, ManaProduction, PlayerFilter, QuantityExpr, QuantityRef, SacrificeCost,
+    StaticDefinition, TargetFilter,
 };
 use crate::types::actions::GameAction;
 use crate::types::card_type::CoreType;
@@ -34,6 +34,7 @@ use crate::types::game_state::{
     WaitingFor,
 };
 use crate::types::identifiers::{CardId, ObjectId, ObjectIncarnationRef};
+use crate::types::keywords::Keyword;
 use crate::types::mana::{ManaCost, ManaCostShard, ManaSourceOutput, ManaSourcePenalty, ManaType};
 use crate::types::player::PlayerId;
 use crate::types::statics::{
@@ -173,6 +174,9 @@ pub struct PaymentContinuationWitnessCounters {
     pub root_applies: usize,
     pub continuation_applies: usize,
     pub total_attempts: usize,
+    /// Whether the search skipped branches no payment needs: mana that pays
+    /// nothing owed, and a payment short of the useful mana left.
+    pub pruned: bool,
 }
 
 /// Classify the current payment carrier without guessing cross-carrier state.
@@ -852,6 +856,10 @@ fn witness_payment_continuations_inner(
         };
 
     let pruning = PaymentPruning::capture(state, &root);
+    #[cfg(feature = "test-support")]
+    if let Some(counters) = &mut counters {
+        counters.pruned = pruning.is_some();
+    }
     // An AI decision defers the lane of a root whose source can never help pay
     // (a dead source): once another lane is certified, replaying that lane's
     // path from the deferred root's own successor certifies it in a few
@@ -2000,7 +2008,8 @@ impl PaymentPruning {
         }
         if mana_observed_or_replaced(state)
             || crate::game::mana_payment::has_unspent_mana_continuous_effects(state)
-            || continuous_effects_read_tap_state(state)
+            || continuous_effects_read_tap_or_pool(state)
+            || commit_costs_read_tap_or_pool(pending)
         {
             return None;
         }
@@ -2238,41 +2247,719 @@ fn mana_observed_or_replaced(state: &GameState) -> bool {
             })
 }
 
-/// CR 110.5a + CR 611.2b + CR 611.3a: whether a continuous effect or a static
-/// ability could change as a permanent becomes tapped: one with a condition
-/// (conditions aren't inspected, so any one counts), an effect lasting until a
-/// tap or mana event, or one with a filter or value that reads tapped status
-/// in its affected objects, its mode, or its modifications.
-fn continuous_effects_read_tap_state(state: &GameState) -> bool {
+/// CR 106.4 + CR 110.5a + CR 611.2b + CR 611.3a: whether a continuous effect
+/// or a static ability could change as a permanent becomes tapped or mana is
+/// added: one with a condition (conditions aren't inspected, so any one
+/// counts), an effect lasting until a tap or mana event, or one with a filter,
+/// value, cost, or keyword that reads tapped status or unspent mana in its
+/// affected objects, its mode, or its modifications.
+fn continuous_effects_read_tap_or_pool(state: &GameState) -> bool {
     // CR 113.6 + CR 604.1: every static ability that functions where its
     // object is, of any mode.
     state.objects.values().any(|object| {
         object.static_definitions.iter_all().any(|definition| {
             crate::game::functioning_abilities::static_functions_in_zone(object, definition)
-                && static_definition_reads_tap_state(definition)
+                && static_definition_reads_tap_or_pool(definition)
         })
     }) || state
         .transient_continuous_effects
         .iter()
-        .any(transient_effect_reads_tap_state)
+        .any(transient_effect_reads_tap_or_pool)
 }
 
-fn reads_tapped_status(node: FilterGrammarNode<'_>) -> bool {
-    matches!(
-        node,
-        FilterGrammarNode::Prop(FilterProp::Tapped | FilterProp::Untapped)
-    )
+/// CR 601.2h: whether a cost the cast pays at its payment commit, after the
+/// mana abilities, reads tapped status or unspent mana: the filter of a
+/// sacrifice (a "sacrifice all" set is determined at the commit), the cost of a
+/// held tap, a required additional cost, or a life-gain cost still unpaid. A
+/// cast suspended mid-commit, or holding an activation's cost snapshot, isn't
+/// inspected, so it counts too.
+fn commit_costs_read_tap_or_pool(pending: &PendingCast) -> bool {
+    use crate::types::game_state::{DeferredLifeGainCost, DeferredSpellSacrifice};
+    let PendingCast {
+        deferred_sacrificed_permanents,
+        deferred_tapped_permanents,
+        deferred_required_additional_cost,
+        deferred_life_gain_cost,
+        activation_cost_snapshot,
+        prepaid_finalization,
+        // A random or whole-hand discard reads only the hand.
+        deferred_hand_discard_cost: _,
+        // A fixed amount of energy.
+        unpaid_replicate_energy: _,
+        // Paid or chosen before the mana window, or read at resolution.
+        linked_exile: _,
+        object_id: _,
+        ability: _,
+        convoked_creatures: _,
+        delved_cards: _,
+        cancel_restore_prepared_source: _,
+        blight_in_flight: _,
+        alt_cost_grant_source: _,
+        additional_cost_queue: _,
+        additional_cost_prompt: _,
+        paying_additional_cost: _,
+        accepted_cost_reductions: _,
+        cost_reduction_election: _,
+        activation_trigger_collection: _,
+        cost: _,
+        base_cost: _,
+        declared_mana_additions: _,
+        activation_cost: _,
+        additional_cost_flow: _,
+        deferred_modal_choice: _,
+        target_constraints: _,
+        alternative_cost_keyword: _,
+        card_id: _,
+        prepaid_actual_mana_spent: _,
+        activation_cost_paused_on_draw: _,
+        activation_ability_index: _,
+        pending_loyalty_activation_player: _,
+        crime_candidate: _,
+        casting_variant: _,
+        casting_permission_index: _,
+        cast_timing_permission: _,
+        distribute: _,
+        origin_zone: _,
+        object_cost_origin: _,
+        deferred_discard_origin: _,
+        additional_cost_source: _,
+        additional_cost_payment_mode: _,
+        deferred_target_selection: _,
+        chosen_modes: _,
+        additional_cost_decided: _,
+        keyword_queue_before_targets: _,
+        alternative_cost_election: _,
+        declared_kickers_to_pay: _,
+        declined_kickers: _,
+        pinned_pool_units: _,
+        payment_mode: _,
+        assist_state: _,
+        activation_residual: _,
+        activation_target_selection: _,
+        activation_cost_committed: _,
+        activation_phyrexian_intent: _,
+        restore_face_down_in_origin_zone: _,
+    } = pending;
+    activation_cost_snapshot.is_some()
+        || prepaid_finalization.is_some()
+        || deferred_sacrificed_permanents
+            .iter()
+            .any(|sacrifice| match sacrifice {
+                DeferredSpellSacrifice::Selected {
+                    object_id: _,
+                    filter,
+                    instance: _,
+                    payment_start: _,
+                    origin: _,
+                }
+                | DeferredSpellSacrifice::All { filter, origin: _ } => {
+                    filter_reads_tap_or_pool(filter)
+                }
+            })
+        || deferred_tapped_permanents
+            .iter()
+            .any(|tap| ability_cost_reads_tap_or_pool(&tap.cost))
+        || deferred_required_additional_cost
+            .as_ref()
+            .is_some_and(ability_cost_reads_tap_or_pool)
+        || deferred_life_gain_cost
+            .as_ref()
+            .is_some_and(|cost| match cost {
+                DeferredLifeGainCost::Unpaid { cost } => ability_cost_reads_tap_or_pool(cost),
+                DeferredLifeGainCost::Owed {
+                    recipients: _,
+                    amount: _,
+                    staged: _,
+                    paused_on: _,
+                } => false,
+            })
 }
 
-fn filter_reads_tap_state(filter: &TargetFilter) -> bool {
-    filter_grammar_any(filter, &reads_tapped_status)
+/// Whether a node of the filter grammar reads what a pure step changes: a
+/// permanent's tapped status (CR 110.5a), or unspent mana (CR 106.4) in a
+/// value it compares against. The grammar walk reaches every filter nested in
+/// those values.
+fn reads_tap_or_pool(node: FilterGrammarNode<'_>) -> bool {
+    match node {
+        // A filter's own variant carries no value; its properties do.
+        FilterGrammarNode::Filter(_) => false,
+        FilterGrammarNode::Prop(prop) => filter_prop_reads_tap_or_pool(prop),
+        FilterGrammarNode::Player(player) => player_filter_reads_tap_or_pool(player),
+    }
 }
 
-fn quantity_reads_tap_state(value: &QuantityExpr) -> bool {
-    quantity_expr_grammar_any(value, &reads_tapped_status)
+fn filter_prop_reads_tap_or_pool(prop: &FilterProp) -> bool {
+    match prop {
+        FilterProp::Tapped | FilterProp::Untapped => true,
+        FilterProp::Counters { count, .. }
+        | FilterProp::Cmc { value: count, .. }
+        | FilterProp::PtComparison { value: count, .. } => {
+            crate::game::quantity::quantity_expr_uses_unspent_mana(count)
+        }
+        // No value of their own; the grammar walk reaches any nested filter.
+        FilterProp::Token
+        | FilterProp::NonToken
+        | FilterProp::RepresentedByCard
+        | FilterProp::ControllerChoseLabel { .. }
+        | FilterProp::ControllerMatches { .. }
+        | FilterProp::WasPlayed
+        | FilterProp::CastFromZone { .. }
+        | FilterProp::CastThisTurn { .. }
+        | FilterProp::Attacking { .. }
+        | FilterProp::Blocking
+        | FilterProp::BlockingSource
+        | FilterProp::CombatRelation { .. }
+        | FilterProp::BlockStatus { .. }
+        | FilterProp::AttackingAlone
+        | FilterProp::BlockingAlone
+        | FilterProp::IsSaddled
+        | FilterProp::SaddledSource
+        | FilterProp::CrewedThisTurn { .. }
+        | FilterProp::ConvokedSource
+        | FilterProp::ProtectorMatches { .. }
+        | FilterProp::HasHasteOrControlledSinceTurnBegan
+        | FilterProp::WithKeyword { .. }
+        | FilterProp::HasKeywordKind { .. }
+        | FilterProp::WithoutKeyword { .. }
+        | FilterProp::WithoutKeywordKind { .. }
+        | FilterProp::CanEnchant { .. }
+        | FilterProp::ManaValueParity { .. }
+        | FilterProp::ManaCostIn { .. }
+        | FilterProp::InZone { .. }
+        | FilterProp::Owned { .. }
+        | FilterProp::Foretold
+        | FilterProp::HasAdventure
+        | FilterProp::EnchantedBy
+        | FilterProp::EquippedBy
+        | FilterProp::AttachedTo { .. }
+        | FilterProp::HasAttachment { .. }
+        | FilterProp::HasAnyAttachmentOf { .. }
+        | FilterProp::Another
+        | FilterProp::OtherThanEarlierTargets
+        | FilterProp::Unpaired
+        | FilterProp::OtherThanTriggerObject
+        | FilterProp::HasColor { .. }
+        | FilterProp::PowerGTSource
+        | FilterProp::ColorCount { .. }
+        | FilterProp::CardTypeCount { .. }
+        | FilterProp::ManaSymbolCount { .. }
+        | FilterProp::HasSupertype { .. }
+        | FilterProp::IsChosenCreatureType
+        | FilterProp::MostPrevalentCreatureTypeIn { .. }
+        | FilterProp::IsChosenColor
+        | FilterProp::IsChosenCardType
+        | FilterProp::MatchesLastChosenCardPredicate
+        | FilterProp::HasSingleTarget
+        | FilterProp::Modal
+        | FilterProp::PrepareSpell
+        | FilterProp::NotColor { .. }
+        | FilterProp::NotSupertype { .. }
+        | FilterProp::Suspected
+        | FilterProp::Renowned
+        | FilterProp::Goaded
+        | FilterProp::Prepared
+        | FilterProp::ToughnessGTPower
+        | FilterProp::PowerExceedsBase
+        | FilterProp::AnyOf { .. }
+        | FilterProp::Not { .. }
+        | FilterProp::InTrackedSet { .. }
+        | FilterProp::Modified
+        | FilterProp::Historic
+        | FilterProp::NotHistoric
+        | FilterProp::DifferentNameFrom { .. }
+        | FilterProp::DistinctFrom { .. }
+        | FilterProp::InAnyZone { .. }
+        | FilterProp::SharesQuality { .. }
+        | FilterProp::WasDealtDamageThisTurn
+        | FilterProp::DealtDamageThisTurn { .. }
+        | FilterProp::EnteredThisTurn
+        | FilterProp::ControlledContinuouslySinceTurnBegan
+        | FilterProp::ZoneChangedThisTurn { .. }
+        | FilterProp::AttackedThisTurn { .. }
+        | FilterProp::BlockedThisTurn
+        | FilterProp::FoughtThisTurn
+        | FilterProp::AttackedOrBlockedThisTurn
+        | FilterProp::CountersPutOnThisTurn { .. }
+        | FilterProp::FaceDown
+        | FilterProp::Transformed
+        | FilterProp::TargetsOnly { .. }
+        | FilterProp::Targets { .. }
+        | FilterProp::CouldBeTargetedByTriggeringSpell
+        | FilterProp::HasXInManaCost
+        | FilterProp::HasXInActivationCost
+        | FilterProp::WasKicked
+        | FilterProp::HasManaAbility
+        | FilterProp::HasNoAbilities
+        | FilterProp::Named { .. }
+        | FilterProp::SameName
+        | FilterProp::SameNameAsParentTarget
+        | FilterProp::SameNameAsExiledBySource
+        | FilterProp::NameMatchesAnyPermanent { .. }
+        | FilterProp::IsCommander
+        | FilterProp::SharesCreatureTypeWithCommander
+        | FilterProp::Other { .. } => false,
+    }
 }
 
-fn transient_effect_reads_tap_state(effect: &TransientContinuousEffect) -> bool {
+fn player_filter_reads_tap_or_pool(player: &PlayerFilter) -> bool {
+    use crate::game::quantity::{quantity_expr_uses_unspent_mana, quantity_ref_uses_unspent_mana};
+    match player {
+        PlayerFilter::ControlsCount { count, .. } => quantity_expr_uses_unspent_mana(count),
+        PlayerFilter::PlayerAttribute { attr, value, .. } => {
+            quantity_ref_uses_unspent_mana(attr) || quantity_expr_uses_unspent_mana(value)
+        }
+        // No value of their own; the grammar walk reaches any nested filter.
+        PlayerFilter::Controller
+        | PlayerFilter::Opponent
+        | PlayerFilter::DefendingPlayer
+        | PlayerFilter::OpponentLostLife
+        | PlayerFilter::OpponentGainedLife
+        | PlayerFilter::HasLostTheGame
+        | PlayerFilter::OpponentDealtDamage { .. }
+        | PlayerFilter::OpponentAttacked { .. }
+        | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::All
+        | PlayerFilter::AllExcept { .. }
+        | PlayerFilter::HighestSpeed
+        | PlayerFilter::ZoneChangedThisWay
+        | PlayerFilter::PerformedActionThisWay { .. }
+        | PlayerFilter::OwnersOfCardsExiledBySource
+        | PlayerFilter::TriggeringPlayer
+        | PlayerFilter::TriggeringSourceController
+        | PlayerFilter::OpponentOtherThanTriggering
+        | PlayerFilter::OpponentOfTriggeringPlayer
+        | PlayerFilter::OpponentOfTriggeringPlayerNotAttacked
+        | PlayerFilter::VotedFor { .. }
+        | PlayerFilter::ParentObjectTargetController
+        | PlayerFilter::ChosenPlayer { .. }
+        | PlayerFilter::ParentObjectTargetOwner
+        | PlayerFilter::GrantingObjectCaster
+        | PlayerFilter::AnyOf { .. }
+        | PlayerFilter::TargetPlayer
+        | PlayerFilter::DeclaredPlayers { .. }
+        | PlayerFilter::TrackedSetPossessor { .. } => false,
+    }
+}
+
+fn filter_reads_tap_or_pool(filter: &TargetFilter) -> bool {
+    filter_grammar_any(filter, &reads_tap_or_pool)
+}
+
+fn quantity_reads_tap_or_pool(value: &QuantityExpr) -> bool {
+    crate::game::quantity::quantity_expr_uses_unspent_mana(value)
+        || quantity_expr_grammar_any(value, &reads_tap_or_pool)
+}
+
+fn quantity_ref_reads_tap_or_pool(value: &QuantityRef) -> bool {
+    crate::game::quantity::quantity_ref_uses_unspent_mana(value)
+        || quantity_ref_grammar_any(value, &reads_tap_or_pool)
+}
+
+/// Whether a cost reads tapped status or unspent mana in a filter or value it
+/// carries. A tap or untap symbol reads its own source's status, and a cost
+/// that is an effect can't be inspected, so those count too.
+fn ability_cost_reads_tap_or_pool(cost: &AbilityCost) -> bool {
+    let optional =
+        |filter: &Option<TargetFilter>| filter.as_ref().is_some_and(filter_reads_tap_or_pool);
+    match cost {
+        AbilityCost::Tap
+        | AbilityCost::Untap
+        | AbilityCost::EffectCost { effect: _ }
+        | AbilityCost::Unimplemented { description: _ } => true,
+        AbilityCost::ManaDynamic {
+            quantity: value,
+            printed: _,
+        }
+        | AbilityCost::PayLife { amount: value }
+        | AbilityCost::PayEnergy { amount: value }
+        | AbilityCost::PaySpeed { amount: value } => quantity_reads_tap_or_pool(value),
+        AbilityCost::Discard {
+            count,
+            filter,
+            selection: _,
+            self_scope: _,
+        }
+        | AbilityCost::Reveal {
+            count,
+            filter,
+            shared_quality: _,
+        } => quantity_reads_tap_or_pool(count) || optional(filter),
+        AbilityCost::Exile {
+            count: _,
+            zone: _,
+            filter,
+        }
+        | AbilityCost::ReturnToHand {
+            count: _,
+            filter,
+            from_zone: _,
+        }
+        | AbilityCost::RemoveCounter {
+            count: _,
+            counter_type: _,
+            target: filter,
+            selection: _,
+        } => optional(filter),
+        AbilityCost::Sacrifice(SacrificeCost {
+            target: filter,
+            requirement: _,
+        })
+        | AbilityCost::ExileMaterials {
+            materials: filter,
+            count: _,
+        }
+        | AbilityCost::ExileWithAggregate {
+            filter,
+            function: _,
+            property: _,
+            comparator: _,
+            value: _,
+            zone: _,
+        }
+        | AbilityCost::TapCreatures {
+            requirement: _,
+            filter,
+        }
+        | AbilityCost::UnattachFrom { filter, count: _ }
+        | AbilityCost::Behold {
+            count: _,
+            filter,
+            action: _,
+            type_choice: _,
+        } => filter_reads_tap_or_pool(filter),
+        AbilityCost::PerCounter {
+            counter: _,
+            target,
+            base,
+        } => filter_reads_tap_or_pool(target) || ability_cost_reads_tap_or_pool(base),
+        AbilityCost::Composite { costs } | AbilityCost::OneOf { costs } => {
+            costs.iter().any(ability_cost_reads_tap_or_pool)
+        }
+        AbilityCost::Blight { count } => match count {
+            crate::types::ability::BlightCount::Fixed(_) => false,
+            crate::types::ability::BlightCount::AnnouncedX { maximum } => {
+                quantity_reads_tap_or_pool(maximum)
+            }
+        },
+        AbilityCost::Mana { cost: _ }
+        | AbilityCost::Loyalty { amount: _ }
+        | AbilityCost::SayPhrase { phrase: _ }
+        | AbilityCost::CollectEvidence { amount: _ }
+        | AbilityCost::Unattach
+        | AbilityCost::Mill { count: _ }
+        | AbilityCost::Exert
+        | AbilityCost::Waterbend { cost: _ }
+        | AbilityCost::NinjutsuFamily {
+            variant: _,
+            mana_cost: _,
+        }
+        | AbilityCost::KeywordCostOfCastSpell { keyword: _ }
+        | AbilityCost::GetPlayerCounters {
+            counter_kind: _,
+            count: _,
+        } => false,
+    }
+}
+
+/// Whether a keyword's payload carries a filter, value, cost, or restriction
+/// that reads tapped status or unspent mana.
+fn keyword_reads_tap_or_pool(keyword: &Keyword) -> bool {
+    use crate::types::keywords::{
+        BestowCost, BlitzCost, BuybackCost, CyclingCost, DisguiseCost, EchoCost, EmbalmCost,
+        EmergeCost, EntwineCost, EscapeCost, EternalizeCost, EvokeCost, FlashbackCost, MorphCost,
+        ProtectionColorSet, ProtectionTarget, ReplicateCost,
+    };
+    match keyword {
+        Keyword::Enchant(filter)
+        | Keyword::Craft {
+            cost: _,
+            materials: filter,
+            count: _,
+        }
+        | Keyword::Emerge(EmergeCost {
+            mana_cost: _,
+            sacrifice_filter: filter,
+        })
+        | Keyword::Protection(ProtectionTarget::Filter(filter))
+        | Keyword::Protection(ProtectionTarget::EachColor(ProtectionColorSet::ColorsOf(filter))) => {
+            filter_reads_tap_or_pool(filter)
+        }
+        Keyword::Replicate(ReplicateCost::TapOne(filter)) => filter_reads_tap_or_pool(filter),
+        Keyword::Affinity(filter) => filter_reads_tap_or_pool(&TargetFilter::Typed(filter.clone())),
+        Keyword::Mobilize(value) | Keyword::Firebending(value) => quantity_reads_tap_or_pool(value),
+        Keyword::Ward(cost) => ward_cost_reads_tap_or_pool(cost),
+        Keyword::Crew {
+            power: _,
+            once_per_turn,
+        } => once_per_turn
+            .as_deref()
+            .is_some_and(|restriction| !restriction_ignores_pure_steps(restriction)),
+        Keyword::CumulativeUpkeep(cost)
+        | Keyword::Escalate(cost)
+        | Keyword::Bestow(BestowCost::NonMana(cost))
+        | Keyword::Embalm(EmbalmCost::NonMana(cost))
+        | Keyword::Eternalize(EternalizeCost::NonMana(cost))
+        | Keyword::Cycling(CyclingCost::NonMana(cost))
+        | Keyword::Flashback(FlashbackCost::NonMana(cost))
+        | Keyword::Morph(MorphCost::NonMana(cost))
+        | Keyword::Escape(EscapeCost::NonMana(cost))
+        | Keyword::Evoke(EvokeCost::NonMana(cost))
+        | Keyword::Blitz(BlitzCost::NonMana(cost))
+        | Keyword::Buyback(BuybackCost::NonMana(cost))
+        | Keyword::Echo(EchoCost::NonMana(cost))
+        | Keyword::Entwine(EntwineCost::NonMana(cost)) => ability_cost_reads_tap_or_pool(cost),
+        Keyword::Disguise(DisguiseCost::Reduced { cost: _, reduction }) => {
+            reduction.condition.is_some() || quantity_reads_tap_or_pool(&reduction.count)
+        }
+        Keyword::Bestow(BestowCost::Mana(_))
+        | Keyword::Embalm(EmbalmCost::Mana(_))
+        | Keyword::Eternalize(EternalizeCost::Mana(_))
+        | Keyword::Cycling(CyclingCost::Mana(_))
+        | Keyword::Flashback(FlashbackCost::Mana(_))
+        | Keyword::Morph(MorphCost::Mana(_))
+        | Keyword::Escape(EscapeCost::Mana(_))
+        | Keyword::Evoke(EvokeCost::Mana(_))
+        | Keyword::Blitz(BlitzCost::Mana(_))
+        | Keyword::Buyback(BuybackCost::Mana(_))
+        | Keyword::Echo(EchoCost::Mana(_))
+        | Keyword::Entwine(EntwineCost::Mana(_))
+        | Keyword::Disguise(DisguiseCost::Mana(_))
+        | Keyword::Replicate(ReplicateCost::Mana(_) | ReplicateCost::PayEnergy(_)) => false,
+        Keyword::Protection(
+            ProtectionTarget::Color(_)
+            | ProtectionTarget::CardType(_)
+            | ProtectionTarget::Quality(_)
+            | ProtectionTarget::Multicolored
+            | ProtectionTarget::ChosenColor
+            | ProtectionTarget::ChosenCardType
+            | ProtectionTarget::ChosenCardName
+            | ProtectionTarget::ChosenPlayer
+            | ProtectionTarget::Everything
+            | ProtectionTarget::FromPlayer(_)
+            | ProtectionTarget::EachColor(
+                ProtectionColorSet::OutsideCommanderColorIdentity
+                | ProtectionColorSet::AmongPermanentsYouControl,
+            )
+            | ProtectionTarget::RingBearers,
+        ) => false,
+        // Colors, names, labels, types, counts, and mana costs.
+        Keyword::HexproofFrom(_)
+        | Keyword::Companion(_)
+        | Keyword::Gift(_)
+        | Keyword::Bloodthirst(_)
+        | Keyword::Partner(_)
+        | Keyword::Devour { n: _, quality: _ }
+        | Keyword::EtbCounter {
+            counter_type: _,
+            count: _,
+        }
+        | Keyword::Reinforce { count: _, cost: _ }
+        | Keyword::Prototype {
+            cost: _,
+            power: _,
+            toughness: _,
+        }
+        | Keyword::Impending {
+            cost: _,
+            counters: _,
+        }
+        | Keyword::Suspend { count: _, cost: _ }
+        | Keyword::Typecycling {
+            cost: _,
+            subtype: _,
+        }
+        | Keyword::Splice {
+            subtype: _,
+            cost: _,
+        }
+        | Keyword::Awaken { count: _, cost: _ }
+        | Keyword::Flying
+        | Keyword::FirstStrike
+        | Keyword::DoubleStrike
+        | Keyword::Trample
+        | Keyword::TrampleOverPlaneswalkers
+        | Keyword::Deathtouch
+        | Keyword::Lifelink
+        | Keyword::Vigilance
+        | Keyword::Haste
+        | Keyword::Reach
+        | Keyword::Defender
+        | Keyword::Menace
+        | Keyword::Indestructible
+        | Keyword::Hexproof
+        | Keyword::Shroud
+        | Keyword::Flash
+        | Keyword::Fear
+        | Keyword::Intimidate
+        | Keyword::Skulk
+        | Keyword::Shadow
+        | Keyword::Horsemanship
+        | Keyword::Wither
+        | Keyword::Infect
+        | Keyword::Afflict(_)
+        | Keyword::StartingIntensity(_)
+        | Keyword::Prowess
+        | Keyword::Undying
+        | Keyword::Persist
+        | Keyword::Cascade
+        | Keyword::Exalted
+        | Keyword::Flanking
+        | Keyword::Evolve
+        | Keyword::Extort
+        | Keyword::Exploit
+        | Keyword::Explore
+        | Keyword::Ascend
+        | Keyword::Storied
+        | Keyword::StartYourEngines
+        | Keyword::Dredge(_)
+        | Keyword::Modular(_)
+        | Keyword::Renown(_)
+        | Keyword::Fabricate(_)
+        | Keyword::Annihilator(_)
+        | Keyword::Bushido(_)
+        | Keyword::Frenzy(_)
+        | Keyword::Tribute(_)
+        | Keyword::Soulbond
+        | Keyword::Unearth(_)
+        | Keyword::Convoke
+        | Keyword::Waterbend
+        | Keyword::Delve
+        | Keyword::Devoid
+        | Keyword::Changeling
+        | Keyword::Phasing
+        | Keyword::Battlecry
+        | Keyword::Decayed
+        | Keyword::Unleash
+        | Keyword::Riot
+        | Keyword::Afterlife(_)
+        | Keyword::Reconfigure(_)
+        | Keyword::LivingWeapon
+        | Keyword::JobSelect
+        | Keyword::TotemArmor
+        | Keyword::Fading(_)
+        | Keyword::Vanishing(_)
+        | Keyword::Kicker(_)
+        | Keyword::Equip(_)
+        | Keyword::Landwalk(_)
+        | Keyword::Rampage(_)
+        | Keyword::Absorb(_)
+        | Keyword::Ninjutsu(_)
+        | Keyword::CommanderNinjutsu(_)
+        | Keyword::Prowl(_)
+        | Keyword::Megamorph(_)
+        | Keyword::Mayhem(_)
+        | Keyword::Madness(_)
+        | Keyword::Miracle(_)
+        | Keyword::Dash(_)
+        | Keyword::Harmonize(_)
+        | Keyword::Foretell(_)
+        | Keyword::Mutate(_)
+        | Keyword::Disturb(_)
+        | Keyword::Overload(_)
+        | Keyword::Spectacle(_)
+        | Keyword::Surge(_)
+        | Keyword::Encore(_)
+        | Keyword::Casualty(_)
+        | Keyword::Outlast(_)
+        | Keyword::Scavenge(_)
+        | Keyword::Fortify(_)
+        | Keyword::Plot(_)
+        | Keyword::Offspring(_)
+        | Keyword::LevelUp(_)
+        | Keyword::Banding
+        | Keyword::BandsWithOther(_)
+        | Keyword::Epic
+        | Keyword::Fuse
+        | Keyword::Gravestorm
+        | Keyword::Haunt
+        | Keyword::Hideaway(_)
+        | Keyword::Improvise
+        | Keyword::Ingest
+        | Keyword::Melee
+        | Keyword::Mentor
+        | Keyword::Myriad
+        | Keyword::Provoke
+        | Keyword::Rebound
+        | Keyword::Retrace
+        | Keyword::Ripple(_)
+        | Keyword::SplitSecond
+        | Keyword::Storm
+        | Keyword::Totem
+        | Keyword::Warp(_)
+        | Keyword::Sneak(_)
+        | Keyword::WebSlinging(_)
+        | Keyword::Discover(_)
+        | Keyword::Spree
+        | Keyword::Tiered
+        | Keyword::Ravenous
+        | Keyword::Daybound
+        | Keyword::Nightbound
+        | Keyword::Enlist
+        | Keyword::ReadAhead
+        | Keyword::Compleated
+        | Keyword::Conspire
+        | Keyword::Demonstrate
+        | Keyword::Dethrone
+        | Keyword::DoubleTeam
+        | Keyword::LivingMetal
+        | Keyword::Poisonous(_)
+        | Keyword::Amplify(_)
+        | Keyword::Graft(_)
+        | Keyword::Toxic(_)
+        | Keyword::Saddle(_)
+        | Keyword::Teamwork(_)
+        | Keyword::Soulshift(_)
+        | Keyword::Backup(_)
+        | Keyword::Squad(_)
+        | Keyword::Bargain
+        | Keyword::Sunburst
+        | Keyword::Champion(_)
+        | Keyword::Training
+        | Keyword::Assist
+        | Keyword::Augment
+        | Keyword::Aftermath
+        | Keyword::JumpStart
+        | Keyword::Cipher
+        | Keyword::Transmute(_)
+        | Keyword::Transfigure(_)
+        | Keyword::Recover(_)
+        | Keyword::Cleave(_)
+        | Keyword::Undaunted
+        | Keyword::Paradigm
+        | Keyword::Station
+        | Keyword::ForMirrodin
+        | Keyword::MoreThanMeetsTheEye(_)
+        | Keyword::Freerunning(_)
+        | Keyword::Increment
+        | Keyword::Specialize(_)
+        | Keyword::Offering(_)
+        | Keyword::Unknown(_) => false,
+    }
+}
+
+fn ward_cost_reads_tap_or_pool(cost: &crate::types::keywords::WardCost) -> bool {
+    use crate::types::keywords::WardCost;
+    match cost {
+        WardCost::Discard {
+            count: _,
+            filter,
+            selection: _,
+        } => filter.as_ref().is_some_and(filter_reads_tap_or_pool),
+        WardCost::Sacrifice { count: _, filter } => filter_reads_tap_or_pool(filter),
+        WardCost::Compound(costs) => costs.iter().any(ward_cost_reads_tap_or_pool),
+        WardCost::Mana(_)
+        | WardCost::Blight(_)
+        | WardCost::PayLife(_)
+        | WardCost::PayLifeEqualToPower
+        | WardCost::Waterbend(_)
+        | WardCost::GetPlayerCounters {
+            counter_kind: _,
+            count: _,
+        } => false,
+    }
+}
+
+fn transient_effect_reads_tap_or_pool(effect: &TransientContinuousEffect) -> bool {
     let TransientContinuousEffect {
         duration,
         affected,
@@ -2319,11 +3006,11 @@ fn transient_effect_reads_tap_state(effect: &TransientContinuousEffect) -> bool 
         || crate::game::layers::transient_gate_conditions(effect)
             .next()
             .is_some()
-        || filter_reads_tap_state(affected)
-        || modifications.iter().any(modification_reads_tap_state)
+        || filter_reads_tap_or_pool(affected)
+        || modifications.iter().any(modification_reads_tap_or_pool)
 }
 
-fn static_definition_reads_tap_state(definition: &StaticDefinition) -> bool {
+fn static_definition_reads_tap_or_pool(definition: &StaticDefinition) -> bool {
     let StaticDefinition {
         mode,
         affected,
@@ -2350,24 +3037,24 @@ fn static_definition_reads_tap_state(definition: &StaticDefinition) -> bool {
     } = definition;
     condition.is_some()
         || per_player_condition.is_some()
-        || affected.as_ref().is_some_and(filter_reads_tap_state)
-        || static_mode_reads_tap_state(mode)
-        || modifications.iter().any(modification_reads_tap_state)
+        || affected.as_ref().is_some_and(filter_reads_tap_or_pool)
+        || static_mode_reads_tap_or_pool(mode)
+        || modifications.iter().any(modification_reads_tap_or_pool)
 }
 
-/// Whether a static ability's mode carries a filter or value that reads
-/// tapped status. Costs to cast a spell are read nowhere in this payment: the
-/// spell's own total cost is locked in (CR 601.2f), and any other spell isn't
-/// being cast. A keyword's own payload is read only where that keyword works
-/// (CR 702.1), never by a mana ability or a payment. A permanent's entering
-/// modifications are read only as it enters.
-fn static_mode_reads_tap_state(mode: &StaticMode) -> bool {
+/// Whether a static ability's mode carries a filter, value, cost, or keyword
+/// that reads tapped status or unspent mana. A permanent's entering
+/// modifications are read only as it enters, and a permission to spend mana
+/// is read through the cast it applies to (`pending_cast_has_mana_spend_permission`).
+fn static_mode_reads_tap_or_pool(mode: &StaticMode) -> bool {
     let optional =
-        |filter: &Option<TargetFilter>| filter.as_ref().is_some_and(filter_reads_tap_state);
-    let count = |count: &Option<QuantityRef>| {
-        count
+        |filter: &Option<TargetFilter>| filter.as_ref().is_some_and(filter_reads_tap_or_pool);
+    let count =
+        |count: &Option<QuantityRef>| count.as_ref().is_some_and(quantity_ref_reads_tap_or_pool);
+    let extra = |extra: &Option<crate::types::statics::CastExtraCost>| {
+        extra
             .as_ref()
-            .is_some_and(|count| quantity_ref_grammar_any(count, &reads_tapped_status))
+            .is_some_and(|extra| ability_cost_reads_tap_or_pool(&extra.cost))
     };
     match mode {
         StaticMode::CantBeActivated {
@@ -2387,24 +3074,24 @@ fn static_mode_reads_tap_state(mode: &StaticMode) -> bool {
         | StaticMode::CantBeBlockedBy { filter }
         | StaticMode::AttachmentRestriction { filter }
         | StaticMode::BlockRestriction { filter }
-        | StaticMode::MaxUntapPerType { filter, max: _ } => filter_reads_tap_state(filter),
+        | StaticMode::MaxUntapPerType { filter, max: _ } => filter_reads_tap_or_pool(filter),
         StaticMode::MustBeBlocked { by: filter }
         | StaticMode::MustBeBlockedByAll { blockers: filter }
         | StaticMode::PerTurnCastLimit {
             who: _,
             max: _,
             spell_filter: filter,
-        }
-        | StaticMode::ImposeAdditionalCost {
-            cost: _,
+        } => optional(filter),
+        StaticMode::ImposeAdditionalCost {
+            cost,
             spell_filter: filter,
             action: _,
-        } => optional(filter),
+        } => ability_cost_reads_tap_or_pool(cost) || optional(filter),
         StaticMode::SuppressTriggers {
             source_filter,
             trigger_source_filter,
             events: _,
-        } => filter_reads_tap_state(source_filter) || optional(trigger_source_filter),
+        } => filter_reads_tap_or_pool(source_filter) || optional(trigger_source_filter),
         StaticMode::SpendManaAsAnyColor {
             spell_filter,
             activation_source_filter,
@@ -2432,14 +3119,14 @@ fn static_mode_reads_tap_state(mode: &StaticMode) -> bool {
                 || optional(targets)
                 || activator
                     .as_ref()
-                    .is_some_and(|player| player_filter_grammar_any(player, &reads_tapped_status))
+                    .is_some_and(|player| player_filter_grammar_any(player, &reads_tap_or_pool))
         }
         StaticMode::MaximumHandSize {
             modification: HandSizeModification::EqualTo(value),
-        } => quantity_reads_tap_state(value),
+        } => quantity_reads_tap_or_pool(value),
         StaticMode::MustAttackDefender {
             defender: RequiredDefender::Matching { filter },
-        } => player_filter_grammar_any(filter, &reads_tapped_status),
+        } => player_filter_grammar_any(filter, &reads_tap_or_pool),
         StaticMode::CantBeBlockedExceptBy {
             kind: BlockExceptionKind::MinBlockers { min: _ },
         }
@@ -2455,34 +3142,26 @@ fn static_mode_reads_tap_state(mode: &StaticMode) -> bool {
                 RequiredDefender::Fixed { player: _ } | RequiredDefender::Permanent { permanent: _ },
         } => false,
         StaticMode::CastWithAlternativeCost {
-            cost: _,
+            cost,
             timing_permission: _,
             frequency: _,
         }
         | StaticMode::AlternativeKeywordCost {
             keyword: _,
-            cost: _,
+            cost,
             frequency: _,
-        }
-        | StaticMode::GraveyardCastPermission {
+        } => ability_cost_reads_tap_or_pool(cost),
+        StaticMode::GraveyardCastPermission {
             frequency: _,
             play_mode: _,
             graveyard_destination_replacement: _,
-            extra_cost: _,
+            extra_cost,
             enters_with_counter: _,
             enter_tapped: _,
             required_cast_keyword: _,
             pool: _,
             cast_limit: _,
             mana_spend_permission: _,
-            enters_modifications: _,
-        }
-        | StaticMode::TopOfLibraryCastPermission {
-            library: _,
-            mana_spend_permission: _,
-            play_mode: _,
-            frequency: _,
-            alt_cost: _,
             enters_modifications: _,
         }
         | StaticMode::ExileCastPermission {
@@ -2493,11 +3172,24 @@ fn static_mode_reads_tap_state(mode: &StaticMode) -> bool {
             timing: _,
             mana_spend_permission: _,
             grants_flash: _,
-            extra_cost: _,
+            extra_cost,
             enters_with_counter: _,
             grantee: _,
+        } => extra(extra_cost),
+        StaticMode::TopOfLibraryCastPermission {
+            library: _,
+            mana_spend_permission: _,
+            play_mode: _,
+            frequency: _,
+            alt_cost,
+            enters_modifications: _,
+        } => alt_cost
+            .as_ref()
+            .is_some_and(ability_cost_reads_tap_or_pool),
+        StaticMode::CastWithKeyword { keyword } | StaticMode::CantHaveKeyword { keyword } => {
+            keyword_reads_tap_or_pool(keyword)
         }
-        | StaticMode::CastFromHandFree {
+        StaticMode::CastFromHandFree {
             frequency: _,
             origin: _,
         }
@@ -2506,9 +3198,7 @@ fn static_mode_reads_tap_state(mode: &StaticMode) -> bool {
             life_cost: _,
             mana_reduction: _,
             reach: _,
-        }
-        | StaticMode::CastWithKeyword { keyword: _ }
-        | StaticMode::CantHaveKeyword { keyword: _ } => false,
+        } => false,
         // Players, timings, counts, steps, labels, and fixed objects.
         StaticMode::MaxAttackersEachCombat {
             max: _,
@@ -2650,29 +3340,28 @@ fn static_mode_reads_tap_state(mode: &StaticMode) -> bool {
     }
 }
 
-/// Whether a continuous modification carries a filter, value, condition, or
-/// granted static that reads tapped status. An ability, trigger, or
-/// replacement it grants, or copies (CR 707.2), sits on the object it modifies
-/// and is read there like a printed one; a keyword's own payload works only
-/// where that keyword does (CR 702.1).
-fn modification_reads_tap_state(modification: &ContinuousModification) -> bool {
+/// Whether a continuous modification carries a filter, value, condition,
+/// keyword, or granted static that reads tapped status or unspent mana. An
+/// ability, trigger, or replacement it grants, or copies (CR 707.2), sits on
+/// the object it modifies and is read there like a printed one.
+fn modification_reads_tap_or_pool(modification: &ContinuousModification) -> bool {
     match modification {
         ContinuousModification::GrantAllActivatedAbilitiesOf {
             source,
             cap,
             kind: _,
         } => {
-            filter_reads_tap_state(source)
+            filter_reads_tap_or_pool(source)
                 || cap
                     .as_ref()
                     .is_some_and(|cap| !restriction_ignores_pure_steps(cap))
         }
         ContinuousModification::GrantAllTriggeredAbilitiesOf { source } => {
-            filter_reads_tap_state(source)
+            filter_reads_tap_or_pool(source)
         }
-        ContinuousModification::AddStaticMode { mode } => static_mode_reads_tap_state(mode),
+        ContinuousModification::AddStaticMode { mode } => static_mode_reads_tap_or_pool(mode),
         ContinuousModification::GrantStaticAbility { definition } => {
-            static_definition_reads_tap_state(definition)
+            static_definition_reads_tap_or_pool(definition)
         }
         ContinuousModification::SetDynamicPower { value }
         | ContinuousModification::SetDynamicToughness { value }
@@ -2685,7 +3374,7 @@ fn modification_reads_tap_state(modification: &ContinuousModification) -> bool {
             counter_type: _,
             count: value,
             if_type: _,
-        } => quantity_reads_tap_state(value),
+        } => quantity_reads_tap_or_pool(value),
         ContinuousModification::CopyValues {
             values: _,
             display: _,
@@ -2693,12 +3382,12 @@ fn modification_reads_tap_state(modification: &ContinuousModification) -> bool {
         | ContinuousModification::GrantAbility { definition: _ }
         | ContinuousModification::GrantTrigger { trigger: _ }
         | ContinuousModification::GrantReplacement { replacement: _ }
-        | ContinuousModification::AddKeyword { keyword: _ }
-        | ContinuousModification::RemoveKeyword { keyword: _ }
         | ContinuousModification::AddKeywordWithDerivedCost {
             kind: _,
             derivation: _,
         } => false,
+        ContinuousModification::AddKeyword { keyword }
+        | ContinuousModification::RemoveKeyword { keyword } => keyword_reads_tap_or_pool(keyword),
         // Fixed values, names, types, colors, and indexes.
         ContinuousModification::CopyChosen
         | ContinuousModification::SetName { name: _ }
@@ -2850,9 +3539,11 @@ fn add_shard_mana_types(shard: ManaCostShard, useful: &mut Vec<ManaType>) -> Opt
 }
 
 /// Add the mana types that can pay the mana in a mana ability's `cost`, or
-/// `None` when that cost can take mana of any type (a generic part) or can
-/// use another permanent's state (tapping or untapping another permanent, or
-/// sacrificing one that isn't the source).
+/// `None` when that cost can take mana of any type (a generic part), can use
+/// another permanent's state (tapping or untapping another permanent, or
+/// sacrificing one that isn't the source), or is a discard or life payment
+/// whose amount or cards read tapped status or unspent mana (CR 602.2b +
+/// CR 601.2f: the amount is fixed as the ability is activated).
 fn add_activation_cost_mana_types(cost: &AbilityCost, useful: &mut Vec<ManaType>) -> Option<()> {
     match cost {
         AbilityCost::Composite { costs } => {
@@ -2869,12 +3560,13 @@ fn add_activation_cost_mana_types(cost: &AbilityCost, useful: &mut Vec<ManaType>
             }
             Some(())
         }
+        AbilityCost::Discard { .. } | AbilityCost::PayLife { .. } => {
+            (!ability_cost_reads_tap_or_pool(cost)).then_some(())
+        }
         AbilityCost::Mana {
             cost: ManaCost::NoCost,
         }
         | AbilityCost::Tap
-        | AbilityCost::Discard { .. }
-        | AbilityCost::PayLife { .. }
         | AbilityCost::Sacrifice(SacrificeCost {
             target: TargetFilter::SelfRef,
             ..
@@ -3292,777 +3984,5 @@ mod tests {
             classify_payment_continuation(&state),
             PaymentContinuationState::NotAffiliated
         );
-    }
-
-    mod pruning {
-        use super::*;
-        use crate::game::scenario::{GameScenario, P0};
-        use crate::types::mana::ManaColor;
-
-        const TREASURE: &str = "{T}, Sacrifice this artifact: Add one mana of any color.";
-
-        /// The live mana window of a manually paid spell costing `shards`,
-        /// with `board` built first. Returns the state and the board's ids.
-        fn payment_state(
-            shards: Vec<ManaCostShard>,
-            board: impl FnOnce(&mut GameScenario) -> Vec<ObjectId>,
-        ) -> (GameState, Vec<ObjectId>) {
-            let mut scenario = GameScenario::new();
-            scenario.at_phase(crate::types::phase::Phase::PreCombatMain);
-            let spell = scenario
-                .add_spell_to_hand_from_oracle(P0, "Witness Spell", true, "Draw a card.")
-                .with_mana_cost(ManaCost::Cost { shards, generic: 0 })
-                .id();
-            let ids = board(&mut scenario);
-            let mut runner = scenario.build();
-            let card_id = runner.state().objects[&spell].card_id;
-            runner
-                .act(GameAction::CastSpell {
-                    object_id: spell,
-                    card_id,
-                    targets: Vec::new(),
-                    payment_mode: crate::types::game_state::CastPaymentMode::Manual,
-                })
-                .expect("the manual cast reaches its mana window");
-            assert!(matches!(
-                runner.state().waiting_for,
-                WaitingFor::ManaPayment { .. }
-            ));
-            (runner.state().clone(), ids)
-        }
-
-        fn capture(state: &GameState) -> Option<PaymentPruning> {
-            let PaymentContinuationState::Affiliated(root) = classify_payment_continuation(state)
-            else {
-                panic!("the mana window is an affiliated payment");
-            };
-            PaymentPruning::capture(state, &root)
-        }
-
-        fn candidates(state: &GameState) -> Vec<GameAction> {
-            candidate_actions(state)
-                .into_iter()
-                .map(|candidate| candidate.action)
-                .collect()
-        }
-
-        fn source(action: &GameAction) -> Option<ObjectId> {
-            match action {
-                GameAction::TapLandForMana { selection } => Some(selection.source.object_id),
-                GameAction::ActivateAbility { source_id, .. } => Some(*source_id),
-                _ => None,
-            }
-        }
-
-        fn three_mountains_two_treasures_and_a_dual(scenario: &mut GameScenario) -> Vec<ObjectId> {
-            let mut ids: Vec<ObjectId> = (0..3)
-                .map(|_| scenario.add_basic_land(P0, ManaColor::Red))
-                .collect();
-            ids.extend((0..2).map(|_| {
-                scenario
-                    .add_artifact_from_oracle(P0, "Treasure", TREASURE)
-                    .id()
-            }));
-            ids.push(
-                scenario
-                    .add_land(P0, "Badlands")
-                    .with_subtypes(vec!["Swamp", "Mountain"])
-                    .from_oracle_text("({T}: Add {B} or {R}.)")
-                    .id(),
-            );
-            ids
-        }
-
-        /// CR 107.4a: only red pays `{R}{R}`, so the dual's black row goes and
-        /// every Mountain, Treasure, and red row stays.
-        #[test]
-        fn children_drop_useless_rows() {
-            let (state, ids) = payment_state(
-                vec![ManaCostShard::Red, ManaCostShard::Red],
-                three_mountains_two_treasures_and_a_dual,
-            );
-            let pruning = capture(&state).expect("a plain board can be pruned");
-            let kept = pruning.prune_children(&state, candidates(&state));
-            let mountains = kept
-                .iter()
-                .filter(|action| source(action).is_some_and(|id| ids[..3].contains(&id)))
-                .count();
-            let treasures = kept
-                .iter()
-                .filter(|action| source(action).is_some_and(|id| ids[3..5].contains(&id)))
-                .count();
-            assert_eq!(mountains, 3);
-            assert_eq!(treasures, 2);
-            assert!(kept.iter().any(|action| matches!(
-                action,
-                GameAction::TapLandForMana { selection }
-                    if selection.source.object_id == ids[5] && selection.mana_type == ManaType::Red
-            )));
-            assert!(!kept.iter().any(|action| matches!(
-                action,
-                GameAction::TapLandForMana { selection } if selection.mana_type == ManaType::Black
-            )));
-            assert!(kept.contains(&GameAction::PassPriority));
-            assert!(kept.contains(&GameAction::CancelCast));
-        }
-
-        /// CR 107.4a: with `{B}` owed, black is the Treasure's first color and
-        /// the colors that pay nothing are dropped.
-        #[test]
-        fn a_color_choice_tries_owed_colors_first_and_drops_useless_ones() {
-            let (mut state, ids) = payment_state(
-                vec![ManaCostShard::Black],
-                three_mountains_two_treasures_and_a_dual,
-            );
-            let pruning = capture(&state).expect("a plain board can be pruned");
-            let treasure = GameAction::ActivateAbility {
-                source_id: ids[3],
-                ability_index: 0,
-                payment_mode: crate::types::game_state::CastPaymentMode::Auto,
-            };
-            apply_as_current_for_simulation(&mut state, treasure)
-                .expect("the Treasure's mana ability is activatable while paying");
-            assert!(matches!(
-                state.waiting_for,
-                WaitingFor::ChooseManaColor { .. }
-            ));
-            let mut colors = candidates(&state);
-            let order = ChildOrder::of(&state);
-            colors.sort_by(|left, right| {
-                order
-                    .rank(left)
-                    .cmp(&order.rank(right))
-                    .then_with(|| left.cmp_stable(right))
-            });
-            assert!(matches!(
-                colors.first(),
-                Some(GameAction::ChooseManaColor {
-                    choice: ManaChoice::SingleColor(ManaType::Black),
-                    ..
-                })
-            ));
-            assert_eq!(
-                pruning.prune_children(&state, colors),
-                vec![GameAction::ChooseManaColor {
-                    choice: ManaChoice::SingleColor(ManaType::Black),
-                    count: 1,
-                }]
-            );
-        }
-
-        /// CR 601.2h: the pass comes first whether or not the pool alone pays,
-        /// since finalizing it taps the payer's free sources.
-        #[test]
-        fn the_pass_comes_first_whether_or_not_the_pool_pays() {
-            let (state, _) = payment_state(
-                vec![ManaCostShard::Red],
-                three_mountains_two_treasures_and_a_dual,
-            );
-            let order = ChildOrder::of(&state);
-            assert_eq!(order.rank(&GameAction::PassPriority), 0);
-            let tap = candidates(&state)
-                .into_iter()
-                .find(|action| matches!(
-                    action,
-                    GameAction::TapLandForMana { selection } if selection.mana_type == ManaType::Red
-                ))
-                .expect("a red row is offered");
-            assert!(order.rank(&tap) > 0, "a tap follows the pass");
-            let mut paid = state.clone();
-            apply_as_current_for_simulation(&mut paid, tap).expect("the tap is legal");
-            assert_eq!(ChildOrder::of(&paid).rank(&GameAction::PassPriority), 0);
-        }
-
-        /// CR 601.2h: three red sources can't pay `{R}{R}{R}{R}`, so a node of
-        /// that payment has no child worth a reducer step.
-        #[test]
-        fn a_payment_short_of_useful_mana_has_no_children() {
-            let (state, _) = payment_state(vec![ManaCostShard::Red; 4], |scenario| {
-                (0..3)
-                    .map(|_| scenario.add_basic_land(P0, ManaColor::Red))
-                    .collect()
-            });
-            let pruning = capture(&state).expect("a plain board can be pruned");
-            assert_eq!(pruning.useful_supply(&state), Some(3));
-            assert!(pruning
-                .prune_children(&state, candidates(&state))
-                .is_empty());
-        }
-
-        #[test]
-        fn permuted_pure_steps_are_one_visit() {
-            let mut state = GameState::new_two_player(1);
-            state.waiting_for = WaitingFor::ManaPayment {
-                player: PlayerId(0),
-                convoke_mode: None,
-            };
-            let tap = |id: u64| GameAction::ActivateAbility {
-                source_id: ObjectId(id),
-                ability_index: 0,
-                payment_mode: crate::types::game_state::CastPaymentMode::Auto,
-            };
-            let node = |root_index: usize, steps: Vec<Vec<GameAction>>| WitnessNode {
-                root_index,
-                root_action: GameAction::PassPriority,
-                root_successor: state.clone(),
-                root_events: Vec::new(),
-                state: state.clone(),
-                events: Vec::new(),
-                remaining_actions: None,
-                path: Vec::new(),
-                steps: Some(steps),
-            };
-            let mut visited = VisitedPureStates::default();
-            assert!(visited.first_visit(&node(0, vec![vec![tap(1)], vec![tap(2)]])));
-            assert!(!visited.first_visit(&node(0, vec![vec![tap(2)], vec![tap(1)]])));
-            assert!(
-                visited.first_visit(&node(1, vec![vec![tap(2)], vec![tap(1)]])),
-                "each lane keeps its own visits"
-            );
-            assert!(visited.first_visit(&node(0, vec![vec![tap(1)]])));
-        }
-
-        /// CR 106.12a + CR 701.26a: a land that damages its controller when it
-        /// becomes tapped makes a tap more than its mana.
-        #[test]
-        fn a_tap_trigger_turns_pruning_off() {
-            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
-                vec![scenario
-                    .add_land_from_oracle(
-                        P0,
-                        "City of Brass",
-                        "Whenever City of Brass becomes tapped, it deals 1 damage to you.\n{T}: Add one mana of any color.",
-                    )
-                    .id()]
-            });
-            assert!(capture(&state).is_none());
-        }
-
-        /// CR 106.12b + CR 614.1a: a replacement that changes mana production.
-        #[test]
-        fn a_mana_production_replacement_turns_pruning_off() {
-            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
-                vec![scenario
-                    .add_enchantment_from_oracle(
-                        P0,
-                        "Mana Reflection",
-                        "If you tap a permanent for mana, it produces twice as much of that mana instead.",
-                    )
-                    .id()]
-            });
-            assert!(capture(&state).is_none());
-        }
-
-        /// CR 609.4b: with mana spendable as though any color, any mana pays.
-        #[test]
-        fn a_spend_permission_turns_pruning_off() {
-            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
-                vec![scenario
-                    .add_enchantment_from_oracle(
-                        P0,
-                        "Spend Permission",
-                        "You may spend mana as though it were mana of any color.",
-                    )
-                    .id()]
-            });
-            assert!(capture(&state).is_none());
-        }
-
-        /// CR 107.4b: a mana ability that costs generic mana can use any mana.
-        #[test]
-        fn a_generic_activation_cost_turns_pruning_off() {
-            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
-                vec![scenario
-                    .add_artifact_from_oracle(P0, "Signet", "{1}, {T}: Add {W}{U}.")
-                    .id()]
-            });
-            assert!(capture(&state).is_none());
-        }
-
-        /// CR 107.4e: a filter land's hybrid activation cost makes both of its
-        /// halves useful, so a source of either is kept.
-        #[test]
-        fn a_hybrid_activation_cost_keeps_both_halves_useful() {
-            let (state, _) = payment_state(vec![ManaCostShard::Red], |scenario| {
-                vec![scenario
-                    .add_land_from_oracle(
-                        P0,
-                        "Filter Land",
-                        "{T}: Add {C}.\n{W/U}, {T}: Add {W}{W}, {W}{U}, or {U}{U}.",
-                    )
-                    .id()]
-            });
-            let pruning = capture(&state).expect("a hybrid activation cost keeps pruning on");
-            for mana_type in [ManaType::Red, ManaType::White, ManaType::Blue] {
-                assert!(pruning.useful.contains(&mana_type), "{mana_type:?}");
-            }
-            assert!(!pruning.useful.contains(&ManaType::Green));
-        }
-
-        fn activation(state: &GameState, source_id: ObjectId) -> GameAction {
-            candidates(state)
-                .into_iter()
-                .find(|action| source(action) == Some(source_id))
-                .expect("the source's mana ability is offered")
-        }
-
-        const BLOOD_PET: &str = "Sacrifice this creature: Add {B}.";
-        const DEATHBLOOM_RITUALIST: &str = "{T}: Add X mana of any one color, where X is the number of creature cards in your graveyard.";
-        const MAYHEM_DEVIL: &str =
-            "Whenever a player sacrifices a permanent, this creature deals 1 damage to any target.";
-        const CIRCLE_OF_DREAMS_DRUID: &str = "{T}: Add {G} for each creature you control.";
-
-        /// With `{G}{G}` owed and a creature card in the graveyard, sacrificing
-        /// the `{B}` source raises what the graveyard-counting source adds to
-        /// `{G}{G}`, so that board isn't pruned at all. Where pruning is on, a
-        /// sacrifice is still never a pure step, with or without a sacrifice
-        /// trigger on the board, so its `{B}` is never pruned.
-        #[test]
-        fn a_self_sacrifice_is_never_a_pure_step() {
-            let (state, ids) = payment_state(vec![ManaCostShard::Green; 2], |scenario| {
-                scenario.add_creature_to_graveyard(P0, "Grizzly Bears", 2, 2);
-                vec![
-                    scenario
-                        .add_creature_from_oracle(P0, "Blood Pet", 1, 1, BLOOD_PET)
-                        .id(),
-                    scenario
-                        .add_creature_from_oracle(
-                            P0,
-                            "Deathbloom Ritualist",
-                            3,
-                            3,
-                            DEATHBLOOM_RITUALIST,
-                        )
-                        .id(),
-                ]
-            });
-            assert!(capture(&state).is_none());
-            assert_eq!(
-                pure_step_mana_types(&state, P0, &activation(&state, ids[0])),
-                None
-            );
-            for devil in [false, true] {
-                let (state, ids) = payment_state(vec![ManaCostShard::Green; 2], |scenario| {
-                    if devil {
-                        scenario.add_creature_from_oracle(P0, "Mayhem Devil", 3, 3, MAYHEM_DEVIL);
-                    }
-                    vec![
-                        scenario
-                            .add_creature_from_oracle(P0, "Blood Pet", 1, 1, BLOOD_PET)
-                            .id(),
-                        scenario.add_basic_land(P0, ManaColor::Green),
-                    ]
-                });
-                let pruning = capture(&state).expect("nothing watches mana here");
-                let sacrifice = activation(&state, ids[0]);
-                assert_eq!(pure_step_mana_types(&state, P0, &sacrifice), None);
-                assert!(
-                    pruning
-                        .prune_children(&state, candidates(&state))
-                        .contains(&sacrifice),
-                    "devil {devil}: the sacrifice stays a child"
-                );
-                assert!(!pruning.source_is_dead(&state, &sacrifice));
-            }
-        }
-
-        /// A source that adds one mana per creature adds more before a
-        /// creature is sacrificed than after, so tapping it is not a pure
-        /// step, and the board isn't pruned at all.
-        #[test]
-        fn a_source_that_counts_the_board_is_not_a_pure_step() {
-            let (state, ids) = payment_state(vec![ManaCostShard::Green; 2], |scenario| {
-                vec![
-                    scenario
-                        .add_creature_from_oracle(
-                            P0,
-                            "Circle of Dreams Druid",
-                            1,
-                            1,
-                            CIRCLE_OF_DREAMS_DRUID,
-                        )
-                        .id(),
-                    scenario
-                        .add_creature_from_oracle(P0, "Blood Pet", 1, 1, BLOOD_PET)
-                        .id(),
-                ]
-            });
-            let druid = activation(&state, ids[0]);
-            assert_eq!(pure_step_mana_types(&state, P0, &druid), None);
-            assert!(capture(&state).is_none());
-        }
-
-        /// CR 106.12b + CR 614.1a: a floating replacement that makes a land's
-        /// mana black, with `{B}` owed, is found by the engine's own lookup, so
-        /// there is no pruning and the Forest isn't dropped as useless.
-        #[test]
-        fn a_floating_mana_replacement_turns_pruning_off() {
-            let (mut state, ids) = payment_state(vec![ManaCostShard::Black], |scenario| {
-                vec![scenario.add_basic_land(P0, ManaColor::Green)]
-            });
-            let pruning = capture(&state).expect("a plain board can be pruned");
-            assert!(
-                pruning.source_is_dead(&state, &activation(&state, ids[0])),
-                "reach: without the replacement the Forest can't pay {{B}}"
-            );
-            state.pending_damage_replacements.push(
-                crate::types::ability::ReplacementDefinition::new(
-                    crate::types::ReplacementEvent::ProduceMana,
-                )
-                .mana_modification(
-                    crate::types::ability::ManaModification::ReplaceWith {
-                        mana_type: ManaType::Black,
-                    },
-                ),
-            );
-            assert!(capture(&state).is_none());
-        }
-        /// Whether `state`'s witness, finishing its search, would call
-        /// `action` unpayable: the batch is complete and `action` uncertified.
-        fn completes_without(state: &GameState, action: &GameAction) -> bool {
-            let actions = candidates(state);
-            let index = actions
-                .iter()
-                .position(|candidate| candidate == action)
-                .expect("the action is offered");
-            let batch = witness_payment_continuations(state, &actions);
-            batch.status == PaymentContinuationBatchStatus::Complete
-                && batch.successors[index].is_none()
-        }
-
-        /// Whether `state`'s witness certifies `action`.
-        fn certifies(state: &GameState, action: &GameAction) -> bool {
-            let actions = candidates(state);
-            let index = actions
-                .iter()
-                .position(|candidate| candidate == action)
-                .expect("the action is offered");
-            witness_payment_continuations(state, &actions).successors[index].is_some()
-        }
-
-        /// Off-color lands that pay nothing. They raise the witness's bound,
-        /// so a search that wrongly drops a source finishes and reports the
-        /// payment as impossible instead of running out.
-        const DEAD_LANDS: usize = 4;
-
-        const OMNATH: &str = "You don't lose unspent green mana as steps and phases end.\nOmnath gets +1/+1 for each unspent green mana you have.";
-        const ALENA: &str = "First strike\n{T}: Add an amount of {R} equal to the greatest power among creatures you control that entered this turn.";
-
-        /// CR 106.4: with `{R}{R}{R}` owed, the second Forest's `{G}` pays
-        /// nothing itself, but floating it makes the creature that entered
-        /// this turn 3/3, so the source reading its power adds `{R}{R}{R}`.
-        /// Unspent mana is read and a source adds a varying amount, so the
-        /// board isn't pruned: the first Forest is never called unpayable, and
-        /// once it is tapped the second Forest's root is certified.
-        #[test]
-        fn mana_that_raises_another_sources_amount_turns_pruning_off() {
-            let (state, ids) = payment_state(vec![ManaCostShard::Red; 3], |scenario| {
-                scenario
-                    .add_creature_from_oracle(P0, "Omnath, Locus of Mana", 1, 1, OMNATH)
-                    .with_summoning_sickness();
-                scenario.add_creature_from_oracle(P0, "Alena, Kessig Trapper", 4, 3, ALENA);
-                for _ in 0..DEAD_LANDS {
-                    scenario.add_basic_land(P0, ManaColor::White);
-                }
-                vec![
-                    scenario.add_basic_land(P0, ManaColor::Green),
-                    scenario.add_basic_land(P0, ManaColor::Green),
-                ]
-            });
-            assert!(crate::game::mana_payment::has_unspent_mana_continuous_effects(&state));
-            assert!(capture(&state).is_none());
-            assert!(
-                !completes_without(&state, &activation(&state, ids[0])),
-                "the first Forest is never called unpayable"
-            );
-            let first_forest = activation(&state, ids[0]);
-            let mut state = state;
-            apply_as_current_for_simulation(&mut state, first_forest)
-                .expect("the first Forest taps");
-            assert!(capture(&state).is_none());
-            assert!(
-                certifies(&state, &activation(&state, ids[1])),
-                "the second Forest's {{G}} is part of a payment"
-            );
-        }
-
-        const ELF: &str = "{T}: Add {G}.";
-
-        /// CR 110.5a + CR 611.3a: an effect reading whether creatures are
-        /// tapped could change as a source taps, so it turns pruning off.
-        #[test]
-        fn an_effect_reading_tapped_status_turns_pruning_off() {
-            for anthem in [false, true] {
-                let (state, _) = payment_state(vec![ManaCostShard::Green], |scenario| {
-                    if anthem {
-                        scenario.add_enchantment_from_oracle(
-                            P0,
-                            "Untapped Anthem",
-                            "Untapped creatures you control get +1/+1.",
-                        );
-                    }
-                    vec![scenario.add_creature_from_oracle(P0, "Elf", 1, 1, ELF).id()]
-                });
-                let reads_untapped = state.objects.values().any(|object| {
-                    object.static_definitions.iter_all().any(|definition| {
-                        definition.affected.as_ref().is_some_and(|filter| {
-                            filter_grammar_any(filter, &|node| {
-                                matches!(node, FilterGrammarNode::Prop(FilterProp::Untapped))
-                            })
-                        })
-                    })
-                });
-                assert_eq!(
-                    reads_untapped, anthem,
-                    "reach: the anthem reads untapped status"
-                );
-                assert_eq!(capture(&state).is_none(), anthem, "anthem {anthem}");
-            }
-        }
-
-        fn creatures_with(props: Vec<FilterProp>) -> TargetFilter {
-            TargetFilter::Typed(crate::types::ability::TypedFilter::creature().properties(props))
-        }
-
-        /// Whether a `{G}` payment with one `{G}` creature is still pruned once
-        /// `definition` is a static ability of that creature.
-        fn pruned_with_static(definition: StaticDefinition) -> bool {
-            let (mut state, ids) = payment_state(vec![ManaCostShard::Green], |scenario| {
-                vec![scenario.add_creature_from_oracle(P0, "Elf", 1, 1, ELF).id()]
-            });
-            assert!(
-                capture(&state).is_some(),
-                "reach: the plain board is pruned"
-            );
-            state
-                .objects
-                .get_mut(&ids[0])
-                .expect("the creature is on the battlefield")
-                .static_definitions
-                .push(definition);
-            capture(&state).is_some()
-        }
-
-        /// CR 611.2a + CR 611.2b: a transient effect lasting for as long as a
-        /// permanent is tapped, or until a permanent becomes tapped, can change
-        /// as a source taps, so it turns pruning off; one lasting until end of
-        /// turn doesn't.
-        #[test]
-        fn a_transient_effect_gated_on_tapping_turns_pruning_off() {
-            let gated = [
-                Duration::ForAsLongAs {
-                    condition: crate::types::ability::StaticCondition::SourceIsTapped,
-                },
-                Duration::UntilEvent {
-                    event: Box::new(crate::types::ability::TriggerDefinition::new(
-                        crate::types::triggers::TriggerMode::Taps,
-                    )),
-                },
-            ];
-            for (duration, pruned) in gated
-                .into_iter()
-                .map(|duration| (duration, false))
-                .chain([(Duration::UntilEndOfTurn, true)])
-            {
-                let (mut state, ids) = payment_state(vec![ManaCostShard::Green], |scenario| {
-                    vec![scenario.add_creature_from_oracle(P0, "Elf", 1, 1, ELF).id()]
-                });
-                assert!(
-                    capture(&state).is_some(),
-                    "reach: the plain board is pruned"
-                );
-                state
-                    .transient_continuous_effects
-                    .push_back(TransientContinuousEffect {
-                        id: 1,
-                        source_id: ids[0],
-                        controller: P0,
-                        timestamp: 1,
-                        duration: duration.clone(),
-                        affected: TargetFilter::SelfRef,
-                        affected_recipient: None,
-                        modifications: vec![ContinuousModification::AddPower { value: 1 }],
-                        condition: None,
-                        duration_subject: None,
-                        duration_event_source: None,
-                        end_permission: None,
-                        granting_object: None,
-                        source_name: String::new(),
-                        bound_actor: None,
-                    });
-                assert_eq!(capture(&state).is_some(), pruned, "{duration:?}");
-            }
-        }
-
-        /// CR 613.1f: an object with every activated or triggered ability of
-        /// the tapped creatures gains or loses abilities as a source taps, so
-        /// the grant turns pruning off; a grant from every creature doesn't.
-        #[test]
-        fn granting_the_abilities_of_tapped_creatures_turns_pruning_off() {
-            for (props, pruned) in [(vec![FilterProp::Tapped], false), (Vec::new(), true)] {
-                let grants = [
-                    ContinuousModification::GrantAllActivatedAbilitiesOf {
-                        source: creatures_with(props.clone()),
-                        cap: None,
-                        kind: None,
-                    },
-                    ContinuousModification::GrantAllTriggeredAbilitiesOf {
-                        source: creatures_with(props.clone()),
-                    },
-                ];
-                for grant in grants {
-                    let definition = StaticDefinition::continuous()
-                        .affected(TargetFilter::SelfRef)
-                        .modifications(vec![grant.clone()]);
-                    assert_eq!(pruned_with_static(definition), pruned, "{grant:?}");
-                }
-            }
-        }
-
-        /// CR 602.5: a ban on activating the abilities of untapped creatures
-        /// stops applying to a source as it taps, so it turns pruning off; a ban
-        /// that doesn't read tapped status doesn't.
-        #[test]
-        fn an_activation_ban_reading_tapped_status_turns_pruning_off() {
-            for (props, pruned) in [(vec![FilterProp::Untapped], false), (Vec::new(), true)] {
-                let ban = StaticDefinition::new(StaticMode::CantBeActivated {
-                    who: crate::types::statics::ProhibitionScope::Opponents,
-                    source_filter: creatures_with(props),
-                    exemption: crate::types::statics::ActivationExemption::None,
-                    kind: None,
-                });
-                assert_eq!(pruned_with_static(ban), pruned);
-            }
-        }
-
-        /// CR 601.2h + CR 118.3: one of two otherwise identical `{G}` creatures
-        /// is chosen for an "untapped creature" sacrifice taken after the mana
-        /// is paid. Tapping it would make that sacrifice illegal, so both stay
-        /// children: the Island is never called unpayable, and once it is
-        /// tapped, tapping the other creature pays and tapping the chosen one
-        /// doesn't.
-        #[test]
-        fn a_source_chosen_for_a_deferred_sacrifice_is_searched_apart() {
-            let mut scenario = GameScenario::new();
-            scenario.at_phase(crate::types::phase::Phase::PreCombatMain);
-            let spell = scenario
-                .add_spell_to_hand_from_oracle(
-                    P0,
-                    "Witness Spell",
-                    true,
-                    "As an additional cost to cast this spell, sacrifice an untapped creature.\nDraw a card.",
-                )
-                .with_mana_cost(ManaCost::Cost {
-                    shards: vec![ManaCostShard::Blue, ManaCostShard::Green],
-                    generic: 0,
-                })
-                .id();
-            let island = scenario.add_basic_land(P0, ManaColor::Blue);
-            for _ in 0..DEAD_LANDS {
-                scenario.add_basic_land(P0, ManaColor::Red);
-            }
-            let chosen = scenario.add_creature_from_oracle(P0, "Elf", 1, 1, ELF).id();
-            let twin = scenario.add_creature_from_oracle(P0, "Elf", 1, 1, ELF).id();
-            let mut runner = scenario.build();
-            let card_id = runner.state().objects[&spell].card_id;
-            runner
-                .act(GameAction::CastSpell {
-                    object_id: spell,
-                    card_id,
-                    targets: Vec::new(),
-                    payment_mode: crate::types::game_state::CastPaymentMode::Manual,
-                })
-                .expect("the cast asks for the creature to sacrifice");
-            runner
-                .act(GameAction::SelectCards {
-                    cards: vec![chosen],
-                })
-                .expect("the sacrifice is chosen");
-            let state = runner.state().clone();
-            assert!(matches!(state.waiting_for, WaitingFor::ManaPayment { .. }));
-            assert!(
-                state
-                    .pending_cast
-                    .as_deref()
-                    .expect("the cast is pending")
-                    .deferred_sacrificed_permanents
-                    .iter()
-                    .any(|sacrifice| matches!(
-                        sacrifice,
-                        crate::types::game_state::DeferredSpellSacrifice::Selected { object_id, .. }
-                            if *object_id == chosen
-                    )),
-                "reach: the sacrifice waits for the mana payment"
-            );
-            let pruning = capture(&state).expect("a plain board can be pruned");
-            let kept = pruning.prune_children(&state, candidates(&state));
-            assert!(kept.contains(&activation(&state, chosen)));
-            assert!(kept.contains(&activation(&state, twin)));
-            assert!(
-                !completes_without(&state, &activation(&state, island)),
-                "the Island is never called unpayable"
-            );
-            runner
-                .act(activation(&state, island))
-                .expect("the Island pays {U}");
-            let state = runner.state().clone();
-            let actions = candidates(&state);
-            let batch = witness_payment_continuations(&state, &actions);
-            assert_eq!(batch.status, PaymentContinuationBatchStatus::Complete);
-            let certified = |source_id: ObjectId| {
-                let index = actions
-                    .iter()
-                    .position(|action| source(action) == Some(source_id))
-                    .expect("the source's mana ability is offered");
-                batch.successors[index].is_some()
-            };
-            assert!(
-                !certified(chosen),
-                "tapping the chosen creature breaks its sacrifice"
-            );
-            assert!(certified(twin), "tapping the other one pays {{G}}");
-        }
-
-        const CHOSEN_COLOR_ROCK: &str = "{T}: Add one mana of the chosen color.";
-
-        /// A "chosen color" source is pure only when it holds its own choice;
-        /// otherwise the engine reads the game's last named choice.
-        #[test]
-        fn a_chosen_color_source_is_pure_only_with_its_own_choice() {
-            for own_choice in [false, true] {
-                let (mut state, ids) = payment_state(vec![ManaCostShard::Red], |scenario| {
-                    vec![scenario
-                        .add_artifact_from_oracle(P0, "Chosen Rock", CHOSEN_COLOR_ROCK)
-                        .id()]
-                });
-                if own_choice {
-                    state
-                        .objects
-                        .get_mut(&ids[0])
-                        .expect("the rock is on the battlefield")
-                        .chosen_attributes
-                        .push(crate::types::ability::ChosenAttribute::Color(
-                            ManaColor::Red,
-                        ));
-                }
-                let object = &state.objects[&ids[0]];
-                let ability = object
-                    .abilities
-                    .iter()
-                    .find(|ability| crate::types::ability::is_mana_ability(ability))
-                    .expect("the rock has a mana ability");
-                assert!(
-                    matches!(
-                        &*ability.effect,
-                        Effect::Mana {
-                            produced: ManaProduction::ChosenColor { .. },
-                            ..
-                        }
-                    ),
-                    "reach: the rock adds the chosen color"
-                );
-                assert_eq!(pure_mana_ability(object, ability), own_choice);
-            }
-        }
     }
 }

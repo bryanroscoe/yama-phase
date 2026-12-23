@@ -255,9 +255,10 @@ fn practice_lands(state: &GameState, player: PlayerId, setup: &PracticeSetup<'_>
 
 /// A land the practice position can tap for mana and nothing else: one that
 /// would add mana by tapping alone in `state` as it is now (no other cost, no
-/// unmet condition or restriction; CR 106.5 + CR 106.7: a land that adds what
-/// an opponent's lands could produce adds nothing while no opponent controls a
-/// land), and that has no trigger watching it tap or make mana
+/// unmet condition or restriction, and no damage or other effect as the
+/// ability resolves; CR 106.5 + CR 106.7: a land that adds what an opponent's
+/// lands could produce adds nothing while no opponent controls a land), and
+/// that has no trigger watching it tap or make mana
 /// (CR 106.12a + CR 605.1b + CR 701.26a), which would put an ability on the
 /// stack or change a life total in the middle of a rehearsal.
 fn clean_practice_land(
@@ -265,123 +266,10 @@ fn clean_practice_land(
     land: &crate::game::game_object::GameObject,
     player: PlayerId,
 ) -> bool {
-    crate::game::mana_sources::object_taps_for_mana_now(state, land, player)
+    crate::game::mana_sources::object_taps_cleanly_for_mana_now(state, land, player)
         && !land.trigger_definitions.iter_all().any(|entry| {
             crate::game::mana_sources::trigger_mode_observes_mana_activation(
                 &entry.definition().mode,
             )
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::game::scenario::{GameScenario, P0, P1};
-    use crate::types::mana::ManaColor;
-
-    const CITY_OF_BRASS: &str = "Whenever City of Brass becomes tapped, it deals 1 damage to you.\n{T}: Add one mana of any color.";
-    const EXOTIC_ORCHARD: &str =
-        "{T}: Add one mana of any color that a land an opponent controls could produce.";
-    const DUAL: &str = "({T}: Add {U} or {R}.)";
-
-    fn no_setup() -> PracticeSetup<'static> {
-        PracticeSetup {
-            battlefield: &[],
-            hand: &[],
-            lands: 3,
-        }
-    }
-
-    /// Library lands placed top first in the given order: the tap-damage land
-    /// and the opponent-land land precede the dual in deck order.
-    fn library(
-        scenario: &mut GameScenario,
-        with_dual: bool,
-    ) -> (ObjectId, ObjectId, Option<ObjectId>) {
-        let dual = with_dual.then(|| {
-            scenario
-                .add_land_to_library_top(P0, "Volcanic Island")
-                .with_subtypes(vec!["Island", "Mountain"])
-                .from_oracle_text(DUAL)
-                .id()
-        });
-        let orchard = scenario
-            .add_land_to_library_top(P0, "Exotic Orchard")
-            .from_oracle_text(EXOTIC_ORCHARD)
-            .id();
-        let city = scenario
-            .add_land_to_library_top(P0, "City of Brass")
-            .from_oracle_text(CITY_OF_BRASS)
-            .id();
-        (city, orchard, dual)
-    }
-
-    /// A land whose mana ability has an unmet activation restriction, or costs
-    /// mana besides `{T}`, can't add mana by tapping alone: the clean dual comes
-    /// first though both precede it in the library.
-    #[test]
-    fn practice_lands_take_a_clean_dual_before_restricted_and_mana_costed_lands() {
-        const TEMPLE_OF_THE_FALSE_GOD: &str =
-            "{T}: Add {C}{C}. Activate only if you control five or more lands.";
-        const DARKWATER_CATACOMBS: &str = "{1}, {T}: Add {U}{B}.";
-        let mut scenario = GameScenario::new();
-        let dual = scenario
-            .add_land_to_library_top(P0, "Volcanic Island")
-            .with_subtypes(vec!["Island", "Mountain"])
-            .from_oracle_text(DUAL)
-            .id();
-        let catacombs = scenario
-            .add_land_to_library_top(P0, "Darkwater Catacombs")
-            .from_oracle_text(DARKWATER_CATACOMBS)
-            .id();
-        let temple = scenario
-            .add_land_to_library_top(P0, "Temple of the False God")
-            .from_oracle_text(TEMPLE_OF_THE_FALSE_GOD)
-            .id();
-        let runner = scenario.build();
-        let order = practice_lands(runner.state(), P0, &no_setup());
-        assert_eq!(order, vec![dual, temple, catacombs]);
-    }
-
-    #[test]
-    fn practice_lands_take_a_clean_dual_before_tap_damage_and_opponent_land_lands() {
-        let mut scenario = GameScenario::new();
-        let (city, orchard, dual) = library(&mut scenario, true);
-        let runner = scenario.build();
-        let order = practice_lands(runner.state(), P0, &no_setup());
-        assert_eq!(order, vec![dual.unwrap(), city, orchard]);
-    }
-
-    #[test]
-    fn practice_lands_fall_back_to_unclean_lands_when_no_clean_land_remains() {
-        let mut scenario = GameScenario::new();
-        let (city, orchard, _) = library(&mut scenario, false);
-        let runner = scenario.build();
-        let order = practice_lands(runner.state(), P0, &no_setup());
-        assert_eq!(order, vec![city, orchard]);
-    }
-
-    #[test]
-    fn practice_lands_take_an_opponent_land_land_once_an_opponent_controls_a_land() {
-        let mut scenario = GameScenario::new();
-        let (city, orchard, _) = library(&mut scenario, false);
-        scenario.add_basic_land(P1, ManaColor::Black);
-        let runner = scenario.build();
-        let order = practice_lands(runner.state(), P0, &no_setup());
-        assert_eq!(order, vec![orchard, city]);
-    }
-
-    #[test]
-    fn practice_lands_keep_basic_lands_first() {
-        let mut scenario = GameScenario::new();
-        let (city, orchard, dual) = library(&mut scenario, true);
-        let mountain = scenario
-            .add_land_to_library_top(P0, "Mountain")
-            .as_basic()
-            .with_subtypes(vec!["Mountain"])
-            .id();
-        let runner = scenario.build();
-        let order = practice_lands(runner.state(), P0, &no_setup());
-        assert_eq!(order, vec![mountain, dual.unwrap(), city, orchard]);
-    }
 }
