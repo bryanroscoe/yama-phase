@@ -2937,20 +2937,49 @@ fn token_lowers_a_spell_cost(ctx: &PolicyContext<'_>, token: &CardFace) -> Optio
 /// CR 601.3: the cards in the zones the AI may cast spells from: its hand,
 /// its graveyard (flashback, escape), cards in exile it owns or that carry a
 /// permission to cast them, and objects it controls in the command zone,
-/// whether or not each may be cast now, the stand-down direction. No
-/// castability is asked of the engine, so nothing is copied. `None` past [`MAX_SINK_SCAN_OBJECTS`] of them or
-/// out of time.
+/// whether or not each may be cast now, the stand-down direction. While a
+/// static of the AI's lets it cast cards from exile (CR 601.2a), every card
+/// in exile is read, and while one lets it cast from any graveyard (CR
+/// 404.1), every graveyard; a card in another player's graveyard that
+/// carries a permission to cast it is read too. No castability is asked of
+/// the engine, so nothing is copied. `None` past [`MAX_SINK_SCAN_OBJECTS`]
+/// of them or out of time.
 pub(super) fn own_spell_candidates<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'a GameObject>> {
     let state = ctx.state;
     let player = state
         .players
         .iter()
         .find(|player| player.id == ctx.ai_player)?;
+    let own_static_permits = |permits: fn(&StaticMode) -> bool| {
+        game_active_statics(state).any(|(source, definition)| {
+            source.controller == ctx.ai_player && permits(&definition.mode)
+        })
+    };
+    let any_exile =
+        own_static_permits(|mode| matches!(mode, StaticMode::ExileCastPermission { .. }));
+    let any_graveyard = own_static_permits(|mode| {
+        matches!(
+            mode,
+            StaticMode::GraveyardCastPermission {
+                pool: GraveyardPermissionPool::AnyGraveyard,
+                ..
+            }
+        )
+    });
     let owned_exile = state
         .exile
         .iter()
         .filter_map(|id| state.objects.get(id))
-        .filter(|obj| obj.owner == ctx.ai_player || !obj.casting_permissions.is_empty());
+        .filter(move |obj| {
+            any_exile || obj.owner == ctx.ai_player || !obj.casting_permissions.is_empty()
+        });
+    let other_graveyards = state
+        .players
+        .iter()
+        .filter(|other| other.id != ctx.ai_player)
+        .flat_map(|other| other.graveyard.iter())
+        .filter_map(|id| state.objects.get(id))
+        .filter(move |obj| any_graveyard || !obj.casting_permissions.is_empty());
     let command_zone = state
         .command_zone
         .iter()
@@ -2963,6 +2992,7 @@ pub(super) fn own_spell_candidates<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'
         .chain(player.graveyard.iter())
         .filter_map(|id| state.objects.get(id))
         .chain(owned_exile)
+        .chain(other_graveyards)
         .chain(command_zone)
     {
         if spells.len() >= MAX_SINK_SCAN_OBJECTS || ctx.deadline_expired() {
@@ -5961,7 +5991,7 @@ fn cast_route_spend_permission(
 /// there otherwise too is priced on a copy without the Adventure. `None`
 /// when the copies are spent, or when the engine's copies pricing it are
 /// not bounded.
-fn front_face_display_spell_cost(
+pub(super) fn front_face_display_spell_cost(
     ctx: &PolicyContext<'_>,
     clones: &CloneBudget,
     obj: &GameObject,
@@ -12496,7 +12526,11 @@ fn casts_face_down(keywords: &[Keyword]) -> bool {
 /// casting permission it has, those of each grant of one
 /// ([`alternative_cast_grants`]) to `player`, and one more off the hand,
 /// where other routes open.
-fn alternative_cast_surface(state: &GameState, player: PlayerId, obj: &GameObject) -> usize {
+pub(super) fn alternative_cast_surface(
+    state: &GameState,
+    player: PlayerId,
+    obj: &GameObject,
+) -> usize {
     let mutates = obj
         .keywords
         .iter()
@@ -17623,7 +17657,8 @@ mod tests {
 
     /// A modal trigger's modes are counted as they are queued: past
     /// [`MAX_STACK_ENTRY_NODES`] instructions it is unread, even when the
-    /// first mode read would not make mana.
+    /// first mode read would not make mana, whether the root tips it past
+    /// the cap or the modes alone exceed it.
     #[test]
     fn a_modal_trigger_wider_than_the_cap_is_unread() {
         let draw = AbilityDefinition::new(
@@ -17649,6 +17684,7 @@ mod tests {
         assert_eq!(read(MAX_STACK_ENTRY_NODES - 1, &red), Some(true));
         assert_eq!(read(MAX_STACK_ENTRY_NODES - 1, &draw), Some(false));
         assert_eq!(read(MAX_STACK_ENTRY_NODES, &draw), None);
+        assert_eq!(read(MAX_STACK_ENTRY_NODES + 1, &draw), None);
     }
 
     /// `read` in the context of casting `ritual` on `state`, `expired`

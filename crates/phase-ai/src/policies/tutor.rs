@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use engine::game::casting::{
     activation_cost_before_target_selection, can_activate_ability_now, can_cast_object_now,
-    can_pay_cost_after_auto_tap, display_spell_cost, object_permits_non_controller_activation,
+    can_pay_cost_after_auto_tap, object_permits_non_controller_activation,
     DisplayAlternativeSpellCast,
 };
 use engine::game::combat::attacker_declaration_pending_for;
@@ -43,8 +43,9 @@ use super::activation::turn_only;
 use super::context::PolicyContext;
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::ritual_sink::{
-    activation_mana_cost, activation_mana_payable_now, bounded_display_alternative_spell_casts,
-    cast_trigger_matches, delayed_event_triggers, is_cast_trigger_mode, own_cast_triggers_on,
+    activation_mana_cost, activation_mana_payable_now, alternative_cast_surface,
+    bounded_display_alternative_spell_casts, cast_trigger_matches, delayed_event_triggers,
+    front_face_display_spell_cost, is_cast_trigger_mode, own_cast_triggers_on,
     own_face_alternative_casts, own_spell_candidates, record_cast_and_resolution,
     sacrifices_a_source_the_ai_does_not_control, spell_cost_now, sum_mana_costs, too_large_to_scan,
     CastTriggerReach, CloneBudget, ProbeBudget, SourcedTrigger,
@@ -133,12 +134,32 @@ const MAX_TUTOR_HOLD_CANDIDATES: usize = 256;
 /// The most cards and permanents [`can_draw_this_turn`] scans.
 const MAX_DRAW_SCAN_OBJECTS: usize = 128;
 
-/// How many state copies the hold may make: [`can_draw_this_turn`] for the
-/// engine's listings of a card's alternative casts and telling them apart
-/// ([`creditable_alternative_casts`]) and its legality reads
-/// ([`FollowUpLegality`]), then the turn projection and the end-step
-/// position the tutor is cast in ([`castable_in_window`]).
-const MAX_TUTOR_STATE_CLONES: u32 = 8;
+/// How many state copies the hold may make, its own and those the engine
+/// makes answering it, each charged before it is made:
+/// [`can_draw_this_turn`] for the engine's prices and listings of a card's
+/// casts, telling them apart ([`creditable_alternative_casts`]), its
+/// auto-pay probes and its legality reads ([`FollowUpLegality`]), then the
+/// turn projection and the end-step position the tutor is cast in, with the
+/// engine's read of it ([`castable_in_window`]).
+const MAX_TUTOR_STATE_CLONES: u32 = 48;
+
+/// The most state copies the engine makes for each way it tries casting a
+/// spell when asked whether it may be cast now ([`cast_read_copies`]):
+/// preparing the cast, its payment probe and the state that probe runs on.
+const CAST_READ_COPIES_PER_WAY: u32 = 4;
+
+/// The state copies the engine's harmonize payment check makes for each
+/// creature it may tap (CR 702.180a): a state with that creature tapped,
+/// then that state's payment probes.
+const HARMONIZE_COPIES_PER_CREATURE: u32 = 4;
+
+/// The most state copies the engine makes asking whether an ability may be
+/// activated now: its cost's dry run, the state its payment is read on, and
+/// that state's payment probe.
+const ACTIVATION_READ_COPIES: u32 = 4;
+
+/// The state copy an auto-pay probe makes to tap sources on.
+const AUTO_PAY_PROBE_COPIES: u32 = 1;
 
 /// How many auto-pay probes [`can_draw_this_turn`] may make.
 const MAX_AUTO_PAY_PROBES: u32 = 16;
@@ -246,8 +267,10 @@ fn turns_before_next_own_turn(
 /// the AI's mana pool has emptied by then; mana an effect would keep is not
 /// counted, the stand-down direction. CR 514.2: a window in a later turn
 /// comes after this turn's cleanup step, so this turn's "until end of turn"
-/// and "this turn" effects have ended by then ([`end_this_turn`]). Without a
-/// state copy left (`clones`) or out of time, before or after the engine
+/// and "this turn" effects have ended by then ([`end_this_turn`]). The copy
+/// and the copies the engine's read of it makes ([`cast_read_copies`]) are
+/// charged to `clones` first. Without the copies left, when this turn's
+/// cleanup stops for a choice, or out of time, before or after the engine
 /// answers, the tutor is cast now.
 fn castable_in_window(
     ctx: &PolicyContext<'_>,
@@ -265,8 +288,8 @@ fn castable_in_window(
         return false;
     };
     let later_turn = turns.len() > 1 || window_player != ctx.state.active_player;
-    if later_turn {
-        end_this_turn(&mut window);
+    if later_turn && !end_this_turn(&mut window) {
+        return false;
     }
     window.active_player = window_player;
     window.priority_player = ctx.ai_player;
@@ -282,28 +305,87 @@ fn castable_in_window(
     {
         player.mana_pool.clear();
     }
+    let Some(read_copies) = window
+        .objects
+        .get(&tutor)
+        .and_then(|obj| cast_read_copies(&window, ctx.ai_player, obj))
+    else {
+        return false;
+    };
+    if ctx.deadline_expired() || !clones.spend_many(&window, read_copies) {
+        return false;
+    }
     can_cast_object_now(&window, ctx.ai_player, tutor) && !ctx.deadline_expired()
+}
+
+/// The most state copies the engine makes answering whether `player` may
+/// cast `obj` now (`can_cast_object_now`): [`CAST_READ_COPIES_PER_WAY`] for
+/// each way it tries, the printed cast, a retry, and each other way to cast
+/// it ([`alternative_cast_surface`]), all of them again for a card with a
+/// second face it retries through (CR 709.3 + CR 712.11 + CR 715.3a), and
+/// [`HARMONIZE_COPIES_PER_CREATURE`] for each untapped creature `player`
+/// controls when harmonize may pay for it (CR 702.180a). `None` for a card
+/// with assist (CR 702.132a), whose payment the engine probes for each
+/// player who may help, a search not bounded here.
+fn cast_read_copies(state: &GameState, player: PlayerId, obj: &GameObject) -> Option<u32> {
+    if obj.has_keyword(&Keyword::Assist) {
+        return None;
+    }
+    let ways = 2 + u32::try_from(alternative_cast_surface(state, player, obj)).ok()?;
+    let faces = 1 + u32::from(obj.back_face.is_some());
+    let harmonize = if may_harmonize(state, obj) {
+        let creatures = state
+            .battlefield
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .filter(|creature| {
+                creature.controller == player
+                    && !creature.tapped
+                    && creature.card_types.core_types.contains(&CoreType::Creature)
+            })
+            .count();
+        u32::try_from(creatures).ok()?
+    } else {
+        0
+    };
+    CAST_READ_COPIES_PER_WAY
+        .checked_mul(ways)?
+        .checked_mul(faces)?
+        .checked_add(HARMONIZE_COPIES_PER_CREATURE.checked_mul(harmonize)?)
+}
+
+/// CR 702.180a: whether `obj` may be cast with harmonize: it has the
+/// keyword, or a static in play grants it to spells.
+fn may_harmonize(state: &GameState, obj: &GameObject) -> bool {
+    obj.keywords
+        .iter()
+        .any(|keyword| matches!(keyword, Keyword::Harmonize(_)))
+        || engine::game::functioning_abilities::game_active_statics(state).any(|(_, definition)| {
+            matches!(
+                &definition.mode,
+                StaticMode::CastWithKeyword {
+                    keyword: Keyword::Harmonize(_)
+                }
+            )
+        })
 }
 
 /// CR 514.2: runs this turn's cleanup step on `window`, a copy of the state,
 /// so its "until end of turn" and "this turn" effects end, and evaluates the
-/// layers again without them (CR 613.1). CR 514.1: the hands are set aside
-/// while it runs, as the AI keeps the tutor through a discard to hand size
-/// and the cards it would discard play no part in the tutor's cast. What the
-/// cleanup leaves to settle after the effects end (CR 514.3a: a state-based
-/// action or trigger) is not played out.
-fn end_this_turn(window: &mut GameState) {
-    let hands: Vec<_> = window
-        .players
-        .iter_mut()
-        .map(|player| std::mem::take(&mut player.hand))
-        .collect();
+/// layers again without them (CR 613.1). `false` when the cleanup stops for
+/// a choice (CR 514.1: a discard to hand size, which casting the tutor now
+/// avoids; CR 514.3a: a state-based action or trigger to settle) or ends the
+/// game, which the hold does not play out.
+fn end_this_turn(window: &mut GameState) -> bool {
     window.phase = Phase::Cleanup;
     let _ = engine::game::turns::execute_cleanup(window, &mut Vec::new());
-    for (player, hand) in window.players.iter_mut().zip(hands) {
-        player.hand = hand;
+    if window.pending_cleanup_discards.is_some()
+        || !matches!(window.waiting_for, WaitingFor::Priority { .. })
+    {
+        return false;
     }
     engine::game::layers::flush_layers(window);
+    true
 }
 
 /// Whether the AI's hand may be taken before the window the hold waits for,
@@ -630,7 +712,7 @@ fn can_draw_this_turn(
         tutor: tutor.id,
         clones,
         cast_mana,
-        funded: OnceCell::new(),
+        post_tutor: OnceCell::new(),
     };
     let main_phase = matches!(
         ctx.state.phase,
@@ -655,7 +737,7 @@ fn can_draw_this_turn(
         let fits = total <= available
             || total
                 <= *capacity.get_or_init(|| crate::reach::mana_capacity(ctx.state, ctx.ai_player));
-        fits && (!probes.take(ctx)
+        fits && (!legality.probe(&probes)
             || can_pay_cost_after_auto_tap(
                 ctx.state,
                 ctx.ai_player,
@@ -697,13 +779,19 @@ fn can_draw_this_turn(
         let card_cost = if in_hand {
             Some(spell_cost_now(ctx, card))
         } else {
-            display_spell_cost(ctx.state, ctx.ai_player, card.id)
+            // Out of copies to price it, the card is taken to draw.
+            let Some(price) = front_face_display_spell_cost(ctx, clones, card) else {
+                return true;
+            };
+            price
         };
         card_cost.is_some_and(|card_cost| {
             legality
-                .read(Some(&card_cost), |state| {
-                    can_cast_object_now(state, ctx.ai_player, card.id)
-                })
+                .read(
+                    Some(&card_cost),
+                    cast_read_copies(ctx.state, ctx.ai_player, card),
+                    |state| can_cast_object_now(state, ctx.ai_player, card.id),
+                )
                 .unwrap_or(true)
                 && castable_beside_tutor(card, &card_cost)
         })
@@ -823,6 +911,62 @@ fn can_draw_this_turn(
             .is_some_and(|ability| ability_reaches_top_card(ability, ctx.ai_player))
             && fires_later(trigger)
     };
+    // Whether resolving `root`, controlled by `controller`, makes the AI draw
+    // a card in any branch or mode (CR 608.2c + CR 700.2), "that player"
+    // being `active`, the player whose turn it fires in. Past the scan limit
+    // it is taken to.
+    let draws_for_ai =
+        |root: &AbilityDefinition, controller: PlayerId, active: Option<PlayerId>| {
+            let mut pending = vec![root];
+            while let Some(node) = pending.pop() {
+                if past_scan_limit() {
+                    return true;
+                }
+                if let Effect::Draw { target, .. } = &*node.effect {
+                    let may_be_ai = named_player_may_be(
+                        target,
+                        node.player_scope.as_ref(),
+                        controller,
+                        active,
+                        ctx.ai_player,
+                    );
+                    if may_be_ai.unwrap_or(true) {
+                        return true;
+                    }
+                }
+                pending.extend(
+                    [&node.sub_ability, &node.else_ability]
+                        .into_iter()
+                        .flatten()
+                        .map(|next| &**next)
+                        .chain(node.mode_abilities.iter()),
+                );
+            }
+            false
+        };
+    // CR 603.2 + CR 603.2b: another player's trigger that makes the AI draw
+    // later this turn: at the beginning of a step still ahead, on this turn's
+    // active player when the engine scopes it to this turn, or on a spell
+    // the AI casts after the tutor ("that player" is the caster).
+    let others_trigger_draws = |trigger: SourcedTrigger<'_>| {
+        let definition = trigger.definition;
+        let Some(ability) = definition.execute.as_deref() else {
+            return false;
+        };
+        if is_cast_trigger_mode(&definition.mode) {
+            return draws_for_ai(ability, trigger.controller, None) && fires_later(trigger);
+        }
+        let active = ctx.state.active_player;
+        definition.phase.is_some_and(|phase| {
+            phase > ctx.state.phase
+                && phase_trigger_scoped_to_turn_of(
+                    ctx.state,
+                    definition,
+                    trigger.controller,
+                    active,
+                )
+        }) && draws_for_ai(ability, trigger.controller, Some(active))
+    };
     let plots_this_turn = ctx.state.active_player == ctx.ai_player
         && !matches!(ctx.state.phase, Phase::End | Phase::Cleanup);
     // CR 702.170a + CR 702.170f: plotting from the top of the library is a
@@ -842,21 +986,29 @@ fn can_draw_this_turn(
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|obj| {
-            obj.controller == ctx.ai_player
-                || object_permits_non_controller_activation(ctx.state, ctx.ai_player, obj)
-        })
         .any(|obj| {
+            let activates = obj.controller == ctx.ai_player
+                || object_permits_non_controller_activation(ctx.state, ctx.ai_player, obj);
+            // Another player's permanent is read only for its triggers, or
+            // for an ability the AI may activate.
+            if !activates && obj.trigger_definitions.iter_unchecked().next().is_none() {
+                return false;
+            }
             if past_scan_limit() {
                 return true;
             }
-            let activated_draw = obj.abilities.iter().enumerate().any(|(index, ability)| {
-                ability.kind == AbilityKind::Activated
-                    && ability_reaches_top_card(ability, ctx.ai_player)
-                    && activation_payable_beside(&legality, obj, index, &tutor_cost, &probes)
-            });
+            let activated_draw = activates
+                && obj.abilities.iter().enumerate().any(|(index, ability)| {
+                    ability.kind == AbilityKind::Activated
+                        && ability_reaches_top_card(ability, ctx.ai_player)
+                        && activation_payable_beside(&legality, obj, index, &tutor_cost, &probes)
+                });
             if obj.controller != ctx.ai_player {
-                return activated_draw;
+                return activated_draw
+                    || obj
+                        .trigger_definitions
+                        .iter_unchecked()
+                        .any(|entry| others_trigger_draws(SourcedTrigger::on(obj, entry)));
             }
             activated_draw
                 || obj
@@ -876,8 +1028,12 @@ fn can_draw_this_turn(
         .command_zone
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
-        .filter(|obj| obj.controller == ctx.ai_player)
         .any(|obj| {
+            if obj.controller != ctx.ai_player {
+                return past_scan_limit()
+                    || active_trigger_definitions(ctx.state, obj)
+                        .any(|active| others_trigger_draws(SourcedTrigger::active(obj, &active)));
+            }
             past_scan_limit()
                 || active_trigger_definitions(ctx.state, obj)
                     .any(|active| triggered_draw(SourcedTrigger::active(obj, &active)))
@@ -1022,7 +1178,7 @@ fn activation_payable_beside(
     let ctx = legality.ctx;
     let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index);
     let mana = cost.as_ref().and_then(activation_mana_cost);
-    let activatable = legality.read(mana.as_ref(), |state| {
+    let activatable = legality.read(mana.as_ref(), Some(ACTIVATION_READ_COPIES), |state| {
         can_activate_ability_now(state, ctx.ai_player, obj.id, index)
     });
     if activatable == Some(false) {
@@ -1036,7 +1192,7 @@ fn activation_payable_beside(
     }
     mana.is_none_or(|mana| {
         legality.cast_mana == TutorCastMana::Unpriced
-            || !probes.take(ctx)
+            || !legality.probe(probes)
             || activation_mana_payable_now(
                 ctx.state,
                 ctx.ai_player,
@@ -1061,57 +1217,79 @@ enum TutorCastMana {
 /// and so the most a follow-up it reads may cost.
 const FUNDED_MANA_PER_TYPE: u32 = 16;
 
-/// The engine's legality reads for a draw after the tutor. The engine may
-/// copy the state to answer one, so each is charged to the hold's
-/// `clones`. With mana the tutor's cast adds unpriced
-/// ([`TutorCastMana::Unpriced`]), they read one copy of the state once the
-/// tutor has resolved, whose AI mana pool holds [`FUNDED_MANA_PER_TYPE`] mana
-/// of each type, so only what is not mana (its timing, its taps, a card to
-/// discard, a limit) can stop the follow-up.
+/// The engine's legality reads for a draw after the tutor, made on one copy
+/// of the state once the tutor has been cast and has resolved
+/// ([`FollowUpLegality::post_tutor_copy`]). The copy, and the copies the
+/// engine makes answering each read, are charged to the hold's `clones`
+/// before they are made. With mana the tutor's cast adds unpriced
+/// ([`TutorCastMana::Unpriced`]), the copy's AI mana pool holds
+/// [`FUNDED_MANA_PER_TYPE`] mana of each type, so only what is not mana (its
+/// timing, its taps, a card to discard, a limit) can stop the follow-up;
+/// otherwise its mana is also read against the AI's sources beside the
+/// tutor's cost.
 struct FollowUpLegality<'a, 'b> {
     ctx: &'a PolicyContext<'b>,
     tutor: ObjectId,
     clones: &'a CloneBudget,
     cast_mana: TutorCastMana,
-    funded: OnceCell<Option<GameState>>,
+    post_tutor: OnceCell<Option<GameState>>,
 }
 
 impl FollowUpLegality<'_, '_> {
-    /// What `answer` says of the state a follow-up costing `cost` is read on.
-    /// `None`, the stand-down direction, out of time before or after it
-    /// answers, past `clones`, or for a cost the funded pool cannot cover.
+    /// What `answer` says of the state a follow-up costing `cost` is read on,
+    /// the engine making at most `copies` state copies to say it. `None`, the
+    /// stand-down direction: with no bound on those copies, past `clones`,
+    /// out of time before or after it answers, or for a cost the funded pool
+    /// cannot cover.
     fn read(
         &self,
         cost: Option<&ManaCost>,
+        copies: Option<u32>,
         answer: impl FnOnce(&GameState) -> bool,
     ) -> Option<bool> {
+        let copies = copies?;
         if self.ctx.deadline_expired() {
             return None;
         }
-        let state = match self.cast_mana {
-            TutorCastMana::None => self.ctx.state,
-            TutorCastMana::Unpriced => {
-                if cost.is_some_and(|cost| cost.mana_value() > FUNDED_MANA_PER_TYPE) {
-                    return None;
-                }
-                self.funded.get_or_init(|| self.funded_copy()).as_ref()?
-            }
-        };
-        if !self.clones.spend_many(state, 1) {
+        if self.cast_mana == TutorCastMana::Unpriced
+            && cost.is_some_and(|cost| cost.mana_value() > FUNDED_MANA_PER_TYPE)
+        {
+            return None;
+        }
+        let state = self
+            .post_tutor
+            .get_or_init(|| self.post_tutor_copy())
+            .as_ref()?;
+        if !self.clones.spend_many(state, copies) {
             return None;
         }
         let answer = answer(state);
         (!self.ctx.deadline_expired()).then_some(answer)
     }
 
-    /// CR 106.4 + CR 601.2i + CR 608.2n: a copy of the state with the funded
-    /// mana in the AI's pool and the tutor cast this turn and resolved into
-    /// its graveyard, at `clones`' expense, so a follow-up that asks whether
-    /// a spell was cast this turn reads the tutor's.
-    fn funded_copy(&self) -> Option<GameState> {
+    /// Whether an auto-pay probe may be made: one of `probes`, and its state
+    /// copy charged to `clones`. Without either, the cost it would read is
+    /// taken to be payable, the stand-down direction.
+    fn probe(&self, probes: &ProbeBudget) -> bool {
+        probes.take(self.ctx)
+            && self
+                .clones
+                .spend_many(self.ctx.state, AUTO_PAY_PROBE_COPIES)
+    }
+
+    /// CR 601.2i + CR 608.2n: a copy of the state with the tutor cast this
+    /// turn and resolved into its graveyard, at `clones`' expense, so a
+    /// follow-up that asks whether a spell was cast this turn reads the
+    /// tutor's and one that discards a card no longer has the tutor to
+    /// discard. CR 106.4: with unpriced mana, the funded mana is in the AI's
+    /// pool.
+    fn post_tutor_copy(&self) -> Option<GameState> {
         let tutor = self.ctx.state.objects.get(&self.tutor)?;
         let mut state = self.clones.copy(self.ctx.state)?;
         record_cast_and_resolution(&mut state, tutor, self.ctx.ai_player)?;
+        if self.cast_mana == TutorCastMana::None {
+            return Some(state);
+        }
         let player = state
             .players
             .iter_mut()
@@ -3295,15 +3473,29 @@ mod tests {
             ),
             PolicyVerdict::Score { .. }
         ));
-        let before = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get);
+        // Every copy made, the engine's own included, was charged first.
+        let copies_for = |mana_trigger: &dyn Fn(&mut GameScenario)| {
+            let charged_before = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get);
+            let made_before = engine::game::perf_counters::take_cost_snapshot().state_copies;
+            let verdict = verdict(mana_trigger, None);
+            let made = engine::game::perf_counters::take_cost_snapshot().state_copies - made_before;
+            let charged =
+                super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get) - charged_before;
+            assert!(
+                made <= u64::from(charged),
+                "{made} copies made, {charged} charged"
+            );
+            (verdict, charged)
+        };
+        let (lamp_alone, copies) = copies_for(&lamp);
         assert!(
-            matches!(verdict(&lamp, None), PolicyVerdict::Reject { .. }),
+            matches!(lamp_alone, PolicyVerdict::Reject { .. }),
             "reach guard: the activation is unaffordable without the trigger's mana"
         );
         assert_eq!(
-            super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get) - before,
-            3,
-            "the engine's activation read, the turn projection and the end-step check"
+            copies, 16,
+            "the copy after the tutor, the engine's activation read, the auto-pay probe, the turn \
+             projection, and the end-step copy with the engine's read of it"
         );
         let picker = |scenario: &mut GameScenario| {
             scenario.add_creature_from_oracle(
@@ -3317,13 +3509,6 @@ mod tests {
         let spare = |scenario: &mut GameScenario| {
             scenario.add_creature_to_hand(P0, "Spare Card", 2, 2);
         };
-        let copies_for = |mana_trigger: &dyn Fn(&mut GameScenario)| {
-            let before = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get);
-            let verdict = verdict(mana_trigger, None);
-            let copies =
-                super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get) - before;
-            (verdict, copies)
-        };
         let (funded, copies) = copies_for(&|scenario| {
             birgi(scenario);
             picker(scenario);
@@ -3331,7 +3516,7 @@ mod tests {
         });
         assert!(matches!(funded, PolicyVerdict::Score { .. }));
         assert_eq!(
-            copies, 2,
+            copies, 5,
             "the funded copy and the engine's activation read"
         );
         let (unfunded, copies) = copies_for(&|scenario| {
@@ -3343,8 +3528,9 @@ mod tests {
             "no {{R}} without the trigger"
         );
         assert_eq!(
-            copies, 3,
-            "the engine's activation read, the turn projection and the end-step check"
+            copies, 15,
+            "the copy after the tutor, the engine's activation read, the turn projection, and the \
+             end-step copy with the engine's read of it"
         );
         let (no_discard, copies) = copies_for(&|scenario| {
             birgi(scenario);
@@ -3355,8 +3541,9 @@ mod tests {
             "no card to discard once the tutor has left the hand"
         );
         assert_eq!(
-            copies, 4,
-            "the funded copy, the engine's activation read, the turn projection and the end-step check"
+            copies, 15,
+            "the funded copy, the engine's activation read, the turn projection, and the end-step \
+             copy with the engine's read of it"
         );
         assert!(matches!(
             verdict(&birgi, None),
@@ -3372,8 +3559,8 @@ mod tests {
     /// "{2}, {T}: Draw a card. Activate only if you've cast a noncreature
     /// spell this turn." can be activated, and with Birgi's {R} on the
     /// tutor's cast it can be paid for, so the tutor is cast now. Without
-    /// Birgi an Island and one other land can't pay for both, and the tutor
-    /// is held.
+    /// Birgi, three lands pay for both and the tutor is cast now; an Island
+    /// and one other land can't, and the tutor is held.
     #[test]
     fn a_draw_gated_on_a_spell_cast_this_turn_reads_the_tutors_cast() {
         use engine::game::scenario::{GameScenario, P0};
@@ -3382,11 +3569,14 @@ mod tests {
         use engine::types::phase::Phase;
 
         let db = crate::test_support::shared_integration_card_db();
-        let verdict = |birgi: bool| {
+        let verdict = |birgi: bool, third_land: bool| {
             let mut scenario = GameScenario::new();
             scenario.at_phase(Phase::PreCombatMain);
             scenario.add_basic_land(P0, ManaColor::Blue);
             scenario.add_basic_land(P0, ManaColor::Black);
+            if third_land {
+                scenario.add_basic_land(P0, ManaColor::Green);
+            }
             let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
             let gated = scenario
                 .add_artifact_from_oracle(
@@ -3407,8 +3597,12 @@ mod tests {
             );
             tutor_verdict(&state, tutor)
         };
-        assert!(matches!(verdict(true), PolicyVerdict::Score { .. }));
-        assert!(matches!(verdict(false), PolicyVerdict::Reject { .. }));
+        assert!(matches!(verdict(true, false), PolicyVerdict::Score { .. }));
+        assert!(matches!(verdict(false, true), PolicyVerdict::Score { .. }));
+        assert!(matches!(
+            verdict(false, false),
+            PolicyVerdict::Reject { .. }
+        ));
     }
 
     /// CR 601.2b + CR 601.2h: with Birgi's {R} on Mystical Tutor's cast,
@@ -3449,9 +3643,11 @@ mod tests {
     /// cast copies the state to tell whether Bonecrusher Giant's Adventure
     /// still may be (CR 601.3a), though neither of its faces draws. Faithless
     /// Looting in the graveyard draws, so the engine is asked whether it can
-    /// be cast and to list its casts from there, each charged first: its
-    /// castability read, and the listing's two ways to cast it (from the
-    /// graveyard, and by flashback, CR 702.34a).
+    /// be cast and to list its casts from there, each charged first, and the
+    /// engine makes no more copies than were charged: the copy after the
+    /// tutor, the castability read's sixteen (four for each of the printed
+    /// cast, a retry, and the two ways to cast it from the graveyard: from
+    /// there, and by flashback, CR 702.34a), and the listing's two.
     #[test]
     fn the_castable_scan_copies_only_what_the_hold_charges() {
         use engine::game::perf_counters::take_cost_snapshot;
@@ -3521,12 +3717,89 @@ mod tests {
             PolicyVerdict::Reject { .. }
         ));
         let (state, tutor) = board(true);
-        let (draws, _, charged) = scan(&state, tutor);
+        let (draws, made, charged) = scan(&state, tutor);
         assert!(
             !draws,
             "reach guard: one Island can't pay for the flashback"
         );
-        assert_eq!(charged, 3);
+        assert!(made > 0, "reach guard: the engine copies the state");
+        assert_eq!(charged, 19);
+        assert!(
+            made <= u64::from(charged),
+            "{made} copies made, {charged} charged"
+        );
+    }
+
+    /// CR 702.180a: the engine checks a harmonize cast's payment once for
+    /// each creature that may be tapped for it, copying the state four times
+    /// for each. With a harmonize draw in the graveyard beside forty
+    /// untapped creatures that would come to more copies than the hold has,
+    /// so the engine is not asked and the card is taken to be castable; its
+    /// cost still can't be paid beside the tutor, so the tutor is held. The
+    /// verdict makes no more copies than it charged, within the hold's.
+    #[test]
+    fn a_wide_harmonize_read_is_not_made_past_the_budget() {
+        use engine::game::perf_counters::take_cost_snapshot;
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::ability::QuantityExpr;
+        use engine::types::mana::{ManaColor, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |creatures: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let whisper = scenario
+                .add_spell_to_graveyard(P0, "Whisper", false)
+                .with_ability(Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                })
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 1,
+                })
+                .with_keyword(Keyword::Harmonize(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 5,
+                }))
+                .id();
+            for index in 0..creatures {
+                scenario.add_creature(P0, &format!("Bear {index}"), 1, 1);
+            }
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            let unbounded_before = take_cost_snapshot().state_copies;
+            can_cast_object_now(&state, P0, whisper);
+            let unbounded = take_cost_snapshot().state_copies - unbounded_before;
+            let charged_before = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get);
+            let made_before = take_cost_snapshot().state_copies;
+            let verdict = tutor_verdict(&state, tutor);
+            let made = take_cost_snapshot().state_copies - made_before;
+            let charged =
+                super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get) - charged_before;
+            (verdict, unbounded, made, charged)
+        };
+        for creatures in [1, 40] {
+            let (verdict, unbounded, made, charged) = verdict(creatures);
+            assert!(matches!(verdict, PolicyVerdict::Reject { .. }));
+            assert!(
+                made <= u64::from(charged),
+                "{made} copies made, {charged} charged"
+            );
+            assert!(charged <= MAX_TUTOR_STATE_CLONES);
+            if creatures == 40 {
+                assert!(
+                    unbounded > u64::from(MAX_TUTOR_STATE_CLONES),
+                    "reach guard: the engine's read alone would copy the state {unbounded} times"
+                );
+                assert!(made < unbounded);
+            }
+        }
     }
 
     /// CR 514.2: High Tide's extra {U} ends with this turn, so at an
@@ -4105,13 +4378,14 @@ mod tests {
     /// library face down. Put that card into your hand at the beginning of
     /// your next end step." gets the tutored card this turn, so the hold is
     /// released. It is kept when the exiled card never comes back, and when
-    /// the AI has no life to pay (CR 118.3).
+    /// the AI hasn't the life to pay (CR 118.3 + CR 119.4: 3 life at 2).
     #[test]
     fn a_payable_exile_that_returns_the_top_card_releases_the_hold() {
         use engine::game::scenario::P0;
         use engine::types::mana::ManaColor;
 
         const RETURNING: &str = "Pay 1 life: Exile the top card of your library face down. Put that card into your hand at the beginning of your next end step.";
+        const RETURNING_FOR_3: &str = "Pay 3 life: Exile the top card of your library face down. Put that card into your hand at the beginning of your next end step.";
         let with_permanent = |text: &'static str, life: i32| {
             top_access_verdict(
                 &[ManaColor::Black],
@@ -4126,7 +4400,11 @@ mod tests {
             with_permanent("Pay 1 life: Exile the top card of your library.", 20),
             "tutor_hold_for_next_draw"
         );
-        assert_eq!(with_permanent(RETURNING, 0), "tutor_hold_for_next_draw");
+        assert_eq!(with_permanent(RETURNING_FOR_3, 20), "tutor_score");
+        assert_eq!(
+            with_permanent(RETURNING_FOR_3, 2),
+            "tutor_hold_for_next_draw"
+        );
     }
 
     /// An impulse draw ("Exile the top card of your library. You may play that
@@ -5183,6 +5461,8 @@ mod tests {
         scenario.at_phase(Phase::PreCombatMain);
         scenario.add_basic_land(P0, ManaColor::Black);
         scenario.add_basic_land(P0, ManaColor::Black);
+        // CR 402.2: no discard to hand size at cleanup.
+        scenario.add_enchantment_from_oracle(P0, "Open Hand", "You have no maximum hand size.");
         let tutor = scenario
             .add_spell_to_hand_from_oracle(
                 P0,
@@ -5248,6 +5528,8 @@ mod tests {
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
         scenario.add_basic_land(P0, ManaColor::Black);
+        // CR 402.2: no discard to hand size at cleanup.
+        scenario.add_enchantment_from_oracle(P0, "Open Hand", "You have no maximum hand size.");
         let tutor = scenario
             .add_spell_to_hand_from_oracle(
                 P0,
@@ -5316,10 +5598,11 @@ mod tests {
     /// Forty morph creatures in hand with no way to reach the top card (an
     /// enters trigger that gains life) are
     /// passed over before their casts are asked for, so the hold stands on
-    /// two state copies: the turn projection and the end-step position the
-    /// tutor is cast in. Ten morph creatures that draw on entering, the
-    /// lands paying for none of them, need a copy each to tell their face-down
-    /// cast from a face-up one; past eight copies the hold stands down. More
+    /// ten state copies: the turn projection, and the end-step position the
+    /// tutor is cast in with the eight the engine may make reading it. Ten
+    /// morph creatures that draw on entering, the lands paying for none of
+    /// them, need copies each to tell their face-down cast from a face-up
+    /// one; past the hold's copies it stands down. More
     /// than 128 cards to scan, or more than 256 offers, stand it down with no
     /// copy.
     #[test]
@@ -5347,15 +5630,14 @@ mod tests {
         };
         assert_eq!(
             crowded_hand_verdict(morphs(40, GAIN), 1),
-            ("tutor_hold_for_next_draw", 2)
+            ("tutor_hold_for_next_draw", 10)
         );
-        assert_eq!(
-            crowded_hand_verdict(
-                morphs(10, "Morph {3}\nWhen this creature enters, draw a card."),
-                1
-            ),
-            ("tutor_score", MAX_TUTOR_STATE_CLONES)
+        let (kind, copies) = crowded_hand_verdict(
+            morphs(10, "Morph {3}\nWhen this creature enters, draw a card."),
+            1,
         );
+        assert_eq!(kind, "tutor_score");
+        assert!(copies <= MAX_TUTOR_STATE_CLONES);
         assert_eq!(
             crowded_hand_verdict(morphs(130, GAIN), 1),
             ("tutor_score", 0)
@@ -5837,5 +6119,162 @@ mod tests {
             command_zone_verdict(PlayerId(0), false, TOP_CASTS),
             "tutor_hold_for_next_draw"
         );
+    }
+
+    /// CR 603.2 + CR 603.2b: an opponent's Fevered Visions draws for each
+    /// player at their own end step, so the AI draws the tutored card this
+    /// turn and Mystical Tutor is cast now. An opponent's "At the beginning
+    /// of your end step, draw a card." draws only on that opponent's turn,
+    /// and the tutor is held.
+    #[test]
+    fn an_opponents_draw_trigger_for_each_player_releases_the_hold() {
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |stage: &dyn Fn(&mut GameScenario)| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            stage(&mut scenario);
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(
+            verdict(&|scenario| {
+                scenario.add_real_card(P1, "Fevered Visions", Zone::Battlefield, db);
+            }),
+            "tutor_score"
+        );
+        assert_eq!(
+            verdict(&|scenario| {
+                scenario.add_enchantment_from_oracle(
+                    P1,
+                    "Own End Step Drawer",
+                    "At the beginning of your end step, draw a card.",
+                );
+            }),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 601.3: Maralen, Fae Ascendant's permission (here without the
+    /// trigger that exiles, so the pile is recorded by hand) lets the AI cast
+    /// an opponent's card exiled with it this turn, so an exiled Opt draws
+    /// the tutored card and Mystical Tutor is cast now. An exiled card that
+    /// draws nothing leaves the tutor held.
+    #[test]
+    fn an_opponents_card_under_an_exile_cast_permission_is_read() {
+        use engine::game::casting::can_cast_object_now;
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |exiled_name: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let permission = scenario
+                .add_creature(P0, "Exile Caster", 4, 5)
+                .with_subtypes(vec!["Elf", "Faerie"])
+                .from_oracle_text(
+                    "Once each turn, you may cast a spell with mana value less than or equal to the number of Elves and Faeries you control from among cards exiled with Exile Caster this turn without paying its mana cost.",
+                )
+                .id();
+            let exiled = scenario.add_real_card(P1, exiled_name, Zone::Exile, db);
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            state
+                .cards_exiled_with_source_this_turn
+                .insert(permission, vec![exiled]);
+            assert!(
+                can_cast_object_now(&state, P0, exiled),
+                "reach guard: the exiled card can be cast"
+            );
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(verdict("Opt"), "tutor_score");
+        assert_eq!(verdict("Giant Growth"), "tutor_hold_for_next_draw");
+    }
+
+    /// CR 514.2 + CR 613.1: Maro's toughness is the number of cards in the
+    /// AI's hand. Its until-end-of-turn +3/+3 ends at cleanup, but the held
+    /// tutor keeps a card in hand, so Maro survives and its Paradise Mantle
+    /// still makes the {U} for Mystical Tutor at the next window: the tutor
+    /// is held.
+    #[test]
+    fn a_creature_sized_by_the_hand_survives_the_cleanup_projection() {
+        use engine::game::effects::attach::attach_to;
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::ability::{ContinuousModification, Duration};
+
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+        let maro = scenario.add_real_card(P0, "Maro", Zone::Battlefield, db);
+        let mantle = scenario.add_real_card(P0, "Paradise Mantle", Zone::Battlefield, db);
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        attach_to(&mut state, mantle, maro);
+        state.add_transient_continuous_effect(
+            maro,
+            P0,
+            Duration::UntilEndOfTurn,
+            TargetFilter::SpecificObject { id: maro },
+            vec![
+                ContinuousModification::AddPower { value: 3 },
+                ContinuousModification::AddToughness { value: 3 },
+            ],
+            None,
+        );
+        engine::game::layers::flush_layers(&mut state);
+        assert_eq!(
+            state.objects[&maro].toughness,
+            Some(4),
+            "reach guard: the pump is on Maro"
+        );
+        assert_eq!(
+            tutor_verdict_kind(&state, tutor),
+            "tutor_hold_for_next_draw"
+        );
+    }
+
+    /// CR 514.1: with more than seven cards in hand the AI's cleanup step
+    /// pauses for a discard, which the projection doesn't choose, so Mystical
+    /// Tutor is cast now. With seven, cleanup runs through and the tutor is
+    /// held for the next window.
+    #[test]
+    fn a_cleanup_discard_casts_the_tutor_now() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |hand_size: usize| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            for index in 1..hand_size {
+                scenario.add_card_to_hand(P0, &format!("Spare Card {index}"));
+            }
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(verdict(9), "tutor_score");
+        assert_eq!(verdict(7), "tutor_hold_for_next_draw");
     }
 }
