@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 
 use engine::game::casting::{
@@ -8,7 +8,8 @@ use engine::game::casting::{
     DisplayAlternativeSpellCast,
 };
 use engine::game::combat::{
-    attacker_declaration_pending_for, get_valid_attack_targets, get_valid_blocker_ids, AttackTarget,
+    attacker_declaration_pending_for, blocker_constraints_for_player, get_valid_attack_targets,
+    get_valid_blocker_ids, AttackTarget, CombatRequirement,
 };
 use engine::game::functioning_abilities::{
     active_trigger_definitions, static_opts_in_to_command_zone,
@@ -16,7 +17,7 @@ use engine::game::functioning_abilities::{
 use engine::game::game_object::GameObject;
 use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
 use engine::game::mana_abilities::is_mana_ability;
-use engine::game::players::is_turn_player;
+use engine::game::players::{is_opponent, is_turn_player};
 use engine::game::static_abilities::additional_land_drops;
 use engine::game::triggers::phase_trigger_scoped_to_turn_of;
 use engine::game::turn_control::turn_decision_maker;
@@ -27,7 +28,7 @@ use engine::types::ability::{
     DelayedTriggerCondition, DigSource, Effect, LibraryPosition, ParsedCondition,
     PermissionGrantee, PlayerFilter, PlayerRelation, QuantityExpr, QuantityRef, ResolvedAbility,
     StaticCondition, TargetFilter, TargetRef, TriggerCondition, TriggerDefinition, TurnGate,
-    TypeFilter,
+    TypeFilter, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
@@ -43,7 +44,7 @@ use engine::types::triggers::{AttackTargetFilter, TriggerMode};
 use engine::types::zones::Zone;
 use engine::types::StaticDefinition;
 
-use crate::ability_chain::{collect_chain_effects, collect_scoped_nodes, AbilityScope};
+use crate::ability_chain::{collect_scoped_nodes, AbilityScope};
 use crate::deck_knowledge::remaining_deck_view;
 use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
@@ -211,12 +212,15 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
         || !instant_speed
         || turn_decision_maker(ctx.state) != ctx.ai_player
         || matches!(ctx.state.phase, Phase::Untap | Phase::Upkeep)
-        || !search_puts_card_on_top(tutor)
     {
         return false;
     }
-    if controls_mana_paid_mana_ability(ctx.state, ctx.ai_player)
-        || tutor_resolution_pays_off(ctx, tutor)
+    let Some(instructions) = spell_instructions_within(ctx, tutor) else {
+        return false;
+    };
+    if !search_puts_card_on_top(&instructions)
+        || controls_mana_paid_mana_ability(ctx.state, ctx.ai_player)
+        || tutor_resolution_pays_off(ctx, &instructions)
     {
         return false;
     }
@@ -676,19 +680,59 @@ fn effect_takes_hand_of(effect: &Effect, naming: PlayerNaming<'_>, player: Playe
     }
 }
 
-/// Whether the spell's search ends with the found card on top of the library
-/// rather than in hand or on the battlefield (a top-of-library search).
-fn search_puts_card_on_top(spell: &GameObject) -> bool {
-    let effects: Vec<&Effect> = spell
+/// CR 608.2c: the instructions `spell` follows as it resolves: each node of
+/// its spell abilities, their follow-ups, their "otherwise" branches and
+/// their modes, read with a worklist. Each node is counted before it is
+/// queued; `None` past [`MAX_RESOLVED_DRAW_NODES`] of them, or out of time,
+/// checked per node and before answering.
+fn spell_instructions_within<'a>(
+    ctx: &PolicyContext<'_>,
+    spell: &'a GameObject,
+) -> Option<Vec<&'a Effect>> {
+    let mut queued = 0usize;
+    let mut pending: Vec<&AbilityDefinition> = Vec::new();
+    let mut instructions = Vec::new();
+    let roots = spell
         .abilities
         .iter()
-        .filter(|ability| ability.kind == AbilityKind::Spell)
-        .flat_map(collect_chain_effects)
-        .collect();
-    effects
+        .filter(|ability| ability.kind == AbilityKind::Spell);
+    for node in roots {
+        queued += 1;
+        if queued > MAX_RESOLVED_DRAW_NODES {
+            return None;
+        }
+        pending.push(node);
+    }
+    while let Some(node) = pending.pop() {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        instructions.push(&*node.effect);
+        let children = [&node.sub_ability, &node.else_ability]
+            .into_iter()
+            .flatten()
+            .map(|next| &**next)
+            .chain(node.mode_abilities.iter());
+        for next in children {
+            queued += 1;
+            if queued > MAX_RESOLVED_DRAW_NODES {
+                return None;
+            }
+            pending.push(next);
+        }
+    }
+    (!ctx.deadline_expired()).then_some(instructions)
+}
+
+/// Whether a spell's search, given its `instructions`
+/// ([`spell_instructions_within`]), ends with the found card on top of the
+/// library rather than in hand or on the battlefield (a top-of-library
+/// search).
+fn search_puts_card_on_top(instructions: &[&Effect]) -> bool {
+    instructions
         .iter()
         .any(|effect| matches!(effect, Effect::SearchLibrary { .. }))
-        && effects.iter().any(|effect| {
+        && instructions.iter().any(|effect| {
             matches!(
                 effect,
                 Effect::PutAtLibraryPosition {
@@ -697,7 +741,7 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
                 }
             )
         })
-        && !effects.iter().any(|effect| {
+        && !instructions.iter().any(|effect| {
             matches!(
                 effect,
                 Effect::ChangeZone {
@@ -708,31 +752,26 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
         })
 }
 
-/// CR 608.2c: whether `tutor` does more as it resolves than its
-/// top-of-library search does: an instruction besides the search, the
-/// shuffle, putting the card on top and its controller losing life, or a
-/// loss of life that pays off for the AI ([`life_loss_pays_off`]). Past
-/// [`MAX_RESOLVED_DRAW_NODES`] instructions, or out of time, it is taken
-/// to: the stand-down direction.
-fn tutor_resolution_pays_off(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
-    let effects: Vec<&Effect> = tutor
-        .abilities
-        .iter()
-        .filter(|ability| ability.kind == AbilityKind::Spell)
-        .flat_map(collect_chain_effects)
-        .collect();
-    if effects.len() > MAX_RESOLVED_DRAW_NODES {
-        return true;
-    }
+/// CR 608.2c: whether a top-of-library tutor does more as it resolves than
+/// its search does, given its `instructions` ([`spell_instructions_within`]):
+/// an instruction besides the search, the shuffle, putting the card on top
+/// of the library (a card put anywhere else in it is more) and its
+/// controller losing life, or a loss of life that pays off for the AI
+/// ([`life_loss_pays_off`]). Out of time, it is taken to: the stand-down
+/// direction.
+fn tutor_resolution_pays_off(ctx: &PolicyContext<'_>, instructions: &[&Effect]) -> bool {
     let mut loses_life = false;
-    for effect in effects {
+    for effect in instructions {
         if ctx.deadline_expired() {
             return true;
         }
         match effect {
             Effect::SearchLibrary { .. }
             | Effect::Shuffle { .. }
-            | Effect::PutAtLibraryPosition { .. } => {}
+            | Effect::PutAtLibraryPosition {
+                position: LibraryPosition::Top,
+                ..
+            } => {}
             Effect::LoseLife {
                 target: Some(TargetFilter::Controller),
                 ..
@@ -743,26 +782,63 @@ fn tutor_resolution_pays_off(ctx: &PolicyContext<'_>, tutor: &GameObject) -> boo
     loses_life && life_loss_pays_off(ctx)
 }
 
+/// How much [`life_loss_pays_off`] reads: one unit for each object,
+/// definition, modification, restriction, condition node and quantity
+/// reference.
+const MAX_LIFE_READ_NODES: usize = 512;
+
+/// The work left to [`life_loss_pays_off`]. A reader that can't take a unit
+/// answers that it reads life: the stand-down direction.
+struct LifeReadBudget<'c, 's> {
+    ctx: &'c PolicyContext<'s>,
+    left: Cell<usize>,
+}
+
+impl<'c, 's> LifeReadBudget<'c, 's> {
+    fn new(ctx: &'c PolicyContext<'s>) -> Self {
+        Self {
+            ctx,
+            left: Cell::new(MAX_LIFE_READ_NODES),
+        }
+    }
+
+    /// Spends one unit: false when none is left or out of time.
+    fn take(&self) -> bool {
+        if self.ctx.deadline_expired() {
+            return false;
+        }
+        let Some(left) = self.left.get().checked_sub(1) else {
+            return false;
+        };
+        self.left.set(left);
+        true
+    }
+}
+
 /// CR 119.3 + CR 603.2: whether the AI losing life sets off or changes
-/// something of its own: a trigger of its on a player losing life or a life
-/// total changing, or a trigger, static or activated ability that reads a
-/// life total or life lost ([`quantity_reads_life`]): a power and
-/// toughness change (CR 613.4c, a characteristic-defining one too, CR
-/// 604.3), a condition, an intervening "if" (CR 603.4). Read on the AI's
-/// permanents, on its objects in the command zone whose abilities
-/// function there (CR 114.4 + CR 113.6b), and on its delayed triggers (CR
-/// 603.7a). A quantity an instruction resolves with is not read. Out of
-/// time, it is taken to: the stand-down direction.
+/// something of its own: a trigger of its on the AI losing life or its life
+/// total changing ([`life_trigger_may_name`]), or a trigger, static or
+/// activated ability that reads a life total or life lost
+/// ([`quantity_reads_life`]): a power and toughness change or setting (CR
+/// 613.4a, CR 613.4b, CR 613.4c), a condition, an intervening "if" (CR
+/// 603.4). Read on the AI's permanents, on its objects in the command zone
+/// whose abilities function there (CR 114.4 + CR 113.6b), and on its
+/// delayed triggers (CR 603.7a), within [`MAX_LIFE_READ_NODES`]. A quantity
+/// an instruction resolves with is not read. Past that, or out of time, it
+/// is taken to: the stand-down direction.
 fn life_loss_pays_off(ctx: &PolicyContext<'_>) -> bool {
     let state = ctx.state;
+    let budget = LifeReadBudget::new(ctx);
     let own = |obj: &&GameObject| obj.controller == ctx.ai_player;
+    let trigger_reads =
+        |trigger: &TriggerDefinition| trigger_reads_life(state, trigger, ctx.ai_player, &budget);
     for obj in state
         .battlefield
         .iter()
         .filter_map(|id| state.objects.get(id))
         .filter(own)
     {
-        if ctx.deadline_expired() {
+        if !budget.take() {
             return true;
         }
         if obj.is_phased_out() {
@@ -771,13 +847,13 @@ fn life_loss_pays_off(ctx: &PolicyContext<'_>) -> bool {
         if obj
             .trigger_definitions
             .iter_unchecked()
-            .any(|entry| trigger_reads_life(&entry.definition))
+            .any(|entry| trigger_reads(&entry.definition))
             || obj
                 .static_definitions
                 .iter_unchecked()
-                .any(static_reads_life)
+                .any(|definition| static_reads_life(definition, &budget))
             || obj.abilities.iter().any(|ability| {
-                ability.kind == AbilityKind::Activated && activation_reads_life(ability)
+                ability.kind == AbilityKind::Activated && activation_reads_life(ability, &budget)
             })
         {
             return true;
@@ -789,26 +865,25 @@ fn life_loss_pays_off(ctx: &PolicyContext<'_>) -> bool {
         .filter_map(|id| state.objects.get(id))
         .filter(own)
     {
-        if ctx.deadline_expired() {
+        if !budget.take() {
             return true;
         }
-        if active_trigger_definitions(state, obj)
-            .any(|active| trigger_reads_life(active.definition))
+        if active_trigger_definitions(state, obj).any(|active| trigger_reads(active.definition))
             || obj
                 .static_definitions
                 .iter_unchecked()
                 .filter(|definition| obj.is_emblem || static_opts_in_to_command_zone(definition))
-                .any(static_reads_life)
+                .any(|definition| static_reads_life(definition, &budget))
         {
             return true;
         }
     }
     for delayed in &state.delayed_triggers {
-        if ctx.deadline_expired() {
+        if !budget.take() {
             return true;
         }
         if delayed.controller == ctx.ai_player
-            && delayed_event_triggers(&delayed.condition).any(trigger_reads_life)
+            && delayed_event_triggers(&delayed.condition).any(trigger_reads)
         {
             return true;
         }
@@ -816,87 +891,151 @@ fn life_loss_pays_off(ctx: &PolicyContext<'_>) -> bool {
     ctx.deadline_expired()
 }
 
-/// CR 603.2 + CR 603.4: a trigger on a player losing life or a life total
-/// changing, or one whose condition reads a life total or life lost.
-fn trigger_reads_life(trigger: &TriggerDefinition) -> bool {
-    matches!(
+/// CR 603.2 + CR 603.4: whether a trigger of `ai`'s is set off by its losing
+/// life or its life total changing ([`life_trigger_may_name`]), or has a
+/// condition that reads a life total or life lost.
+fn trigger_reads_life(
+    state: &GameState,
+    trigger: &TriggerDefinition,
+    ai: PlayerId,
+    budget: &LifeReadBudget<'_, '_>,
+) -> bool {
+    if !budget.take() {
+        return true;
+    }
+    let set_off = matches!(
         trigger.mode,
         TriggerMode::LifeLost | TriggerMode::LifeLostAll | TriggerMode::LifeChanged
-    ) || trigger.condition.as_ref().is_some_and(|condition| {
-        condition.any_leaf(|leaf| match leaf {
-            TriggerCondition::LostLife | TriggerCondition::LifeTotalGE { .. } => true,
-            TriggerCondition::QuantityComparison { lhs, rhs, .. } => {
-                quantity_reads_life(lhs) || quantity_reads_life(rhs)
-            }
-            TriggerCondition::QuantityQuality { quantity, .. } => quantity_reads_life(quantity),
-            _ => false,
+    ) && life_trigger_may_name(state, trigger.valid_target.as_ref(), ai, ai);
+    set_off
+        || trigger.condition.as_ref().is_some_and(|condition| {
+            condition.any_leaf(|leaf| {
+                if !budget.take() {
+                    return true;
+                }
+                match leaf {
+                    TriggerCondition::LostLife | TriggerCondition::LifeTotalGE { .. } => true,
+                    TriggerCondition::QuantityComparison { lhs, rhs, .. } => {
+                        quantity_reads_life(lhs, budget) || quantity_reads_life(rhs, budget)
+                    }
+                    TriggerCondition::QuantityQuality { quantity, .. } => {
+                        quantity_reads_life(quantity, budget)
+                    }
+                    _ => false,
+                }
+            })
         })
-    })
 }
 
-/// CR 613.4c + CR 604.3: a static ability whose power and toughness change,
-/// or whose condition, reads a life total or life lost.
-fn static_reads_life(definition: &StaticDefinition) -> bool {
-    definition
-        .modifications
-        .iter()
-        .any(|modification| match modification {
+/// CR 119.3 + CR 102.3: whether a life trigger's player filter, read as the
+/// engine's matcher reads it for a trigger `controller` controls, may name
+/// `player`: any player, its controller, or an opponent of its controller.
+/// Any other filter may, the stand-down direction.
+fn life_trigger_may_name(
+    state: &GameState,
+    filter: Option<&TargetFilter>,
+    controller: PlayerId,
+    player: PlayerId,
+) -> bool {
+    match filter {
+        Some(
+            TargetFilter::Controller
+            | TargetFilter::Typed(TypedFilter {
+                controller: Some(ControllerRef::You),
+                ..
+            }),
+        ) => controller == player,
+        Some(
+            TargetFilter::Opponent
+            | TargetFilter::Typed(TypedFilter {
+                controller: Some(ControllerRef::Opponent),
+                ..
+            }),
+        ) => is_opponent(state, controller, player),
+        _ => true,
+    }
+}
+
+/// CR 613.4a + CR 613.4b + CR 613.4c + CR 604.3: a static ability whose
+/// power and toughness setting or change, or whose condition, reads a life
+/// total or life lost.
+fn static_reads_life(definition: &StaticDefinition, budget: &LifeReadBudget<'_, '_>) -> bool {
+    if !budget.take() {
+        return true;
+    }
+    definition.modifications.iter().any(|modification| {
+        if !budget.take() {
+            return true;
+        }
+        match modification {
             ContinuousModification::AddDynamicPower { value }
             | ContinuousModification::AddDynamicToughness { value }
             | ContinuousModification::SetDynamicPower { value }
             | ContinuousModification::SetDynamicToughness { value }
             | ContinuousModification::SetPowerDynamic { value }
-            | ContinuousModification::SetToughnessDynamic { value } => quantity_reads_life(value),
+            | ContinuousModification::SetToughnessDynamic { value } => {
+                quantity_reads_life(value, budget)
+            }
             _ => false,
-        })
-        || definition
-            .condition
-            .as_ref()
-            .is_some_and(static_condition_reads_life)
+        }
+    }) || definition
+        .condition
+        .as_ref()
+        .is_some_and(|condition| static_condition_reads_life(condition, budget))
 }
 
-fn static_condition_reads_life(condition: &StaticCondition) -> bool {
+fn static_condition_reads_life(
+    condition: &StaticCondition,
+    budget: &LifeReadBudget<'_, '_>,
+) -> bool {
+    if !budget.take() {
+        return true;
+    }
     match condition {
         StaticCondition::QuantityComparison { lhs, rhs, .. } => {
-            quantity_reads_life(lhs) || quantity_reads_life(rhs)
+            quantity_reads_life(lhs, budget) || quantity_reads_life(rhs, budget)
         }
-        StaticCondition::QuantityQuality { quantity, .. } => quantity_reads_life(quantity),
-        StaticCondition::And { conditions } | StaticCondition::Or { conditions } => {
-            conditions.iter().any(static_condition_reads_life)
-        }
-        StaticCondition::Not { condition } => static_condition_reads_life(condition),
+        StaticCondition::QuantityQuality { quantity, .. } => quantity_reads_life(quantity, budget),
+        StaticCondition::And { conditions } | StaticCondition::Or { conditions } => conditions
+            .iter()
+            .any(|condition| static_condition_reads_life(condition, budget)),
+        StaticCondition::Not { condition } => static_condition_reads_life(condition, budget),
         _ => false,
     }
 }
 
 /// CR 602.1b: an activated ability whose condition or activation
 /// restriction reads a life total or life lost.
-fn activation_reads_life(ability: &AbilityDefinition) -> bool {
-    ability
-        .condition
-        .as_ref()
-        .is_some_and(|condition| condition.any_quantity_expr(&quantity_reads_life))
-        || ability
-            .activation_restrictions
-            .iter()
-            .any(|restriction| match restriction {
-                ActivationRestriction::RequiresCondition {
-                    condition: Some(ParsedCondition::QuantityComparison { lhs, rhs, .. }),
-                } => quantity_reads_life(lhs) || quantity_reads_life(rhs),
-                _ => false,
-            })
+fn activation_reads_life(ability: &AbilityDefinition, budget: &LifeReadBudget<'_, '_>) -> bool {
+    if !budget.take() {
+        return true;
+    }
+    ability.condition.as_ref().is_some_and(|condition| {
+        condition.any_quantity_expr(&|quantity| quantity_reads_life(quantity, budget))
+    }) || ability.activation_restrictions.iter().any(|restriction| {
+        if !budget.take() {
+            return true;
+        }
+        match restriction {
+            ActivationRestriction::RequiresCondition {
+                condition: Some(ParsedCondition::QuantityComparison { lhs, rhs, .. }),
+            } => quantity_reads_life(lhs, budget) || quantity_reads_life(rhs, budget),
+            _ => false,
+        }
+    })
 }
 
 /// CR 119.3: a quantity that reads a life total, life lost, or life above
-/// the starting total.
-fn quantity_reads_life(quantity: &QuantityExpr) -> bool {
+/// the starting total, one unit of `budget` per reference read.
+fn quantity_reads_life(quantity: &QuantityExpr, budget: &LifeReadBudget<'_, '_>) -> bool {
     quantity.any_ref(&mut |reference| {
-        matches!(
-            reference,
-            QuantityRef::LifeTotal { .. }
-                | QuantityRef::LifeLost { .. }
-                | QuantityRef::LifeAboveStarting
-        )
+        !budget.take()
+            || matches!(
+                reference,
+                QuantityRef::LifeTotal { .. }
+                    | QuantityRef::LifeLost { .. }
+                    | QuantityRef::LifeAboveStarting
+            )
     })
 }
 
@@ -2135,7 +2274,10 @@ impl<'c, 's> LaterThisTurn<'c, 's> {
     /// player but the active one may become a defending player (CR 506.2),
     /// and `creature` is read as the engine reads a blocker, without a state
     /// copy: on the battlefield, phased in, untapped, and without decayed (CR
-    /// 702.147a). Out of time, it is taken to: the stand-down direction.
+    /// 702.147a). Either way it must not be detained (CR 701.35a) nor under
+    /// a "can't block" or "can't attack or block" restriction (CR 509.1b), as
+    /// the engine's blocker constraints list those. Out of time, it is taken
+    /// to: the stand-down direction.
     fn can_block(&self, creature: ObjectId) -> bool {
         if !self.blockers_ahead() {
             return false;
@@ -2144,17 +2286,27 @@ impl<'c, 's> LaterThisTurn<'c, 's> {
         if self.ctx.deadline_expired() {
             return true;
         }
-        if self.attacking_now() {
-            return get_valid_blocker_ids(state).contains(&creature);
-        }
-        state.objects.get(&creature).is_some_and(|obj| {
+        let Some(obj) = state.objects.get(&creature) else {
+            return false;
+        };
+        let listed = if self.attacking_now() {
+            get_valid_blocker_ids(state).contains(&creature)
+        } else {
             obj.zone == Zone::Battlefield
                 && !obj.is_phased_out()
                 && obj.controller != state.active_player
                 && obj.card_types.core_types.contains(&CoreType::Creature)
                 && !obj.tapped
                 && !obj.has_keyword(&Keyword::Decayed)
-        })
+        };
+        if !listed || !obj.detained_by.is_empty() {
+            return false;
+        }
+        let restricted = matches!(
+            blocker_constraints_for_player(state, obj.controller, &HashMap::new()).get(&creature),
+            Some(CombatRequirement::CantBlock { .. })
+        );
+        self.ctx.deadline_expired() || !restricted
     }
 
     /// CR 509.1g + CR 510.1d: whether `creature` is a blocking creature
@@ -3434,6 +3586,15 @@ mod tests {
         state.active_player = active;
         state.priority_player = P0;
         (state, tutor)
+    }
+
+    /// Whether `tutor`'s instructions, read within the walk's cap, put the
+    /// card it finds on top of the library.
+    fn puts_card_on_top(state: &GameState, tutor: ObjectId) -> bool {
+        in_tutor_context(state, tutor, |ctx| {
+            spell_instructions_within(ctx, &state.objects[&tutor])
+                .is_some_and(|instructions| search_puts_card_on_top(&instructions))
+        })
     }
 
     fn tutor_verdict_kind(state: &GameState, tutor: ObjectId) -> &'static str {
@@ -4853,7 +5014,7 @@ mod tests {
         use engine::types::phase::Phase;
 
         let (state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
-        assert!(search_puts_card_on_top(&state.objects[&tutor]));
+        assert!(puts_card_on_top(&state, tutor));
         assert_eq!(
             tutor_verdict_kind(&state, tutor),
             "tutor_hold_for_next_draw"
@@ -7598,7 +7759,9 @@ mod tests {
     /// begun an empty combat, with no attackers and so no defending player
     /// yet. An opponent's untapped Howling Golem can still block a creature
     /// the AI attacks with, so Mystical Tutor is cast now; a tapped one
-    /// can't, so it is held. Reading the Golem as a blocker copies no state.
+    /// can't, so it is held. So is one that "can't block" or "can't attack
+    /// or block" (CR 509.1b), or that is detained (CR 701.35a). Reading the
+    /// Golem as a blocker copies no state.
     #[test]
     fn a_blocker_is_read_before_attackers_in_the_beginning_of_combat() {
         use engine::game::combat::CombatState;
@@ -7607,22 +7770,41 @@ mod tests {
         use engine::game::scenario_db::GameScenarioDbExt;
         use engine::types::mana::ManaColor;
 
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Golem {
+            Free,
+            Tapped,
+            CantBlock,
+            CantAttackOrBlock,
+            Detained,
+        }
         const GOLEM: &str = "Whenever this creature attacks or blocks, each player draws a card.";
         let db = crate::test_support::shared_integration_card_db();
-        let verdict = |golem_tapped: bool| {
+        let verdict = |golem_kind: Golem| {
             let mut scenario = GameScenario::new();
             scenario.at_phase(Phase::BeginCombat);
             scenario.add_basic_land(P0, ManaColor::Blue);
             let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let text = match golem_kind {
+                Golem::CantBlock => format!("This creature can't block.\n{GOLEM}"),
+                Golem::CantAttackOrBlock => {
+                    format!("This creature can't attack or block.\n{GOLEM}")
+                }
+                Golem::Free | Golem::Tapped | Golem::Detained => GOLEM.to_string(),
+            };
             let golem = scenario
-                .add_creature_from_oracle(P1, "Howling Golem", 2, 2, GOLEM)
+                .add_creature_from_oracle(P1, "Howling Golem", 2, 2, &text)
                 .id();
             let bear = scenario.add_creature(P0, "Bear", 2, 2).id();
             let mut state = scenario.build().state().clone();
             state.active_player = P0;
             state.priority_player = P0;
             state.combat = Some(CombatState::default());
-            state.objects.get_mut(&golem).unwrap().tapped = golem_tapped;
+            let obj = state.objects.get_mut(&golem).unwrap();
+            obj.tapped = golem_kind == Golem::Tapped;
+            if golem_kind == Golem::Detained {
+                obj.detained_by.insert(P0);
+            }
             assert!(
                 attacker_declaration_pending_for(&state, bear),
                 "reach guard: the Bear can still attack"
@@ -7630,6 +7812,15 @@ mod tests {
             assert!(
                 get_valid_blocker_ids(&state).is_empty(),
                 "reach guard: the engine lists no blocker before attackers are declared"
+            );
+            let restricted = matches!(
+                blocker_constraints_for_player(&state, P1, &HashMap::new()).get(&golem),
+                Some(CombatRequirement::CantBlock { .. })
+            );
+            assert_eq!(
+                restricted,
+                matches!(golem_kind, Golem::CantBlock | Golem::CantAttackOrBlock),
+                "reach guard: the engine's can't-block restriction"
             );
             let copies_before = take_cost_snapshot().state_copies;
             let can_block = in_tutor_context(&state, tutor, |ctx| {
@@ -7640,19 +7831,173 @@ mod tests {
                 copies_before,
                 "the blocker read copies no state"
             );
-            assert_eq!(can_block, !golem_tapped);
+            assert_eq!(can_block, golem_kind == Golem::Free);
             tutor_verdict_kind(&state, tutor)
         };
-        assert_eq!(verdict(false), "tutor_score");
-        assert_eq!(verdict(true), "tutor_hold_for_next_draw");
+        assert_eq!(verdict(Golem::Free), "tutor_score");
+        for golem in [
+            Golem::Tapped,
+            Golem::CantBlock,
+            Golem::CantAttackOrBlock,
+            Golem::Detained,
+        ] {
+            assert_eq!(verdict(golem), "tutor_hold_for_next_draw", "{golem:?}");
+        }
+    }
+
+    /// CR 608.2c: a top-of-library tutor's instructions are read through its
+    /// "otherwise" branches and its modes too. One that makes an opponent
+    /// lose life there, or puts a card on the bottom of the library beside
+    /// the top, does more than its search, so it is cast now; the plain
+    /// tutor is held. The walk counts each instruction before it is queued:
+    /// padded with inert shuffles to 512 it is still read and held, and a
+    /// mode or follow-up past that leaves it unread, so it is cast now.
+    #[test]
+    fn a_tutors_branches_and_modes_are_read_within_the_cap() {
+        use engine::types::phase::Phase;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            None,
+            ElseDrain,
+            ModeDrain,
+            BottomPut,
+            WideModes(usize),
+            DeepChain(usize),
+        }
+        let verdict = |change: Change| {
+            let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, PlayerId(0), false);
+            let abilities = Arc::make_mut(&mut state.objects.get_mut(&tutor).unwrap().abilities);
+            let root = &mut abilities[0];
+            let mut chain = Vec::new();
+            let mut node = Some(&*root);
+            while let Some(current) = node {
+                chain.push((*current.effect).clone());
+                node = current.sub_ability.as_deref();
+            }
+            let shuffle = chain
+                .iter()
+                .find(|effect| matches!(effect, Effect::Shuffle { .. }))
+                .expect("reach guard: the tutor shuffles")
+                .clone();
+            let put = chain
+                .iter()
+                .find(|effect| matches!(effect, Effect::PutAtLibraryPosition { .. }))
+                .expect("reach guard: the tutor puts the card on top")
+                .clone();
+            let spell = |effect: Effect| AbilityDefinition::new(AbilityKind::Spell, effect);
+            let drain = Effect::LoseLife {
+                amount: QuantityExpr::Fixed { value: 1 },
+                target: Some(TargetFilter::Opponent),
+            };
+            match change {
+                Change::None => {}
+                Change::ElseDrain => root.else_ability = Some(Box::new(spell(drain))),
+                Change::ModeDrain => root.mode_abilities.push(spell(drain)),
+                Change::BottomPut => {
+                    let mut bottom = put;
+                    if let Effect::PutAtLibraryPosition { position, .. } = &mut bottom {
+                        *position = LibraryPosition::Bottom;
+                    }
+                    root.else_ability = Some(Box::new(spell(bottom)));
+                }
+                Change::WideModes(modes) => {
+                    root.mode_abilities = vec![spell(shuffle); modes];
+                }
+                Change::DeepChain(depth) => {
+                    let mut tail: Option<Box<AbilityDefinition>> = None;
+                    for _ in 0..depth {
+                        let mut next = spell(shuffle.clone());
+                        next.sub_ability = tail;
+                        tail = Some(Box::new(next));
+                    }
+                    root.else_ability = tail;
+                }
+            }
+            let read = in_tutor_context(&state, tutor, |ctx| {
+                spell_instructions_within(ctx, &state.objects[&tutor]).map(|i| i.len())
+            });
+            (read, tutor_verdict_kind(&state, tutor))
+        };
+        const SCORE: &str = "tutor_score";
+        const HOLD: &str = "tutor_hold_for_next_draw";
+        let (read, plain) = verdict(Change::None);
+        let nodes = read.expect("the plain tutor is read");
+        assert_eq!(plain, HOLD);
+        assert_eq!(verdict(Change::ElseDrain).1, SCORE);
+        assert_eq!(verdict(Change::ModeDrain).1, SCORE);
+        assert_eq!(verdict(Change::BottomPut).1, SCORE);
+        let room = MAX_RESOLVED_DRAW_NODES - nodes;
+        assert_eq!(
+            verdict(Change::WideModes(room)),
+            (Some(MAX_RESOLVED_DRAW_NODES), HOLD)
+        );
+        assert_eq!(verdict(Change::WideModes(room + 1)), (None, SCORE));
+        // Cloning and dropping a chain this deep recurses once per node, more
+        // than a test thread's default stack holds in a debug build.
+        let deep = |depth: usize| {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(256 << 20)
+                    .spawn_scoped(scope, || verdict(Change::DeepChain(depth)))
+                    .expect("spawns")
+                    .join()
+                    .expect("joins")
+            })
+        };
+        assert_eq!(deep(room), (Some(MAX_RESOLVED_DRAW_NODES), HOLD));
+        assert_eq!(deep(room + 1), (None, SCORE));
+    }
+
+    /// The life-loss read spends one unit per object, definition and node it
+    /// reads, up to [`MAX_LIFE_READ_NODES`]: a hundred creatures of the AI's
+    /// with two statics that read no life are read through (no payoff), two
+    /// hundred are past it and taken to pay off. Out of time, it is taken to
+    /// pay off as well.
+    #[test]
+    fn the_life_loss_read_stands_down_past_its_budget_or_out_of_time() {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        const TEXT: &str = "This creature can't block.\nThis creature can't be blocked.";
+        let board = |creatures: usize| {
+            top_tutor_board_with(Phase::PreCombatMain, P0, false, |scenario| {
+                for _ in 0..creatures {
+                    scenario.add_creature_from_oracle(P0, "Wall", 0, 4, TEXT);
+                }
+            })
+        };
+        let (state, tutor) = board(100);
+        let statics = state
+            .battlefield
+            .iter()
+            .map(|id| {
+                state.objects[id]
+                    .static_definitions
+                    .iter_unchecked()
+                    .count()
+            })
+            .max();
+        assert_eq!(statics, Some(2), "reach guard: two statics each");
+        assert!(!in_tutor_context(&state, tutor, life_loss_pays_off));
+        assert!(in_tutor_context_by(
+            &state,
+            tutor,
+            engine::util::Deadline::after(0),
+            life_loss_pays_off
+        ));
+        let (state, tutor) = board(200);
+        assert!(in_tutor_context(&state, tutor, life_loss_pays_off));
     }
 
     /// CR 119.3 + CR 608.2c: Vampiric Tutor's "you lose 2 life" pays off
     /// beside a permanent of the AI's that reads its life total (Death's
     /// Shadow, "gets -X/-X, where X is your life total", CR 613.4c) or a
     /// trigger on its losing life (Vilis, Broker of Blood), so the tutor is
-    /// cast now; beside a plain creature it is held. A top-of-library tutor
-    /// with another instruction (gaining life) is cast now too.
+    /// cast now; beside a plain creature it is held. So it is beside
+    /// Exquisite Blood, whose trigger is set off only by an opponent losing
+    /// life (CR 102.3). A top-of-library tutor with another instruction
+    /// (gaining life) is cast now too.
     #[test]
     fn a_tutor_that_pays_off_as_it_resolves_is_not_held() {
         use engine::game::scenario::{GameScenario, P0};
@@ -7696,21 +8041,32 @@ mod tests {
                 player.life = if player.id == P0 { 3 } else { 12 };
             }
             assert!(
-                search_puts_card_on_top(&state.objects[&tutor]),
+                puts_card_on_top(&state, tutor),
                 "reach guard: a top-of-library tutor"
             );
-            let reads_life = state.objects[&creature]
-                .static_definitions
-                .iter_unchecked()
-                .any(static_reads_life)
-                || state.objects[&creature]
-                    .trigger_definitions
-                    .iter_unchecked()
-                    .any(|entry| trigger_reads_life(&entry.definition));
+            let obj = &state.objects[&creature];
+            let (life_trigger, reads_life) = in_tutor_context(&state, tutor, |ctx| {
+                let budget = LifeReadBudget::new(ctx);
+                let triggers = || obj.trigger_definitions.iter_unchecked();
+                (
+                    triggers().any(|entry| entry.definition.mode == TriggerMode::LifeLost),
+                    obj.static_definitions
+                        .iter_unchecked()
+                        .any(|definition| static_reads_life(definition, &budget))
+                        || triggers().any(|entry| {
+                            trigger_reads_life(&state, &entry.definition, P0, &budget)
+                        }),
+                )
+            });
+            assert_eq!(
+                life_trigger,
+                matches!(permanent, "Vilis, Broker of Blood" | "Exquisite Blood"),
+                "reach guard: {permanent}'s life-loss trigger"
+            );
             assert_eq!(
                 reads_life,
-                permanent != "Bear",
-                "reach guard: {permanent} reads the AI's life"
+                matches!(permanent, "Death's Shadow" | "Vilis, Broker of Blood"),
+                "{permanent} reads the AI's life"
             );
             tutor_verdict_kind(&state, tutor)
         };
@@ -7719,6 +8075,7 @@ mod tests {
         assert_eq!(verdict(Tutor::Vampiric, "Death's Shadow"), SCORE);
         assert_eq!(verdict(Tutor::Vampiric, "Vilis, Broker of Blood"), SCORE);
         assert_eq!(verdict(Tutor::Vampiric, "Bear"), HOLD);
+        assert_eq!(verdict(Tutor::Vampiric, "Exquisite Blood"), HOLD);
         assert_eq!(verdict(Tutor::GainingLife, "Bear"), SCORE);
     }
 

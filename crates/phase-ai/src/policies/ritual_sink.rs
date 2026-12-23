@@ -2888,7 +2888,8 @@ fn mana_token_pays_off(
 /// others in their place (a Clue, Food and Treasure for a Treasure). One
 /// that applies to tokens created under another player's control is passed
 /// over. Its condition on the tokens' kind is not read: the stand-down
-/// direction. `None` out of time, checked before each permanent is read.
+/// direction. `None` out of time, checked before each permanent is read and
+/// before answering.
 fn own_token_creation_replaced(ctx: &PolicyContext<'_>) -> Option<bool> {
     let state = ctx.state;
     for source in state
@@ -2916,7 +2917,7 @@ fn own_token_creation_replaced(ctx: &PolicyContext<'_>) -> Option<bool> {
                     }
             });
         if replaces {
-            return Some(true);
+            return (!ctx.deadline_expired()).then_some(true);
         }
     }
     (!ctx.deadline_expired()).then_some(false)
