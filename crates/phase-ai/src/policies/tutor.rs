@@ -23,12 +23,12 @@ use engine::game::triggers::phase_trigger_scoped_to_turn_of;
 use engine::game::turn_control::turn_decision_maker;
 use engine::game::turns::projected_turn_order;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, ActivationRestriction, AttackersDeclaredCountSubject,
-    CastingPermission, ContinuousModification, ControllerRef, CostCategory, DamageKindFilter,
-    DelayedTriggerCondition, DigSource, Effect, LibraryPosition, ParsedCondition,
-    PermissionGrantee, PlayerFilter, PlayerRelation, QuantityExpr, QuantityRef, ResolvedAbility,
-    StaticCondition, TargetFilter, TargetRef, TriggerCondition, TriggerDefinition, TurnGate,
-    TypeFilter, TypedFilter,
+    AbilityCondition, AbilityDefinition, AbilityKind, ActivationRestriction,
+    AttackersDeclaredCountSubject, CastingPermission, ContinuousModification, ControllerRef,
+    CostCategory, DamageKindFilter, DelayedTriggerCondition, DigSource, Effect, LibraryPosition,
+    ParsedCondition, PermissionGrantee, PlayerFilter, PlayerRelation, QuantityExpr, QuantityRef,
+    ResolvedAbility, StaticCondition, TargetFilter, TargetRef, TriggerCondition, TriggerDefinition,
+    TurnGate, TypeFilter, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
@@ -819,7 +819,7 @@ impl<'c, 's> LifeReadBudget<'c, 's> {
 /// something of its own: a trigger of its on the AI losing life or its life
 /// total changing ([`life_trigger_may_name`]), or a trigger, static or
 /// activated ability that reads a life total or life lost
-/// ([`quantity_reads_life`]): a power and toughness change or setting (CR
+/// ([`tree_reads_life`]): a power and toughness change or setting (CR
 /// 613.4a, CR 613.4b, CR 613.4c), a condition, an intervening "if" (CR
 /// 603.4). Read on the AI's permanents, on its objects in the command zone
 /// whose abilities function there (CR 114.4 + CR 113.6b), and on its
@@ -908,23 +908,10 @@ fn trigger_reads_life(
         TriggerMode::LifeLost | TriggerMode::LifeLostAll | TriggerMode::LifeChanged
     ) && life_trigger_may_name(state, trigger.valid_target.as_ref(), ai, ai);
     set_off
-        || trigger.condition.as_ref().is_some_and(|condition| {
-            condition.any_leaf(|leaf| {
-                if !budget.take() {
-                    return true;
-                }
-                match leaf {
-                    TriggerCondition::LostLife | TriggerCondition::LifeTotalGE { .. } => true,
-                    TriggerCondition::QuantityComparison { lhs, rhs, .. } => {
-                        quantity_reads_life(lhs, budget) || quantity_reads_life(rhs, budget)
-                    }
-                    TriggerCondition::QuantityQuality { quantity, .. } => {
-                        quantity_reads_life(quantity, budget)
-                    }
-                    _ => false,
-                }
-            })
-        })
+        || trigger
+            .condition
+            .as_ref()
+            .is_some_and(|condition| tree_reads_life(LifeReadNode::Trigger(condition), budget))
 }
 
 /// CR 119.3 + CR 102.3: whether a life trigger's player filter, read as the
@@ -974,34 +961,14 @@ fn static_reads_life(definition: &StaticDefinition, budget: &LifeReadBudget<'_, 
             | ContinuousModification::SetDynamicToughness { value }
             | ContinuousModification::SetPowerDynamic { value }
             | ContinuousModification::SetToughnessDynamic { value } => {
-                quantity_reads_life(value, budget)
+                tree_reads_life(LifeReadNode::Quantity(value), budget)
             }
             _ => false,
         }
     }) || definition
         .condition
         .as_ref()
-        .is_some_and(|condition| static_condition_reads_life(condition, budget))
-}
-
-fn static_condition_reads_life(
-    condition: &StaticCondition,
-    budget: &LifeReadBudget<'_, '_>,
-) -> bool {
-    if !budget.take() {
-        return true;
-    }
-    match condition {
-        StaticCondition::QuantityComparison { lhs, rhs, .. } => {
-            quantity_reads_life(lhs, budget) || quantity_reads_life(rhs, budget)
-        }
-        StaticCondition::QuantityQuality { quantity, .. } => quantity_reads_life(quantity, budget),
-        StaticCondition::And { conditions } | StaticCondition::Or { conditions } => conditions
-            .iter()
-            .any(|condition| static_condition_reads_life(condition, budget)),
-        StaticCondition::Not { condition } => static_condition_reads_life(condition, budget),
-        _ => false,
-    }
+        .is_some_and(|condition| tree_reads_life(LifeReadNode::Static(condition), budget))
 }
 
 /// CR 602.1b: an activated ability whose condition or activation
@@ -1010,33 +977,339 @@ fn activation_reads_life(ability: &AbilityDefinition, budget: &LifeReadBudget<'_
     if !budget.take() {
         return true;
     }
-    ability.condition.as_ref().is_some_and(|condition| {
-        condition.any_quantity_expr(&|quantity| quantity_reads_life(quantity, budget))
-    }) || ability.activation_restrictions.iter().any(|restriction| {
-        if !budget.take() {
-            return true;
-        }
-        match restriction {
-            ActivationRestriction::RequiresCondition {
-                condition: Some(ParsedCondition::QuantityComparison { lhs, rhs, .. }),
-            } => quantity_reads_life(lhs, budget) || quantity_reads_life(rhs, budget),
-            _ => false,
-        }
-    })
+    ability
+        .condition
+        .as_ref()
+        .is_some_and(|condition| tree_reads_life(LifeReadNode::Ability(condition), budget))
+        || ability.activation_restrictions.iter().any(|restriction| {
+            if !budget.take() {
+                return true;
+            }
+            match restriction {
+                ActivationRestriction::RequiresCondition {
+                    condition: Some(ParsedCondition::QuantityComparison { lhs, rhs, .. }),
+                } => [lhs, rhs]
+                    .into_iter()
+                    .any(|side| tree_reads_life(LifeReadNode::Quantity(side), budget)),
+                _ => false,
+            }
+        })
 }
 
-/// CR 119.3: a quantity that reads a life total, life lost, or life above
-/// the starting total, one unit of `budget` per reference read.
-fn quantity_reads_life(quantity: &QuantityExpr, budget: &LifeReadBudget<'_, '_>) -> bool {
-    quantity.any_ref(&mut |reference| {
-        !budget.take()
-            || matches!(
-                reference,
+/// A node of a condition or quantity tree [`life_loss_pays_off`] reads.
+#[derive(Clone, Copy)]
+enum LifeReadNode<'a> {
+    Trigger(&'a TriggerCondition),
+    Static(&'a StaticCondition),
+    Ability(&'a AbilityCondition),
+    Quantity(&'a QuantityExpr),
+}
+
+/// Queues `nodes` for [`tree_reads_life`], one unit of `budget` each,
+/// before it is queued: false when the budget or the time runs out.
+fn queue_life_read_nodes<'a>(
+    pending: &mut Vec<LifeReadNode<'a>>,
+    budget: &LifeReadBudget<'_, '_>,
+    nodes: impl IntoIterator<Item = LifeReadNode<'a>>,
+) -> bool {
+    for node in nodes {
+        if !budget.take() {
+            return false;
+        }
+        pending.push(node);
+    }
+    true
+}
+
+/// CR 119.3: whether a condition or quantity tree rooted at `root` reads a
+/// life total, life lost (a "lost life" leaf too), life above the starting
+/// total, or a life total at least a number. Read with a worklist, every
+/// node matched by kind: the combinators (and, or, not, "instead", the
+/// event-time wrapper), the quantity wrappers and their operands, each
+/// queued for one unit of `budget`. Past the budget, or out of time, it is
+/// taken to read life: the stand-down direction.
+fn tree_reads_life<'a>(root: LifeReadNode<'a>, budget: &LifeReadBudget<'_, '_>) -> bool {
+    let mut pending = Vec::new();
+    if !queue_life_read_nodes(&mut pending, budget, [root]) {
+        return true;
+    }
+    while let Some(node) = pending.pop() {
+        let mut queue = |nodes: &mut dyn Iterator<Item = LifeReadNode<'a>>| {
+            !queue_life_read_nodes(&mut pending, budget, nodes)
+        };
+        let reads_life = match node {
+            LifeReadNode::Trigger(
+                TriggerCondition::And { conditions } | TriggerCondition::Or { conditions },
+            ) => queue(&mut conditions.iter().map(LifeReadNode::Trigger)),
+            LifeReadNode::Trigger(
+                TriggerCondition::Not { condition } | TriggerCondition::EventTime { condition },
+            ) => queue(&mut std::iter::once(LifeReadNode::Trigger(condition))),
+            LifeReadNode::Trigger(
+                TriggerCondition::LostLife | TriggerCondition::LifeTotalGE { .. },
+            ) => true,
+            LifeReadNode::Trigger(TriggerCondition::QuantityComparison { lhs, rhs, .. }) => {
+                queue(&mut [lhs, rhs].into_iter().map(LifeReadNode::Quantity))
+            }
+            LifeReadNode::Trigger(TriggerCondition::QuantityQuality { quantity, .. }) => {
+                queue(&mut std::iter::once(LifeReadNode::Quantity(quantity)))
+            }
+            LifeReadNode::Trigger(
+                TriggerCondition::GainedLife { .. }
+                | TriggerCondition::Descended
+                | TriggerCondition::ControlsType { .. }
+                | TriggerCondition::NoSpellsCastLastTurn
+                | TriggerCondition::TwoOrMoreSpellsCastLastTurn
+                | TriggerCondition::DuringPlayersTurn { .. }
+                | TriggerCondition::SourceEnteredThisTurn
+                | TriggerCondition::SourceAttackedThisCombat
+                | TriggerCondition::ChoseOtherRingBearer
+                | TriggerCondition::ChoseRingBearer
+                | TriggerCondition::EchoDue
+                | TriggerCondition::MinCoAttackers { .. }
+                | TriggerCondition::SolveConditionMet
+                | TriggerCondition::ClassLevelGE { .. }
+                | TriggerCondition::SourceIsHarnessed
+                | TriggerCondition::AttractionVisitRoll { .. }
+                | TriggerCondition::WasCast { .. }
+                | TriggerCondition::WasPlayed
+                | TriggerCondition::AdditionalCostPaid { .. }
+                | TriggerCondition::SourceIsAttacking { .. }
+                | TriggerCondition::CastVariantPaid { .. }
+                | TriggerCondition::CastVariantPaidPersistent { .. }
+                | TriggerCondition::ActivatedAbilityIsNonMana
+                | TriggerCondition::LoyaltyCountersRemovedAtLeast { .. }
+                | TriggerCondition::DealtDamageBySourceThisTurn
+                | TriggerCondition::DealtDamageThisTurnBySource { .. }
+                | TriggerCondition::FirstTimeObjectTappedThisTurn
+                | TriggerCondition::FirstTimeObjectCountersAddedThisTurn
+                | TriggerCondition::WasType { .. }
+                | TriggerCondition::ControlCount { .. }
+                | TriggerCondition::ControlsNone { .. }
+                | TriggerCondition::AttackedThisTurn
+                | TriggerCondition::FirstCombatPhaseOfTurn
+                | TriggerCondition::CastSpellThisTurn { .. }
+                | TriggerCondition::HasMaxSpeed
+                | TriggerCondition::IsMonarch { .. }
+                | TriggerCondition::IsPoisoned { .. }
+                | TriggerCondition::IsDefendingPlayer { .. }
+                | TriggerCondition::HasBoon { .. }
+                | TriggerCondition::IsInitiative
+                | TriggerCondition::NoMonarch
+                | TriggerCondition::WasStartingPlayer { .. }
+                | TriggerCondition::SpellCastWithVariantThisTurn { .. }
+                | TriggerCondition::HasCityBlessing
+                | TriggerCondition::HasEnduringStory
+                | TriggerCondition::CompletedDungeon { .. }
+                | TriggerCondition::SourceIsTapped
+                | TriggerCondition::SourceIsTransformed
+                | TriggerCondition::SourceIsFaceUp
+                | TriggerCondition::SourceIsFaceDown
+                | TriggerCondition::SourceInZone { .. }
+                | TriggerCondition::CounterAddedThisTurn
+                | TriggerCondition::LostLifeLastTurn
+                | TriggerCondition::DefendingPlayerControlsNone { .. }
+                | TriggerCondition::TributeNotPaid
+                | TriggerCondition::CastDuringPhase { .. }
+                | TriggerCondition::CurrentPhaseIs { .. }
+                | TriggerCondition::CastTimingPermission { .. }
+                | TriggerCondition::ManaColorSpent { .. }
+                | TriggerCondition::ManaSpentCondition { .. }
+                | TriggerCondition::HadCounters { .. }
+                | TriggerCondition::ControlsCommander { .. }
+                | TriggerCondition::IsRenowned { .. }
+                | TriggerCondition::HasCounters { .. }
+                | TriggerCondition::ZoneChangeObjectMatchesFilter { .. }
+                | TriggerCondition::ZoneChangeObjectIsTapped
+                | TriggerCondition::SourceMatchesFilter { .. }
+                | TriggerCondition::EventDamageSourceMatchesFilter { .. }
+                | TriggerCondition::EventObjectMatchesFilter { .. }
+                | TriggerCondition::DamagedPlayerIsEventSourceOwner
+                | TriggerCondition::ChosenLabelIs { .. }
+                | TriggerCondition::AttackersDeclaredCount { .. }
+                | TriggerCondition::ExceptFirstDrawInDrawStep
+                | TriggerCondition::PlacedByAbilitySource
+                | TriggerCondition::AddedManaWithThisAbilityThisTurn
+                | TriggerCondition::TriggeringSpellTargetsFilter { .. }
+                | TriggerCondition::TriggeringSpellMatchesFilter { .. },
+            ) => false,
+            LifeReadNode::Static(
+                StaticCondition::And { conditions } | StaticCondition::Or { conditions },
+            ) => queue(&mut conditions.iter().map(LifeReadNode::Static)),
+            LifeReadNode::Static(StaticCondition::Not { condition }) => {
+                queue(&mut std::iter::once(LifeReadNode::Static(condition)))
+            }
+            LifeReadNode::Static(StaticCondition::QuantityComparison { lhs, rhs, .. }) => {
+                queue(&mut [lhs, rhs].into_iter().map(LifeReadNode::Quantity))
+            }
+            LifeReadNode::Static(StaticCondition::QuantityQuality { quantity, .. }) => {
+                queue(&mut std::iter::once(LifeReadNode::Quantity(quantity)))
+            }
+            LifeReadNode::Static(
+                StaticCondition::DevotionGE { .. }
+                | StaticCondition::IsPresent { .. }
+                | StaticCondition::ChosenColorIs { .. }
+                | StaticCondition::ChosenLabelIs { .. }
+                | StaticCondition::HasMaxSpeed
+                | StaticCondition::SpeedGE { .. }
+                | StaticCondition::DayNightIs { .. }
+                | StaticCondition::HasCounters { .. }
+                | StaticCondition::CastVariantPaid { .. }
+                | StaticCondition::RecipientHasCounters { .. }
+                | StaticCondition::ClassLevelGE { .. }
+                | StaticCondition::DefendingPlayerControls { .. }
+                | StaticCondition::SourceAttackingAlone
+                | StaticCondition::SourceIsAttacking
+                | StaticCondition::SourceIsBlocking
+                | StaticCondition::SourceIsBlocked
+                | StaticCondition::IsMonarch { .. }
+                | StaticCondition::IsDefendingPlayer { .. }
+                | StaticCondition::HasBoon { .. }
+                | StaticCondition::IsInitiative
+                | StaticCondition::NoMonarch
+                | StaticCondition::HasCityBlessing
+                | StaticCondition::HasEnduringStory
+                | StaticCondition::CompletedADungeon
+                | StaticCondition::WasStartingPlayer { .. }
+                | StaticCondition::SpellCastWithVariantThisTurn { .. }
+                | StaticCondition::AnyPlayerAttackedYouLastTurn { .. }
+                | StaticCondition::PlayerAttackedPlayer { .. }
+                | StaticCondition::OpponentPoisonAtLeast { .. }
+                | StaticCondition::PlayerIsPoisoned { .. }
+                | StaticCondition::UnlessPay { .. }
+                | StaticCondition::Unrecognized { .. }
+                | StaticCondition::DuringYourTurn
+                | StaticCondition::FirstCombatPhaseOfTurn
+                | StaticCondition::DuringOpponentsTurn
+                | StaticCondition::SharesColorWithMostCommonColorAmongPermanents
+                | StaticCondition::SourceEnteredThisTurn
+                | StaticCondition::SourceHasDealtDamage { .. }
+                | StaticCondition::SourceExertedThisTurn
+                | StaticCondition::WasCast { .. }
+                | StaticCondition::IsRingBearer
+                | StaticCondition::RingLevelAtLeast { .. }
+                | StaticCondition::ControlsCommander { .. }
+                | StaticCondition::SourceIsTapped
+                | StaticCondition::IsTapped { .. }
+                | StaticCondition::SourceIsFaceUp
+                | StaticCondition::SourceIsSaddled
+                | StaticCondition::SourceControllerEquals { .. }
+                | StaticCondition::SourceIsEquipped
+                | StaticCondition::SourceIsEnchanted
+                | StaticCondition::SourceIsMonstrous
+                | StaticCondition::SourceIsHarnessed
+                | StaticCondition::SourceAttachedToCreature
+                | StaticCondition::SourceMatchesFilter { .. }
+                | StaticCondition::TopOfLibraryMatches { .. }
+                | StaticCondition::RecipientMatchesFilter { .. }
+                | StaticCondition::RecipientAttackingOwnerTarget { .. }
+                | StaticCondition::SourceIsPaired
+                | StaticCondition::SourceInZone { .. }
+                | StaticCondition::EnchantedIsFaceDown
+                | StaticCondition::AdditionalCostPaid
+                | StaticCondition::CastingAsVariant { .. }
+                | StaticCondition::None,
+            ) => false,
+            LifeReadNode::Ability(
+                AbilityCondition::And { conditions } | AbilityCondition::Or { conditions },
+            ) => queue(&mut conditions.iter().map(LifeReadNode::Ability)),
+            LifeReadNode::Ability(
+                AbilityCondition::Not { condition }
+                | AbilityCondition::ConditionInstead { inner: condition },
+            ) => queue(&mut std::iter::once(LifeReadNode::Ability(condition))),
+            LifeReadNode::Ability(AbilityCondition::QuantityCheck { lhs, rhs, .. }) => {
+                queue(&mut [lhs, rhs].into_iter().map(LifeReadNode::Quantity))
+            }
+            LifeReadNode::Ability(
+                AbilityCondition::QuantityQuality { quantity, .. }
+                | AbilityCondition::PreviousEffectAmount { rhs: quantity, .. },
+            ) => queue(&mut std::iter::once(LifeReadNode::Quantity(quantity))),
+            LifeReadNode::Ability(
+                AbilityCondition::TriggerEventTargetDamagedBySourceThisTurn
+                | AbilityCondition::TriggerEventTargetExploitedBySource
+                | AbilityCondition::AdditionalCostPaid { .. }
+                | AbilityCondition::AdditionalCostPaidInstead
+                | AbilityCondition::AlternativeManaCostPaid
+                | AbilityCondition::EffectOutcome { .. }
+                | AbilityCondition::EventOutcomeWon
+                | AbilityCondition::CoinFlipOutcome { .. }
+                | AbilityCondition::ChosenLabelIs { .. }
+                | AbilityCondition::WhenYouDo
+                | AbilityCondition::WasCast { .. }
+                | AbilityCondition::CastDuringPhase { .. }
+                | AbilityCondition::CurrentPhaseIs { .. }
+                | AbilityCondition::CastTimingPermission { .. }
+                | AbilityCondition::ManaColorSpent { .. }
+                | AbilityCondition::RevealedHasCardType { .. }
+                | AbilityCondition::ObjectsShareQuality { .. }
+                | AbilityCondition::TargetSharesNameWithOtherExiledThisWay { .. }
+                | AbilityCondition::SourceEnteredThisTurn
+                | AbilityCondition::CastVariantPaid { .. }
+                | AbilityCondition::CastVariantPaidInstead { .. }
+                | AbilityCondition::HasMaxSpeed
+                | AbilityCondition::IsMonarch
+                | AbilityCondition::IsInitiative
+                | AbilityCondition::HasCityBlessing
+                | AbilityCondition::HasEnduringStory
+                | AbilityCondition::ControlsCommander { .. }
+                | AbilityCondition::DiscardedCardMatchesFilter { .. }
+                | AbilityCondition::IsRingBearer
+                | AbilityCondition::CompletedDungeon { .. }
+                | AbilityCondition::TargetHasKeywordInstead { .. }
+                | AbilityCondition::TargetMatchesFilter { .. }
+                | AbilityCondition::HasObjectTarget
+                | AbilityCondition::TriggeringSpellTargetsFilter { .. }
+                | AbilityCondition::SourceMatchesFilter { .. }
+                | AbilityCondition::PostReplacementDamageSourceMatchesFilter { .. }
+                | AbilityCondition::ZoneChangeObjectMatchesFilter { .. }
+                | AbilityCondition::ControllerControlsMatching { .. }
+                | AbilityCondition::ControllerControlledMatchingAsCast { .. }
+                | AbilityCondition::IsYourTurn
+                | AbilityCondition::WasStartingPlayer { .. }
+                | AbilityCondition::SpellCastWithVariantThisTurn { .. }
+                | AbilityCondition::FirstCombatPhaseOfTurn
+                | AbilityCondition::FirstEndStepOfTurn
+                | AbilityCondition::ZoneChangedThisWay { .. }
+                | AbilityCondition::CostPaidObjectMatchesFilter { .. }
+                | AbilityCondition::SourceIsTapped
+                | AbilityCondition::SourceAttachedToCreature
+                | AbilityCondition::DayNightIsNeither
+                | AbilityCondition::DayNightIs { .. }
+                | AbilityCondition::AbilityUseCountThisTurn { .. }
+                | AbilityCondition::SourceLacksKeyword { .. }
+                | AbilityCondition::ScopedPlayerMatches { .. }
+                | AbilityCondition::PlayerAttackedPlayer { .. },
+            ) => false,
+            LifeReadNode::Quantity(QuantityExpr::Ref { qty }) => matches!(
+                qty,
                 QuantityRef::LifeTotal { .. }
                     | QuantityRef::LifeLost { .. }
                     | QuantityRef::LifeAboveStarting
-            )
-    })
+            ),
+            LifeReadNode::Quantity(QuantityExpr::Fixed { .. }) => false,
+            LifeReadNode::Quantity(
+                QuantityExpr::Offset { inner, .. }
+                | QuantityExpr::ClampMin { inner, .. }
+                | QuantityExpr::Multiply { inner, .. }
+                | QuantityExpr::DivideRounded { inner, .. }
+                | QuantityExpr::UpTo { max: inner }
+                | QuantityExpr::Power {
+                    exponent: inner, ..
+                },
+            ) => queue(&mut std::iter::once(LifeReadNode::Quantity(inner))),
+            LifeReadNode::Quantity(QuantityExpr::Sum { exprs } | QuantityExpr::Max { exprs }) => {
+                queue(&mut exprs.iter().map(LifeReadNode::Quantity))
+            }
+            LifeReadNode::Quantity(QuantityExpr::Difference { left, right }) => queue(
+                &mut [left, right]
+                    .into_iter()
+                    .map(|side| LifeReadNode::Quantity(side)),
+            ),
+        };
+        if reads_life {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the AI has a way to get the top card of its library this turn, so
@@ -7953,7 +8226,8 @@ mod tests {
     /// reads, up to [`MAX_LIFE_READ_NODES`]: a hundred creatures of the AI's
     /// with two statics that read no life are read through (no payoff), two
     /// hundred are past it and taken to pay off. Out of time, it is taken to
-    /// pay off as well.
+    /// pay off as well. Condition and quantity trees are read within the
+    /// budget too ([`assert_condition_trees_are_read_within_the_budget`]).
     #[test]
     fn the_life_loss_read_stands_down_past_its_budget_or_out_of_time() {
         use engine::game::scenario::P0;
@@ -7988,6 +8262,166 @@ mod tests {
         ));
         let (state, tutor) = board(200);
         assert!(in_tutor_context(&state, tutor, life_loss_pays_off));
+        assert_condition_trees_are_read_within_the_budget(&state, tutor);
+    }
+
+    /// Condition and quantity trees with no life read: `nodes` nodes in all,
+    /// one combinator over leaves (`wide`), or wrappers around one leaf.
+    fn trigger_tree(nodes: usize, wide: bool) -> TriggerCondition {
+        let leaf = TriggerCondition::AttackedThisTurn;
+        if wide {
+            return TriggerCondition::And {
+                conditions: vec![leaf; nodes - 1],
+            };
+        }
+        (1..nodes).fold(leaf, |inner, depth| match depth % 3 {
+            0 => TriggerCondition::Not {
+                condition: Box::new(inner),
+            },
+            1 => TriggerCondition::EventTime {
+                condition: Box::new(inner),
+            },
+            _ => TriggerCondition::Or {
+                conditions: vec![inner],
+            },
+        })
+    }
+
+    fn ability_tree(nodes: usize, wide: bool) -> AbilityCondition {
+        let leaf = AbilityCondition::IsYourTurn;
+        if wide {
+            return AbilityCondition::Or {
+                conditions: vec![leaf; nodes - 1],
+            };
+        }
+        (1..nodes).fold(leaf, |inner, depth| match depth % 3 {
+            0 => AbilityCondition::Not {
+                condition: Box::new(inner),
+            },
+            1 => AbilityCondition::ConditionInstead {
+                inner: Box::new(inner),
+            },
+            _ => AbilityCondition::And {
+                conditions: vec![inner],
+            },
+        })
+    }
+
+    fn static_tree(nodes: usize, wide: bool) -> StaticCondition {
+        let leaf = StaticCondition::SourceIsAttacking;
+        if wide {
+            return StaticCondition::And {
+                conditions: vec![leaf; nodes - 1],
+            };
+        }
+        (1..nodes).fold(leaf, |inner, depth| match depth % 2 {
+            0 => StaticCondition::Not {
+                condition: Box::new(inner),
+            },
+            _ => StaticCondition::Or {
+                conditions: vec![inner],
+            },
+        })
+    }
+
+    fn quantity_tree(nodes: usize, wide: bool) -> QuantityExpr {
+        let leaf = QuantityExpr::Fixed { value: 1 };
+        if wide {
+            return QuantityExpr::Sum {
+                exprs: vec![leaf; nodes - 1],
+            };
+        }
+        (1..nodes).fold(leaf, |inner, depth| {
+            let inner = Box::new(inner);
+            match depth % 6 {
+                0 => QuantityExpr::Offset { inner, offset: 1 },
+                1 => QuantityExpr::ClampMin { inner, minimum: 0 },
+                2 => QuantityExpr::Multiply { factor: 2, inner },
+                3 => QuantityExpr::UpTo { max: inner },
+                4 => QuantityExpr::Power {
+                    base: 2,
+                    exponent: inner,
+                },
+                _ => QuantityExpr::Max {
+                    exprs: vec![*inner],
+                },
+            }
+        })
+    }
+
+    /// Every node of a condition or quantity tree takes a unit of the life
+    /// read's budget, combinators, wrappers and fixed operands included: a
+    /// tree of [`MAX_LIFE_READ_NODES`] nodes with no life read is read
+    /// through, one node more is taken to read life. So is one read out of
+    /// time. A life read at the far end of a tree within the budget is
+    /// found. A trigger, activated ability or static carrying a tree past
+    /// the budget is taken to read life; with a small one it is not.
+    fn assert_condition_trees_are_read_within_the_budget(state: &GameState, tutor: ObjectId) {
+        let reads = |node: LifeReadNode<'_>| {
+            in_tutor_context(state, tutor, |ctx| {
+                tree_reads_life(node, &LifeReadBudget::new(ctx))
+            })
+        };
+        for wide in [true, false] {
+            for nodes in [MAX_LIFE_READ_NODES, MAX_LIFE_READ_NODES + 1] {
+                let past = nodes > MAX_LIFE_READ_NODES;
+                let trigger = trigger_tree(nodes, wide);
+                let ability = ability_tree(nodes, wide);
+                let condition = static_tree(nodes, wide);
+                let quantity = quantity_tree(nodes, wide);
+                for (kind, node) in [
+                    ("trigger", LifeReadNode::Trigger(&trigger)),
+                    ("ability", LifeReadNode::Ability(&ability)),
+                    ("static", LifeReadNode::Static(&condition)),
+                    ("quantity", LifeReadNode::Quantity(&quantity)),
+                ] {
+                    assert_eq!(reads(node), past, "{kind}, wide {wide}, {nodes} nodes");
+                }
+            }
+        }
+        let small = quantity_tree(8, false);
+        assert!(in_tutor_context_by(
+            state,
+            tutor,
+            engine::util::Deadline::after(0),
+            |ctx| tree_reads_life(LifeReadNode::Quantity(&small), &LifeReadBudget::new(ctx))
+        ));
+        let mut life = quantity_tree(MAX_LIFE_READ_NODES, true);
+        if let QuantityExpr::Sum { exprs } = &mut life {
+            exprs[0] = QuantityExpr::Ref {
+                qty: QuantityRef::LifeAboveStarting,
+            };
+        }
+        assert!(reads(LifeReadNode::Quantity(&life)));
+
+        let definitions_read = |nodes: usize| {
+            let mut trigger = TriggerDefinition::new(TriggerMode::ChangesZone);
+            trigger.condition = Some(trigger_tree(nodes, false));
+            let mut activated = AbilityDefinition::new(
+                AbilityKind::Activated,
+                Effect::Shuffle {
+                    target: TargetFilter::Controller,
+                },
+            );
+            activated.condition = Some(ability_tree(nodes, false));
+            let mut power = StaticDefinition::new(StaticMode::Continuous);
+            power.modifications = vec![ContinuousModification::AddDynamicPower {
+                value: quantity_tree(nodes, false),
+            }];
+            let mut conditional = StaticDefinition::new(StaticMode::Continuous);
+            conditional.condition = Some(static_tree(nodes, false));
+            in_tutor_context(state, tutor, |ctx| {
+                let fresh = || LifeReadBudget::new(ctx);
+                [
+                    trigger_reads_life(state, &trigger, ctx.ai_player, &fresh()),
+                    activation_reads_life(&activated, &fresh()),
+                    static_reads_life(&power, &fresh()),
+                    static_reads_life(&conditional, &fresh()),
+                ]
+            })
+        };
+        assert_eq!(definitions_read(8), [false; 4]);
+        assert_eq!(definitions_read(600), [true; 4]);
     }
 
     /// CR 119.3 + CR 608.2c: Vampiric Tutor's "you lose 2 life" pays off
