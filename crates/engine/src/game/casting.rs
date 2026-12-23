@@ -28248,6 +28248,23 @@ pub fn pending_cast_remaining_mana_cost(state: &GameState, player: PlayerId) -> 
     ))
 }
 
+/// CR 609.4b: whether a "spend mana as though it were mana of any type or
+/// color" permission applies to `player`'s payment for the spell being cast.
+pub(crate) fn pending_cast_has_mana_spend_permission(state: &GameState, player: PlayerId) -> bool {
+    let Some(pending) = state.pending_cast.as_deref() else {
+        return false;
+    };
+    let spell_meta = build_spell_meta(state, player, pending.object_id);
+    let spell_ctx = spell_meta.as_ref().map(PaymentContext::Spell);
+    player_mana_spend_permission_for_payment(
+        state,
+        player,
+        Some(pending.object_id),
+        spell_ctx.as_ref(),
+    )
+    .is_some()
+}
+
 /// Return whether an activated mana ability can produce mana that is eligible
 /// to pay the spell currently being cast.
 ///

@@ -2626,7 +2626,7 @@ pub(crate) fn quantity_expr_uses_unspent_mana(expr: &QuantityExpr) -> bool {
 /// CR 106.4: Leaf classification for `quantity_expr_uses_unspent_mana`.
 /// EXHAUSTIVE and wildcard-free so any future quantity reference that reads
 /// floating mana must be classified intentionally.
-fn quantity_ref_uses_unspent_mana(qty: &QuantityRef) -> bool {
+pub(crate) fn quantity_ref_uses_unspent_mana(qty: &QuantityRef) -> bool {
     match qty {
         QuantityRef::UnspentMana { .. } => true,
         QuantityRef::HandSize { .. }

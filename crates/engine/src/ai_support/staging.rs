@@ -94,7 +94,9 @@ pub struct PracticeSetup<'a> {
     pub hand: &'a [ObjectId],
     /// How many lands from the player's library are put onto the battlefield
     /// untapped beside them, one of each name before a second of any, basic
-    /// lands first. A land that cannot enter without a choice is passed over.
+    /// lands first, and a land that adds mana with nothing watching it tap
+    /// before one that doesn't. A land that cannot enter without a choice is
+    /// passed over.
     pub lands: usize,
 }
 
@@ -212,14 +214,16 @@ fn enter_ahead(copy: &mut GameState, id: ObjectId) -> bool {
 
 /// The lands a practice position may take from `player`'s library, in the
 /// order it takes them: one of each name before a second of any, basic lands
-/// first, so a deck of several colors gets each of them. Cards the setup
-/// already places are left alone.
+/// first, so a deck of several colors gets each of them. Within each of those
+/// tiers a clean land ([`clean_practice_land`]) comes before one that is not,
+/// which is taken only once the clean ones run out. Cards the setup already
+/// places are left alone.
 fn practice_lands(state: &GameState, player: PlayerId, setup: &PracticeSetup<'_>) -> Vec<ObjectId> {
     let Some(seat) = state.players.iter().find(|seat| seat.id == player) else {
         return Vec::new();
     };
-    // (copies of this name already listed, not basic, library position)
-    let mut lands: Vec<((usize, bool, usize), ObjectId)> = Vec::new();
+    // (copies of this name already listed, not basic, not clean, library position)
+    let mut lands: Vec<((usize, bool, bool, usize), ObjectId)> = Vec::new();
     let mut seen: Vec<(&str, usize)> = Vec::new();
     for (position, id) in seat.library.iter().enumerate() {
         let Some(object) = state.objects.get(id) else {
@@ -242,8 +246,30 @@ fn practice_lands(state: &GameState, player: PlayerId, setup: &PracticeSetup<'_>
                 0
             }
         };
-        lands.push(((copies, !basic, position), *id));
+        let clean = clean_practice_land(state, object, player);
+        lands.push(((copies, !basic, !clean, position), *id));
     }
     lands.sort_unstable_by_key(|(key, _)| *key);
     lands.into_iter().map(|(_, id)| id).collect()
+}
+
+/// A land the practice position can tap for mana and nothing else: one that
+/// would add mana by tapping alone in `state` as it is now (no other cost, no
+/// unmet condition or restriction, and no damage or other effect as the
+/// ability resolves; CR 106.5 + CR 106.7: a land that adds what an opponent's
+/// lands could produce adds nothing while no opponent controls a land), and
+/// that has no trigger watching it tap or make mana
+/// (CR 106.12a + CR 605.1b + CR 701.26a), which would put an ability on the
+/// stack or change a life total in the middle of a rehearsal.
+fn clean_practice_land(
+    state: &GameState,
+    land: &crate::game::game_object::GameObject,
+    player: PlayerId,
+) -> bool {
+    crate::game::mana_sources::object_taps_cleanly_for_mana_now(state, land, player)
+        && !land.trigger_definitions.iter_all().any(|entry| {
+            crate::game::mana_sources::trigger_mode_observes_mana_activation(
+                &entry.definition().mode,
+            )
+        })
 }

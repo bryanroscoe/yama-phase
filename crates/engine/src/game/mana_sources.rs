@@ -1177,6 +1177,67 @@ fn largest_sizing_resolution(
         .max_by_key(|(_, gross)| *gross)
 }
 
+/// CR 106.5 + CR 106.7 + CR 305.6: whether `object`, were it an untapped
+/// permanent `controller` controls, could add mana now by tapping alone, with
+/// nothing else happening. A land of a basic land type has its intrinsic
+/// ability; any other mana ability counts only when it is activated, costs
+/// exactly `{T}`, has no condition or activation restriction (CR 602.1b), has
+/// no penalty (`mana_ability_penalty`: no damage, sacrifice, or other effect
+/// as it resolves), and its sized output is positive with a defined type set
+/// (a land that adds what an opponent's lands could produce adds nothing while
+/// no opponent controls a land). The object may be in any zone: the census
+/// such an ability reads is the battlefield's.
+pub(crate) fn object_taps_cleanly_for_mana_now(
+    state: &GameState,
+    object: &crate::game::game_object::GameObject,
+    controller: PlayerId,
+) -> bool {
+    let intrinsic = object.card_types.core_types.contains(&CoreType::Land)
+        && object
+            .card_types
+            .subtypes
+            .iter()
+            .any(|subtype| mana_payment::land_subtype_to_mana_type(subtype).is_some());
+    intrinsic
+        || object.abilities.iter().any(|ability| {
+            ability.kind == AbilityKind::Activated
+                && crate::types::ability::is_mana_ability(ability)
+                && ability.condition.is_none()
+                && ability.activation_restrictions.is_empty()
+                && matches!(ability.cost, Some(AbilityCost::Tap))
+                && mana_ability_penalty(ability) == ManaSourcePenalty::None
+                && largest_sizing_resolution(state, ability, object.id, controller).is_some_and(
+                    |(resolved, gross)| {
+                        let Effect::Mana { produced, .. } = &resolved.effect else {
+                            return false;
+                        };
+                        gross > 0
+                            && !mana_options_from_production(state, controller, object.id, produced)
+                                .is_empty()
+                    },
+                )
+        })
+}
+
+/// CR 106.12a + CR 605.1b + CR 701.26a: whether a trigger of this mode watches
+/// tapping or mana, so activating or spending from a mana ability can trigger
+/// it: "becomes tapped" (a land that deals damage to its controller when
+/// tapped), "is tapped for mana", an ability being activated (tapping a land
+/// for mana activates its mana ability, CR 605.3), mana being added, a mana
+/// ability producing mana, and mana being expended.
+pub(crate) fn trigger_mode_observes_mana_activation(mode: &TriggerMode) -> bool {
+    matches!(
+        mode,
+        TriggerMode::Taps
+            | TriggerMode::AbilityActivated
+            | TriggerMode::TapAll
+            | TriggerMode::TapsForMana
+            | TriggerMode::ManaAdded
+            | TriggerMode::ManaAbilityProduced
+            | TriggerMode::ManaExpend
+    )
+}
+
 fn live_mana_output_units(
     state: &GameState,
     ability: &ResolvedAbility,
