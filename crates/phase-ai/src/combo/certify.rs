@@ -5959,14 +5959,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            colours.contains(&&ManaChoice::SingleColor(ManaType::Blue)),
-            "reach guard: the storm spell's colour first: {colours:?}"
-        );
-        assert!(
-            colours.contains(&&ManaChoice::SingleColor(ManaType::Red)),
-            "{colours:?}"
-        );
+        let position = |colour: ManaType| {
+            colours
+                .iter()
+                .position(|choice| **choice == ManaChoice::SingleColor(colour))
+        };
+        let blue = position(ManaType::Blue).expect("reach guard: the storm spell's colour");
+        let red = position(ManaType::Red).expect("the finisher's colour");
+        assert!(blue < red, "the storm spell's colour first: {colours:?}");
         assert!(matches!(
             replayed(state, steps),
             WaitingFor::GameOver { winner: Some(P0) }

@@ -69,8 +69,8 @@ use super::registry::{
 use super::ritual_sink::{
     activation_mana_value, cast_trigger_matches, command_zone_object_pays_off_casts,
     delayed_event_triggers, sacrifices_a_source_the_ai_does_not_control,
-    too_large_to_scan_per_offer, DelayedResolution, ProbeBudget, MAX_BATTLEFIELD_SCAN,
-    MAX_SINK_SCAN_OBJECTS, MAX_STACK_SCAN,
+    too_large_to_scan_per_offer, DelayedResolution, ProbeBudget, SourcedTrigger,
+    MAX_BATTLEFIELD_SCAN, MAX_SINK_SCAN_OBJECTS, MAX_STACK_SCAN,
 };
 use super::stack_awareness::{
     assess_spell_impact, foreign_counter_target_of_ai, COUNTER_BREAK_EVEN_IMPACT,
@@ -524,7 +524,12 @@ fn cast_prohibition_into_an_empty_turn(ctx: &PolicyContext<'_>) -> Option<Policy
         }
         let set_off = delayed.controller == ctx.ai_player
             && delayed_event_triggers(&delayed.condition).any(|trigger| {
-                cast_trigger_matches(ctx, delayed.source_id, delayed.controller, trigger, object)
+                cast_trigger_matches(
+                    ctx,
+                    SourcedTrigger::detached(delayed.source_id, delayed.controller, trigger),
+                    object,
+                    None,
+                )
             });
         if set_off && DelayedResolution::read(&delayed.ability).does_more {
             return neutral("cast_prohibition_cast_payoff");

@@ -47,7 +47,7 @@ use super::ritual_sink::{
     activation_mana_cost, activation_mana_payable_now, cast_trigger_matches,
     delayed_event_triggers, is_cast_trigger_mode, own_face_alternative_casts,
     sacrifices_a_source_the_ai_does_not_control, spell_cost_now, sum_mana_costs, too_large_to_scan,
-    CloneBudget, ProbeBudget,
+    CloneBudget, ProbeBudget, SourcedTrigger,
 };
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
@@ -258,7 +258,7 @@ fn castable_in_window(
 /// a delayed trigger that may trigger before the AI's next turn
 /// ([`delayed_may_trigger_before_next_own_turn`]), or a trigger at the
 /// beginning of a step (CR 603.2b) still ahead this turn or in one of
-/// `turns` ([`step_trigger_fires_before`]), whose effects discard (CR
+/// `turns` ([`step_trigger_turns_before`]), whose effects discard (CR
 /// 701.9a) or move cards out of the AI's hand ([`effect_takes_hand_of`]).
 /// Past [`MAX_HAND_LOSS_SCAN_NODES`] read, or out of time, the hand is taken
 /// to be at risk: the stand-down direction.
@@ -269,60 +269,74 @@ fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool 
         read.set(read.get() + 1);
         read.get() > MAX_HAND_LOSS_SCAN_NODES || ctx.deadline_expired()
     };
+    // Each node is counted as it is queued, so `pending` never outgrows the
+    // limit.
     let resolved_takes_hand = |root: &ResolvedAbility| {
+        if past_scan_limit() {
+            return true;
+        }
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
-            if past_scan_limit()
-                || effect_takes_hand_of(
-                    &node.effect,
-                    PlayerNaming {
-                        scope: node.player_scope.as_ref(),
-                        controller: node.controller,
-                        scoped_player: node.scoped_player,
-                        targets: Some(&node.targets),
-                    },
-                    ai,
-                )
-            {
+            if effect_takes_hand_of(
+                &node.effect,
+                PlayerNaming {
+                    scope: node.player_scope.as_ref(),
+                    controller: node.controller,
+                    scoped_player: node.scoped_player,
+                    targets: Some(&node.targets),
+                },
+                ai,
+            ) {
                 return true;
             }
-            pending.extend(
-                [&node.sub_ability, &node.else_ability]
-                    .into_iter()
-                    .flatten()
-                    .map(|next| &**next),
-            );
+            for next in [&node.sub_ability, &node.else_ability]
+                .into_iter()
+                .flatten()
+            {
+                if past_scan_limit() {
+                    return true;
+                }
+                pending.push(&**next);
+            }
         }
         false
     };
-    let definition_takes_hand = |root: &AbilityDefinition, controller: PlayerId| {
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            if past_scan_limit()
-                || effect_takes_hand_of(
+    // `active` is the player whose turn the trigger fires in, whom the
+    // engine binds "that player" to.
+    let definition_takes_hand =
+        |root: &AbilityDefinition, controller: PlayerId, active: PlayerId| {
+            if past_scan_limit() {
+                return true;
+            }
+            let mut pending = vec![root];
+            while let Some(node) = pending.pop() {
+                if effect_takes_hand_of(
                     &node.effect,
                     PlayerNaming {
                         scope: node.player_scope.as_ref(),
                         controller,
-                        scoped_player: None,
+                        scoped_player: Some(active),
                         targets: None,
                     },
                     ai,
-                )
-            {
-                return true;
-            }
-            // CR 608.2c + CR 700.2: the otherwise branch and each mode too.
-            pending.extend(
-                [&node.sub_ability, &node.else_ability]
+                ) {
+                    return true;
+                }
+                // CR 608.2c + CR 700.2: the otherwise branch and each mode too.
+                let children = [&node.sub_ability, &node.else_ability]
                     .into_iter()
                     .flatten()
                     .map(|next| &**next)
-                    .chain(node.mode_abilities.iter()),
-            );
-        }
-        false
-    };
+                    .chain(node.mode_abilities.iter());
+                for next in children {
+                    if past_scan_limit() {
+                        return true;
+                    }
+                    pending.push(next);
+                }
+            }
+            false
+        };
     let on_stack = ctx
         .state
         .stack
@@ -332,8 +346,9 @@ fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool 
         return true;
     }
     let delayed = ctx.state.delayed_triggers.iter().any(|delayed| {
-        delayed_may_trigger_before_next_own_turn(ctx, delayed)
-            && resolved_takes_hand(&delayed.ability)
+        past_scan_limit()
+            || (delayed_may_trigger_before_next_own_turn(ctx, delayed)
+                && resolved_takes_hand(&delayed.ability))
     });
     if delayed {
         return true;
@@ -346,52 +361,63 @@ fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool 
             past_scan_limit()
                 || object.trigger_definitions.iter_unchecked().any(|entry| {
                     let definition = &entry.definition;
-                    past_scan_limit()
-                        || (definition.phase.is_some_and(|phase| {
-                            step_trigger_fires_before(
-                                ctx,
-                                definition,
-                                object.controller,
-                                phase,
-                                turns,
-                            )
-                        }) && definition.execute.as_deref().is_some_and(|ability| {
-                            definition_takes_hand(ability, object.controller)
-                        }))
+                    let (Some(phase), Some(ability)) =
+                        (definition.phase, definition.execute.as_deref())
+                    else {
+                        return past_scan_limit();
+                    };
+                    step_trigger_turns_before(ctx, definition, object.controller, phase, turns).any(
+                        |active| {
+                            past_scan_limit()
+                                || definition_takes_hand(ability, object.controller, active)
+                        },
+                    )
                 })
         })
 }
 
-/// CR 603.2b: whether a trigger of `controller`'s at the beginning of `phase`
-/// triggers before the AI's next turn: later in this turn, or in one of
-/// `turns`, on a turn the engine scopes it to.
-fn step_trigger_fires_before(
-    ctx: &PolicyContext<'_>,
-    definition: &TriggerDefinition,
+/// CR 603.2b: the active players of the turns before the AI's next one in
+/// which a trigger of `controller`'s at the beginning of `phase` triggers:
+/// this turn's if that step is still ahead, then each of `turns`, on a turn
+/// the engine scopes it to.
+fn step_trigger_turns_before<'a>(
+    ctx: &'a PolicyContext<'_>,
+    definition: &'a TriggerDefinition,
     controller: PlayerId,
     phase: Phase,
-    turns: &[PlayerId],
-) -> bool {
-    let scoped_to = |active: PlayerId| {
-        phase_trigger_scoped_to_turn_of(ctx.state, definition, controller, active)
-    };
-    (phase > ctx.state.phase && scoped_to(ctx.state.active_player))
-        || turns.iter().any(|&active| scoped_to(active))
+    turns: &'a [PlayerId],
+) -> impl Iterator<Item = PlayerId> + 'a {
+    let this_turn = (phase > ctx.state.phase).then_some(ctx.state.active_player);
+    this_turn
+        .into_iter()
+        .chain(turns.iter().copied())
+        .filter(move |&active| {
+            phase_trigger_scoped_to_turn_of(ctx.state, definition, controller, active)
+        })
 }
 
 /// CR 603.7a: whether a delayed trigger may trigger before the AI's next
 /// turn. One waiting for a step of the AI's own next turn waits past the
-/// hold's window unless that step is still ahead this turn; any other may
-/// trigger before it.
+/// hold's window unless that step is still ahead this turn and its turn
+/// floor has passed; any other may trigger before it.
 fn delayed_may_trigger_before_next_own_turn(
     ctx: &PolicyContext<'_>,
     delayed: &DelayedTrigger,
 ) -> bool {
     match &delayed.condition {
-        DelayedTriggerCondition::AtNextPhaseForPlayer { phase, player, .. }
-            if *player == ctx.ai_player =>
-        {
-            ctx.state.active_player == ctx.ai_player && *phase > ctx.state.phase
+        DelayedTriggerCondition::AtNextPhaseForPlayer {
+            phase,
+            player,
+            gate,
+            ..
+        } if *player == ctx.ai_player => {
+            ctx.state.active_player == ctx.ai_player
+                && *phase > ctx.state.phase
+                && match gate {
+                    TurnGate::None => true,
+                    TurnGate::After(turn) => ctx.state.turn_number > *turn,
+                    TurnGate::AfterCreationTurn => false,
+                }
         }
         _ => true,
     }
@@ -701,25 +727,29 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject, clones: &Clon
         ctx,
         any: OnceCell::new(),
     };
-    // CR 601.2i + CR 603.2: a spell-cast trigger of `controller`'s on
-    // `source` fires later this turn on another spell the AI casts now,
-    // beside the tutor, that sets it off.
-    let fires_later = |source: ObjectId, controller: PlayerId, trigger: &TriggerDefinition| {
-        if !is_cast_trigger_mode(&trigger.mode) {
-            return trigger_can_fire_later_this_turn(ctx, source, trigger, &attacks);
+    // CR 601.2i + CR 603.2: a spell-cast trigger fires later this turn on
+    // another spell the AI casts now, after the tutor, that sets it off.
+    let fires_later = |trigger: SourcedTrigger<'_>| {
+        if !is_cast_trigger_mode(&trigger.definition.mode) {
+            return trigger_can_fire_later_this_turn(
+                ctx,
+                trigger.source,
+                trigger.definition,
+                &attacks,
+            );
         }
         castable.iter().any(|card| {
             past_scan_limit()
-                || (cast_trigger_matches(ctx, source, controller, trigger, card)
-                    && castable_now(card))
+                || (cast_trigger_matches(ctx, trigger, card, Some(tutor)) && castable_now(card))
         })
     };
-    let triggered_draw = |obj: &GameObject, trigger: &TriggerDefinition| {
+    let triggered_draw = |trigger: SourcedTrigger<'_>| {
         trigger
+            .definition
             .execute
             .as_deref()
             .is_some_and(|ability| ability_reaches_top_card(ability, ctx.ai_player))
-            && fires_later(obj.id, obj.controller, trigger)
+            && fires_later(trigger)
     };
     let plots_this_turn = ctx.state.active_player == ctx.ai_player
         && !matches!(ctx.state.phase, Phase::End | Phase::Cleanup);
@@ -760,7 +790,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject, clones: &Clon
                 || obj
                     .trigger_definitions
                     .iter_unchecked()
-                    .any(|entry| triggered_draw(obj, &entry.definition))
+                    .any(|entry| triggered_draw(SourcedTrigger::on(obj, entry)))
                 || obj.static_definitions.iter_unchecked().any(casts_from_top)
         });
     if board_draw {
@@ -778,7 +808,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject, clones: &Clon
         .any(|obj| {
             past_scan_limit()
                 || active_trigger_definitions(ctx.state, obj)
-                    .any(|active| triggered_draw(obj, active.definition))
+                    .any(|active| triggered_draw(SourcedTrigger::active(obj, &active)))
                 || obj
                     .static_definitions
                     .iter_unchecked()
@@ -833,7 +863,7 @@ fn resolved_reaches_top_card(
 fn delayed_fires_later_this_turn(
     ctx: &PolicyContext<'_>,
     delayed: &DelayedTrigger,
-    fires_later: &impl Fn(ObjectId, PlayerId, &TriggerDefinition) -> bool,
+    fires_later: &impl Fn(SourcedTrigger<'_>) -> bool,
 ) -> bool {
     let ahead = |phase: &Phase| *phase > ctx.state.phase;
     match &delayed.condition {
@@ -861,8 +891,13 @@ fn delayed_fires_later_this_turn(
         | DelayedTriggerCondition::WhenDiesOrExiled { .. } => true,
         DelayedTriggerCondition::WheneverEvent { .. }
         | DelayedTriggerCondition::WhenNextEvent { .. } => {
-            delayed_event_triggers(&delayed.condition)
-                .any(|trigger| fires_later(delayed.source_id, delayed.controller, trigger))
+            delayed_event_triggers(&delayed.condition).any(|trigger| {
+                fires_later(SourcedTrigger::detached(
+                    delayed.source_id,
+                    delayed.controller,
+                    trigger,
+                ))
+            })
         }
     }
 }
@@ -2788,6 +2823,167 @@ mod tests {
             verdict(DelayedTriggerCondition::AtNextPhase { phase: Phase::End }),
             PolicyVerdict::Score { .. }
         ));
+    }
+
+    /// CR 603.7a: a delayed hand loss at the AI's end step this turn whose
+    /// turn floor is this turn waits for a later turn, past the window, so
+    /// the tutor is held; with no floor it comes first, and it is cast now.
+    #[test]
+    fn a_delayed_hand_loss_floored_past_this_turn_leaves_the_tutor_held() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::{DelayedTriggerCondition, TurnGate};
+        use engine::types::phase::Phase;
+
+        let verdict = |floored: bool| {
+            let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, P0, false);
+            let gate = if floored {
+                TurnGate::After(state.turn_number)
+            } else {
+                TurnGate::None
+            };
+            let discard = effect(serde_json::json!({
+                "type": "Discard",
+                "count": {"type": "Fixed", "value": 7},
+                "target": {"type": "Controller"},
+            }));
+            let (source, ability) = resolved(&state, discard, P0, Vec::new());
+            state.delayed_triggers.push(DelayedTrigger::new(
+                DelayedTriggerCondition::AtNextPhaseForPlayer {
+                    phase: Phase::End,
+                    player: P0,
+                    gate,
+                    binding: Default::default(),
+                },
+                Box::new(ability),
+                P0,
+                source,
+                true,
+            ));
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(verdict(true), PolicyVerdict::Reject { .. }));
+        assert!(matches!(verdict(false), PolicyVerdict::Score { .. }));
+    }
+
+    /// CR 603.2b: "that player" in a step trigger is the player whose turn
+    /// it is. The AI's own each-upkeep discard comes next on the opponent's
+    /// turn and takes the opponent's card, so the tutor is held; an each-end
+    /// step one takes the AI's card this turn, and it is cast now.
+    #[test]
+    fn a_step_trigger_on_the_turns_player_reads_whose_turn_it_fires_in() {
+        use engine::game::scenario::P0;
+        use engine::types::phase::Phase;
+
+        let verdict = |oracle: &'static str| {
+            let (state, tutor) =
+                top_tutor_board_with(Phase::PreCombatMain, P0, false, |scenario| {
+                    scenario.add_enchantment_from_oracle(P0, "Pit", oracle);
+                });
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(
+            verdict(
+                "At the beginning of each player's upkeep, that player discards a card at random."
+            ),
+            PolicyVerdict::Reject { .. }
+        ));
+        assert!(matches!(
+            verdict(
+                "At the beginning of each player's end step, that player discards a card at random."
+            ),
+            PolicyVerdict::Score { .. }
+        ));
+    }
+
+    /// Past the scan's node limit the hand is taken to be at risk, and every
+    /// delayed trigger read counts toward it, those waiting past the window
+    /// too. A 450-node chain on the stack and 100 such delayed triggers each
+    /// fit the limit, and the tutor is held; together they pass it, and it is
+    /// cast now.
+    #[test]
+    fn delayed_triggers_count_toward_the_hand_scan_limit() {
+        use engine::game::scenario::P0;
+        use engine::types::ability::{DelayedTriggerCondition, TurnGate};
+        use engine::types::phase::Phase;
+
+        let verdict = |chain: usize, delayed: usize| {
+            let (mut state, tutor) = top_tutor_board(Phase::PreCombatMain, P0, false);
+            let gain = effect(serde_json::json!({
+                "type": "GainLife",
+                "amount": {"type": "Fixed", "value": 1},
+            }));
+            let (source, leaf) = resolved(&state, gain, P0, Vec::new());
+            if chain > 0 {
+                let mut ability = leaf.clone();
+                for _ in 1..chain {
+                    let mut parent = leaf.clone();
+                    parent.sub_ability = Some(Box::new(ability));
+                    ability = parent;
+                }
+                push_on_stack(&mut state, source, P0, ability);
+            }
+            for _ in 0..delayed {
+                state.delayed_triggers.push(DelayedTrigger::new(
+                    DelayedTriggerCondition::AtNextPhaseForPlayer {
+                        phase: Phase::Upkeep,
+                        player: P0,
+                        gate: TurnGate::None,
+                        binding: Default::default(),
+                    },
+                    Box::new(leaf.clone()),
+                    P0,
+                    source,
+                    true,
+                ));
+            }
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(verdict(450, 0), PolicyVerdict::Reject { .. }));
+        assert!(matches!(verdict(0, 100), PolicyVerdict::Reject { .. }));
+        assert!(matches!(verdict(450, 100), PolicyVerdict::Score { .. }));
+    }
+
+    /// CR 601.2i + CR 603.2: the tutor is the turn's first spell, so a
+    /// zero-cost spell cast after it is the second and sets off a
+    /// second-spell draw: the found card is drawn this turn and the tutor is
+    /// cast now. Without that spell nothing draws it, and it is held.
+    #[test]
+    fn a_second_spell_draw_counts_the_tutor_as_the_first() {
+        use engine::game::scenario::P0;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::phase::Phase;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |follow_up: bool| {
+            let (mut state, tutor) =
+                top_tutor_board_with(Phase::PreCombatMain, P0, false, |scenario| {
+                    scenario.add_creature_from_oracle(
+                        P0,
+                        "Diver",
+                        1,
+                        3,
+                        "Whenever you cast your second spell each turn, draw a card.",
+                    );
+                    if follow_up {
+                        scenario.add_real_card(P0, "Memnite", Zone::Hand, db);
+                    }
+                });
+            let swamp = state
+                .battlefield
+                .iter()
+                .copied()
+                .find(|id| {
+                    state.objects[id]
+                        .card_types
+                        .core_types
+                        .contains(&CoreType::Land)
+                })
+                .unwrap();
+            state.objects.get_mut(&swamp).unwrap().tapped = true;
+            tutor_verdict(&state, tutor)
+        };
+        assert!(matches!(verdict(true), PolicyVerdict::Score { .. }));
+        assert!(matches!(verdict(false), PolicyVerdict::Reject { .. }));
     }
 
     /// CR 106.4 + CR 500.5: mana in the AI's pool now has emptied by the end

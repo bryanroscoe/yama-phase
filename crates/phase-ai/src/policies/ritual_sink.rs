@@ -310,7 +310,7 @@ use engine::game::filter::{
 use engine::game::functioning_abilities::{
     active_static_definitions, active_static_definitions_indexed, active_trigger_definitions,
     battlefield_active_statics, game_active_statics, game_functioning_statics,
-    trigger_opts_in_to_command_zone,
+    trigger_opts_in_to_command_zone, ActiveTriggerDefinition,
 };
 use engine::game::game_object::{BackFaceData, GameObject};
 use engine::game::haunt::haunted_creature;
@@ -610,9 +610,13 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
     //    whatever else is live, and so does a cast trigger of the AI's that
     //    only makes mana (CR 603.2).
     //    Out of time, a trigger may have gone unread, so no veto stands.
+    let uncounted_mana = || {
+        ritual
+            .cast_trigger_payoffs(ctx)
+            .is_none_or(|payoffs| payoffs.uncounted_mana)
+    };
     if unpriced_special_action_may_be_taken(ctx)
-        || ((off_board_payoffs.copies || cast_trigger_adds_uncounted_mana(ctx, ritual.id))
-            && live_non_producer(ctx, &ritual))
+        || ((off_board_payoffs.copies || uncounted_mana()) && live_non_producer(ctx, &ritual))
         || ctx.deadline_expired()
     {
         return RitualAssessment::Unassessed;
@@ -1532,6 +1536,9 @@ struct RitualCast {
     /// The engine's price for each card's own face now
     /// ([`RitualCast::own_face_cost`]).
     own_faces: RefCell<HashMap<ObjectId, Option<Option<ManaCost>>>>,
+    /// What the AI's cast triggers make of the ritual's cast
+    /// ([`RitualCast::cast_trigger_payoffs`]).
+    cast_triggers: OnceCell<Option<CastTriggerPayoffs>>,
 }
 
 /// What statics on the board, or effects granting them, may let a permanent's
@@ -1769,7 +1776,19 @@ impl RitualCast {
             action_costs: OnceCell::new(),
             listings: RefCell::new(HashMap::new()),
             own_faces: RefCell::new(HashMap::new()),
+            cast_triggers: OnceCell::new(),
         }
+    }
+
+    /// [`own_cast_triggers_on`] for the ritual, read once in the assessment,
+    /// for every pass and step 9 alike; `None` out of time.
+    fn cast_trigger_payoffs(&self, ctx: &PolicyContext<'_>) -> Option<CastTriggerPayoffs> {
+        *self.cast_triggers.get_or_init(|| {
+            ctx.state
+                .objects
+                .get(&self.id)
+                .and_then(|spell| own_cast_triggers_on(ctx, spell))
+        })
     }
 
     /// The engine's price for `obj`'s own face now, read once in the
@@ -2606,33 +2625,22 @@ fn assess_sinks_in(
         return RitualAssessment::Unassessed;
     }
 
-    let token_entry_triggers = OnceCell::new();
+    // A cast payoff read out of time may be missing, and a sink weighed out
+    // of time may be missing or misjudged, so no veto stands then.
     let pays_off_casts = || {
-        let Some(spell) = ctx.state.objects.get(&ritual.id) else {
-            return false;
-        };
-        let token_entry_triggers =
-            token_entry_triggers.get_or_init(|| own_token_entry_triggers(ctx));
-        ctx.state
-            .battlefield
-            .iter()
-            .filter_map(|id| ctx.state.objects.get(id))
-            .any(|obj| {
-                obj.controller == ctx.ai_player
-                    && pays_off_casts_beyond_mana(ctx, obj, spell, token_entry_triggers)
-            })
+        ritual
+            .cast_trigger_payoffs(ctx)
+            .map(|payoffs| payoffs.beyond_mana)
     };
-    // A sink weighed out of time may be missing or misjudged, so no veto
-    // stands then.
     if sinks.is_empty() {
-        return if pays_off_casts() {
-            RitualAssessment::Needed("ritual_sink_cast_payoff")
-        } else if untaps_need_the_ritual(ctx, ritual, pass, &[]) {
-            RitualAssessment::Needed("ritual_sink_untap_repeat")
-        } else if ctx.deadline_expired() {
-            RitualAssessment::Unassessed
-        } else {
-            RitualAssessment::NoSink { reach }
+        return match pays_off_casts() {
+            None => RitualAssessment::Unassessed,
+            Some(true) => RitualAssessment::Needed("ritual_sink_cast_payoff"),
+            Some(false) if untaps_need_the_ritual(ctx, ritual, pass, &[]) => {
+                RitualAssessment::Needed("ritual_sink_untap_repeat")
+            }
+            Some(false) if ctx.deadline_expired() => RitualAssessment::Unassessed,
+            Some(false) => RitualAssessment::NoSink { reach },
         };
     }
     if let Some(assessment) = sink_needing_the_ritual(ctx, ritual, &sinks, pass) {
@@ -2640,8 +2648,10 @@ fn assess_sinks_in(
     }
     // A storm or prowess payoff makes the cast itself the value, whatever the
     // mana buys.
-    if pays_off_casts() {
-        return RitualAssessment::Needed("ritual_sink_cast_payoff");
+    match pays_off_casts() {
+        None => return RitualAssessment::Unassessed,
+        Some(true) => return RitualAssessment::Needed("ritual_sink_cast_payoff"),
+        Some(false) => {}
     }
     if ctx.deadline_expired() {
         return RitualAssessment::Unassessed;
@@ -2649,79 +2659,93 @@ fn assess_sinks_in(
     RitualAssessment::Unneeded { reach }
 }
 
-/// Prowess, or a cast trigger that `spell` sets off ([`cast_trigger_matches`])
-/// and that pays off more than mana: a trigger that only adds mana, or only
-/// makes tokens whose abilities are all mana abilities (CR 111.10a: a
-/// Treasure) and whose entering sets off none of `token_entry_triggers`
-/// ([`entering_token_pays_off`]), gives a sinkless ritual nothing to spend
-/// it on (CR 603.2).
-fn pays_off_casts_beyond_mana(
-    ctx: &PolicyContext<'_>,
-    obj: &GameObject,
-    spell: &GameObject,
-    token_entry_triggers: &[&TriggerDefinition],
-) -> bool {
-    has_prowess_parts(&obj.keywords)
-        || obj
-            .trigger_definitions
-            .iter_unchecked()
-            .map(|entry| &entry.definition)
-            .any(|trigger| {
-                cast_trigger_matches(ctx, obj.id, obj.controller, trigger, spell)
-                    && !makes_only_mana(trigger, |types| {
-                        entering_token_pays_off(token_entry_triggers, types)
-                    })
-            })
+/// What the cast triggers of permanents the AI controls make of a spell's
+/// cast ([`own_cast_triggers_on`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct CastTriggerPayoffs {
+    /// Prowess, or a cast trigger the spell sets off that pays off more than
+    /// mana (CR 603.2).
+    beyond_mana: bool,
+    /// A cast trigger the spell sets off that only makes mana, which adds
+    /// mana no pass counted (CR 106.4).
+    uncounted_mana: bool,
 }
 
-/// CR 603.2 + CR 106.4: whether a cast trigger on a permanent the AI controls
-/// fires on `ritual` and only makes mana, which adds mana no pass counted.
-/// Out of time it answers yes, the stand-down direction.
-fn cast_trigger_adds_uncounted_mana(ctx: &PolicyContext<'_>, ritual: ObjectId) -> bool {
-    let Some(spell) = ctx.state.objects.get(&ritual) else {
-        return false;
+/// CR 603.2 + CR 106.4 + CR 111.10a: what the cast triggers of permanents
+/// the AI controls make of its cast of `spell`. A trigger `spell` sets off
+/// ([`cast_trigger_matches`]) that only adds mana, or only makes tokens
+/// whose abilities are all mana abilities (a Treasure) and whose entering
+/// sets off none of the AI's triggers ([`entering_token_pays_off`]), only
+/// makes mana; any other, or prowess, pays off more. Each token's types are
+/// weighed against the entry triggers once, however many triggers make it.
+/// `None` out of time.
+fn own_cast_triggers_on(ctx: &PolicyContext<'_>, spell: &GameObject) -> Option<CastTriggerPayoffs> {
+    let token_entry_triggers = own_token_entry_triggers(ctx)?;
+    let token_answers: RefCell<HashMap<Vec<String>, bool>> = RefCell::new(HashMap::new());
+    let token_pays_off = |types: &[String]| {
+        if let Some(&answer) = token_answers.borrow().get(types) {
+            return answer;
+        }
+        let answer = entering_token_pays_off(&token_entry_triggers, types);
+        token_answers.borrow_mut().insert(types.to_vec(), answer);
+        answer
     };
-    let token_entry_triggers = own_token_entry_triggers(ctx);
-    ctx.state
+    let mut payoffs = CastTriggerPayoffs::default();
+    for obj in ctx
+        .state
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|obj| obj.controller == ctx.ai_player)
-        .any(|obj| {
-            ctx.deadline_expired()
-                || obj
-                    .trigger_definitions
-                    .iter_unchecked()
-                    .map(|entry| &entry.definition)
-                    .any(|trigger| {
-                        cast_trigger_matches(ctx, obj.id, obj.controller, trigger, spell)
-                            && makes_only_mana(trigger, |types| {
-                                entering_token_pays_off(&token_entry_triggers, types)
-                            })
-                    })
-        })
+    {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        payoffs.beyond_mana |= has_prowess_parts(&obj.keywords);
+        for entry in obj.trigger_definitions.iter_unchecked() {
+            if !cast_trigger_matches(ctx, SourcedTrigger::on(obj, entry), spell, None) {
+                continue;
+            }
+            if makes_only_mana(&entry.definition, token_pays_off) {
+                payoffs.uncounted_mana = true;
+            } else {
+                payoffs.beyond_mana = true;
+            }
+        }
+    }
+    Some(payoffs)
 }
 
 /// CR 111.1 + CR 603.6a: the triggers of permanents the AI controls that a
 /// permanent entering may set off ("whenever an artifact you control
 /// enters", "whenever you create a token"), read once for every token
-/// [`entering_token_pays_off`] asks about.
-fn own_token_entry_triggers<'a>(ctx: &PolicyContext<'a>) -> Vec<&'a TriggerDefinition> {
-    ctx.state
+/// [`entering_token_pays_off`] asks about. `None` out of time.
+fn own_token_entry_triggers<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'a TriggerDefinition>> {
+    let mut triggers = Vec::new();
+    for obj in ctx
+        .state
         .battlefield
         .iter()
         .filter_map(|id| ctx.state.objects.get(id))
         .filter(|obj| obj.controller == ctx.ai_player)
-        .flat_map(|obj| obj.trigger_definitions.iter_unchecked())
-        .map(|entry| &entry.definition)
-        .filter(|trigger| match trigger.mode {
-            TriggerMode::TokenCreated | TriggerMode::TokenCreatedOnce => true,
-            TriggerMode::ChangesZone | TriggerMode::ChangesZoneAll => {
-                trigger.destination == Some(Zone::Battlefield)
-            }
-            _ => false,
-        })
-        .collect()
+    {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        triggers.extend(
+            obj.trigger_definitions
+                .iter_unchecked()
+                .map(|entry| &entry.definition)
+                .filter(|trigger| match trigger.mode {
+                    TriggerMode::TokenCreated | TriggerMode::TokenCreatedOnce => true,
+                    TriggerMode::ChangesZone | TriggerMode::ChangesZoneAll => {
+                        trigger.destination == Some(Zone::Battlefield)
+                    }
+                    _ => false,
+                }),
+        );
+    }
+    Some(triggers)
 }
 
 /// CR 111.1 + CR 603.6a: whether a token of `types` entering under the AI's
@@ -9439,7 +9463,12 @@ fn off_battlefield_cast_payoffs(
     };
     for delayed in &ctx.state.delayed_triggers {
         let matches = delayed_event_triggers(&delayed.condition).any(|trigger| {
-            cast_trigger_matches(ctx, delayed.source_id, delayed.controller, trigger, ritual)
+            cast_trigger_matches(
+                ctx,
+                SourcedTrigger::detached(delayed.source_id, delayed.controller, trigger),
+                ritual,
+                None,
+            )
         });
         if !matches {
             continue;
@@ -9503,76 +9532,136 @@ pub(super) fn is_cast_trigger_mode(mode: &TriggerMode) -> bool {
     )
 }
 
-/// CR 601.2i + CR 603.2: whether the AI casting `spell` sets off `trigger`,
-/// a spell-cast trigger `controller` controls on `source`: the caster is
-/// one it names, read against `controller` (any player when it names
-/// none), `spell` matches its card filter, as the engine evaluates it, its
-/// limits let it trigger now ([`trigger_turn_cap`], [`nth_spell_allows`]),
-/// and its intervening "if" clause may hold ([`cast_condition_may_hold`]).
-/// A caster named any other way counts, the stand-down direction.
+/// A trigger as it is read from its source: `definition`, which
+/// `controller` controls on `source`.
+#[derive(Clone, Copy)]
+pub(super) struct SourcedTrigger<'a> {
+    pub(super) source: ObjectId,
+    pub(super) controller: PlayerId,
+    pub(super) definition: &'a TriggerDefinition,
+    /// Which of its source's triggers it is, keying its limit's ledger
+    /// (CR 603.2h); `None` for a delayed trigger's.
+    identity: Option<TriggerIdentity<'a>>,
+}
+
+/// Which of an object's triggers a [`SourcedTrigger`] is.
+#[derive(Clone, Copy)]
+enum TriggerIdentity<'a> {
+    /// A live entry of the object's.
+    Entry(&'a GameObject, &'a TriggerEntry),
+    /// A functioning definition read with its reference.
+    Reference(&'a TriggerDefinitionRef),
+}
+
+impl<'a> SourcedTrigger<'a> {
+    /// `entry`, one of `object`'s triggers.
+    pub(super) fn on(object: &'a GameObject, entry: &'a TriggerEntry) -> Self {
+        Self {
+            source: object.id,
+            controller: object.controller,
+            definition: &entry.definition,
+            identity: Some(TriggerIdentity::Entry(object, entry)),
+        }
+    }
+
+    /// `active`, one of `object`'s functioning triggers.
+    pub(super) fn active(object: &GameObject, active: &'a ActiveTriggerDefinition<'a>) -> Self {
+        Self {
+            source: object.id,
+            controller: object.controller,
+            definition: active.definition,
+            identity: Some(TriggerIdentity::Reference(&active.definition_ref)),
+        }
+    }
+
+    /// `definition`, a delayed trigger's, which no source's list holds.
+    pub(super) fn detached(
+        source: ObjectId,
+        controller: PlayerId,
+        definition: &'a TriggerDefinition,
+    ) -> Self {
+        Self {
+            source,
+            controller,
+            definition,
+            identity: None,
+        }
+    }
+
+    /// The key the trigger's limit is spent under, read only for a trigger
+    /// that has a limit.
+    fn ledger(&self) -> Option<TriggerDefinitionRef> {
+        self.definition.constraint.as_ref()?;
+        let reference = match self.identity? {
+            TriggerIdentity::Entry(object, entry) => object.trigger_definition_ref(entry),
+            TriggerIdentity::Reference(reference) => reference.clone(),
+        };
+        Some(reference.limit_ledger_ref(self.definition).into_owned())
+    }
+}
+
+/// CR 601.2i + CR 603.2: whether the AI casting `spell`, after casting
+/// `cast_before` when one is given, sets off `trigger`:
+/// * its mode is a cast;
+/// * the caster is one it names, read against its controller as the engine
+///   reads it (any player when it names none, the controller, an opponent;
+///   CR 102.3: team-aware), another way counting, the stand-down direction;
+/// * `spell` is cast from a zone it names (CR 601.2a), the zone it is in;
+/// * `spell` matches its card filter, as the engine evaluates it;
+/// * its limits let it trigger now ([`trigger_turn_cap`],
+///   [`nth_spell_allows`]);
+/// * its intervening "if" clause may hold ([`cast_condition_may_hold`]).
 pub(super) fn cast_trigger_matches(
     ctx: &PolicyContext<'_>,
-    source: ObjectId,
-    controller: PlayerId,
-    trigger: &TriggerDefinition,
+    trigger: SourcedTrigger<'_>,
     spell: &GameObject,
+    cast_before: Option<&GameObject>,
 ) -> bool {
     let ai = ctx.ai_player;
-    let caster_named = match &trigger.valid_target {
-        None => true,
+    let SourcedTrigger {
+        source,
+        controller,
+        definition,
+        ..
+    } = trigger;
+    let caster_named = match &definition.valid_target {
+        None | Some(TargetFilter::Player | TargetFilter::AllPlayers) => true,
         Some(TargetFilter::Controller) => controller == ai,
-        Some(TargetFilter::Opponent) => controller != ai,
+        Some(TargetFilter::Opponent) => players::is_opponent(ctx.state, controller, ai),
         Some(TargetFilter::SpecificPlayer { id }) => *id == ai,
+        Some(TargetFilter::Typed(typed)) => match typed.controller {
+            Some(ControllerRef::You) => controller == ai,
+            Some(ControllerRef::Opponent) => players::is_opponent(ctx.state, controller, ai),
+            _ => true,
+        },
         Some(_) => true,
     };
     let filter_context = FilterContext::from_source_with_controller(source, controller);
-    is_cast_trigger_mode(&trigger.mode)
+    is_cast_trigger_mode(&definition.mode)
         && caster_named
-        && trigger.valid_card.as_ref().is_none_or(|filter| {
+        && definition
+            .spell_cast_origin
+            .matches_cast_origin(Some(spell.zone))
+        && definition.valid_card.as_ref().is_none_or(|filter| {
             matches_target_filter(ctx.state, spell.id, filter, &filter_context)
         })
-        && trigger_turn_cap(
-            ctx,
-            trigger,
-            trigger_ledger(ctx, source, trigger).as_ref(),
-            controller,
-        ) != Some(0)
-        && nth_spell_allows(ctx, trigger, spell, &filter_context)
-        && trigger
+        && trigger_turn_cap(ctx, definition, trigger.ledger().as_ref(), controller) != Some(0)
+        && nth_spell_allows(ctx, definition, spell, cast_before, &filter_context)
+        && definition
             .condition
             .as_ref()
             .is_none_or(|condition| cast_condition_may_hold(condition, &spell_cost_now(ctx, spell)))
 }
 
-/// CR 603.2: the key `trigger`'s limit is spent under, when it is one of
-/// `source`'s own triggers (the very definition, not an equal one); `None`
-/// for a delayed trigger's or another copy.
-fn trigger_ledger(
-    ctx: &PolicyContext<'_>,
-    source: ObjectId,
-    trigger: &TriggerDefinition,
-) -> Option<TriggerDefinitionRef> {
-    let object = ctx.state.objects.get(&source)?;
-    let entry = object
-        .trigger_definitions
-        .iter_unchecked()
-        .find(|entry| std::ptr::eq(&entry.definition, trigger))?;
-    Some(
-        object
-            .trigger_definition_ref(entry)
-            .limit_ledger_ref(trigger)
-            .into_owned(),
-    )
-}
-
 /// CR 603.2: an "Nth spell each turn" trigger fires on `spell`, cast now by
 /// the AI, only when `spell` is the AI's spell of that number: one more than
-/// the spells it has cast this turn that match the trigger's filter, which
-/// `spell` must match too.
+/// the spells it has cast this turn, and `cast_before` when given, that
+/// match the trigger's filter, which `spell` must match too.
 fn nth_spell_allows(
     ctx: &PolicyContext<'_>,
     trigger: &TriggerDefinition,
     spell: &GameObject,
+    cast_before: Option<&GameObject>,
     filter_context: &FilterContext,
 ) -> bool {
     let Some(TriggerConstraint::NthSpellThisTurn {
@@ -9587,13 +9676,19 @@ fn nth_spell_allows(
         .state
         .spells_cast_this_turn_by_player
         .get(&ctx.ai_player);
-    let earlier = match filter {
-        None => cast.map_or(0, |spells| spells.len()),
-        Some(filter) => {
-            if !matches_target_filter(ctx.state, spell.id, filter, filter_context) {
-                return false;
-            }
-            cast.map_or(0, |spells| {
+    let counts = |card: &GameObject| {
+        filter
+            .as_ref()
+            .is_none_or(|filter| matches_target_filter(ctx.state, card.id, filter, filter_context))
+    };
+    if !counts(spell) {
+        return false;
+    }
+    let before = usize::from(cast_before.is_some_and(counts));
+    let earlier = before
+        + match filter {
+            None => cast.map_or(0, |spells| spells.len()),
+            Some(filter) => cast.map_or(0, |spells| {
                 spells
                     .iter()
                     .filter(|record| {
@@ -9605,9 +9700,8 @@ fn nth_spell_allows(
                         )
                     })
                     .count()
-            })
-        }
-    };
+            }),
+        };
     let ordinal = i32::try_from(earlier).map_or(i32::MAX, |earlier| earlier.saturating_add(1));
     comparator.evaluate(ordinal, i32::try_from(*n).unwrap_or(i32::MAX))
 }
@@ -16755,6 +16849,95 @@ mod tests {
         );
     }
 
+    /// CR 603.2: Dragonlair Spider's trigger is set off only by a spell an
+    /// opponent of its controller casts, so the AI's own ritual sets off
+    /// nothing, and with no sink it is still rejected.
+    #[test]
+    fn an_opponents_cast_trigger_on_the_ais_board_is_no_payoff() {
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            scenario.add_real_card(P0, "Dragonlair Spider", Zone::Battlefield, db);
+            Vec::new()
+        });
+        assert_rejected_at(
+            verdict_offering(&state, ritual, &offers),
+            "ritual_no_sink",
+            3,
+        );
+    }
+
+    /// CR 603.2: a trigger on casting a spell from the graveyard is not set
+    /// off by a ritual cast from hand, so with no sink it is still rejected;
+    /// cast from the graveyard, the ritual sets it off and is not.
+    #[test]
+    fn a_cast_trigger_from_another_zone_is_no_payoff() {
+        let verdict = |from_graveyard: bool| {
+            let (mut state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                scenario.add_enchantment_from_oracle(
+                    P0,
+                    "Secrets of the Dead",
+                    "Whenever you cast a spell from your graveyard, draw a card.",
+                );
+                Vec::new()
+            });
+            if from_graveyard {
+                let player = &mut state.players[0];
+                player.hand.retain(|id| *id != ritual);
+                player.graveyard.push_back(ritual);
+                state.objects.get_mut(&ritual).unwrap().zone = Zone::Graveyard;
+            }
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_rejected_at(verdict(false), "ritual_no_sink", 3);
+        assert!(!matches!(verdict(true), PolicyVerdict::Reject { .. }));
+    }
+
+    /// The board's cast triggers are read only in time: a Treasure that sets
+    /// off Reckless Fireweaver is a payoff beyond mana, and out of time the
+    /// scan gives no answer rather than a partial one.
+    #[test]
+    fn cast_trigger_payoffs_are_unread_out_of_time() {
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let (state, ritual, _) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            scenario.add_real_card(P0, "Storm-Kiln Artist", Zone::Battlefield, db);
+            scenario.add_real_card(P0, "Reckless Fireweaver", Zone::Battlefield, db);
+            Vec::new()
+        });
+        let payoffs = |expired: bool| {
+            let candidate = CandidateAction {
+                action: offer_cast(&state, ritual),
+                metadata: ActionMetadata::for_actor(Some(AI), TacticalClass::Spell),
+            };
+            let decision = AiDecisionContext {
+                waiting_for: WaitingFor::Priority { player: AI },
+                candidates: Vec::new(),
+            };
+            let config = AiConfig::default();
+            let mut context = AiContext::empty(&config.weights);
+            if expired {
+                context.deadline = engine::util::Deadline::after(0);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let ctx = PolicyContext {
+                state: &state,
+                decision: &decision,
+                candidate: &candidate,
+                ai_player: AI,
+                config: &config,
+                context: &context,
+                cast_facts: None,
+                search_depth: crate::policies::context::SearchDepth::Root,
+            };
+            own_cast_triggers_on(&ctx, &state.objects[&ritual]).map(|p| p.beyond_mana)
+        };
+        assert_eq!(payoffs(false), Some(true));
+        assert_eq!(payoffs(true), None);
+    }
+
     /// A token of `types` with no keywords, statics or riders.
     fn bare_token(types: &[&str]) -> Effect {
         Effect::Token {
@@ -21106,6 +21289,7 @@ You can spend mana of any type to cast creature spells.";
                 action_costs: OnceCell::new(),
                 listings: RefCell::new(HashMap::new()),
                 own_faces: RefCell::new(HashMap::new()),
+                cast_triggers: OnceCell::new(),
             };
             let started = std::time::Instant::now();
             let assessment = assess_sinks(&ctx, &cast, huge, None);
@@ -21217,6 +21401,7 @@ You can spend mana of any type to cast creature spells.";
             action_costs: OnceCell::new(),
             listings: RefCell::new(HashMap::new()),
             own_faces: RefCell::new(HashMap::new()),
+            cast_triggers: OnceCell::new(),
         };
         probe(&ctx, &cast)
     }
