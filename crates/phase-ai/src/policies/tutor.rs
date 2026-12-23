@@ -22,10 +22,12 @@ use engine::game::triggers::phase_trigger_scoped_to_turn_of;
 use engine::game::turn_control::turn_decision_maker;
 use engine::game::turns::projected_turn_order;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, AttackersDeclaredCountSubject, CastingPermission,
-    ControllerRef, CostCategory, DamageKindFilter, DelayedTriggerCondition, DigSource, Effect,
-    LibraryPosition, PermissionGrantee, PlayerFilter, PlayerRelation, ResolvedAbility,
-    TargetFilter, TargetRef, TriggerCondition, TriggerDefinition, TurnGate, TypeFilter,
+    AbilityDefinition, AbilityKind, ActivationRestriction, AttackersDeclaredCountSubject,
+    CastingPermission, ContinuousModification, ControllerRef, CostCategory, DamageKindFilter,
+    DelayedTriggerCondition, DigSource, Effect, LibraryPosition, ParsedCondition,
+    PermissionGrantee, PlayerFilter, PlayerRelation, QuantityExpr, QuantityRef, ResolvedAbility,
+    StaticCondition, TargetFilter, TargetRef, TriggerCondition, TriggerDefinition, TurnGate,
+    TypeFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
@@ -187,7 +189,9 @@ const MAX_RESOLVED_DRAW_NODES: usize = 512;
 /// keeps the mana open and the card hidden in hand until then. In the AI's own
 /// upkeep it is drawn this turn, so it is not held there. Only a tutor in hand
 /// is sure to be castable then: one cast from another zone may lean on a
-/// permission that ends with the turn (CR 601.3 + CR 611.2a).
+/// permission that ends with the turn (CR 601.3 + CR 611.2a). A tutor that
+/// does more as it resolves than its search, or whose loss of life pays off
+/// for the AI, is not held ([`tutor_resolution_pays_off`]).
 fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     let GameAction::CastSpell { object_id, .. } = &ctx.candidate.action else {
         return false;
@@ -211,7 +215,9 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     {
         return false;
     }
-    if controls_mana_paid_mana_ability(ctx.state, ctx.ai_player) {
+    if controls_mana_paid_mana_ability(ctx.state, ctx.ai_player)
+        || tutor_resolution_pays_off(ctx, tutor)
+    {
         return false;
     }
     let clones = CloneBudget::new(MAX_TUTOR_STATE_CLONES);
@@ -700,6 +706,198 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
                 }
             )
         })
+}
+
+/// CR 608.2c: whether `tutor` does more as it resolves than its
+/// top-of-library search does: an instruction besides the search, the
+/// shuffle, putting the card on top and its controller losing life, or a
+/// loss of life that pays off for the AI ([`life_loss_pays_off`]). Past
+/// [`MAX_RESOLVED_DRAW_NODES`] instructions, or out of time, it is taken
+/// to: the stand-down direction.
+fn tutor_resolution_pays_off(ctx: &PolicyContext<'_>, tutor: &GameObject) -> bool {
+    let effects: Vec<&Effect> = tutor
+        .abilities
+        .iter()
+        .filter(|ability| ability.kind == AbilityKind::Spell)
+        .flat_map(collect_chain_effects)
+        .collect();
+    if effects.len() > MAX_RESOLVED_DRAW_NODES {
+        return true;
+    }
+    let mut loses_life = false;
+    for effect in effects {
+        if ctx.deadline_expired() {
+            return true;
+        }
+        match effect {
+            Effect::SearchLibrary { .. }
+            | Effect::Shuffle { .. }
+            | Effect::PutAtLibraryPosition { .. } => {}
+            Effect::LoseLife {
+                target: Some(TargetFilter::Controller),
+                ..
+            } => loses_life = true,
+            _ => return true,
+        }
+    }
+    loses_life && life_loss_pays_off(ctx)
+}
+
+/// CR 119.3 + CR 603.2: whether the AI losing life sets off or changes
+/// something of its own: a trigger of its on a player losing life or a life
+/// total changing, or a trigger, static or activated ability that reads a
+/// life total or life lost ([`quantity_reads_life`]): a power and
+/// toughness change (CR 613.4c, a characteristic-defining one too, CR
+/// 604.3), a condition, an intervening "if" (CR 603.4). Read on the AI's
+/// permanents, on its objects in the command zone whose abilities
+/// function there (CR 114.4 + CR 113.6b), and on its delayed triggers (CR
+/// 603.7a). A quantity an instruction resolves with is not read. Out of
+/// time, it is taken to: the stand-down direction.
+fn life_loss_pays_off(ctx: &PolicyContext<'_>) -> bool {
+    let state = ctx.state;
+    let own = |obj: &&GameObject| obj.controller == ctx.ai_player;
+    for obj in state
+        .battlefield
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .filter(own)
+    {
+        if ctx.deadline_expired() {
+            return true;
+        }
+        if obj.is_phased_out() {
+            continue;
+        }
+        if obj
+            .trigger_definitions
+            .iter_unchecked()
+            .any(|entry| trigger_reads_life(&entry.definition))
+            || obj
+                .static_definitions
+                .iter_unchecked()
+                .any(static_reads_life)
+            || obj.abilities.iter().any(|ability| {
+                ability.kind == AbilityKind::Activated && activation_reads_life(ability)
+            })
+        {
+            return true;
+        }
+    }
+    for obj in state
+        .command_zone
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .filter(own)
+    {
+        if ctx.deadline_expired() {
+            return true;
+        }
+        if active_trigger_definitions(state, obj)
+            .any(|active| trigger_reads_life(active.definition))
+            || obj
+                .static_definitions
+                .iter_unchecked()
+                .filter(|definition| obj.is_emblem || static_opts_in_to_command_zone(definition))
+                .any(static_reads_life)
+        {
+            return true;
+        }
+    }
+    for delayed in &state.delayed_triggers {
+        if ctx.deadline_expired() {
+            return true;
+        }
+        if delayed.controller == ctx.ai_player
+            && delayed_event_triggers(&delayed.condition).any(trigger_reads_life)
+        {
+            return true;
+        }
+    }
+    ctx.deadline_expired()
+}
+
+/// CR 603.2 + CR 603.4: a trigger on a player losing life or a life total
+/// changing, or one whose condition reads a life total or life lost.
+fn trigger_reads_life(trigger: &TriggerDefinition) -> bool {
+    matches!(
+        trigger.mode,
+        TriggerMode::LifeLost | TriggerMode::LifeLostAll | TriggerMode::LifeChanged
+    ) || trigger.condition.as_ref().is_some_and(|condition| {
+        condition.any_leaf(|leaf| match leaf {
+            TriggerCondition::LostLife | TriggerCondition::LifeTotalGE { .. } => true,
+            TriggerCondition::QuantityComparison { lhs, rhs, .. } => {
+                quantity_reads_life(lhs) || quantity_reads_life(rhs)
+            }
+            TriggerCondition::QuantityQuality { quantity, .. } => quantity_reads_life(quantity),
+            _ => false,
+        })
+    })
+}
+
+/// CR 613.4c + CR 604.3: a static ability whose power and toughness change,
+/// or whose condition, reads a life total or life lost.
+fn static_reads_life(definition: &StaticDefinition) -> bool {
+    definition
+        .modifications
+        .iter()
+        .any(|modification| match modification {
+            ContinuousModification::AddDynamicPower { value }
+            | ContinuousModification::AddDynamicToughness { value }
+            | ContinuousModification::SetDynamicPower { value }
+            | ContinuousModification::SetDynamicToughness { value }
+            | ContinuousModification::SetPowerDynamic { value }
+            | ContinuousModification::SetToughnessDynamic { value } => quantity_reads_life(value),
+            _ => false,
+        })
+        || definition
+            .condition
+            .as_ref()
+            .is_some_and(static_condition_reads_life)
+}
+
+fn static_condition_reads_life(condition: &StaticCondition) -> bool {
+    match condition {
+        StaticCondition::QuantityComparison { lhs, rhs, .. } => {
+            quantity_reads_life(lhs) || quantity_reads_life(rhs)
+        }
+        StaticCondition::QuantityQuality { quantity, .. } => quantity_reads_life(quantity),
+        StaticCondition::And { conditions } | StaticCondition::Or { conditions } => {
+            conditions.iter().any(static_condition_reads_life)
+        }
+        StaticCondition::Not { condition } => static_condition_reads_life(condition),
+        _ => false,
+    }
+}
+
+/// CR 602.1b: an activated ability whose condition or activation
+/// restriction reads a life total or life lost.
+fn activation_reads_life(ability: &AbilityDefinition) -> bool {
+    ability
+        .condition
+        .as_ref()
+        .is_some_and(|condition| condition.any_quantity_expr(&quantity_reads_life))
+        || ability
+            .activation_restrictions
+            .iter()
+            .any(|restriction| match restriction {
+                ActivationRestriction::RequiresCondition {
+                    condition: Some(ParsedCondition::QuantityComparison { lhs, rhs, .. }),
+                } => quantity_reads_life(lhs) || quantity_reads_life(rhs),
+                _ => false,
+            })
+}
+
+/// CR 119.3: a quantity that reads a life total, life lost, or life above
+/// the starting total.
+fn quantity_reads_life(quantity: &QuantityExpr) -> bool {
+    quantity.any_ref(&mut |reference| {
+        matches!(
+            reference,
+            QuantityRef::LifeTotal { .. }
+                | QuantityRef::LifeLost { .. }
+                | QuantityRef::LifeAboveStarting
+        )
+    })
 }
 
 /// Whether the AI has a way to get the top card of its library this turn, so
@@ -1930,11 +2128,44 @@ impl<'c, 's> LaterThisTurn<'c, 's> {
     }
 
     /// CR 509.1a: whether `creature` can still be declared as a blocker this
-    /// turn: blockers are still to be declared, and the engine lists it among
-    /// the creatures that may block (an untapped creature of a defending
-    /// player, `get_valid_blocker_ids`).
+    /// turn: blockers are still to be declared, and it is an untapped
+    /// creature of a defending player. Once creatures attack, the engine
+    /// lists those (`get_valid_blocker_ids`). Before then, with no combat
+    /// yet or the empty one of the beginning of combat step (CR 507.1), any
+    /// player but the active one may become a defending player (CR 506.2),
+    /// and `creature` is read as the engine reads a blocker, without a state
+    /// copy: on the battlefield, phased in, untapped, and without decayed (CR
+    /// 702.147a). Out of time, it is taken to: the stand-down direction.
     fn can_block(&self, creature: ObjectId) -> bool {
-        self.blockers_ahead() && get_valid_blocker_ids(self.ctx.state).contains(&creature)
+        if !self.blockers_ahead() {
+            return false;
+        }
+        let state = self.ctx.state;
+        if self.ctx.deadline_expired() {
+            return true;
+        }
+        if self.attacking_now() {
+            return get_valid_blocker_ids(state).contains(&creature);
+        }
+        state.objects.get(&creature).is_some_and(|obj| {
+            obj.zone == Zone::Battlefield
+                && !obj.is_phased_out()
+                && obj.controller != state.active_player
+                && obj.card_types.core_types.contains(&CoreType::Creature)
+                && !obj.tapped
+                && !obj.has_keyword(&Keyword::Decayed)
+        })
+    }
+
+    /// CR 509.1g + CR 510.1d: whether `creature` is a blocking creature
+    /// blocking at least one attacking creature, so it assigns combat damage.
+    fn blocks_an_attacker(&self, creature: ObjectId) -> bool {
+        self.ctx.state.combat.as_ref().is_some_and(|combat| {
+            combat
+                .blocker_to_attacker
+                .get(&creature)
+                .is_some_and(|attackers| !attackers.is_empty())
+        })
     }
 
     /// CR 305.1 + CR 305.2a + CR 505.6b: whether the AI can still play a land
@@ -2040,8 +2271,9 @@ fn trigger_can_fire_later_this_turn(
 ///   506.2 + CR 510.1d: one that needs `source` itself to deal the damage,
 ///   on a creature of a player whose turn it isn't, can be set off only as
 ///   that creature blocks, dealing damage to an attacking creature: so only
-///   while it can still block or blockers have been declared, and not when
-///   the damage must be dealt to a player, planeswalker or battle.
+///   while it can still block or blocks an attacking creature
+///   ([`LaterThisTurn::blocks_an_attacker`]), and not when the damage must
+///   be dealt to a player, planeswalker or battle.
 /// * CR 305.1: a land-play trigger, while the AI can still play a land.
 fn event_trigger_can_fire_later(
     ctx: &PolicyContext<'_>,
@@ -2112,8 +2344,7 @@ fn event_trigger_can_fire_later(
                 && !source_attacks_this_turn();
             Some(
                 !blocks_only
-                    || ((later.can_block(source)
-                        || (state.phase >= Phase::DeclareBlockers && later.attacking_now()))
+                    || ((later.can_block(source) || later.blocks_an_attacker(source))
                         && trigger
                             .valid_target
                             .as_ref()
@@ -7361,6 +7592,203 @@ mod tests {
         assert_eq!(verdict(None, true, false), SCORE);
         assert_eq!(verdict(None, false, false), HOLD);
         assert_eq!(verdict(None, true, true), HOLD);
+    }
+
+    /// CR 507.1 + CR 509.1a: in the beginning of combat step the engine has
+    /// begun an empty combat, with no attackers and so no defending player
+    /// yet. An opponent's untapped Howling Golem can still block a creature
+    /// the AI attacks with, so Mystical Tutor is cast now; a tapped one
+    /// can't, so it is held. Reading the Golem as a blocker copies no state.
+    #[test]
+    fn a_blocker_is_read_before_attackers_in_the_beginning_of_combat() {
+        use engine::game::combat::CombatState;
+        use engine::game::perf_counters::take_cost_snapshot;
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+
+        const GOLEM: &str = "Whenever this creature attacks or blocks, each player draws a card.";
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |golem_tapped: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::BeginCombat);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let golem = scenario
+                .add_creature_from_oracle(P1, "Howling Golem", 2, 2, GOLEM)
+                .id();
+            let bear = scenario.add_creature(P0, "Bear", 2, 2).id();
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.combat = Some(CombatState::default());
+            state.objects.get_mut(&golem).unwrap().tapped = golem_tapped;
+            assert!(
+                attacker_declaration_pending_for(&state, bear),
+                "reach guard: the Bear can still attack"
+            );
+            assert!(
+                get_valid_blocker_ids(&state).is_empty(),
+                "reach guard: the engine lists no blocker before attackers are declared"
+            );
+            let copies_before = take_cost_snapshot().state_copies;
+            let can_block = in_tutor_context(&state, tutor, |ctx| {
+                LaterThisTurn::new(ctx).can_block(golem)
+            });
+            assert_eq!(
+                take_cost_snapshot().state_copies,
+                copies_before,
+                "the blocker read copies no state"
+            );
+            assert_eq!(can_block, !golem_tapped);
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(verdict(false), "tutor_score");
+        assert_eq!(verdict(true), "tutor_hold_for_next_draw");
+    }
+
+    /// CR 119.3 + CR 608.2c: Vampiric Tutor's "you lose 2 life" pays off
+    /// beside a permanent of the AI's that reads its life total (Death's
+    /// Shadow, "gets -X/-X, where X is your life total", CR 613.4c) or a
+    /// trigger on its losing life (Vilis, Broker of Blood), so the tutor is
+    /// cast now; beside a plain creature it is held. A top-of-library tutor
+    /// with another instruction (gaining life) is cast now too.
+    #[test]
+    fn a_tutor_that_pays_off_as_it_resolves_is_not_held() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::{ManaColor, ManaCostShard};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Tutor {
+            Vampiric,
+            GainingLife,
+        }
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |tutor_kind: Tutor, permanent: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let tutor = match tutor_kind {
+                Tutor::Vampiric => scenario.add_real_card(P0, "Vampiric Tutor", Zone::Hand, db),
+                Tutor::GainingLife => scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Healing Tutor",
+                        true,
+                        "Search your library for a card, then shuffle and put that card on top. You gain 2 life.",
+                    )
+                    .with_mana_cost(ManaCost::Cost {
+                        shards: vec![ManaCostShard::Black],
+                        generic: 0,
+                    })
+                    .id(),
+            };
+            let creature = if permanent == "Bear" {
+                scenario.add_creature(P0, "Bear", 2, 2).id()
+            } else {
+                scenario.add_real_card(P0, permanent, Zone::Battlefield, db)
+            };
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            for player in &mut state.players {
+                player.life = if player.id == P0 { 3 } else { 12 };
+            }
+            assert!(
+                search_puts_card_on_top(&state.objects[&tutor]),
+                "reach guard: a top-of-library tutor"
+            );
+            let reads_life = state.objects[&creature]
+                .static_definitions
+                .iter_unchecked()
+                .any(static_reads_life)
+                || state.objects[&creature]
+                    .trigger_definitions
+                    .iter_unchecked()
+                    .any(|entry| trigger_reads_life(&entry.definition));
+            assert_eq!(
+                reads_life,
+                permanent != "Bear",
+                "reach guard: {permanent} reads the AI's life"
+            );
+            tutor_verdict_kind(&state, tutor)
+        };
+        const SCORE: &str = "tutor_score";
+        const HOLD: &str = "tutor_hold_for_next_draw";
+        assert_eq!(verdict(Tutor::Vampiric, "Death's Shadow"), SCORE);
+        assert_eq!(verdict(Tutor::Vampiric, "Vilis, Broker of Blood"), SCORE);
+        assert_eq!(verdict(Tutor::Vampiric, "Bear"), HOLD);
+        assert_eq!(verdict(Tutor::GainingLife, "Bear"), SCORE);
+    }
+
+    /// CR 509.1g + CR 510.1d: once blockers are declared, an opponent's
+    /// Diviner Spirit, its recipient opened to anything, deals combat damage
+    /// only while it blocks an attacking creature. Blocking the AI's
+    /// attacking Bear, Mystical Tutor is cast now. Not blocking, or a
+    /// blocker whose attacker has left combat, it is held.
+    #[test]
+    fn a_blocking_creatures_combat_damage_trigger_needs_an_attacker_to_block() {
+        use engine::game::combat::{AttackerInfo, CombatState};
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Blocks {
+            TheBear,
+            Nothing,
+            ARemovedAttacker,
+        }
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |blocks: Blocks| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::DeclareBlockers);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let spirit = scenario.add_real_card(P1, "Diviner Spirit", Zone::Battlefield, db);
+            let bear = scenario.add_creature(P0, "Bear", 2, 2).id();
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.objects.get_mut(&bear).unwrap().tapped = true;
+            let obj = state.objects.get_mut(&spirit).unwrap();
+            for entry in std::sync::Arc::make_mut(&mut obj.trigger_definitions.0) {
+                assert!(
+                    entry.definition.mode == TriggerMode::DamageDone
+                        && matches!(entry.definition.valid_source, Some(TargetFilter::SelfRef)),
+                    "reach guard: its own combat damage"
+                );
+                entry.definition.valid_target = None;
+            }
+            let mut combat = CombatState::default();
+            let mut attacker = AttackerInfo::attacking_player(bear, P1);
+            attacker.blocked = !matches!(blocks, Blocks::Nothing);
+            combat.attackers.push(attacker);
+            combat.blockers_declared_by.push(P1);
+            match blocks {
+                Blocks::TheBear => {
+                    combat.blocker_assignments.insert(bear, vec![spirit]);
+                    combat.blocker_to_attacker.insert(spirit, vec![bear]);
+                }
+                Blocks::Nothing => {}
+                Blocks::ARemovedAttacker => {
+                    combat.blocker_to_attacker.insert(spirit, Vec::new());
+                }
+            }
+            state.combat = Some(combat);
+            assert!(
+                !attacker_declaration_pending_for(&state, bear),
+                "reach guard: no creature of the AI's is left to attack"
+            );
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(verdict(Blocks::TheBear), "tutor_score");
+        assert_eq!(verdict(Blocks::Nothing), "tutor_hold_for_next_draw");
+        assert_eq!(
+            verdict(Blocks::ARemovedAttacker),
+            "tutor_hold_for_next_draw"
+        );
     }
 
     /// CR 305.1 + CR 305.2a + CR 603.2: Horn of Greed ("whenever a player

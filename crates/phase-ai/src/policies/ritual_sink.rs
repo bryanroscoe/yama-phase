@@ -2848,7 +2848,9 @@ impl<'a> OwnTokenTriggers<'a> {
 ///   that sets off one of the AI's triggers (CR 603.10a + CR 701.21a);
 /// * it lowers the cost of a spell the AI may cast
 ///   ([`token_lowers_a_spell_cost`]);
-/// * a static of the AI's counts it ([`entering_token_changes_own_permanents`]).
+/// * a static of the AI's counts it ([`entering_token_changes_own_permanents`]);
+/// * a replacement effect changes the tokens it creates
+///   ([`own_token_creation_replaced`]).
 ///
 /// A trigger's filter is read only by its types and controller and taken to
 /// admit the token ([`filter_may_admit_own_token`]). `None` out of time or
@@ -2872,10 +2874,52 @@ fn mana_token_pays_off(
     if ctx.deadline_expired() {
         return None;
     }
-    if sets_off_a_trigger || token_lowers_a_spell_cost(ctx, &token)? {
+    if sets_off_a_trigger
+        || own_token_creation_replaced(ctx)?
+        || token_lowers_a_spell_cost(ctx, &token)?
+    {
         return Some(true);
     }
     entering_token_changes_own_permanents(ctx, &token, clones)
+}
+
+/// CR 614.1a + CR 111.1: whether a replacement effect on the battlefield
+/// changes the tokens the AI creates: more of them, others beside them, or
+/// others in their place (a Clue, Food and Treasure for a Treasure). One
+/// that applies to tokens created under another player's control is passed
+/// over. Its condition on the tokens' kind is not read: the stand-down
+/// direction. `None` out of time, checked before each permanent is read.
+fn own_token_creation_replaced(ctx: &PolicyContext<'_>) -> Option<bool> {
+    let state = ctx.state;
+    for source in state
+        .battlefield
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+    {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        if source.is_phased_out() {
+            continue;
+        }
+        let replaces = source
+            .replacement_definitions
+            .iter_unchecked()
+            .any(|replacement| {
+                replacement.event == ReplacementEvent::CreateToken
+                    && match replacement.token_owner_scope {
+                        Some(ControllerRef::You) => source.controller == ctx.ai_player,
+                        Some(ControllerRef::Opponent) => {
+                            players::is_opponent(state, source.controller, ctx.ai_player)
+                        }
+                        _ => true,
+                    }
+            });
+        if replaces {
+            return Some(true);
+        }
+    }
+    (!ctx.deadline_expired()).then_some(false)
 }
 
 /// CR 601.2f + CR 702.41a: whether a mana token of `token`'s type line under
@@ -17279,6 +17323,44 @@ mod tests {
             verdict("Whenever you cast a noncreature spell, create a Treasure token."),
             "ritual_sink_unassessed",
         );
+    }
+
+    /// CR 614.1a + CR 111.10f: Pain Distributor makes the AI a Treasure as it
+    /// casts Dark Ritual, its first spell this turn. Beside the AI's Academy
+    /// Manufactor ("if you would create a Clue, Food, or Treasure token,
+    /// instead create one of each") that Treasure comes with a Clue, a draw
+    /// to sink the ritual's mana into, so the ritual is needed. Without the
+    /// Manufactor, or with the opponent's (it replaces only tokens created
+    /// under its controller's control), the ritual is still rejected.
+    #[test]
+    fn a_replaced_treasure_is_more_than_its_mana() {
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |manufactor: Option<PlayerId>| {
+            let (state, ritual, offers) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+                scenario.add_real_card(P0, "Pain Distributor", Zone::Battlefield, db);
+                if let Some(owner) = manufactor {
+                    scenario.add_real_card(owner, "Academy Manufactor", Zone::Battlefield, db);
+                }
+                Vec::new()
+            });
+            let replaces = state.battlefield.iter().any(|id| {
+                state.objects[id]
+                    .replacement_definitions
+                    .iter_unchecked()
+                    .any(|replacement| replacement.event == ReplacementEvent::CreateToken)
+            });
+            assert_eq!(
+                replaces,
+                manufactor.is_some(),
+                "reach guard: a token creation replacement"
+            );
+            verdict_offering(&state, ritual, &offers)
+        };
+        assert_neutral(verdict(Some(P0)), "ritual_sink_cast_payoff");
+        assert_rejected_at(verdict(None), "ritual_no_sink", 3);
+        assert_rejected_at(verdict(Some(P1)), "ritual_no_sink", 3);
     }
 
     /// CR 603.6a: a trigger on its own permanent entering (Wall of Omens:
