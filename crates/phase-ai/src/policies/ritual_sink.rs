@@ -2938,12 +2938,14 @@ fn token_lowers_a_spell_cost(ctx: &PolicyContext<'_>, token: &CardFace) -> Optio
 /// its graveyard (flashback, escape), cards in exile it owns or that carry a
 /// permission to cast them, and objects it controls in the command zone,
 /// whether or not each may be cast now, the stand-down direction. While a
-/// static of the AI's lets it cast cards from exile (CR 601.2a), every card
-/// in exile is read, and while one lets it cast from any graveyard (CR
-/// 404.1), every graveyard; a card in another player's graveyard that
-/// carries a permission to cast it is read too. No castability is asked of
-/// the engine, so nothing is copied. `None` past [`MAX_SINK_SCAN_OBJECTS`]
-/// of them or out of time.
+/// static of the AI's, or one an effect has granted it
+/// ([`player_granted_statics`]), lets it cast cards from exile (CR 601.2a),
+/// every card in exile is read, and while one lets it cast from any
+/// graveyard (CR 404.1), every graveyard; a card in another player's
+/// graveyard that carries a permission to cast it is read too. No
+/// castability is asked of the engine, so nothing is copied. `None` past
+/// [`MAX_SINK_SCAN_OBJECTS`] of them, or out of time, checked before each
+/// object in those zones is read.
 pub(super) fn own_spell_candidates<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'a GameObject>> {
     let state = ctx.state;
     let player = state
@@ -2951,9 +2953,11 @@ pub(super) fn own_spell_candidates<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'
         .iter()
         .find(|player| player.id == ctx.ai_player)?;
     let own_static_permits = |permits: fn(&StaticMode) -> bool| {
-        game_active_statics(state).any(|(source, definition)| {
-            source.controller == ctx.ai_player && permits(&definition.mode)
-        })
+        game_active_statics(state)
+            .filter(|(source, _)| source.controller == ctx.ai_player)
+            .map(|(_, definition)| definition)
+            .chain(player_granted_statics(state, ctx.ai_player))
+            .any(|definition| permits(&definition.mode))
     };
     let any_exile =
         own_static_permits(|mode| matches!(mode, StaticMode::ExileCastPermission { .. }));
@@ -2966,41 +2970,64 @@ pub(super) fn own_spell_candidates<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'
             }
         )
     });
-    let owned_exile = state
-        .exile
-        .iter()
-        .filter_map(|id| state.objects.get(id))
-        .filter(move |obj| {
-            any_exile || obj.owner == ctx.ai_player || !obj.casting_permissions.is_empty()
-        });
+    let own_cards = player.hand.iter().chain(player.graveyard.iter());
     let other_graveyards = state
         .players
         .iter()
         .filter(|other| other.id != ctx.ai_player)
-        .flat_map(|other| other.graveyard.iter())
-        .filter_map(|id| state.objects.get(id))
-        .filter(move |obj| any_graveyard || !obj.casting_permissions.is_empty());
-    let command_zone = state
-        .command_zone
-        .iter()
-        .filter_map(|id| state.objects.get(id))
-        .filter(|obj| obj.controller == ctx.ai_player);
+        .flat_map(|other| other.graveyard.iter());
     let mut spells = Vec::new();
-    for obj in player
-        .hand
-        .iter()
-        .chain(player.graveyard.iter())
-        .filter_map(|id| state.objects.get(id))
-        .chain(owned_exile)
+    for id in own_cards
+        .chain(state.exile.iter())
         .chain(other_graveyards)
-        .chain(command_zone)
+        .chain(state.command_zone.iter())
     {
-        if spells.len() >= MAX_SINK_SCAN_OBJECTS || ctx.deadline_expired() {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        let Some(obj) = state.objects.get(id) else {
+            continue;
+        };
+        let castable_from_zone = match obj.zone {
+            Zone::Exile => {
+                any_exile || obj.owner == ctx.ai_player || !obj.casting_permissions.is_empty()
+            }
+            Zone::Graveyard if obj.owner != ctx.ai_player => {
+                any_graveyard || !obj.casting_permissions.is_empty()
+            }
+            Zone::Command => obj.controller == ctx.ai_player,
+            _ => true,
+        };
+        if !castable_from_zone {
+            continue;
+        }
+        if spells.len() >= MAX_SINK_SCAN_OBJECTS {
             return None;
         }
         spells.push(obj);
     }
     (!ctx.deadline_expired()).then_some(spells)
+}
+
+/// CR 611.1 + CR 611.2a: the statics an effect has granted `player` for a
+/// stated time ("until end of turn, you may cast instant and sorcery spells
+/// from any graveyard"). Whether each still applies is not read, so one is
+/// taken to, the stand-down direction.
+pub(super) fn player_granted_statics(
+    state: &GameState,
+    player: PlayerId,
+) -> impl Iterator<Item = &StaticDefinition> {
+    state
+        .transient_continuous_effects
+        .iter()
+        .filter(move |effect| {
+            matches!(effect.affected, TargetFilter::SpecificPlayer { id } if id == player)
+        })
+        .flat_map(|effect| effect.modifications.iter())
+        .filter_map(|modification| match modification {
+            ContinuousModification::GrantStaticAbility { definition } => Some(&**definition),
+            _ => None,
+        })
 }
 
 /// CR 111.10a: whether a token of `types` has a predefined mana ability
