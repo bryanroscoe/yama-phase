@@ -24,15 +24,12 @@ use engine::types::ability::{
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::{
-    DelayedTrigger, GameState, StackEntry, StackEntryKind, WaitingFor,
-};
+use engine::types::game_state::{DelayedTrigger, GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{Keyword, KeywordKind};
-use engine::types::mana::ManaCost;
+use engine::types::mana::{ManaCost, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
-use engine::types::replacements::ReplacementEvent;
 use engine::types::statics::StaticMode;
 use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
@@ -44,7 +41,7 @@ use crate::eval::StrategicIntent;
 use crate::features::DeckFeatures;
 
 use super::activation::turn_only;
-use super::context::{collect_resolved_abilities, PolicyContext};
+use super::context::PolicyContext;
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::ritual_sink::{
     activation_mana_cost, activation_mana_payable_now, cast_trigger_matches,
@@ -145,9 +142,13 @@ const MAX_TUTOR_STATE_CLONES: u32 = 4;
 /// How many auto-pay probes [`can_draw_this_turn`] may make.
 const MAX_AUTO_PAY_PROBES: u32 = 16;
 
-/// The most objects, triggers and instructions
-/// [`waiting_may_be_disrupted_before`] reads.
+/// The most objects, triggers and instructions [`hand_may_be_lost_before`]
+/// reads.
 const MAX_HAND_LOSS_SCAN_NODES: usize = 512;
+
+/// The most instructions of one delayed trigger's ability
+/// [`resolved_reaches_top_card`] reads.
+const MAX_RESOLVED_DRAW_NODES: usize = 512;
 
 /// Whether casting this tutor now only gives information away: an instant-speed
 /// spell (CR 304.1 / CR 702.8a) whose search (CR 701.23a) puts the card on top
@@ -165,6 +166,12 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     let Some(tutor) = ctx.state.objects.get(object_id) else {
         return false;
     };
+    // The hold weighs an empty stack only: anything on it is a window to
+    // answer now. A state too large to scan, or no time left, casts the tutor
+    // before anything is read.
+    if !ctx.state.stack.is_empty() || too_large_to_scan(ctx) {
+        return false;
+    }
     let instant_speed =
         tutor.card_types.core_types.contains(&CoreType::Instant) || has_flash(tutor);
     if tutor.zone != Zone::Hand
@@ -196,8 +203,7 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     let Some(turns) = turns_before_next_own_turn(ctx, &clones) else {
         return false;
     };
-    !waiting_may_be_disrupted_before(ctx, &turns)
-        && castable_in_window(ctx, tutor.id, &turns, &clones)
+    !hand_may_be_lost_before(ctx, &turns) && castable_in_window(ctx, tutor.id, &turns, &clones)
 }
 
 /// CR 103.1 + CR 500.7 + CR 500.11: the players whose turns come before the
@@ -238,7 +244,8 @@ fn turns_before_next_own_turn(
 /// during its own turn keeps the tutor from waiting. CR 106.4 + CR 500.5:
 /// the AI's mana pool has emptied by then; mana an effect would keep is not
 /// counted, the stand-down direction. Without a state copy left (`clones`)
-/// or out of time, the tutor is cast now.
+/// or out of time, before or after the engine answers, the tutor is cast
+/// now.
 fn castable_in_window(
     ctx: &PolicyContext<'_>,
     tutor: ObjectId,
@@ -268,23 +275,21 @@ fn castable_in_window(
     {
         player.mana_pool.clear();
     }
-    can_cast_object_now(&window, ctx.ai_player, tutor)
+    can_cast_object_now(&window, ctx.ai_player, tutor) && !ctx.deadline_expired()
 }
 
-/// Whether waiting may cost the tutor before the window the hold waits for,
-/// the end step of the last of `turns`:
-/// * the AI's hand may be taken by a spell or ability on the stack, a
-///   delayed trigger that may trigger before the AI's next turn
-///   ([`delayed_may_trigger_before_next_own_turn`]), or a trigger at the
-///   beginning of a step (CR 603.2b) still ahead this turn or in one of
-///   `turns` ([`step_trigger_turns_before`]), whose effects discard (CR
-///   701.9a) or move cards out of the AI's hand ([`effect_takes_hand_of`]);
-/// * a permanent spell on the stack may, once it resolves, disrupt the
-///   later search or cast ([`permanent_spell_disrupts_tutoring`]).
+/// Whether the AI's hand may be taken before the window the hold waits for,
+/// the end step of the last of `turns`, by a delayed trigger that may
+/// trigger before the AI's next turn
+/// ([`delayed_may_trigger_before_next_own_turn`]) or a trigger at the
+/// beginning of a step (CR 603.2b) still ahead this turn or in one of
+/// `turns` ([`step_trigger_turns_before`]), whose effects discard (CR
+/// 701.9a) or move cards out of the AI's hand ([`effect_takes_hand_of`]).
+/// The stack is empty here.
 ///
-/// Past [`MAX_HAND_LOSS_SCAN_NODES`] read, or out of time, the wait is taken
+/// Past [`MAX_HAND_LOSS_SCAN_NODES`] read, or out of time, the hand is taken
 /// to be at risk: the stand-down direction.
-fn waiting_may_be_disrupted_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool {
+fn hand_may_be_lost_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) -> bool {
     let ai = ctx.ai_player;
     let read = std::cell::Cell::new(0usize);
     let past_scan_limit = || {
@@ -359,14 +364,6 @@ fn waiting_may_be_disrupted_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) 
             }
             false
         };
-    let on_stack = ctx.state.stack.iter().any(|entry| {
-        past_scan_limit()
-            || entry.ability().is_some_and(resolved_takes_hand)
-            || permanent_spell_disrupts_tutoring(ctx, entry, &past_scan_limit)
-    });
-    if on_stack {
-        return true;
-    }
     let delayed = ctx.state.delayed_triggers.iter().any(|delayed| {
         past_scan_limit()
             || (delayed_may_trigger_before_next_own_turn(ctx, delayed)
@@ -396,57 +393,6 @@ fn waiting_may_be_disrupted_before(ctx: &PolicyContext<'_>, turns: &[PlayerId]) 
                         .any(|active| definition_takes_hand(ability, object.controller, active))
                 })
         })
-}
-
-/// CR 608.3 + CR 701.23a + CR 601.3: whether `entry` is a permanent spell
-/// that, once it resolves onto the battlefield, may disrupt the tutor's
-/// search or its cast at the window: a static that forbids, narrows or
-/// takes over a search, a replacement on a card a search finds, or a static
-/// that forbids or limits casting. Read whoever controls the spell, the
-/// stand-down direction. Each static and replacement read counts toward
-/// `past_scan_limit`.
-fn permanent_spell_disrupts_tutoring(
-    ctx: &PolicyContext<'_>,
-    entry: &StackEntry,
-    past_scan_limit: &impl Fn() -> bool,
-) -> bool {
-    if !matches!(entry.kind, StackEntryKind::Spell { .. }) {
-        return false;
-    }
-    let Some(spell) = ctx.state.objects.get(&entry.id) else {
-        return false;
-    };
-    if !spell
-        .card_types
-        .core_types
-        .iter()
-        .any(|core_type| core_type.is_permanent_type())
-    {
-        return false;
-    }
-    let static_disrupts = |definition: &StaticDefinition| {
-        past_scan_limit()
-            || matches!(
-                definition.mode,
-                StaticMode::CantSearchLibrary { .. }
-                    | StaticMode::RestrictLibrarySearchToTop { .. }
-                    | StaticMode::ControlPlayersDuringOwnLibrarySearch { .. }
-                    | StaticMode::CantBeCast { .. }
-                    | StaticMode::CantCastFrom { .. }
-                    | StaticMode::CantCastDuring { .. }
-                    | StaticMode::PerTurnCastLimit { .. }
-            )
-    };
-    spell
-        .static_definitions
-        .iter_unchecked()
-        .any(static_disrupts)
-        || spell
-            .replacement_definitions
-            .iter_unchecked()
-            .any(|replacement| {
-                past_scan_limit() || replacement.event == ReplacementEvent::SearchFound
-            })
 }
 
 /// CR 603.2b: the active players of the turns before the AI's next one in
@@ -638,27 +584,26 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 ///   special action that exiles it), from its battlefield or an emblem.
 ///
 /// Every one is the stand-down direction: the tutor is cast as before. So is
-/// running out of time, a state too large to scan ([`too_large_to_scan`]),
-/// more offers than the hold weighs, and more auto-pay probes than it makes.
-/// When the tutor's cast adds mana no count here prices (`cast_mana`), any
-/// mana a follow-up costs is taken to be payable.
+/// running out of time, more offers than the hold weighs, more auto-pay
+/// probes than it makes, and an engine legality read past `clones`
+/// ([`FollowUpLegality`]). When the tutor's cast adds mana no count here
+/// prices (`cast_mana`), any mana a follow-up costs is taken to be payable.
 fn can_draw_this_turn(
     ctx: &PolicyContext<'_>,
     tutor: &GameObject,
     cast_mana: TutorCastMana,
     clones: &CloneBudget,
 ) -> bool {
-    if too_large_to_scan(ctx) || ctx.decision.candidates.len() > MAX_TUTOR_HOLD_CANDIDATES {
+    if ctx.decision.candidates.len() > MAX_TUTOR_HOLD_CANDIDATES {
         return true;
     }
-    let stack_access = ctx.state.stack.iter().any(|entry| {
-        entry.ability().is_some_and(|ability| {
-            resolved_reaches_top_card(ability, entry.controller, ctx.ai_player)
-        })
-    });
-    if stack_access {
-        return true;
-    }
+    let legality = FollowUpLegality {
+        ctx,
+        tutor: tutor.id,
+        clones,
+        cast_mana,
+        funded: OnceCell::new(),
+    };
     let main_phase = matches!(
         ctx.state.phase,
         Phase::PreCombatMain | Phase::PostCombatMain
@@ -713,7 +658,11 @@ fn can_draw_this_turn(
                 castable_beside_tutor(card, &spell_cost_now(ctx, card))
             } else {
                 display_spell_cost(ctx.state, ctx.ai_player, card.id).is_some_and(|card_cost| {
-                    can_cast_object_now(ctx.state, ctx.ai_player, card.id)
+                    legality
+                        .read(Some(&card_cost), |state| {
+                            can_cast_object_now(state, ctx.ai_player, card.id)
+                        })
+                        .unwrap_or(true)
                         && castable_beside_tutor(card, &card_cost)
                 })
             }
@@ -864,7 +813,7 @@ fn can_draw_this_turn(
             let activated_draw = obj.abilities.iter().enumerate().any(|(index, ability)| {
                 ability.kind == AbilityKind::Activated
                     && ability_reaches_top_card(ability, ctx.ai_player)
-                    && activation_payable_beside(ctx, obj, index, &tutor_cost, cast_mana, &probes)
+                    && activation_payable_beside(&legality, obj, index, &tutor_cost, &probes)
             });
             if obj.controller != ctx.ai_player {
                 return activated_draw;
@@ -905,7 +854,7 @@ fn can_draw_this_turn(
     }
     ctx.state.delayed_triggers.iter().any(|delayed| {
         past_scan_limit()
-            || (resolved_reaches_top_card(&delayed.ability, delayed.controller, ctx.ai_player)
+            || (resolved_reaches_top_card(ctx, &delayed.ability, delayed.controller, ctx.ai_player)
                 && delayed_fires_later_this_turn(ctx, delayed, &fires_later))
     })
 }
@@ -913,13 +862,18 @@ fn can_draw_this_turn(
 /// Whether resolving `ability`, controlled by `controller`, gets `player`
 /// the top card of their library: a node that draws them a card, anyone's
 /// ([`node_draws_for`]), or, when it is `player`'s own, a chain that
-/// reaches the top card otherwise ([`chain_reaches_top_card`]).
+/// reaches the top card otherwise ([`chain_reaches_top_card`]). Past
+/// [`MAX_RESOLVED_DRAW_NODES`] instructions or out of time it is taken to:
+/// the stand-down direction.
 fn resolved_reaches_top_card(
+    ctx: &PolicyContext<'_>,
     ability: &ResolvedAbility,
     controller: PlayerId,
     player: PlayerId,
 ) -> bool {
-    let nodes = collect_resolved_abilities(ability);
+    let Some(nodes) = resolved_nodes_within(ctx, ability) else {
+        return true;
+    };
     nodes.iter().any(|node| node_draws_for(node, player))
         || (controller == player
             && chain_reaches_top_card(
@@ -932,6 +886,29 @@ fn resolved_reaches_top_card(
                     .collect::<Vec<_>>(),
                 player,
             ))
+}
+
+/// `root` and each instruction after it, otherwise branches included (CR
+/// 608.2c); `None` past [`MAX_RESOLVED_DRAW_NODES`] or out of time.
+fn resolved_nodes_within<'a>(
+    ctx: &PolicyContext<'_>,
+    root: &'a ResolvedAbility,
+) -> Option<Vec<&'a ResolvedAbility>> {
+    let mut nodes = Vec::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if nodes.len() >= MAX_RESOLVED_DRAW_NODES || ctx.deadline_expired() {
+            return None;
+        }
+        nodes.push(node);
+        pending.extend(
+            [&node.else_ability, &node.sub_ability]
+                .into_iter()
+                .flatten()
+                .map(|next| &**next),
+        );
+    }
+    Some(nodes)
 }
 
 /// CR 603.7a: whether `delayed` can still trigger later this turn:
@@ -990,30 +967,35 @@ fn delayed_fires_later_this_turn(
 /// restrictions, life, taps), but not by sacrificing another player's
 /// permanent (CR 701.21a), with any mana it costs paid together with the tutor's `tutor_cost`,
 /// never by `obj` tapping for it when the cost taps `obj`
-/// ([`activation_mana_payable_now`]). A probe `probes` has no budget for,
-/// or mana the tutor's cast adds that no count prices (`cast_mana`), reads
-/// as payable: the stand-down direction.
+/// ([`activation_mana_payable_now`]). The engine's answer is read through
+/// `legality`, which may fund the mana the tutor's cast adds. A read past
+/// the hold's budget, a probe `probes` has no budget for, or mana the
+/// tutor's cast adds that no count prices reads as payable: the stand-down
+/// direction.
 fn activation_payable_beside(
-    ctx: &PolicyContext<'_>,
+    legality: &FollowUpLegality<'_, '_>,
     obj: &GameObject,
     index: usize,
     tutor_cost: &ManaCost,
-    cast_mana: TutorCastMana,
     probes: &ProbeBudget,
 ) -> bool {
-    if !can_activate_ability_now(ctx.state, ctx.ai_player, obj.id, index) {
+    let ctx = legality.ctx;
+    let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index);
+    let mana = cost.as_ref().and_then(activation_mana_cost);
+    let activatable = legality.read(mana.as_ref(), |state| {
+        can_activate_ability_now(state, ctx.ai_player, obj.id, index)
+    });
+    if activatable == Some(false) {
         return false;
     }
-    let cost = activation_cost_before_target_selection(ctx.state, ctx.ai_player, obj.id, index);
     if cost
         .as_ref()
         .is_some_and(|cost| sacrifices_a_source_the_ai_does_not_control(ctx, obj, cost))
     {
         return false;
     }
-    let mana = cost.as_ref().and_then(activation_mana_cost);
     mana.is_none_or(|mana| {
-        cast_mana == TutorCastMana::Unpriced
+        legality.cast_mana == TutorCastMana::Unpriced
             || !probes.take(ctx)
             || activation_mana_payable_now(
                 ctx.state,
@@ -1033,6 +1015,83 @@ enum TutorCastMana {
     /// The mana of a cast trigger it sets off that only makes mana (CR 603.2
     /// + CR 106.4), which no count of the AI's sources prices.
     Unpriced,
+}
+
+/// How much mana of each type [`FollowUpLegality`] funds the AI's pool with,
+/// and so the most a follow-up it reads may cost.
+const FUNDED_MANA_PER_TYPE: u32 = 16;
+
+/// The engine's legality reads for a draw after the tutor. The engine may
+/// copy the state to answer one, so each is charged to the hold's
+/// `clones`. With mana the tutor's cast adds unpriced
+/// ([`TutorCastMana::Unpriced`]), they read one copy of the state once the
+/// tutor has resolved, whose AI mana pool holds [`FUNDED_MANA_PER_TYPE`] mana
+/// of each type, so only what is not mana (its timing, its taps, a card to
+/// discard, a limit) can stop the follow-up.
+struct FollowUpLegality<'a, 'b> {
+    ctx: &'a PolicyContext<'b>,
+    tutor: ObjectId,
+    clones: &'a CloneBudget,
+    cast_mana: TutorCastMana,
+    funded: OnceCell<Option<GameState>>,
+}
+
+impl FollowUpLegality<'_, '_> {
+    /// What `answer` says of the state a follow-up costing `cost` is read on.
+    /// `None`, the stand-down direction, out of time before or after it
+    /// answers, past `clones`, or for a cost the funded pool cannot cover.
+    fn read(
+        &self,
+        cost: Option<&ManaCost>,
+        answer: impl FnOnce(&GameState) -> bool,
+    ) -> Option<bool> {
+        if self.ctx.deadline_expired() {
+            return None;
+        }
+        let state = match self.cast_mana {
+            TutorCastMana::None => self.ctx.state,
+            TutorCastMana::Unpriced => {
+                if cost.is_some_and(|cost| cost.mana_value() > FUNDED_MANA_PER_TYPE) {
+                    return None;
+                }
+                self.funded.get_or_init(|| self.funded_copy()).as_ref()?
+            }
+        };
+        if !self.clones.spend_many(state, 1) {
+            return None;
+        }
+        let answer = answer(state);
+        (!self.ctx.deadline_expired()).then_some(answer)
+    }
+
+    /// CR 106.4 + CR 608.2n: a copy of the state with the funded mana in the
+    /// AI's pool and the tutor resolved into its graveyard, at `clones`'
+    /// expense.
+    fn funded_copy(&self) -> Option<GameState> {
+        let mut state = self.clones.copy(self.ctx.state)?;
+        state.objects.get_mut(&self.tutor)?.zone = Zone::Graveyard;
+        let player = state
+            .players
+            .iter_mut()
+            .find(|player| player.id == self.ctx.ai_player)?;
+        player.hand.retain(|id| *id != self.tutor);
+        player.graveyard.push_back(self.tutor);
+        for mana_type in [
+            ManaType::White,
+            ManaType::Blue,
+            ManaType::Black,
+            ManaType::Red,
+            ManaType::Green,
+            ManaType::Colorless,
+        ] {
+            for _ in 0..FUNDED_MANA_PER_TYPE {
+                player
+                    .mana_pool
+                    .add(ManaUnit::new(mana_type, ObjectId(0), false, Vec::new()));
+            }
+        }
+        Some(state)
+    }
 }
 
 /// Which of a card's faces reach the top card ([`face_reaches_top_card`]).
@@ -2566,6 +2625,15 @@ mod tests {
     }
 
     fn tutor_verdict(state: &GameState, tutor: ObjectId) -> PolicyVerdict {
+        in_tutor_context(state, tutor, |ctx| TutorPolicy.verdict(ctx))
+    }
+
+    /// `read` of the AI's offer to cast `tutor` on `state`.
+    fn in_tutor_context<R>(
+        state: &GameState,
+        tutor: ObjectId,
+        read: impl FnOnce(&PolicyContext<'_>) -> R,
+    ) -> R {
         let candidate = CandidateAction {
             action: GameAction::CastSpell {
                 object_id: tutor,
@@ -2583,7 +2651,7 @@ mod tests {
         };
         let config = AiConfig::default();
         let context = crate::context::AiContext::empty(&config.weights);
-        TutorPolicy.verdict(&PolicyContext {
+        read(&PolicyContext {
             state,
             decision: &decision,
             candidate: &candidate,
@@ -2715,35 +2783,25 @@ mod tests {
         ));
     }
 
-    /// `ability`, controlled by `controller` from `source`, on top of the
-    /// stack as a triggered ability.
-    fn push_on_stack(
+    /// `ability`, controlled by `controller` from `source`, as a delayed
+    /// trigger at the next end step, which comes before the window the hold
+    /// waits for.
+    fn push_delayed_at_next_end_step(
         state: &mut GameState,
         source: ObjectId,
         controller: PlayerId,
         ability: ResolvedAbility,
     ) {
-        use engine::types::game_state::{StackEntry, StackEntryKind};
+        use engine::types::ability::DelayedTriggerCondition;
+        use engine::types::phase::Phase;
 
-        let entry = ObjectId(state.next_object_id);
-        state.next_object_id += 1;
-        state.stack.push_back(StackEntry {
-            id: entry,
-            source_id: source,
+        state.delayed_triggers.push(DelayedTrigger::new(
+            DelayedTriggerCondition::AtNextPhase { phase: Phase::End },
+            Box::new(ability),
             controller,
-            kind: StackEntryKind::TriggeredAbility {
-                source_id: source,
-                ability: Box::new(ability),
-                condition: None,
-                trigger_event: None,
-                description: None,
-                source_name: "Source".to_string(),
-                subject_match_count: None,
-                damage_total: None,
-                die_result: None,
-                provenance: None,
-            },
-        });
+            source,
+            true,
+        ));
     }
 
     /// `effect` resolved as an ability `controller` controls from the first
@@ -2764,13 +2822,14 @@ mod tests {
         (source, ability)
     }
 
-    /// CR 400.1 + CR 406.1: an opponent's spell on the stack that exiles the
-    /// cards in a targeted player's hand takes the held tutor when it targets
-    /// the AI, whether it names the hand as the origin of the move or among
-    /// the zones its filter reads (exiling from that player's hand and
-    /// graveyard alike); aimed at the opponent's own hand, it does not.
+    /// CR 400.1 + CR 406.1: an opponent's delayed trigger before the window
+    /// that exiles the cards in a targeted player's hand takes the held tutor
+    /// when it targets the AI, whether it names the hand as the origin of the
+    /// move or among the zones its filter reads (exiling from that player's
+    /// hand and graveyard alike); aimed at the opponent's own hand, it does
+    /// not.
     #[test]
-    fn an_exile_from_the_ais_hand_on_the_stack_is_not_held_through() {
+    fn an_exile_from_the_ais_hand_before_the_window_is_not_held_through() {
         use engine::game::scenario::{P0, P1};
         use engine::types::phase::Phase;
 
@@ -2793,7 +2852,7 @@ mod tests {
                 },
             }));
             let (source, ability) = resolved(&state, exile, P1, vec![TargetRef::Player(target)]);
-            push_on_stack(&mut state, source, P1, ability);
+            push_delayed_at_next_end_step(&mut state, source, P1, ability);
             tutor_verdict(&state, tutor)
         };
         for (origin, zones) in [(Some("Hand"), &[][..]), (None, &["Hand", "Graveyard"][..])] {
@@ -2845,8 +2904,8 @@ mod tests {
 
     /// CR 109.5 + CR 603.2b: a step trigger that discards its controller's
     /// hand takes the AI's only when the AI controls it, so the opponent's
-    /// leaves the tutor held; and a discard on the stack aimed at the opponent
-    /// leaves it held, where one aimed at the AI does not.
+    /// leaves the tutor held; and a delayed discard before the window aimed
+    /// at the opponent leaves it held, where one aimed at the AI does not.
     #[test]
     fn a_hand_loss_that_is_not_the_ais_leaves_the_tutor_held() {
         use engine::game::scenario::{P0, P1};
@@ -2869,7 +2928,7 @@ mod tests {
                 "random": true,
             }));
             let (source, ability) = resolved(&state, discard, P0, vec![TargetRef::Player(target)]);
-            push_on_stack(&mut state, source, P0, ability);
+            push_delayed_at_next_end_step(&mut state, source, P0, ability);
             tutor_verdict(&state, tutor)
         };
         assert!(matches!(discard_at(P1), PolicyVerdict::Reject { .. }));
@@ -2993,9 +3052,9 @@ mod tests {
 
     /// Past the scan's node limit the hand is taken to be at risk, and every
     /// delayed trigger read counts toward it, those waiting past the window
-    /// too. A 450-node chain on the stack and 100 such delayed triggers each
-    /// fit the limit, and the tutor is held; together they pass it, and it is
-    /// cast now.
+    /// too. A 450-node chain in a delayed trigger at the next end step and 100
+    /// such delayed triggers each fit the limit, and the tutor is held;
+    /// together they pass it, and it is cast now.
     #[test]
     fn delayed_triggers_count_toward_the_hand_scan_limit() {
         use engine::game::scenario::P0;
@@ -3016,7 +3075,7 @@ mod tests {
                     parent.sub_ability = Some(Box::new(ability));
                     ability = parent;
                 }
-                push_on_stack(&mut state, source, P0, ability);
+                push_delayed_at_next_end_step(&mut state, source, P0, ability);
             }
             for _ in 0..delayed {
                 state.delayed_triggers.push(DelayedTrigger::new(
@@ -3133,7 +3192,10 @@ mod tests {
     /// cast now rather than held. Birgi or the Treasure maker with no draw
     /// in hand leaves it held, as does Opt with no mana trigger, which one
     /// Island cannot pay for beside the tutor. The same holds for an
-    /// activated "{1}, {T}: draw a card" beside Birgi, or alone.
+    /// activated "{1}, {T}: draw a card" beside Birgi, or alone, and for
+    /// "{R}, Discard a card: Draw a card" beside Birgi with a card to
+    /// discard; without Birgi there is no {R}, and with only the tutor in
+    /// hand there is nothing to discard once it is cast.
     #[test]
     fn cast_trigger_mana_for_a_draw_after_releases_the_tutor_hold() {
         use engine::game::scenario::{GameScenario, P0};
@@ -3189,9 +3251,64 @@ mod tests {
             ),
             PolicyVerdict::Score { .. }
         ));
+        let before = super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get);
         assert!(
             matches!(verdict(&lamp, None), PolicyVerdict::Reject { .. }),
             "reach guard: the activation is unaffordable without the trigger's mana"
+        );
+        assert_eq!(
+            super::super::ritual_sink::STATE_COPIES.with(std::cell::Cell::get) - before,
+            3,
+            "the engine's activation read, the turn projection and the end-step check"
+        );
+        let picker = |scenario: &mut GameScenario| {
+            scenario.add_creature_from_oracle(
+                P0,
+                "Picker",
+                1,
+                1,
+                "{R}, Discard a card: Draw a card.",
+            );
+        };
+        let spare = |scenario: &mut GameScenario| {
+            scenario.add_creature_to_hand(P0, "Spare Card", 2, 2);
+        };
+        assert!(matches!(
+            verdict(
+                &|scenario| {
+                    birgi(scenario);
+                    picker(scenario);
+                    spare(scenario);
+                },
+                None
+            ),
+            PolicyVerdict::Score { .. }
+        ));
+        assert!(
+            matches!(
+                verdict(
+                    &|scenario| {
+                        picker(scenario);
+                        spare(scenario);
+                    },
+                    None
+                ),
+                PolicyVerdict::Reject { .. }
+            ),
+            "no {{R}} without the trigger"
+        );
+        assert!(
+            matches!(
+                verdict(
+                    &|scenario| {
+                        birgi(scenario);
+                        picker(scenario);
+                    },
+                    None
+                ),
+                PolicyVerdict::Reject { .. }
+            ),
+            "no card to discard once the tutor has left the hand"
         );
         assert!(matches!(
             verdict(&birgi, None),
@@ -3206,10 +3323,12 @@ mod tests {
     /// CR 114.4 + CR 603.7a: an emblem's "whenever you cast a spell" damage
     /// trigger, or a delayed trigger of the AI's that deals the same damage,
     /// fires on Mystical Tutor's cast, so the tutor is cast now rather than
-    /// held. An emblem whose trigger only adds mana, or fires only on
-    /// creature spells, and a card in the command zone that is no emblem and
-    /// whose trigger functions only on the battlefield, leave it held; so
-    /// does a delayed trigger that only adds mana.
+    /// held, as does a card in the command zone that is no emblem whose
+    /// trigger is stated to function there (CR 113.6b). An emblem whose
+    /// trigger only adds mana, or fires only on creature spells, and a card
+    /// in the command zone that is no emblem and whose trigger functions only
+    /// on the battlefield, leave it held; so does a delayed trigger that only
+    /// adds mana.
     #[test]
     fn an_emblem_or_delayed_cast_trigger_releases_the_tutor_hold() {
         use engine::game::scenario::{GameScenario, P0};
@@ -3222,6 +3341,7 @@ mod tests {
         enum Place {
             Emblem,
             CommandZoneCard,
+            FunctioningCommandZoneCard,
             Delayed,
         }
         const DAMAGE: &str = "Whenever you cast a spell, Payoff deals 5 damage to any target.";
@@ -3244,12 +3364,19 @@ mod tests {
                 .definition
                 .clone();
             match place {
-                Place::Emblem | Place::CommandZoneCard => {
+                Place::Emblem | Place::CommandZoneCard | Place::FunctioningCommandZoneCard => {
                     state.battlefield.retain(|id| *id != payoff);
                     state.command_zone.push_back(payoff);
                     let obj = state.objects.get_mut(&payoff).unwrap();
                     obj.zone = Zone::Command;
                     obj.is_emblem = matches!(place, Place::Emblem);
+                    if let Place::FunctioningCommandZoneCard = place {
+                        obj.trigger_definitions
+                            .get_mut(0)
+                            .unwrap()
+                            .definition
+                            .trigger_zones = vec![Zone::Command];
+                    }
                 }
                 Place::Delayed => {
                     let execute = trigger.execute.as_deref().unwrap().clone();
@@ -3287,6 +3414,10 @@ mod tests {
             PolicyVerdict::Score { .. }
         ));
         assert!(held(DAMAGE, Place::CommandZoneCard));
+        assert!(matches!(
+            verdict(DAMAGE, Place::FunctioningCommandZoneCard),
+            PolicyVerdict::Score { .. }
+        ));
         assert!(held("Whenever you cast a spell, add {R}.", Place::Emblem));
         assert!(held("Whenever you cast a spell, add {R}.", Place::Delayed));
         assert!(held(
@@ -3295,52 +3426,130 @@ mod tests {
         ));
     }
 
-    /// CR 608.3 + CR 701.23a: Opposition Agent ("You control your opponents
-    /// while they're searching their libraries. While an opponent is
-    /// searching their library, they exile each card they find.") flashed
-    /// in by the opponent would take over the search once it resolves, so
-    /// Mystical Tutor is cast in response rather than held; with Memnite on
-    /// the stack instead, nothing changes the later search, and it is held.
+    /// The hold weighs an empty stack only. Mystical Tutor beside a Tropical
+    /// Island is held with nothing on the stack, or with Memnite resolved
+    /// onto the opponent's battlefield; it is cast in response to an
+    /// opponent's Opposition Agent or Silence on the stack, to Karmic Guide's
+    /// trigger returning Opposition Agent, and to Wasteland's ability aimed
+    /// at the Tropical Island.
     #[test]
-    fn a_pending_search_disruption_releases_the_tutor_hold() {
+    fn anything_on_the_stack_releases_the_tutor_hold() {
+        use engine::game::ability_utils::build_resolved_from_def;
         use engine::game::scenario::{GameScenario, P0, P1};
         use engine::game::scenario_db::GameScenarioDbExt;
         use engine::types::game_state::{StackEntry, StackEntryKind};
-        use engine::types::mana::ManaColor;
         use engine::types::phase::Phase;
 
+        #[derive(Clone, Copy)]
+        enum Pending {
+            Nothing,
+            ResolvedMemnite,
+            Spell(&'static str),
+            ReturningTrigger,
+            LandDestruction,
+        }
         let db = crate::test_support::shared_integration_card_db();
-        let verdict = |pending: &str| {
+        let verdict = |pending: Pending| {
             let mut scenario = GameScenario::new();
             scenario.at_phase(Phase::PreCombatMain);
-            scenario.add_basic_land(P0, ManaColor::Blue);
+            let island = scenario.add_real_card(P0, "Tropical Island", Zone::Battlefield, db);
             let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
-            let spell = scenario.add_real_card(P1, pending, Zone::Hand, db);
+            let staged = match pending {
+                Pending::Nothing => None,
+                Pending::ResolvedMemnite => {
+                    scenario.add_real_card(P1, "Memnite", Zone::Battlefield, db);
+                    None
+                }
+                Pending::Spell(name) => {
+                    Some((scenario.add_real_card(P1, name, Zone::Hand, db), None))
+                }
+                Pending::ReturningTrigger => Some((
+                    scenario.add_real_card(P1, "Karmic Guide", Zone::Battlefield, db),
+                    Some(scenario.add_real_card(P1, "Opposition Agent", Zone::Graveyard, db)),
+                )),
+                Pending::LandDestruction => Some((
+                    scenario.add_real_card(P1, "Wasteland", Zone::Battlefield, db),
+                    Some(island),
+                )),
+            };
             let mut state = scenario.build().state().clone();
-            state.players[1].hand.retain(|id| *id != spell);
-            let object = state.objects.get_mut(&spell).unwrap();
-            object.zone = Zone::Stack;
-            let card_id = object.card_id;
-            state.stack.push_back(StackEntry {
-                id: spell,
-                source_id: spell,
-                controller: P1,
-                kind: StackEntryKind::Spell {
-                    card_id,
-                    ability: None,
-                    casting_variant: Default::default(),
-                    actual_mana_spent: 0,
-                },
-            });
             state.active_player = P0;
             state.priority_player = P0;
+            let entry_kind = |state: &GameState, source: ObjectId, target: Option<ObjectId>| {
+                let obj = &state.objects[&source];
+                let targets = target
+                    .map(TargetRef::Object)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                if let Pending::LandDestruction = pending {
+                    let ability = obj
+                        .abilities
+                        .iter()
+                        .find(|ability| ability.kind == AbilityKind::Activated)
+                        .expect("reach guard: an activated ability");
+                    let mut resolved = build_resolved_from_def(ability, source, P1);
+                    resolved.targets = targets;
+                    return StackEntryKind::ActivatedAbility {
+                        source_id: source,
+                        ability: Box::new(resolved),
+                    };
+                }
+                let execute = obj
+                    .trigger_definitions
+                    .iter_unchecked()
+                    .find_map(|entry| entry.definition.execute.as_deref())
+                    .expect("reach guard: a triggered ability");
+                let mut resolved = build_resolved_from_def(execute, source, P1);
+                resolved.targets = targets;
+                StackEntryKind::TriggeredAbility {
+                    source_id: source,
+                    ability: Box::new(resolved),
+                    condition: None,
+                    trigger_event: None,
+                    description: None,
+                    source_name: obj.name.clone(),
+                    subject_match_count: None,
+                    damage_total: None,
+                    die_result: None,
+                    provenance: None,
+                }
+            };
+            if let Some((source, target)) = staged {
+                let (id, kind) = if let Pending::Spell(_) = pending {
+                    state.players[1].hand.retain(|id| *id != source);
+                    let object = state.objects.get_mut(&source).unwrap();
+                    object.zone = Zone::Stack;
+                    let kind = StackEntryKind::Spell {
+                        card_id: object.card_id,
+                        ability: None,
+                        casting_variant: Default::default(),
+                        actual_mana_spent: 0,
+                    };
+                    (source, kind)
+                } else {
+                    let id = ObjectId(state.next_object_id);
+                    state.next_object_id += 1;
+                    (id, entry_kind(&state, source, target))
+                };
+                state.stack.push_back(StackEntry {
+                    id,
+                    source_id: source,
+                    controller: P1,
+                    kind,
+                });
+            }
             tutor_verdict(&state, tutor)
         };
-        assert!(matches!(
-            verdict("Opposition Agent"),
-            PolicyVerdict::Score { .. }
-        ));
-        assert!(matches!(verdict("Memnite"), PolicyVerdict::Reject { .. }));
+        let held = |pending: Pending| matches!(verdict(pending), PolicyVerdict::Reject { .. });
+        assert!(
+            held(Pending::Nothing),
+            "reach guard: held on an empty stack"
+        );
+        assert!(held(Pending::ResolvedMemnite));
+        assert!(!held(Pending::Spell("Opposition Agent")));
+        assert!(!held(Pending::Spell("Silence")));
+        assert!(!held(Pending::ReturningTrigger));
+        assert!(!held(Pending::LandDestruction));
     }
 
     /// CR 601.2i + CR 603.2: the tutor is the turn's first spell, so a
@@ -4109,12 +4318,13 @@ mod tests {
         );
     }
 
-    /// A draw on the stack releases the hold when it draws the AI a card,
-    /// whoever controls it: its own draw spell, an opponent's "each player
-    /// draws", an opponent's draw aimed at it. The AI's own draw aimed at an
-    /// opponent does not.
+    /// A draw reaches the AI's top card when it draws the AI a card, whoever
+    /// controls it: its own draw spell, an opponent's "each player draws", an
+    /// opponent's draw aimed at it. The AI's own draw aimed at an opponent
+    /// does not. On the stack, each releases the hold: the stack is a window
+    /// to answer.
     #[test]
-    fn a_draw_on_the_stack_releases_the_hold_only_when_the_ai_draws() {
+    fn a_draw_reaches_the_top_card_only_when_the_ai_draws() {
         use engine::types::ability::{PlayerFilter, QuantityExpr, ResolvedAbility, TargetFilter};
         use engine::types::game_state::{StackEntry, StackEntryKind};
         use engine::types::phase::Phase;
@@ -4141,6 +4351,9 @@ mod tests {
                 controller,
             );
             ability.player_scope = scope;
+            let reaches = in_tutor_context(&state, tutor, |ctx| {
+                resolved_reaches_top_card(ctx, &ability, controller, PlayerId(0))
+            });
             state.stack.push_back(StackEntry {
                 id: spell,
                 source_id: spell,
@@ -4152,12 +4365,17 @@ mod tests {
                     actual_mana_spent: 0,
                 },
             });
-            tutor_verdict_kind(&state, tutor)
+            assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+            if reaches {
+                "reaches"
+            } else {
+                "misses"
+            }
         };
         let (ai, opponent) = (PlayerId(0), PlayerId(1));
         assert_eq!(
             with_draw(ai, TargetFilter::Controller, None, Vec::new()),
-            "tutor_score",
+            "reaches",
             "the AI's own draw spell"
         );
         assert_eq!(
@@ -4167,7 +4385,7 @@ mod tests {
                 Some(PlayerFilter::All),
                 Vec::new()
             ),
-            "tutor_score",
+            "reaches",
             "an opponent's each-player draw"
         );
         assert_eq!(
@@ -4177,12 +4395,12 @@ mod tests {
                 None,
                 vec![TargetRef::Player(ai)]
             ),
-            "tutor_score",
+            "reaches",
             "an opponent's draw aimed at the AI"
         );
         assert_eq!(
             with_draw(opponent, TargetFilter::Controller, None, Vec::new()),
-            "tutor_hold_for_next_draw",
+            "misses",
             "an opponent drawing for themself"
         );
         assert_eq!(
@@ -4192,17 +4410,17 @@ mod tests {
                 None,
                 vec![TargetRef::Player(opponent)]
             ),
-            "tutor_hold_for_next_draw",
+            "misses",
             "the AI's draw aimed at an opponent"
         );
     }
 
-    /// A draw trigger on the stack reads its recipient from the scope it
+    /// A draw trigger reads its recipient from the scope it
     /// resolves for: a "that player draws" trigger on the AI's draw step
     /// (Howling Mine's shape) draws for the scoped player, and an
     /// opponent-relative scope never includes the AI that controls it.
     #[test]
-    fn a_draw_trigger_on_the_stack_reads_its_scoped_recipient() {
+    fn a_draw_trigger_reads_its_scoped_recipient() {
         use engine::types::ability::{PlayerFilter, QuantityExpr, ResolvedAbility, TargetFilter};
         use engine::types::game_state::{StackEntry, StackEntryKind};
         use engine::types::phase::Phase;
@@ -4231,6 +4449,9 @@ mod tests {
             );
             ability.scoped_player = scoped_player;
             ability.player_scope = scope;
+            let reaches = in_tutor_context(&state, tutor, |ctx| {
+                resolved_reaches_top_card(ctx, &ability, controller, ai)
+            });
             let id = ObjectId(state.next_object_id);
             state.next_object_id += 1;
             state.stack.push_back(StackEntry {
@@ -4250,16 +4471,21 @@ mod tests {
                     provenance: None,
                 },
             });
-            tutor_verdict_kind(&state, tutor)
+            assert_eq!(tutor_verdict_kind(&state, tutor), "tutor_score");
+            if reaches {
+                "reaches"
+            } else {
+                "misses"
+            }
         };
         assert_eq!(
             with_trigger(opponent, TargetFilter::ScopedPlayer, Some(ai), None),
-            "tutor_score",
+            "reaches",
             "an opponent's trigger that draws for the AI on its draw step"
         );
         assert_eq!(
             with_trigger(opponent, TargetFilter::ScopedPlayer, Some(opponent), None),
-            "tutor_hold_for_next_draw",
+            "misses",
             "an opponent's trigger that draws for its controller"
         );
         assert_eq!(
@@ -4269,7 +4495,7 @@ mod tests {
                 None,
                 Some(PlayerFilter::OpponentLostLife)
             ),
-            "tutor_hold_for_next_draw",
+            "misses",
             "the AI's trigger that draws for opponents"
         );
     }
