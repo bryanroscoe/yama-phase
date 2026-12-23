@@ -45,7 +45,7 @@ use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::ritual_sink::{
     activation_mana_cost, activation_mana_payable_now, cast_trigger_matches,
-    delayed_event_triggers, is_cast_trigger_mode, own_face_alternative_casts,
+    delayed_event_triggers, is_cast_trigger_mode, own_cast_triggers_on, own_face_alternative_casts,
     sacrifices_a_source_the_ai_does_not_control, spell_cost_now, sum_mana_costs, too_large_to_scan,
     CloneBudget, ProbeBudget, SourcedTrigger,
 };
@@ -173,7 +173,11 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
         return false;
     }
     let clones = CloneBudget::new(MAX_TUTOR_STATE_CLONES);
-    if can_draw_this_turn(ctx, tutor, &clones) {
+    // CR 603.2 + CR 702.108a: a cast trigger of the AI's that does more than
+    // make mana, or prowess, pays off casting the tutor now.
+    if own_cast_triggers_on(ctx, tutor, &clones).is_none_or(|payoffs| payoffs.beyond_mana)
+        || can_draw_this_turn(ctx, tutor, &clones)
+    {
         return false;
     }
     let Some(turns) = turns_before_next_own_turn(ctx, &clones) else {
@@ -2989,6 +2993,45 @@ mod tests {
         assert!(matches!(
             verdict(MAX_HAND_LOSS_SCAN_NODES + 100),
             PolicyVerdict::Score { .. }
+        ));
+    }
+
+    /// CR 603.2: Guttersnipe's cast trigger deals damage when the tutor is
+    /// cast, so Mystical Tutor is cast now rather than held. Birgi's only
+    /// adds mana, which pays for nothing else here, so the tutor is held as
+    /// it is alone.
+    #[test]
+    fn a_cast_trigger_beyond_mana_releases_the_tutor_hold() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+        use engine::types::phase::Phase;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |payoff: Option<&str>| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            if let Some(payoff) = payoff {
+                scenario.add_real_card(P0, payoff, Zone::Battlefield, db);
+            }
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict(&state, tutor)
+        };
+        assert!(
+            matches!(verdict(None), PolicyVerdict::Reject { .. }),
+            "reach guard: held alone"
+        );
+        assert!(matches!(
+            verdict(Some("Guttersnipe")),
+            PolicyVerdict::Score { .. }
+        ));
+        assert!(matches!(
+            verdict(Some("Birgi, God of Storytelling")),
+            PolicyVerdict::Reject { .. }
         ));
     }
 
