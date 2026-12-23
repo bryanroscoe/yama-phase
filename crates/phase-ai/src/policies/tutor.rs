@@ -7,14 +7,16 @@ use engine::game::casting::{
     graveyard_lands_playable_by_permission, object_permits_non_controller_activation,
     DisplayAlternativeSpellCast,
 };
-use engine::game::combat::attacker_declaration_pending_for;
+use engine::game::combat::{
+    attacker_declaration_pending_for, get_valid_attack_targets, get_valid_blocker_ids, AttackTarget,
+};
 use engine::game::functioning_abilities::{
     active_trigger_definitions, static_opts_in_to_command_zone,
 };
 use engine::game::game_object::GameObject;
 use engine::game::keywords::{has_flash, object_has_effective_keyword_kind};
 use engine::game::mana_abilities::is_mana_ability;
-use engine::game::players::{is_turn_player, opponents};
+use engine::game::players::is_turn_player;
 use engine::game::static_abilities::additional_land_drops;
 use engine::game::triggers::phase_trigger_scoped_to_turn_of;
 use engine::game::turn_control::turn_decision_maker;
@@ -1913,6 +1915,28 @@ impl<'c, 's> LaterThisTurn<'c, 's> {
             || (self.ctx.state.phase < Phase::DeclareBlockers && self.attacking_now())
     }
 
+    /// CR 508.1a + CR 509.1h: whether `creature` itself can still be an
+    /// attacker that blockers are declared against: it can still be declared
+    /// as an attacker, or it attacks and the declare blockers step is ahead.
+    fn attacks_into_blocks(&self, creature: ObjectId) -> bool {
+        self.can_attack(creature)
+            || (self.ctx.state.phase < Phase::DeclareBlockers
+                && self.ctx.state.combat.as_ref().is_some_and(|combat| {
+                    combat
+                        .attackers
+                        .iter()
+                        .any(|attacker| attacker.object_id == creature)
+                }))
+    }
+
+    /// CR 509.1a: whether `creature` can still be declared as a blocker this
+    /// turn: blockers are still to be declared, and the engine lists it among
+    /// the creatures that may block (an untapped creature of a defending
+    /// player, `get_valid_blocker_ids`).
+    fn can_block(&self, creature: ObjectId) -> bool {
+        self.blockers_ahead() && get_valid_blocker_ids(self.ctx.state).contains(&creature)
+    }
+
     /// CR 305.1 + CR 305.2a + CR 505.6b: whether the AI can still play a land
     /// this turn: its turn, a main phase now or still ahead, fewer lands
     /// played than its turn allows (with those statics add, CR 305.2), and a
@@ -1965,9 +1989,13 @@ impl<'c, 's> LaterThisTurn<'c, 's> {
                         })
                 })
             });
-            land_in_hand
+            if land_in_hand
                 || !graveyard_lands_playable_by_permission(state, ctx.ai_player).is_empty()
-                || !exile_lands_playable_by_permission(state, ctx.ai_player).is_empty()
+                || ctx.deadline_expired()
+            {
+                return true;
+            }
+            !exile_lands_playable_by_permission(state, ctx.ai_player).is_empty()
                 || ctx.deadline_expired()
         })
     }
@@ -1998,18 +2026,22 @@ fn trigger_can_fire_later_this_turn(
 ///   declared as an attacker: `source` itself for "whenever this creature
 ///   attacks", else any creature of the AI's, enough of them for a count
 ///   the trigger reads ([`attack_counts_may_hold`]).
-/// * CR 509.1a: "whenever this creature blocks" or "attacks or blocks", on
-///   a creature of a player whose turn it is, only as it attacks: only a
-///   defending player's creatures block.
 /// * CR 508.3f + CR 509.1h + CR 509.3g: a block, "blocked" or "isn't
 ///   blocked" trigger, while blockers are still to be declared
-///   ([`LaterThisTurn::blockers_ahead`]).
+///   ([`LaterThisTurn::blockers_ahead`]). One set off by `source` itself
+///   (an attacker-side "blocked" or "isn't blocked" trigger always is; a
+///   block or "becomes blocked" one when it names this creature) needs
+///   that creature: as an attacker, on a creature of the player whose turn
+///   it is, it must still be able to attack or be attacking
+///   ([`LaterThisTurn::attacks_into_blocks`]); as a blocker, otherwise, it
+///   must be able to block ([`LaterThisTurn::can_block`], CR 509.1a: only a
+///   defending player's untapped creatures block).
 /// * CR 510.2: a combat-damage trigger, until combat damage is over. CR
 ///   506.2 + CR 510.1d: one that needs `source` itself to deal the damage,
 ///   on a creature of a player whose turn it isn't, can be set off only as
 ///   that creature blocks, dealing damage to an attacking creature: so only
-///   while an attack is to come or under way, and not when the damage must
-///   be dealt to a player, planeswalker or battle.
+///   while it can still block or blockers have been declared, and not when
+///   the damage must be dealt to a player, planeswalker or battle.
 /// * CR 305.1: a land-play trigger, while the AI can still play a land.
 fn event_trigger_can_fire_later(
     ctx: &PolicyContext<'_>,
@@ -2040,21 +2072,35 @@ fn event_trigger_can_fire_later(
         | TriggerMode::AttackersDeclared
         | TriggerMode::AttackersDeclaredOneTarget
         | TriggerMode::YouAttack => Some(later.any_can_attack() && counts_may_hold()),
-        TriggerMode::AttacksOrBlocks | TriggerMode::Blocks
-            if self_ref && source_attacks_this_turn() =>
+        TriggerMode::AttackerBlocked
+        | TriggerMode::AttackerBlockedOnce
+        | TriggerMode::AttackerBlockedByCreature
+        | TriggerMode::AttackerUnblocked
+        | TriggerMode::AttackerUnblockedOnce => {
+            Some(later.attacks_into_blocks(source) && counts_may_hold())
+        }
+        TriggerMode::AttacksOrBlocks
+        | TriggerMode::Blocks
+        | TriggerMode::BecomesBlocked
+        | TriggerMode::BlocksOrBecomesBlocked
+            if self_ref =>
         {
-            Some(trigger.mode == TriggerMode::AttacksOrBlocks && later.can_attack(source))
+            if source_attacks_this_turn() {
+                return Some(match trigger.mode {
+                    TriggerMode::AttacksOrBlocks => later.can_attack(source),
+                    TriggerMode::BecomesBlocked | TriggerMode::BlocksOrBecomesBlocked => {
+                        later.attacks_into_blocks(source)
+                    }
+                    _ => false,
+                });
+            }
+            Some(trigger.mode != TriggerMode::BecomesBlocked && later.can_block(source))
         }
         TriggerMode::AttacksOrBlocks
         | TriggerMode::Blocks
         | TriggerMode::BlockersDeclared
         | TriggerMode::BlocksOrBecomesBlocked
         | TriggerMode::BecomesBlocked
-        | TriggerMode::AttackerBlocked
-        | TriggerMode::AttackerBlockedOnce
-        | TriggerMode::AttackerBlockedByCreature
-        | TriggerMode::AttackerUnblocked
-        | TriggerMode::AttackerUnblockedOnce
         | TriggerMode::YouAttackUnblocked => Some(later.blockers_ahead() && counts_may_hold()),
         TriggerMode::DamageDone | TriggerMode::DamageDoneOnce
             if trigger.damage_kind == DamageKindFilter::CombatOnly =>
@@ -2066,7 +2112,8 @@ fn event_trigger_can_fire_later(
                 && !source_attacks_this_turn();
             Some(
                 !blocks_only
-                    || ((later.any_can_attack() || later.attacking_now())
+                    || ((later.can_block(source)
+                        || (state.phase >= Phase::DeclareBlockers && later.attacking_now()))
                         && trigger
                             .valid_target
                             .as_ref()
@@ -2136,20 +2183,14 @@ fn attack_counts_may_hold(
     }
 }
 
-/// CR 506.3 + CR 508.1b: whether `defender` is all `attacker` can attack:
-/// its only opponent, with no planeswalker or battle another player
-/// controls.
+/// CR 506.3 + CR 508.1b + CR 310.9b: whether `defender` is all `attacker`
+/// can attack this turn, as the engine lists the turn's attack targets
+/// (`get_valid_attack_targets`): its opponents, their planeswalkers, and
+/// the battles another player protects, a Siege `attacker` controls among
+/// them.
 fn only_attack_target_is(state: &GameState, attacker: PlayerId, defender: PlayerId) -> bool {
-    opponents(state, attacker) == [defender]
-        && !state
-            .battlefield
-            .iter()
-            .filter_map(|id| state.objects.get(id))
-            .any(|obj| {
-                obj.controller != attacker
-                    && (obj.card_types.core_types.contains(&CoreType::Planeswalker)
-                        || obj.card_types.core_types.contains(&CoreType::Battle))
-            })
+    state.active_player == attacker
+        && get_valid_attack_targets(state) == [AttackTarget::Player(defender)]
 }
 
 /// Whether a combat-damage trigger's recipient filter may name an attacking
@@ -7063,65 +7104,158 @@ mod tests {
     /// them attacks the Commando's controller: with a third player to attack,
     /// two creatures that can attack cast the tutor now, and one holds it. In
     /// a two-player game every attacker attacks the Commando's controller, so
-    /// it holds.
+    /// it holds, unless the AI controls a Siege the opponent protects: the AI
+    /// can attack that battle (CR 310.9b), so the tutor is cast now.
     #[test]
     fn an_opponents_you_attack_draw_trigger_releases_the_hold() {
         use engine::game::scenario::{GameScenario, P0, P1};
         use engine::game::scenario_db::GameScenarioDbExt;
-        use engine::types::ability::TriggerConstraint;
+        use engine::types::ability::{ChosenAttribute, TriggerConstraint};
         use engine::types::mana::ManaColor;
 
+        #[derive(Clone, Copy)]
+        struct Board {
+            players: u8,
+            phase: Phase,
+            attackers: usize,
+            own_turn_only: bool,
+            siege: bool,
+        }
+        const BOARD: Board = Board {
+            players: 2,
+            phase: Phase::PreCombatMain,
+            attackers: 1,
+            own_turn_only: false,
+            siege: false,
+        };
         let db = crate::test_support::shared_integration_card_db();
-        let verdict =
-            |card: &str, players: u8, phase: Phase, attackers: usize, own_turn_only: bool| {
-                let mut scenario = GameScenario::new_n_player(players, 42);
-                scenario.at_phase(phase);
-                scenario.add_basic_land(P0, ManaColor::Blue);
-                let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
-                let source = scenario.add_real_card(P1, card, Zone::Battlefield, db);
-                let bears: Vec<ObjectId> = (0..attackers)
-                    .map(|_| scenario.add_creature(P0, "Bear", 2, 2).id())
-                    .collect();
-                let mut state = scenario.build().state().clone();
-                state.active_player = P0;
-                state.priority_player = P0;
-                let obj = state.objects.get_mut(&source).unwrap();
-                assert!(
-                    obj.trigger_definitions
-                        .iter_unchecked()
-                        .any(|entry| matches!(
-                            entry.definition.mode,
-                            TriggerMode::YouAttack | TriggerMode::YouAttackUnblocked
-                        )),
-                    "reach guard: {card} has an attack trigger"
+        let verdict = |card: &str, board: Board| {
+            let mut scenario = GameScenario::new_n_player(board.players, 42);
+            scenario.at_phase(board.phase);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let source = scenario.add_real_card(P1, card, Zone::Battlefield, db);
+            let battle = board
+                .siege
+                .then(|| scenario.add_real_card(P0, "Invasion of Zendikar", Zone::Battlefield, db));
+            let bears: Vec<ObjectId> = (0..board.attackers)
+                .map(|_| scenario.add_creature(P0, "Bear", 2, 2).id())
+                .collect();
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            let obj = state.objects.get_mut(&source).unwrap();
+            assert!(
+                obj.trigger_definitions
+                    .iter_unchecked()
+                    .any(|entry| matches!(
+                        entry.definition.mode,
+                        TriggerMode::YouAttack | TriggerMode::YouAttackUnblocked
+                    )),
+                "reach guard: {card} has an attack trigger"
+            );
+            if board.own_turn_only {
+                for entry in std::sync::Arc::make_mut(&mut obj.trigger_definitions.0) {
+                    entry.definition.constraint = Some(TriggerConstraint::OnlyDuringYourTurn);
+                }
+            }
+            for &bear in &bears {
+                assert_eq!(
+                    attacker_declaration_pending_for(&state, bear),
+                    board.phase == Phase::PreCombatMain,
+                    "reach guard: the creature can attack only before combat"
                 );
-                if own_turn_only {
-                    for entry in std::sync::Arc::make_mut(&mut obj.trigger_definitions.0) {
-                        entry.definition.constraint = Some(TriggerConstraint::OnlyDuringYourTurn);
-                    }
-                }
-                for &bear in &bears {
-                    assert_eq!(
-                        attacker_declaration_pending_for(&state, bear),
-                        phase == Phase::PreCombatMain,
-                        "reach guard: the creature can attack only before combat"
-                    );
-                }
-                tutor_verdict_kind(&state, tutor)
-            };
+            }
+            if let Some(battle) = battle {
+                let obj = state.objects.get_mut(&battle).unwrap();
+                obj.chosen_attributes
+                    .retain(|attribute| !matches!(attribute, ChosenAttribute::Player(_)));
+                obj.chosen_attributes.push(ChosenAttribute::Player(P1));
+                assert_eq!(
+                    get_valid_attack_targets(&state),
+                    [AttackTarget::Player(P1), AttackTarget::Battle(battle)],
+                    "reach guard: the AI can attack its own Siege"
+                );
+            }
+            tutor_verdict_kind(&state, tutor)
+        };
         const SCORE: &str = "tutor_score";
         const HOLD: &str = "tutor_hold_for_next_draw";
         let jewel = "Coveted Jewel";
-        assert_eq!(verdict(jewel, 2, Phase::PreCombatMain, 1, false), SCORE);
-        assert_eq!(verdict(jewel, 2, Phase::PostCombatMain, 1, false), HOLD);
-        assert_eq!(verdict(jewel, 2, Phase::PreCombatMain, 0, false), HOLD);
-        assert_eq!(verdict(jewel, 2, Phase::PreCombatMain, 1, true), HOLD);
+        assert_eq!(verdict(jewel, BOARD), SCORE);
+        let after_combat = Board {
+            phase: Phase::PostCombatMain,
+            ..BOARD
+        };
+        assert_eq!(verdict(jewel, after_combat), HOLD);
+        assert_eq!(
+            verdict(
+                jewel,
+                Board {
+                    attackers: 0,
+                    ..BOARD
+                }
+            ),
+            HOLD
+        );
+        let own_turn_only = Board {
+            own_turn_only: true,
+            ..BOARD
+        };
+        assert_eq!(verdict(jewel, own_turn_only), HOLD);
+
         let commando = "Firemane Commando";
-        assert_eq!(verdict(commando, 3, Phase::PreCombatMain, 2, false), SCORE);
-        assert_eq!(verdict(commando, 3, Phase::PreCombatMain, 1, false), HOLD);
-        assert_eq!(verdict(commando, 3, Phase::PostCombatMain, 2, false), HOLD);
-        assert_eq!(verdict(commando, 2, Phase::PreCombatMain, 2, false), HOLD);
-        assert_eq!(verdict(commando, 3, Phase::PreCombatMain, 2, true), HOLD);
+        let three_players = Board {
+            players: 3,
+            attackers: 2,
+            ..BOARD
+        };
+        assert_eq!(verdict(commando, three_players), SCORE);
+        assert_eq!(
+            verdict(
+                commando,
+                Board {
+                    attackers: 1,
+                    ..three_players
+                }
+            ),
+            HOLD
+        );
+        assert_eq!(
+            verdict(
+                commando,
+                Board {
+                    phase: Phase::PostCombatMain,
+                    ..three_players
+                }
+            ),
+            HOLD
+        );
+        assert_eq!(
+            verdict(
+                commando,
+                Board {
+                    own_turn_only: true,
+                    ..three_players
+                }
+            ),
+            HOLD
+        );
+        let two_players = Board {
+            attackers: 2,
+            ..BOARD
+        };
+        assert_eq!(verdict(commando, two_players), HOLD);
+        assert_eq!(
+            verdict(
+                commando,
+                Board {
+                    siege: true,
+                    ..two_players
+                }
+            ),
+            SCORE
+        );
     }
 
     /// CR 509.1a + CR 603.2: an opponent's Howling Golem ("whenever this
@@ -7129,6 +7263,7 @@ mod tests {
     /// creature the AI attacks with, and the AI then draws. In the AI's
     /// precombat main phase with a creature that can attack, Mystical Tutor
     /// is cast now; after combat, or with nothing to attack with, it is held.
+    /// A tapped Golem of the opponent's can't block (CR 509.1a), so it holds.
     /// The AI's own Golem only attacks in the AI's turn: it casts the tutor
     /// now while it can attack, and holds it once it is tapped.
     #[test]
@@ -7168,6 +7303,7 @@ mod tests {
         assert_eq!(verdict(P1, Phase::PreCombatMain, true, false), SCORE);
         assert_eq!(verdict(P1, Phase::PostCombatMain, true, false), HOLD);
         assert_eq!(verdict(P1, Phase::PreCombatMain, false, false), HOLD);
+        assert_eq!(verdict(P1, Phase::PreCombatMain, true, true), HOLD);
         assert_eq!(verdict(P0, Phase::PreCombatMain, false, false), SCORE);
         assert_eq!(verdict(P0, Phase::PreCombatMain, true, true), HOLD);
     }
@@ -7180,7 +7316,8 @@ mod tests {
     /// creature of the AI's that can attack. So it is when the recipient is
     /// an opponent or a stated player. The same trigger set off by combat
     /// damage to anything could fire as it blocks, so it releases the hold
-    /// while the AI can attack.
+    /// while the AI can attack, and not when the Spirit is tapped and can't
+    /// block (CR 509.1a).
     #[test]
     fn an_opponents_creature_dealing_combat_damage_to_a_player_holds_in_the_ais_turn() {
         use engine::game::scenario::{GameScenario, P0, P1};
@@ -7188,7 +7325,7 @@ mod tests {
         use engine::types::mana::ManaColor;
 
         let db = crate::test_support::shared_integration_card_db();
-        let verdict = |recipient: Option<TargetFilter>, attacker: bool| {
+        let verdict = |recipient: Option<TargetFilter>, attacker: bool, tapped: bool| {
             let mut scenario = GameScenario::new();
             scenario.at_phase(Phase::PreCombatMain);
             scenario.add_basic_land(P0, ManaColor::Blue);
@@ -7201,6 +7338,7 @@ mod tests {
             state.active_player = P0;
             state.priority_player = P0;
             let obj = state.objects.get_mut(&spirit).unwrap();
+            obj.tapped = tapped;
             for entry in std::sync::Arc::make_mut(&mut obj.trigger_definitions.0) {
                 assert!(
                     entry.definition.mode == TriggerMode::DamageDone
@@ -7214,14 +7352,15 @@ mod tests {
         };
         const SCORE: &str = "tutor_score";
         const HOLD: &str = "tutor_hold_for_next_draw";
-        assert_eq!(verdict(Some(TargetFilter::Player), true), HOLD);
-        assert_eq!(verdict(Some(TargetFilter::Opponent), true), HOLD);
+        assert_eq!(verdict(Some(TargetFilter::Player), true, false), HOLD);
+        assert_eq!(verdict(Some(TargetFilter::Opponent), true, false), HOLD);
         assert_eq!(
-            verdict(Some(TargetFilter::SpecificPlayer { id: P0 }), true),
+            verdict(Some(TargetFilter::SpecificPlayer { id: P0 }), true, false),
             HOLD
         );
-        assert_eq!(verdict(None, true), SCORE);
-        assert_eq!(verdict(None, false), HOLD);
+        assert_eq!(verdict(None, true, false), SCORE);
+        assert_eq!(verdict(None, false, false), HOLD);
+        assert_eq!(verdict(None, true, true), HOLD);
     }
 
     /// CR 305.1 + CR 305.2a + CR 603.2: Horn of Greed ("whenever a player
@@ -7400,5 +7539,51 @@ mod tests {
             "tutor_hold_for_next_draw"
         );
         assert_eq!(verdict(Some(None)), "tutor_score");
+    }
+
+    /// CR 509.1h + CR 603.2: the AI's Eternal of Harsh Truths ("whenever this
+    /// creature attacks and isn't blocked, draw a card") draws only as it
+    /// attacks itself. Untapped in the AI's precombat main phase, Mystical
+    /// Tutor is cast now; tapped, it can't attack (CR 508.1a), so the tutor
+    /// is held even beside another creature that can.
+    #[test]
+    fn an_own_unblocked_draw_trigger_needs_its_own_creature_to_attack() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |tapped: bool| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            let eternal =
+                scenario.add_real_card(P0, "Eternal of Harsh Truths", Zone::Battlefield, db);
+            let bear = scenario.add_creature(P0, "Bear", 2, 2).id();
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            state.objects.get_mut(&eternal).unwrap().tapped = tapped;
+            assert!(
+                state.objects[&eternal]
+                    .trigger_definitions
+                    .iter_unchecked()
+                    .any(|entry| entry.definition.mode == TriggerMode::AttackerUnblocked),
+                "reach guard: an attacks-and-isn't-blocked trigger"
+            );
+            assert_eq!(
+                attacker_declaration_pending_for(&state, eternal),
+                !tapped,
+                "reach guard: the Eternal can attack only untapped"
+            );
+            assert!(
+                attacker_declaration_pending_for(&state, bear),
+                "reach guard: another creature can attack"
+            );
+            tutor_verdict_kind(&state, tutor)
+        };
+        assert_eq!(verdict(false), "tutor_score");
+        assert_eq!(verdict(true), "tutor_hold_for_next_draw");
     }
 }
