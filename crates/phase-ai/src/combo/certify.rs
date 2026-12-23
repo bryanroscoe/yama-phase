@@ -106,6 +106,7 @@ use engine::ai_support::{
 };
 use engine::analysis::ability_graph::AxisKey;
 use engine::analysis::decision_template::ShortcutDecisionSchema;
+use engine::analysis::deck_signals::mana_ramp::target_filter_references_land;
 use engine::analysis::loop_check::{LoopCertificate, ShortcutResponse};
 use engine::analysis::{DecisionTemplate, IterationCount, ResourceAxis, WinKind};
 use engine::game::combat::AttackTarget;
@@ -128,7 +129,7 @@ use engine::types::player::PlayerId;
 use engine::types::replacements::ReplacementEvent;
 use engine::types::resolution::ResolutionFrame;
 use engine::types::triggers::{trigger_mode_observes_mana_event, TriggerMode};
-use engine::types::zones::{ExileCostSourceZone, Zone};
+use engine::types::zones::{EtbTapState, ExileCostSourceZone, Zone};
 use engine::util::Deadline;
 
 use crate::combat_ai;
@@ -167,6 +168,10 @@ const STAGES: usize = 6;
 
 /// Answers tried at one of the seat's prompts.
 const PROMPT_BRANCHES: usize = 5;
+
+/// Lands a line may crack for another land before it holds a resource
+/// ([`fetches_a_land`]): the mana a combo's casts are short of.
+const FETCHES_BEFORE_A_RESOURCE: usize = 2;
 
 /// Repetitions taken from an offer that makes an unbounded resource, for each
 /// point of life the opponents have between them: enough mana to pay an X spell
@@ -1071,6 +1076,10 @@ pub(super) struct Path {
     /// a later search dropped. Rewound with the steps.
     found: Vec<ObjectId>,
     found_from: usize,
+    /// The lands the line has cracked for another land ([`fetches_a_land`]),
+    /// counted as each is activated, while its source is still there to read.
+    /// Rewound with the steps.
+    fetches: usize,
 }
 
 /// CR 401.2: an order-free library walk the line completed. Which of its
@@ -1107,6 +1116,7 @@ struct Mark {
     drive_start: Option<usize>,
     found: usize,
     found_from: usize,
+    fetches: usize,
 }
 
 impl Path {
@@ -1121,6 +1131,7 @@ impl Path {
             drive_start: self.drive_start,
             found: self.found.len(),
             found_from: self.found_from,
+            fetches: self.fetches,
         }
     }
 
@@ -1134,6 +1145,7 @@ impl Path {
         self.drive_start = mark.drive_start;
         self.found.truncate(mark.found);
         self.found_from = mark.found_from;
+        self.fetches = mark.fetches;
     }
 
     /// Whether the line played a drive.
@@ -1482,11 +1494,17 @@ impl Search<'_> {
     }
 
     pub(super) fn is_piece(&self, state: &GameState, id: ObjectId) -> bool {
-        state.objects.get(&id).is_some_and(|object| {
-            self.pieces
-                .iter()
-                .any(|piece| piece.eq_ignore_ascii_case(&object.name))
-        })
+        state
+            .objects
+            .get(&id)
+            .is_some_and(|object| self.names_piece(&object.name))
+    }
+
+    /// Whether `name` is one of the combo's pieces.
+    pub(super) fn names_piece(&self, name: &str) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| piece.eq_ignore_ascii_case(name))
     }
 
     /// Whether `name` is one of the line's finishers ([`Self::finishers`]).
@@ -1494,6 +1512,14 @@ impl Search<'_> {
         self.finishers
             .iter()
             .any(|(finisher, _)| finisher.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether `name` is one of the line's finishers that finishes as `kind`
+    /// does, or one whose way of finishing is not known.
+    pub(super) fn finishes_as(&self, name: &str, kind: FinishKind) -> bool {
+        self.finishers.iter().any(|(finisher, of)| {
+            finisher.eq_ignore_ascii_case(name) && of.is_none_or(|of| of == kind)
+        })
     }
 
     /// The names no escape cost may exile: the combo's pieces and the line's
@@ -1774,6 +1800,7 @@ impl Search<'_> {
 
     /// Record one of the seat's own actions, taken at `state`.
     fn record(&self, path: &mut Path, state: &GameState, action: &GameAction) {
+        path.fetches += usize::from(fetches_a_land(state, action));
         path.steps.push(LineStep {
             action: action.clone(),
             at: Fingerprint::of(state, self.player),
@@ -2854,6 +2881,14 @@ impl Search<'_> {
                         match (piece(*source_id), holds_resource) {
                             (true, _) => AnswerRank::Piece,
                             (false, true) => AnswerRank::Last,
+                            // A land cracked for another land may make the
+                            // colour the named cards' casts are short of.
+                            (false, false)
+                                if fetches_a_land(state, &action)
+                                    && path.fetches < FETCHES_BEFORE_A_RESOURCE =>
+                            {
+                                AnswerRank::Last
+                            }
                             (false, false) => return None,
                         }
                     }
@@ -2937,8 +2972,11 @@ impl Search<'_> {
         if replay.is_some() {
             self.ledger.replays += 1;
         }
-        let demand = matches!(state.waiting_for, WaitingFor::ChooseManaColor { .. })
-            .then(|| self.colour_demand(state, &visible));
+        let demand = matches!(state.waiting_for, WaitingFor::ChooseManaColor { .. }).then(|| {
+            self.colour_demand(state, &visible, &|name| {
+                self.names_piece(name) || self.is_finisher(name)
+            })
+        });
         let kept: Vec<GameAction> = ranked.iter().map(|(_, action)| action.clone()).collect();
         let played = if at_priority {
             Vec::new()
@@ -3077,9 +3115,9 @@ impl Search<'_> {
         holds < began
     }
 
-    /// CR 106.4: the coloured mana the named pieces and the line's finishers
-    /// ask for, in WUBRG order:
-    /// the coloured symbols of each piece's mana cost where the seat could
+    /// CR 106.4: the coloured mana the cards `reads` names ask for, in WUBRG
+    /// order:
+    /// the coloured symbols of each one's mana cost where the seat could
     /// cast it from (any zone it owns it in but the battlefield, the library
     /// and the stack), and of its activated abilities' costs where it controls
     /// it on the battlefield. CR 406.3: only cards whose identity the seat can
@@ -3088,16 +3126,13 @@ impl Search<'_> {
         &self,
         state: &GameState,
         visible: &dyn Fn(ObjectId) -> bool,
+        reads: &dyn Fn(&str) -> bool,
     ) -> [u32; 5] {
         let mut demand = [0u32; 5];
-        let pieces = state.objects.values().filter(|object| {
-            visible(object.id)
-                && (self
-                    .pieces
-                    .iter()
-                    .any(|piece| piece.eq_ignore_ascii_case(&object.name))
-                    || self.is_finisher(&object.name))
-        });
+        let pieces = state
+            .objects
+            .values()
+            .filter(|object| visible(object.id) && reads(&object.name));
         for object in pieces {
             let costs: Vec<&ManaCost> = match object.zone {
                 Zone::Library | Zone::Stack => continue,
@@ -3274,6 +3309,49 @@ impl Search<'_> {
         path.rewind(mark);
         false
     }
+}
+
+/// CR 701.23a: whether `action` activates an ability of a land whose effect
+/// searches its controller's own library for a land and puts the card it found
+/// onto the battlefield untapped (a fetch land), so the found land can be
+/// tapped for mana this turn.
+fn fetches_a_land(state: &GameState, action: &GameAction) -> bool {
+    let GameAction::ActivateAbility {
+        source_id,
+        ability_index,
+        ..
+    } = action
+    else {
+        return false;
+    };
+    let Some(source) = state.objects.get(source_id) else {
+        return false;
+    };
+    let Some(ability) = source.abilities.get(*ability_index) else {
+        return false;
+    };
+    let effects = crate::ability_chain::collect_chain_effects(ability);
+    source.card_types.core_types.contains(&CoreType::Land)
+        && effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::SearchLibrary {
+                    target_player: None | Some(TargetFilter::Controller),
+                    filter,
+                    ..
+                } if target_filter_references_land(filter)
+            )
+        })
+        && effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::ChangeZone {
+                    destination: Zone::Battlefield,
+                    enter_tapped,
+                    ..
+                } if *enter_tapped != EtbTapState::Tapped
+            )
+        })
 }
 
 /// The mana `player` still owes for the spell it is paying for at a mana
@@ -4218,11 +4296,158 @@ mod tests {
     }
 
     const PACT_AND_ORACLE: [&str; 2] = ["Thassa's Oracle", "Tainted Pact"];
-
     fn distinct_names(count: usize) -> Vec<String> {
         (1..=count)
             .map(|n| format!("Library Card {n:02}"))
             .collect()
+    }
+
+    /// P0 in its first main phase with Thassa's Oracle and Tainted Pact in
+    /// hand and `lands` untapped on the battlefield, over a library of ten
+    /// distinct names and then `bottom`; the card database attached and every
+    /// seat's deck list registered (CR 401.1).
+    fn oracle_pact_lands(lands: &[&str], bottom: &[&str]) -> GameState {
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let names = distinct_names(10);
+        let library: Vec<&str> = names.iter().map(String::as_str).collect();
+        scenario.with_library_top(P0, &library);
+        scenario.with_library_top(engine::game::scenario::P1, &["Wastes"; 30]);
+        for name in PACT_AND_ORACLE {
+            scenario.add_real_card(P0, name, Zone::Hand, db);
+        }
+        for name in lands {
+            scenario.add_real_card(P0, name, Zone::Battlefield, db);
+        }
+        for name in bottom {
+            scenario.add_real_card(P0, name, Zone::Library, db);
+        }
+        let mut state = scenario.build().state().clone();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.loop_detection = LoopDetectionMode::Interactive;
+        state.all_card_names = db.card_names();
+        state.card_db = Some(crate::test_support::shared_integration_card_db_handle());
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        // A land that enters tapped unless a condition holds (Dragonskull
+        // Summit) is set out untapped, as though it had been played earlier.
+        for id in state.battlefield.clone() {
+            state
+                .objects
+                .get_mut(&id)
+                .expect("on the battlefield")
+                .tapped = false;
+        }
+        state
+    }
+
+    /// CR 701.23a + CR 106.1: Thassa's Oracle ({U}{U}) and Tainted Pact
+    /// ({1}{B}) in hand beside Spirebluff Canal, a Mountain, Dragonskull
+    /// Summit and an uncracked Flooded Strand, Tropical Island in the library:
+    /// the lands out make one blue, so the Oracle is cast only once the Strand
+    /// is cracked for the Island. The line cracks it before it holds anything,
+    /// then walks the library with the Pact and wins with the Oracle. With the
+    /// Island out already, the line needs no fetch.
+    #[test]
+    fn a_line_cracks_a_fetch_land_for_the_colour_its_pieces_are_short_of() {
+        let lands = ["Spirebluff Canal", "Mountain", "Dragonskull Summit"];
+        let fetch = |state: &GameState, steps: &[LineStep]| {
+            steps
+                .iter()
+                .filter(|step| fetches_a_land(state, &step.action))
+                .count()
+        };
+        let mut uncracked = lands.to_vec();
+        uncracked.push("Flooded Strand");
+        let state = oracle_pact_lands(&uncracked, &["Tropical Island"]);
+        let (outcome, _) = search(&state, &PACT_AND_ORACLE);
+        let SearchOutcome::Found(steps) = &outcome else {
+            panic!("no line through the Strand");
+        };
+        assert_eq!(fetch(&state, steps), 1, "the line cracked the Strand");
+        assert!(matches!(
+            replayed(state.clone(), steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
+
+        let mut fetched = lands.to_vec();
+        fetched.push("Tropical Island");
+        let state = oracle_pact_lands(&fetched, &[]);
+        let (outcome, _) = search(&state, &PACT_AND_ORACLE);
+        let SearchOutcome::Found(steps) = &outcome else {
+            panic!("control: no line with the Island out");
+        };
+        assert_eq!(fetch(&state, steps), 0);
+    }
+
+    /// A land on P0's battlefield whose one ability searches P0's library for
+    /// a `found` card and puts it onto the battlefield, with the action that
+    /// activates it.
+    fn searching_land(found: &str) -> (GameState, GameAction) {
+        let mut scenario = GameScenario::new();
+        let land = scenario
+            .add_land_from_oracle(
+                P0,
+                "Searching Land",
+                &format!(
+                    "{{T}}, Sacrifice this land: Search your library for {found} card, put it onto the battlefield, then shuffle."
+                ),
+            )
+            .id();
+        let state = scenario.build().state().clone();
+        let action = GameAction::ActivateAbility {
+            source_id: land,
+            ability_index: 0,
+            payment_mode: Default::default(),
+        };
+        (state, action)
+    }
+
+    /// CR 701.23a: a land that searches for a land to put onto the battlefield
+    /// is a fetch land; one that searches for a nonland card is not.
+    #[test]
+    fn a_land_that_searches_for_a_nonland_card_is_no_fetch_land() {
+        let (state, action) = searching_land("a basic land");
+        assert!(fetches_a_land(&state, &action));
+        let (state, action) = searching_land("a creature");
+        assert!(!fetches_a_land(&state, &action));
+    }
+
+    /// CR 111.7 + CR 704.5d: a token fetch land ceases to exist once it is
+    /// sacrificed, but its activation stays counted on the line, and rewinding
+    /// the line takes the count back.
+    #[test]
+    fn a_fetch_from_a_token_that_ceased_to_exist_stays_counted() {
+        let (mut state, action) = searching_land("a basic land");
+        let GameAction::ActivateAbility { source_id, .. } = action else {
+            unreachable!("an activation");
+        };
+        state
+            .objects
+            .get_mut(&source_id)
+            .expect("the land")
+            .is_token = true;
+        let pieces: Vec<String> = Vec::new();
+        let search = Search::new(
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK,
+            FinishRule::Reserved(&[]),
+        );
+        let mut path = Path::default();
+        let before = path.mark();
+        search.record(&mut path, &state, &action);
+        state.battlefield.retain(|id| *id != source_id);
+        state.objects.remove(&source_id);
+        assert!(
+            !fetches_a_land(&state, &action),
+            "reach guard: the token is gone"
+        );
+        assert_eq!(path.fetches, 1);
+        path.rewind(before);
+        assert_eq!(path.fetches, 0);
     }
 
     /// `state` played on to the first "you may put that card into your hand"
@@ -5554,6 +5779,25 @@ mod tests {
         library: &[&str],
         opponents: usize,
     ) -> GameState {
+        breach_table_on(
+            players,
+            hand,
+            board,
+            library,
+            opponents,
+            &["Island", "Island", "Island", "Mountain", "Mountain"],
+        )
+    }
+
+    /// [`breach_table`] with `lands` in place of its Islands and Mountains.
+    fn breach_table_on(
+        players: u8,
+        hand: &[&str],
+        board: &[&str],
+        library: &[&str],
+        opponents: usize,
+        lands: &[&str],
+    ) -> GameState {
         let db = crate::test_support::shared_integration_card_db();
         let mut scenario = if players == 2 {
             GameScenario::new()
@@ -5571,10 +5815,7 @@ mod tests {
         for name in hand {
             scenario.add_real_card(P0, name, Zone::Hand, db);
         }
-        for name in ["Island", "Island", "Island", "Mountain", "Mountain"]
-            .iter()
-            .chain(board)
-        {
+        for name in lands.iter().chain(board) {
             scenario.add_real_card(P0, name, Zone::Battlefield, db);
         }
         let mut runner = scenario.build();
@@ -5652,6 +5893,134 @@ mod tests {
                 "{mana}, Oracle at {at}: the line wins"
             );
         }
+    }
+
+    /// CR 106.4 + CR 104.2b: with Lion's Eye Diamond out and a card in the
+    /// graveyard that only makes an opponent draw (white, as the storm spell is
+    /// blue), the drive that mills the seat's own library makes blue with the
+    /// Diamond each time: the other card finishes no line of an empty own
+    /// library, so its colour asks for nothing.
+    #[test]
+    fn a_self_mill_drive_makes_the_storm_spells_colour() {
+        let finish = [ORACLE.to_string()];
+        let mut state = led_table(&library_with(ORACLE, 10, 20));
+        let db = crate::test_support::shared_integration_card_db();
+        let face = db.get_face_by_name("Bargain").expect("in the fixture");
+        let bargain =
+            engine::game::deck_loading::create_object_from_card_face(&mut state, face, P0);
+        engine::game::zones::move_to_zone(&mut state, bargain, Zone::Graveyard, &mut Vec::new());
+        crate::test_support::register_deck_lists(&mut state, Some(db));
+        let search = drive_search(&state, &BREACH_LED, FinishRule::Reserved(&finish));
+        let SearchOutcome::Found(steps) = &search.outcome else {
+            panic!("no line");
+        };
+        let start = search.drive_start.expect("the line drove");
+        let colours: Vec<&ManaChoice> = steps[start..]
+            .iter()
+            .filter_map(|step| match step.action() {
+                GameAction::ChooseManaColor { choice, .. } => Some(choice),
+                _ => None,
+            })
+            .collect();
+        assert!(!colours.is_empty(), "reach guard: the drive made mana");
+        assert!(
+            colours
+                .iter()
+                .all(|choice| **choice == ManaChoice::SingleColor(ManaType::Blue)),
+            "{colours:?}"
+        );
+    }
+
+    /// CR 106.4 + CR 121.4: once the drive has milled the opponent out, the
+    /// finisher's colour comes first. Underworld Breach and the Diamond out,
+    /// Brain Freeze and Wheel of Fortune ("Each player discards their hand,
+    /// then draws seven cards.", `{2}{R}`) in hand, and Islands the only
+    /// lands: the Diamond makes blue for the storm spell, then red for the
+    /// Wheel, and the line wins.
+    #[test]
+    fn a_drive_whose_aim_is_met_makes_the_finishers_colour() {
+        let state = breach_table_on(
+            2,
+            &["Brain Freeze", "Wheel of Fortune"],
+            &["Underworld Breach", "Lion's Eye Diamond"],
+            &["Wastes"; 30],
+            9,
+            &["Island"; 5],
+        );
+        let search = drive_search(&state, &BREACH_LED, FinishRule::Reserved(&[]));
+        let SearchOutcome::Found(steps) = &search.outcome else {
+            panic!("no line");
+        };
+        let start = search.drive_start.expect("the line drove");
+        let colours: Vec<&ManaChoice> = steps[start..]
+            .iter()
+            .filter_map(|step| match step.action() {
+                GameAction::ChooseManaColor { choice, .. } => Some(choice),
+                _ => None,
+            })
+            .collect();
+        let position = |colour: ManaType| {
+            colours
+                .iter()
+                .position(|choice| **choice == ManaChoice::SingleColor(colour))
+        };
+        let blue = position(ManaType::Blue).expect("reach guard: the storm spell's colour");
+        let red = position(ManaType::Red).expect("the finisher's colour");
+        assert!(blue < red, "the storm spell's colour first: {colours:?}");
+        assert!(matches!(
+            replayed(state, steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
+    }
+
+    /// CR 603.3b + CR 702.40a: with Lotus Petal out and City of Brass
+    /// ("Whenever City of Brass becomes tapped, it deals 1 damage to you.") the
+    /// seat's only blue land, Brain Freeze is cast with the City tapped, and
+    /// its trigger fires beside the storm trigger: the seat orders the two. The
+    /// drive answers that prompt as the engine offers it and plays on, so the
+    /// line is found well inside a rehearsal's work.
+    #[test]
+    fn a_breach_line_drives_through_a_land_trigger_beside_the_storm_trigger() {
+        let finish = [ORACLE.to_string()];
+        let pieces = ["Underworld Breach", "Lotus Petal", "Brain Freeze"];
+        let state = breach_table_on(
+            2,
+            &["Underworld Breach", "Brain Freeze"],
+            &["Lotus Petal"],
+            &library_with(ORACLE, 15, 30),
+            30,
+            &[
+                "Mountain",
+                "Mountain",
+                "Mountain",
+                "Mountain",
+                "City of Brass",
+            ],
+        );
+        let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
+        let search = search_line(
+            &state,
+            P0,
+            &pieces,
+            Deadline::none(),
+            MAX_WORK / 4,
+            FinishRule::Reserved(&finish),
+            &HashSet::new(),
+        );
+        let SearchOutcome::Found(steps) = &search.outcome else {
+            panic!("no line within {} work", MAX_WORK / 4);
+        };
+        assert!(search.drive_start.is_some(), "the line drove");
+        assert!(
+            steps
+                .iter()
+                .any(|step| matches!(step.action(), GameAction::OrderTriggers { .. })),
+            "the line ordered the triggers that fired together"
+        );
+        assert!(matches!(
+            replayed(state.clone(), steps),
+            WaitingFor::GameOver { winner: Some(P0) }
+        ));
     }
 
     const BREACH_LED: [&str; 3] = ["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"];

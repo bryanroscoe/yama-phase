@@ -6211,6 +6211,19 @@ fn plan_aware_bottom_cards(
         let mut surplus_land_only = surplus_lands.min(land_only_count);
         let mut surplus_flexible = surplus_lands - surplus_land_only;
         let mut scored = Vec::with_capacity(hand.len());
+        // Fast mana past the budget is surplus mana. So is a mana source the
+        // hand leaves without mana (CR 602.1b: an activation condition that
+        // fails there), from the start or once the cards it reads are
+        // bottomed (`unusable`): it is no spell kept for how soon it is cast.
+        // In a deck committed to artifacts an artifact one still feeds what
+        // counts them, so it keeps its value.
+        let artifacts_count =
+            features.artifacts.commitment >= crate::features::artifacts::COMMITMENT_FLOOR;
+        let rock_without_mana = |id: ObjectId, obj: &engine::game::game_object::GameObject| {
+            (unusable.contains(&id)
+                || crate::policies::mulligan::is_cheap_mana_source_candidate(obj))
+                && !(artifacts_count && obj.card_types.core_types.contains(&CoreType::Artifact))
+        };
 
         // Only the candidate selection POOL excludes the earmarked object.
         for id in hand.iter().copied().filter(|id| Some(*id) != exclude) {
@@ -6251,7 +6264,9 @@ fn plan_aware_bottom_cards(
                     }
                 } else if kept_fast_mana.contains(&id) {
                     (BottomTier::FastMana, intrinsic_value(state, id))
-                } else if fast_mana.contains(&id) || unusable.contains(&id) {
+                } else if fast_mana.contains(&id) && !unusable.contains(&id)
+                    || rock_without_mana(id, obj)
+                {
                     (BottomTier::Ranked, SURPLUS_MANA_KEEP_VALUE)
                 } else {
                     (BottomTier::Ranked, opening_hand_keep_value(obj, mana))
@@ -16580,6 +16595,133 @@ mod tests {
             bottoms.iter().all(|id| land_set.contains(id)),
             "bottoming should cut surplus lands before real threats"
         );
+    }
+
+    /// P1's opening hand of the real cards `names`, then the cards
+    /// [`plan_aware_bottom_cards`] puts on the bottom when it owes `count`.
+    fn bottomed_names(names: &[&str], count: usize) -> Vec<String> {
+        bottomed_names_in(names, count, &DeckFeatures::default())
+    }
+
+    /// A game with P1's hand of the real cards `names`.
+    fn opening_hand_of(names: &[&str]) -> GameState {
+        use engine::game::scenario::GameScenario;
+        use engine::game::scenario_db::GameScenarioDbExt;
+        let db = crate::test_support::shared_integration_card_db();
+        let mut scenario = GameScenario::new();
+        for name in names {
+            scenario.add_real_card(PlayerId(1), name, Zone::Hand, db);
+        }
+        scenario.build().state().clone()
+    }
+
+    /// [`bottomed_names`] for a deck with `features`.
+    fn bottomed_names_in(names: &[&str], count: usize, features: &DeckFeatures) -> Vec<String> {
+        let state = opening_hand_of(names);
+        plan_aware_bottom_cards(
+            &state,
+            PlayerId(1),
+            count,
+            features,
+            &PlanSnapshot::default(),
+            None,
+            None,
+        )
+        .into_iter()
+        .map(|id| state.objects[&id].name.clone())
+        .collect()
+    }
+
+    /// CR 602.1b: Mox Opal makes mana only with metalcraft. With no other
+    /// artifact in the hand it is a rock with no mana, worth less than Fierce
+    /// Guardianship, which is bottomed after it; with two more artifacts it is
+    /// fast mana, and kept.
+    #[test]
+    fn a_rock_the_hand_leaves_without_mana_is_bottomed_before_a_spell() {
+        let spells = ["Fierce Guardianship", "Ponder", "Counterspell"];
+        let mut hand = vec!["Island", "Island", "Island", "Mox Opal"];
+        hand.extend(spells);
+        assert_eq!(bottomed_names(&hand, 1), ["Mox Opal"]);
+
+        let mut metalcraft = vec!["Island", "Island", "Island", "Mox Opal"];
+        metalcraft.extend(["Ornithopter", "Memnite", "Fierce Guardianship"]);
+        assert!(!bottomed_names(&metalcraft, 1)
+            .iter()
+            .any(|name| name == "Mox Opal"));
+    }
+
+    /// CR 602.1b: Mox Opal with two costly artifacts has metalcraft in the
+    /// whole hand, but bottoming either artifact takes it away. In a deck
+    /// committed to artifacts it is then kept for its keep value, though it
+    /// is no mana in the hand kept; in another deck it is surplus mana and is
+    /// bottomed first.
+    #[test]
+    fn a_rock_bottoming_leaves_without_mana_keeps_its_value_in_an_artifact_deck() {
+        let hand = [
+            "Island",
+            "Island",
+            "Island",
+            "Mox Opal",
+            "Darksteel Forge",
+            "Mindslaver",
+            "Fierce Guardianship",
+            "Ponder",
+            "Counterspell",
+        ];
+        let state = opening_hand_of(&hand);
+        let opal = state.players[1]
+            .hand
+            .iter()
+            .copied()
+            .find(|id| state.objects[id].name == "Mox Opal")
+            .expect("in hand");
+        let whole: Vec<ObjectId> = state.players[1].hand.iter().copied().collect();
+        assert!(
+            crate::policies::mulligan::cheap_mana_sources(&whole, &state, PlayerId(1))
+                .contains(&opal),
+            "reach guard: the whole hand gives it metalcraft"
+        );
+
+        let mut artifacts = DeckFeatures::default();
+        artifacts.artifacts.commitment = crate::features::artifacts::COMMITMENT_FLOOR;
+        let bottomed = bottomed_names_in(&hand, 2, &artifacts);
+        assert_eq!(bottomed, ["Mindslaver", "Darksteel Forge"]);
+        let kept: Vec<ObjectId> = whole
+            .iter()
+            .copied()
+            .filter(|id| !bottomed.contains(&state.objects[id].name))
+            .collect();
+        assert!(
+            !crate::policies::mulligan::cheap_mana_sources(&kept, &state, PlayerId(1))
+                .contains(&opal),
+            "the kept hand leaves it without mana"
+        );
+
+        assert_eq!(bottomed_names(&hand, 1), ["Mox Opal"]);
+        assert_eq!(bottomed_names_in(&hand, 1, &artifacts), ["Mindslaver"]);
+    }
+
+    /// In a deck committed to artifacts, Mox Opal without metalcraft is still
+    /// an artifact the deck counts: it keeps its keep value as a 0-mana spell
+    /// and stays over a costlier spell. The same hand in another deck bottoms
+    /// it first.
+    #[test]
+    fn an_artifact_deck_keeps_a_rock_the_hand_leaves_without_mana() {
+        let hand = [
+            "Island",
+            "Island",
+            "Island",
+            "Mox Opal",
+            "Fierce Guardianship",
+            "Ponder",
+            "Counterspell",
+        ];
+        let mut artifacts = DeckFeatures::default();
+        artifacts.artifacts.commitment = crate::features::artifacts::COMMITMENT_FLOOR;
+        let bottomed = bottomed_names_in(&hand, 1, &artifacts);
+        assert_eq!(bottomed.len(), 1);
+        assert_ne!(bottomed, ["Mox Opal"]);
+        assert_eq!(bottomed_names(&hand, 1), ["Mox Opal"]);
     }
 
     #[test]

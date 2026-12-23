@@ -220,6 +220,9 @@ pub(crate) struct DeckPlan {
     last_turn: Option<u32>,
     /// Rehearsals run in this game.
     run: usize,
+    /// Rehearsals run in the game, by the combo's catalog id: a combo whose
+    /// rehearsal showed nothing waits behind those tried fewer times.
+    game_tries: HashMap<String, usize>,
     /// The combos a rehearsal before the first turn has tried, by catalog id:
     /// each is tried there once a game, so a clock that cut one short is not
     /// spent on it again at the next keep decision.
@@ -234,7 +237,10 @@ pub(crate) struct DeckPlan {
 /// position a rehearsal can start from (the player's own main phase, the stack
 /// empty, the player to act, loop detection interactive), the player has no
 /// registered deck list, or the player can neither see nor infer a card of one
-/// of the combo's names.
+/// of the combo's names. `None` too when the rehearsal was cut short
+/// ([`Rehearsed::cut_short`]): it showed nothing either way, so a host that
+/// keeps the answer ([`crate::session::AiSession::with_rehearsals`]) leaves
+/// the game to rehearse the combo itself.
 ///
 /// The rehearsal reads only what `player` knows ([`PracticeBase`]), so two games
 /// that differ only in which hidden card is which rehearse alike.
@@ -243,23 +249,30 @@ pub(crate) struct DeckPlan {
 /// [`MAX_PAYOFFS`] permanents as a payoff, where a game's own sets out
 /// [`GAME_SET_OUT_PAYOFFS`].
 pub fn rehearse(state: &GameState, player: PlayerId, combo: &CatalogCombo) -> Option<Rehearsal> {
-    rehearse_within(
-        state,
-        player,
-        combo,
-        RehearsalClock::of(Deadline::none()),
-        MAX_PAYOFFS,
-    )
-    .map(|rehearsed| rehearsed.outcome)
+    host_rehearsal(state, player, combo, RehearsalClock::of(Deadline::none()))
+}
+
+/// [`rehearse`] on `clock`: only a rehearsal that was not cut short answers.
+fn host_rehearsal(
+    state: &GameState,
+    player: PlayerId,
+    combo: &CatalogCombo,
+    clock: RehearsalClock,
+) -> Option<Rehearsal> {
+    rehearse_within(state, player, combo, clock, MAX_PAYOFFS)
+        .filter(|rehearsed| !rehearsed.cut_short)
+        .map(|rehearsed| rehearsed.outcome)
 }
 
 /// The deadlines a rehearsal runs on: one for the searches main's rehearsal
 /// runs, one for the payoffs set out after them. A game's rehearsal reads one
-/// deadline for both ([`RehearsalClock::of`]).
+/// deadline for both ([`RehearsalClock::of`]). `work` is what each search may
+/// spend ([`REHEARSAL_WORK`]).
 #[derive(Debug, Clone, Copy)]
 struct RehearsalClock {
     searches: Deadline,
     payoffs: Deadline,
+    work: usize,
 }
 
 impl RehearsalClock {
@@ -267,6 +280,7 @@ impl RehearsalClock {
         Self {
             searches: deadline,
             payoffs: deadline,
+            work: REHEARSAL_WORK,
         }
     }
 }
@@ -276,9 +290,11 @@ impl RehearsalClock {
 struct Rehearsed {
     outcome: Rehearsal,
     /// The clock ran out before the searches main's rehearsal runs were done,
-    /// and nothing won: the outcome shows nothing either way. A payoff pass
-    /// the clock cut off does not cut the rehearsal short: what came before
-    /// it (`Makes`, `NoWin`) stands, as main's answer did.
+    /// or one of them spent its work before it had tried every line without
+    /// finding the combo's loop ([`SetOut::rehearse`]), and nothing won: the
+    /// outcome shows nothing either way. A payoff pass the clock cut off does
+    /// not cut the rehearsal short: what came before it (`Makes`, `NoWin`)
+    /// stands, as main's answer did.
     cut_short: bool,
 }
 
@@ -306,6 +322,7 @@ fn rehearse_within(
     // Every search main's rehearsal runs comes first, in its order, so a win it
     // finds is found here the same way and within the same clock.
     let mut unspent: Vec<(Vec<ObjectId>, Vec<ObjectId>, Unspent)> = Vec::new();
+    let mut out_of_work = false;
     for battlefield in std::iter::once(ahead).chain(all_in_hand) {
         let hand: Vec<ObjectId> = base
             .staged
@@ -320,9 +337,9 @@ fn rehearse_within(
             battlefield: &battlefield,
             in_hand: &hand,
             deadline: clock.searches,
+            work: clock.work,
         };
-        let result = set_out.rehearse();
-        match result {
+        match set_out.rehearse(&mut out_of_work) {
             SetOutResult::Won(outcome) => {
                 return Some(Rehearsed {
                     outcome,
@@ -342,9 +359,9 @@ fn rehearse_within(
         }
     }
 
-    // Whether main's own searches ran within the clock decides whether this
-    // rehearsal stands; the payoff pass below can only add a win.
-    let cut_short = clock.searches.expired();
+    // Whether main's own searches ran within the clock and their work decides
+    // whether this rehearsal stands; the payoff pass below can only add a win.
+    let cut_short = clock.searches.expired() || out_of_work;
 
     // Then the permanents that may spend what each way made, set out on the
     // battlefield ahead of the loop, up to `set_out_payoffs` in all.
@@ -358,6 +375,7 @@ fn rehearse_within(
             battlefield: &battlefield,
             in_hand: &hand,
             deadline: clock.payoffs,
+            work: clock.work,
         };
         let (axes, lands) = match &unspent {
             Unspent::Made(made, lands) => (made.clone(), *lands),
@@ -391,6 +409,7 @@ struct SetOut<'a> {
     battlefield: &'a [ObjectId],
     in_hand: &'a [ObjectId],
     deadline: Deadline,
+    work: usize,
 }
 
 /// How one way of setting a combo out went, before any permanent is set out
@@ -418,8 +437,11 @@ enum Unspent {
 impl SetOut<'_> {
     /// Search the combo set out this way, as main's rehearsal does: alone,
     /// then, if it makes something and does not win, with the deck's X spells
-    /// in hand.
-    fn rehearse(&self) -> SetOutResult {
+    /// in hand. A search that spends its work before it has tried every line
+    /// ([`SearchOutcome::OutOfBudget`]) and finds no loop shows nothing either
+    /// way: it sets `out_of_work`. One that found the loop leaves the payoff
+    /// to the payoffs set out beside it ([`Self::set_out_payoffs`]).
+    fn rehearse(&self, out_of_work: &mut bool) -> SetOutResult {
         let Some(lands) = self.lands() else {
             return SetOutResult::Nothing;
         };
@@ -432,11 +454,11 @@ impl SetOut<'_> {
             return self.won(steps, &first, None);
         }
         if first.made.is_empty() {
-            return if first.looped {
-                SetOutResult::Unspent(Unspent::Repeated(lands))
-            } else {
-                SetOutResult::Nothing
-            };
+            if first.looped {
+                return SetOutResult::Unspent(Unspent::Repeated(lands));
+            }
+            *out_of_work |= matches!(first.outcome, SearchOutcome::OutOfBudget);
+            return SetOutResult::Nothing;
         }
         let made = first.made;
 
@@ -562,7 +584,7 @@ impl SetOut<'_> {
             self.player,
             &self.combo.cards,
             self.deadline,
-            REHEARSAL_WORK,
+            self.work,
             FinishRule::Discover,
             &self.base.printed,
         ))
@@ -1045,7 +1067,9 @@ fn set_out_ahead(types: &CardType, cost: &ManaCost, gone_at_end_step: bool) -> b
 
 /// The combo this seat would rehearse now, if one is due: none this turn yet,
 /// fewer than [`MAX_REHEARSALS`] this game, and a combo not yet rehearsed whose
-/// cards are not all out (the live search answers for one that is).
+/// cards are not all out (the live search answers for one that is). Of those,
+/// the one tried fewest times in the game, then the first in the catalog, so a
+/// combo whose rehearsals keep running out of work does not take every turn's.
 fn next_to_rehearse<'a>(
     state: &GameState,
     player: PlayerId,
@@ -1059,13 +1083,22 @@ fn next_to_rehearse<'a>(
     {
         return None;
     }
+    let mut unknown: Vec<&CatalogCombo> = combos
+        .iter()
+        .filter(|combo| !plan.is_some_and(|plan| plan.known.contains_key(&combo.id)))
+        .collect();
+    // A stable sort keeps the catalog order among combos tried as often.
+    unknown.sort_by_key(|combo| {
+        plan.and_then(|plan| plan.game_tries.get(&combo.id))
+            .copied()
+            .unwrap_or(0)
+    });
     let sight = Sight::new(state, player);
-    combos.iter().find(|combo| {
-        !plan.is_some_and(|plan| plan.known.contains_key(&combo.id))
-            && !combo
-                .cards
-                .iter()
-                .all(|card| certify::usable(&sight, player, card))
+    unknown.into_iter().find(|combo| {
+        !combo
+            .cards
+            .iter()
+            .all(|card| certify::usable(&sight, player, card))
     })
 }
 
@@ -1283,12 +1316,13 @@ fn record_rehearsal(
     Rehearsed { outcome, cut_short }: Rehearsed,
     turn: Option<u32>,
 ) {
-    // A rehearsal the clock cut short before main's own searches were done
-    // showed nothing either way ([`Rehearsed::cut_short`]). It is not kept as an
-    // answer, so a later turn may try the combo again. A payoff pass the clock
-    // cuts off still keeps main's answer (`Makes` / `NoWin`), so a later combo is
-    // not starved of rehearsals; a faster machine might have found the payoff's
-    // `Wins`, so that answer can depend on this machine's speed.
+    // A rehearsal the clock cut short before main's own searches were done, or
+    // one whose search spent its work first, showed nothing either way
+    // ([`Rehearsed::cut_short`]). It is not kept as an answer, so a later turn
+    // may try the combo again. A payoff pass the clock cuts off still keeps
+    // main's answer (`Makes` / `NoWin`), so a later combo is not starved of
+    // rehearsals; a faster machine might have found the payoff's `Wins`, so
+    // that answer can depend on this machine's speed.
     tracing::debug!(?player, combo = %combo.id, ?outcome, cut_short, ?turn, "combo rehearsed");
     if let Ok(mut plans) = session.combo_plans.write() {
         let plan = plans.entry(player).or_default();
@@ -1299,6 +1333,7 @@ fn record_rehearsal(
             Some(turn) => {
                 plan.last_turn = Some(turn);
                 plan.run += 1;
+                *plan.game_tries.entry(combo.id.clone()).or_default() += 1;
             }
             None => {
                 plan.pregame_tried.insert(combo.id.clone());
@@ -3867,6 +3902,7 @@ mod tests {
         let cut_off = RehearsalClock {
             searches: Deadline::none(),
             payoffs: Deadline::after(0),
+            work: REHEARSAL_WORK,
         };
         keep_rehearsal(&state, P0, &session, &altar, cut_off);
         let known = session.combo_plans.read().unwrap()[&P0].known.clone();
@@ -4396,5 +4432,111 @@ mod tests {
             p0_plan(&session),
             (vec!["pact".to_string()], vec!["pact".to_string()], 1)
         );
+    }
+
+    /// A rehearsal whose searches spend their work before they have tried
+    /// every line shows nothing either way, with no clock at all: it is cut
+    /// short. Before the first turn it is marked tried and not counted; in the
+    /// game it counts and takes the turn's rehearsal, but neither keeps it as
+    /// not winning, so a later turn rehearses it again, and with its whole work
+    /// it wins.
+    #[test]
+    fn a_rehearsal_that_runs_out_of_work_is_not_kept_and_is_tried_again() {
+        let state = breach_rehearsal_game(|_| {});
+        let breach = combo(
+            "breach",
+            &["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"],
+        );
+        let combos = vec![breach.clone()];
+        let session = AiSession::from_game(&state).with_combos(P0, combos.clone());
+        let starved = RehearsalClock {
+            work: 1,
+            ..RehearsalClock::of(Deadline::none())
+        };
+
+        let rehearsed = rehearse_on(&state, P0, &breach, starved);
+        assert!(rehearsed.cut_short, "{rehearsed:?}");
+        record_rehearsal(&session, P0, &breach, rehearsed, None);
+        assert_eq!(
+            p0_plan(&session),
+            (vec!["breach".to_string()], Vec::new(), 0)
+        );
+
+        keep_rehearsal(&state, P0, &session, &breach, starved);
+        assert_eq!(
+            p0_plan(&session),
+            (vec!["breach".to_string()], Vec::new(), 1)
+        );
+        assert!(next_to_rehearse(&state, P0, &session, &combos).is_none());
+
+        let mut next_turn = state.clone();
+        next_turn.turn_number += 1;
+        let next = next_to_rehearse(&next_turn, P0, &session, &combos).map(|combo| &combo.id);
+        assert_eq!(next.map(String::as_str), Some("breach"));
+        keep_rehearsal(
+            &next_turn,
+            P0,
+            &session,
+            &breach,
+            RehearsalClock::of(Deadline::none()),
+        );
+        let plans = session.combo_plans.read().unwrap();
+        assert!(
+            matches!(plans[&P0].known.get("breach"), Some(Rehearsal::Wins { .. })),
+            "{:?}",
+            plans[&P0].known
+        );
+        assert_eq!(plans[&P0].run, 2);
+    }
+
+    /// A host's rehearsal whose search runs out of work answers nothing, so the
+    /// host keeps no `NoWin` that would stop the game rehearsing the combo;
+    /// with its whole work the same rehearsal wins.
+    #[test]
+    fn a_host_rehearsal_that_runs_out_of_work_answers_nothing() {
+        let state = breach_rehearsal_game(|_| {});
+        let breach = combo(
+            "breach",
+            &["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"],
+        );
+        let starved = RehearsalClock {
+            work: 1,
+            ..RehearsalClock::of(Deadline::none())
+        };
+        assert_eq!(host_rehearsal(&state, P0, &breach, starved), None);
+        assert!(matches!(
+            rehearse(&state, P0, &breach),
+            Some(Rehearsal::Wins { .. })
+        ));
+    }
+
+    /// A combo whose in-game rehearsal ran out of work waits behind one not yet
+    /// tried in the game; once both have been tried as often, the catalog order
+    /// picks again.
+    #[test]
+    fn a_combo_that_ran_out_of_work_waits_behind_one_tried_fewer_times() {
+        let state = breach_rehearsal_game(|_| {});
+        let breach = combo(
+            "breach",
+            &["Underworld Breach", "Lion's Eye Diamond", "Brain Freeze"],
+        );
+        let combos = vec![breach.clone(), pact()];
+        let session = AiSession::from_game(&state).with_combos(P0, combos.clone());
+        let out_of_work = || Rehearsed {
+            outcome: Rehearsal::NoWin,
+            cut_short: true,
+        };
+        let due = |turn: u32| {
+            let mut later = state.clone();
+            later.turn_number = turn;
+            next_to_rehearse(&later, P0, &session, &combos).map(|combo| combo.id.clone())
+        };
+        let turn = state.turn_number;
+
+        assert_eq!(due(turn).as_deref(), Some("breach"), "catalog order first");
+        record_rehearsal(&session, P0, &breach, out_of_work(), Some(turn));
+        assert_eq!(due(turn + 1).as_deref(), Some("pact"));
+        record_rehearsal(&session, P0, &pact(), out_of_work(), Some(turn + 1));
+        assert_eq!(due(turn + 2).as_deref(), Some("breach"));
     }
 }
