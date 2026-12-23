@@ -1540,8 +1540,8 @@ struct RitualCast {
     /// ([`RitualCast::own_face_cost`]).
     own_faces: RefCell<HashMap<ObjectId, Option<Option<ManaCost>>>>,
     /// What the AI's cast triggers make of the ritual's cast
-    /// ([`RitualCast::cast_trigger_payoffs`]).
-    cast_triggers: OnceCell<Option<CastTriggerPayoffs>>,
+    /// ([`RitualCast::cast_trigger_payoffs`]), kept only once read in time.
+    cast_triggers: OnceCell<CastTriggerPayoffs>,
 }
 
 /// What statics on the board, or effects granting them, may let a permanent's
@@ -1786,15 +1786,19 @@ impl RitualCast {
     /// [`own_cast_triggers_on`] for the ritual, read once in the assessment,
     /// for every pass and step 9 alike; `None` out of time. Its payoffs off
     /// the battlefield are read before ([`off_battlefield_cast_payoffs`]).
+    /// Only an answer read in time is kept, so one cut short is read again.
     fn cast_trigger_payoffs(&self, ctx: &PolicyContext<'_>) -> Option<CastTriggerPayoffs> {
         if ctx.deadline_expired() {
             return None;
         }
-        *self.cast_triggers.get_or_init(|| {
-            ctx.state.objects.get(&self.id).and_then(|spell| {
-                own_cast_triggers_on(ctx, spell, CastTriggerReach::Battlefield, &self.clones)
-            })
-        })
+        if let Some(&payoffs) = self.cast_triggers.get() {
+            return Some(payoffs);
+        }
+        let spell = ctx.state.objects.get(&self.id)?;
+        let payoffs = own_cast_triggers_on(ctx, spell, CastTriggerReach::Battlefield, &self.clones)
+            .filter(|_| !ctx.deadline_expired())?;
+        let _ = self.cast_triggers.set(payoffs);
+        Some(payoffs)
     }
 
     /// The engine's price for `obj`'s own face now, read once in the
@@ -1871,20 +1875,7 @@ impl RitualCast {
             .get_or_init(|| {
                 let ritual = ctx.state.objects.get(&self.id)?;
                 let mut copy = self.clones.copy(ctx.state)?;
-                if ritual.zone != Zone::Graveyard {
-                    move_scratch_card(
-                        &mut copy,
-                        self.id,
-                        ritual.owner,
-                        ritual.zone,
-                        Zone::Graveyard,
-                    )?;
-                }
-                copy.spells_cast_this_turn = copy.spells_cast_this_turn.saturating_add(1);
-                copy.spells_cast_this_turn_by_player
-                    .entry(ctx.ai_player)
-                    .or_default()
-                    .push_back(spell_cast_record(ritual, None, ritual.zone));
+                record_cast_and_resolution(&mut copy, ritual, ctx.ai_player)?;
                 Some(Box::new(copy))
             })
             .as_deref()
@@ -2944,11 +2935,12 @@ fn token_lowers_a_spell_cost(ctx: &PolicyContext<'_>, token: &CardFace) -> Optio
 }
 
 /// CR 601.3: the cards in the zones the AI may cast spells from: its hand,
-/// its graveyard (flashback, escape), cards it owns in exile, and objects it
-/// controls in the command zone, whether or not each may be cast now, the
-/// stand-down direction. `None` past [`MAX_SINK_SCAN_OBJECTS`] of them or
+/// its graveyard (flashback, escape), cards in exile it owns or that carry a
+/// permission to cast them, and objects it controls in the command zone,
+/// whether or not each may be cast now, the stand-down direction. No
+/// castability is asked of the engine, so nothing is copied. `None` past [`MAX_SINK_SCAN_OBJECTS`] of them or
 /// out of time.
-fn own_spell_candidates<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'a GameObject>> {
+pub(super) fn own_spell_candidates<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'a GameObject>> {
     let state = ctx.state;
     let player = state
         .players
@@ -2958,7 +2950,7 @@ fn own_spell_candidates<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'a GameObjec
         .exile
         .iter()
         .filter_map(|id| state.objects.get(id))
-        .filter(|obj| obj.owner == ctx.ai_player);
+        .filter(|obj| obj.owner == ctx.ai_player || !obj.casting_permissions.is_empty());
     let command_zone = state
         .command_zone
         .iter()
@@ -3112,32 +3104,39 @@ fn typed_filter_may_admit_own_token(typed: &engine::types::TypedFilter, token: &
 /// Whether every branch `trigger` may take (CR 608.2c + CR 700.2: its
 /// otherwise branch and each mode too) only adds mana or makes tokens that are
 /// nothing but mana abilities and whose entering `token_pays_off` does not
-/// answer for. `None` past [`MAX_STACK_ENTRY_NODES`] instructions or out of
-/// time.
+/// answer for. `None` past [`MAX_STACK_ENTRY_NODES`] instructions queued or
+/// out of time.
 fn makes_only_mana(
     ctx: &PolicyContext<'_>,
     trigger: &TriggerDefinition,
     token_pays_off: impl Fn(&[String]) -> bool,
 ) -> Option<bool> {
     let Some(root) = trigger.execute.as_deref() else {
-        return Some(false);
+        return (!ctx.deadline_expired()).then_some(false);
     };
+    // Each instruction is counted as it is queued, so `pending` never
+    // outgrows the cap.
+    let mut queued = 1;
     let mut pending = vec![root];
-    let mut read = 0;
     while let Some(node) = pending.pop() {
-        read += 1;
-        if read > MAX_STACK_ENTRY_NODES || ctx.deadline_expired() {
+        if ctx.deadline_expired() {
             return None;
         }
         if !effect_makes_only_mana(&node.effect, &token_pays_off) {
-            return Some(false);
+            return (!ctx.deadline_expired()).then_some(false);
         }
         let branches = [&node.sub_ability, &node.else_ability]
             .into_iter()
             .flatten()
             .map(|next| &**next)
             .chain(node.mode_abilities.iter());
-        pending.extend(branches);
+        for next in branches {
+            queued += 1;
+            if queued > MAX_STACK_ENTRY_NODES {
+                return None;
+            }
+            pending.push(next);
+        }
     }
     (!ctx.deadline_expired()).then_some(true)
 }
@@ -3159,7 +3158,7 @@ fn resolution_makes_only_mana(
             return None;
         }
         if node.coin_branches.is_some() || !effect_makes_only_mana(&node.effect, &token_pays_off) {
-            return Some(false);
+            return (!ctx.deadline_expired()).then_some(false);
         }
         pending.extend(
             [&node.sub_ability, &node.else_ability]
@@ -9214,6 +9213,25 @@ fn spell_cast_record(
     }
 }
 
+/// CR 601.2i + CR 608.2n: records on `copy` that `caster` cast `spell`, as it
+/// is on the live state, this turn, and that it resolved into its owner's
+/// graveyard. `None` when it cannot be moved there.
+pub(super) fn record_cast_and_resolution(
+    copy: &mut GameState,
+    spell: &GameObject,
+    caster: PlayerId,
+) -> Option<()> {
+    if spell.zone != Zone::Graveyard {
+        move_scratch_card(copy, spell.id, spell.owner, spell.zone, Zone::Graveyard)?;
+    }
+    copy.spells_cast_this_turn = copy.spells_cast_this_turn.saturating_add(1);
+    copy.spells_cast_this_turn_by_player
+        .entry(caster)
+        .or_default()
+        .push_back(spell_cast_record(spell, None, spell.zone));
+    Some(())
+}
+
 /// Moves `id` from `from` to `to` on a scratch copy of the state, keeping
 /// the object; `None` unless both are a hand, a library, a graveyard, exile
 /// or the command zone.
@@ -12698,7 +12716,7 @@ fn mode_cast_copies(mode: &StaticMode, obj: &GameObject, riders: &[KeywordKind])
 /// power or toughness on the stack
 /// ([`spell_pricing_may_project_on_stack`]), whose copies are not
 /// bounded.
-fn bounded_display_alternative_spell_casts(
+pub(super) fn bounded_display_alternative_spell_casts(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     state: &GameState,
@@ -17543,6 +17561,34 @@ mod tests {
         assert_eq!(payoffs(true), None, "a kept answer is not read out of time");
     }
 
+    /// The assessment keeps only a cast-trigger answer it read: one cut short
+    /// (here, with no state copy left to weigh the Treasure) is read again
+    /// once a copy is free.
+    #[test]
+    fn an_unread_cast_trigger_answer_is_not_kept() {
+        let (state, ritual, _) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            add_treasure_maker(scenario);
+            Vec::new()
+        });
+        let mut output = ManaSupply::default();
+        output.add(ManaType::Black, 3);
+        let cast = RitualCast::with_clones(
+            ritual,
+            cost(0, vec![ManaCostShard::Black]),
+            output,
+            CloneBudget::new(0),
+        );
+        let payoffs = || {
+            in_policy_context(&state, ritual, false, |ctx| {
+                cast.cast_trigger_payoffs(ctx)
+                    .map(|payoffs| payoffs.uncounted_mana)
+            })
+        };
+        assert_eq!(payoffs(), None);
+        cast.clones.0.set(1);
+        assert_eq!(payoffs(), Some(true));
+    }
+
     /// The bounded walks of a trigger's instructions answer `None` out of
     /// time and past [`MAX_STACK_ENTRY_NODES`] instructions.
     #[test]
@@ -17573,6 +17619,36 @@ mod tests {
         assert_eq!(read(MAX_STACK_ENTRY_NODES, false), (Some(true), Some(true)));
         assert_eq!(read(MAX_STACK_ENTRY_NODES + 1, false), (None, None));
         assert_eq!(read(1, true), (None, None));
+    }
+
+    /// A modal trigger's modes are counted as they are queued: past
+    /// [`MAX_STACK_ENTRY_NODES`] instructions it is unread, even when the
+    /// first mode read would not make mana.
+    #[test]
+    fn a_modal_trigger_wider_than_the_cap_is_unread() {
+        let draw = AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::Draw {
+                count: QuantityExpr::Fixed { value: 1 },
+                target: TargetFilter::Controller,
+            },
+        );
+        let read = |modes: usize, last: &AbilityDefinition| {
+            let mut root = fixed_mana_spell(vec![ManaColor::Red]);
+            root.mode_abilities = std::iter::repeat_with(|| fixed_mana_spell(vec![ManaColor::Red]))
+                .take(modes - 1)
+                .chain(std::iter::once(last.clone()))
+                .collect();
+            let trigger = TriggerDefinition::new(TriggerMode::SpellCast).execute(root);
+            let (state, ritual, _) = land_board(&[(ManaColor::Black, 1)], |_| Vec::new());
+            in_policy_context(&state, ritual, false, |ctx| {
+                makes_only_mana(ctx, &trigger, |_| false)
+            })
+        };
+        let red = fixed_mana_spell(vec![ManaColor::Red]);
+        assert_eq!(read(MAX_STACK_ENTRY_NODES - 1, &red), Some(true));
+        assert_eq!(read(MAX_STACK_ENTRY_NODES - 1, &draw), Some(false));
+        assert_eq!(read(MAX_STACK_ENTRY_NODES, &draw), None);
     }
 
     /// `read` in the context of casting `ritual` on `state`, `expired`
@@ -17676,7 +17752,6 @@ mod tests {
         }
     }
 
-    /// A "whenever you cast a spell" trigger of `ability`.
     /// [`makes_only_mana`] answered in time, on a ritual's board.
     fn makes_only_mana_in_time(
         trigger: &TriggerDefinition,
@@ -17689,6 +17764,7 @@ mod tests {
         .expect("answered in time")
     }
 
+    /// A "whenever you cast a spell" trigger of `ability`.
     fn cast_trigger(ability: AbilityDefinition) -> TriggerDefinition {
         TriggerDefinition::new(TriggerMode::SpellCast)
             .valid_target(TargetFilter::Controller)
