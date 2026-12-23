@@ -2946,7 +2946,7 @@ mod tests {
     /// Every battlefield trigger the hand scan reads counts toward its node
     /// limit, a step trigger no turn ahead sets off too. A permanent with
     /// 100 "at the beginning of your upkeep" triggers, read in the AI's main
-    /// phase, fits the limit and the tutor is held; with 600 it passes the
+    /// phase, fits the limit and the tutor is held; with 612 it passes the
     /// limit, and the tutor is cast now.
     #[test]
     fn skipped_step_triggers_count_toward_the_hand_scan_limit() {

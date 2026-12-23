@@ -519,6 +519,9 @@ pub(super) fn assess_ritual_cast(ctx: &PolicyContext<'_>) -> RitualAssessment {
         return RitualAssessment::Unassessed;
     };
     if off_board_payoffs.pays_off {
+        if ctx.deadline_expired() {
+            return RitualAssessment::Unassessed;
+        }
         return RitualAssessment::Needed("ritual_sink_cast_payoff");
     }
     let output = match class {
@@ -2686,7 +2689,10 @@ fn own_cast_triggers_on(ctx: &PolicyContext<'_>, spell: &GameObject) -> Option<C
         if let Some(&answer) = token_answers.borrow().get(types) {
             return answer;
         }
-        let answer = entering_token_pays_off(&token_entry_triggers, types);
+        let Some(answer) = entering_token_pays_off(ctx, &token_entry_triggers, types) else {
+            // Out of time: the scan answers `None` below, whatever this says.
+            return true;
+        };
         token_answers.borrow_mut().insert(types.to_vec(), answer);
         answer
     };
@@ -2756,14 +2762,26 @@ fn own_token_entry_triggers<'a>(ctx: &PolicyContext<'a>) -> Option<Vec<&'a Trigg
 /// control would set off one of `token_entry_triggers`, which makes the
 /// token more than its mana. A filter shape read here only by its types and
 /// controller is taken to admit the token ([`filter_may_admit_own_token`]).
-fn entering_token_pays_off(token_entry_triggers: &[&TriggerDefinition], types: &[String]) -> bool {
+/// `None` out of time.
+fn entering_token_pays_off(
+    ctx: &PolicyContext<'_>,
+    token_entry_triggers: &[&TriggerDefinition],
+    types: &[String],
+) -> Option<bool> {
     let token = token_face(types);
-    token_entry_triggers.iter().any(|trigger| {
-        trigger
+    for trigger in token_entry_triggers {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        let admits = trigger
             .valid_card
             .as_ref()
-            .is_none_or(|filter| filter_may_admit_own_token(filter, &token))
-    })
+            .is_none_or(|filter| filter_may_admit_own_token(filter, &token));
+        if admits {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// The type line of a token of `types`, split as token creation splits it
@@ -9445,7 +9463,7 @@ struct OffBoardCastPayoffs {
 /// One that copies the spell copies the ritual; one of the AI's that does
 /// anything else as well pays off the cast.
 /// `None`, the ritual unassessed, past [`MAX_SINK_SCAN_OBJECTS`] objects in
-/// the command zone or delayed triggers.
+/// the command zone or delayed triggers, or out of time.
 fn off_battlefield_cast_payoffs(
     ctx: &PolicyContext<'_>,
     ritual: &GameObject,
@@ -9456,16 +9474,28 @@ fn off_battlefield_cast_payoffs(
         return None;
     }
     let mut payoffs = OffBoardCastPayoffs {
-        pays_off: ctx
-            .state
-            .command_zone
-            .iter()
-            .filter_map(|id| ctx.state.objects.get(id))
-            .filter(|obj| obj.controller == ctx.ai_player)
-            .any(command_zone_object_pays_off_casts),
+        pays_off: false,
         copies: false,
     };
+    for obj in ctx
+        .state
+        .command_zone
+        .iter()
+        .filter_map(|id| ctx.state.objects.get(id))
+        .filter(|obj| obj.controller == ctx.ai_player)
+    {
+        if ctx.deadline_expired() {
+            return None;
+        }
+        if command_zone_object_pays_off_casts(obj) {
+            payoffs.pays_off = true;
+            break;
+        }
+    }
     for delayed in &ctx.state.delayed_triggers {
+        if ctx.deadline_expired() {
+            return None;
+        }
         let matches = delayed_event_triggers(&delayed.condition).any(|trigger| {
             cast_trigger_matches(
                 ctx,
@@ -9481,7 +9511,7 @@ fn off_battlefield_cast_payoffs(
         payoffs.copies |= resolution.copies;
         payoffs.pays_off |= resolution.does_more && delayed.controller == ctx.ai_player;
     }
-    Some(payoffs)
+    (!ctx.deadline_expired()).then_some(payoffs)
 }
 
 /// CR 114.4 + CR 113.6b: whether `obj`, in the command zone, pays off its
@@ -9610,7 +9640,8 @@ impl<'a> SourcedTrigger<'a> {
 /// * the caster is one it names, read against its controller as the engine
 ///   reads it (any player when it names none, the controller, an opponent;
 ///   CR 102.3: team-aware), another way counting, the stand-down direction;
-/// * `spell` is cast from a zone it names (CR 601.2a), the zone it is in;
+/// * `spell` is cast from a zone it names (CR 601.2a), the zone it is in,
+///   or no zone for a copy made outside the game (CR 400.11);
 /// * `spell` matches its card filter, as the engine evaluates it;
 /// * its limits let it trigger now ([`trigger_turn_cap`],
 ///   [`nth_spell_allows`]);
@@ -16920,6 +16951,38 @@ mod tests {
         };
         assert_eq!(payoffs(false), Some(true));
         assert_eq!(payoffs(true), None);
+    }
+
+    /// Out of time, the scans of the cast payoffs off the battlefield and of
+    /// what a Treasure entering sets off give no answer rather than a
+    /// partial one.
+    #[test]
+    fn off_board_and_token_entry_scans_are_unread_out_of_time() {
+        use engine::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_integration_card_db();
+        let (state, ritual, _) = land_board(&[(ManaColor::Black, 1)], |scenario| {
+            scenario.add_real_card(P0, "Reckless Fireweaver", Zone::Battlefield, db);
+            Vec::new()
+        });
+        let treasure = ["Artifact".to_string(), "Treasure".to_string()];
+        let entry_triggers: Vec<&TriggerDefinition> = state
+            .battlefield
+            .iter()
+            .flat_map(|id| state.objects[id].trigger_definitions.iter_unchecked())
+            .map(|entry| &entry.definition)
+            .collect();
+        let read = |expired: bool| {
+            in_policy_context(&state, ritual, expired, |ctx| {
+                (
+                    off_battlefield_cast_payoffs(ctx, &state.objects[&ritual])
+                        .map(|payoffs| payoffs.pays_off),
+                    entering_token_pays_off(ctx, &entry_triggers, &treasure),
+                )
+            })
+        };
+        assert_eq!(read(false), (Some(false), Some(true)));
+        assert_eq!(read(true), (None, None));
     }
 
     /// `read` in the context of casting `ritual` on `state`, `expired`
