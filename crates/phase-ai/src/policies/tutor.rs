@@ -179,10 +179,18 @@ fn top_of_library_tutor_can_wait(ctx: &PolicyContext<'_>) -> bool {
     // CR 603.2 + CR 702.108a: a cast trigger of the AI's that does more than
     // make mana, or prowess, pays off casting the tutor now, whether on the
     // battlefield, in the command zone or delayed (CR 114.4 + CR 603.7a).
-    if own_cast_triggers_on(ctx, tutor, CastTriggerReach::OffBattlefieldToo, &clones)
-        .is_none_or(|payoffs| payoffs.beyond_mana)
-        || can_draw_this_turn(ctx, tutor, &clones)
-    {
+    // One that only makes mana may pay for a draw after the tutor.
+    let Some(payoffs) =
+        own_cast_triggers_on(ctx, tutor, CastTriggerReach::OffBattlefieldToo, &clones)
+    else {
+        return false;
+    };
+    let cast_mana = if payoffs.uncounted_mana {
+        TutorCastMana::Unpriced
+    } else {
+        TutorCastMana::None
+    };
+    if payoffs.beyond_mana || can_draw_this_turn(ctx, tutor, cast_mana, &clones) {
         return false;
     }
     let Some(turns) = turns_before_next_own_turn(ctx, &clones) else {
@@ -632,7 +640,14 @@ fn search_puts_card_on_top(spell: &GameObject) -> bool {
 /// Every one is the stand-down direction: the tutor is cast as before. So is
 /// running out of time, a state too large to scan ([`too_large_to_scan`]),
 /// more offers than the hold weighs, and more auto-pay probes than it makes.
-fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject, clones: &CloneBudget) -> bool {
+/// When the tutor's cast adds mana no count here prices (`cast_mana`), any
+/// mana a follow-up costs is taken to be payable.
+fn can_draw_this_turn(
+    ctx: &PolicyContext<'_>,
+    tutor: &GameObject,
+    cast_mana: TutorCastMana,
+    clones: &CloneBudget,
+) -> bool {
     if too_large_to_scan(ctx) || ctx.decision.candidates.len() > MAX_TUTOR_HOLD_CANDIDATES {
         return true;
     }
@@ -658,6 +673,9 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject, clones: &Clon
     let tutor_cost = spell_cost_now(ctx, tutor);
     let probes = ProbeBudget::new(MAX_AUTO_PAY_PROBES);
     let castable_beside_tutor = |card: &GameObject, card_cost: &ManaCost| {
+        if cast_mana == TutorCastMana::Unpriced {
+            return true;
+        }
         let total = tutor_cost
             .mana_value()
             .saturating_add(card_cost.mana_value());
@@ -846,7 +864,7 @@ fn can_draw_this_turn(ctx: &PolicyContext<'_>, tutor: &GameObject, clones: &Clon
             let activated_draw = obj.abilities.iter().enumerate().any(|(index, ability)| {
                 ability.kind == AbilityKind::Activated
                     && ability_reaches_top_card(ability, ctx.ai_player)
-                    && activation_payable_beside(ctx, obj, index, &tutor_cost, &probes)
+                    && activation_payable_beside(ctx, obj, index, &tutor_cost, cast_mana, &probes)
             });
             if obj.controller != ctx.ai_player {
                 return activated_draw;
@@ -972,13 +990,15 @@ fn delayed_fires_later_this_turn(
 /// restrictions, life, taps), but not by sacrificing another player's
 /// permanent (CR 701.21a), with any mana it costs paid together with the tutor's `tutor_cost`,
 /// never by `obj` tapping for it when the cost taps `obj`
-/// ([`activation_mana_payable_now`]). A probe `probes` has no budget for
-/// reads as payable: the stand-down direction.
+/// ([`activation_mana_payable_now`]). A probe `probes` has no budget for,
+/// or mana the tutor's cast adds that no count prices (`cast_mana`), reads
+/// as payable: the stand-down direction.
 fn activation_payable_beside(
     ctx: &PolicyContext<'_>,
     obj: &GameObject,
     index: usize,
     tutor_cost: &ManaCost,
+    cast_mana: TutorCastMana,
     probes: &ProbeBudget,
 ) -> bool {
     if !can_activate_ability_now(ctx.state, ctx.ai_player, obj.id, index) {
@@ -993,7 +1013,8 @@ fn activation_payable_beside(
     }
     let mana = cost.as_ref().and_then(activation_mana_cost);
     mana.is_none_or(|mana| {
-        !probes.take(ctx)
+        cast_mana == TutorCastMana::Unpriced
+            || !probes.take(ctx)
             || activation_mana_payable_now(
                 ctx.state,
                 ctx.ai_player,
@@ -1002,6 +1023,16 @@ fn activation_payable_beside(
                 &sum_mana_costs([tutor_cost, &mana]),
             )
     })
+}
+
+/// What the tutor's own cast adds to the mana a follow-up is paid from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TutorCastMana {
+    /// Nothing.
+    None,
+    /// The mana of a cast trigger it sets off that only makes mana (CR 603.2
+    /// + CR 106.4), which no count of the AI's sources prices.
+    Unpriced,
 }
 
 /// Which of a card's faces reach the top card ([`face_reaches_top_card`]).
@@ -3092,6 +3123,82 @@ mod tests {
         ));
         assert!(matches!(
             verdict(Some("Birgi, God of Storytelling")),
+            PolicyVerdict::Reject { .. }
+        ));
+    }
+
+    /// CR 603.2 + CR 106.4: Birgi's {R} on Mystical Tutor's cast pays for
+    /// Faithless Looting, which then draws the found card, and the Treasure
+    /// a cast trigger makes pays for Opt, so with one Island the tutor is
+    /// cast now rather than held. Birgi or the Treasure maker with no draw
+    /// in hand leaves it held, as does Opt with no mana trigger, which one
+    /// Island cannot pay for beside the tutor. The same holds for an
+    /// activated "{1}, {T}: draw a card" beside Birgi, or alone.
+    #[test]
+    fn cast_trigger_mana_for_a_draw_after_releases_the_tutor_hold() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::mana::ManaColor;
+        use engine::types::phase::Phase;
+
+        const TREASURE_MAKER: &str =
+            "Whenever you cast an instant or sorcery spell, create a Treasure token.";
+        let db = crate::test_support::shared_integration_card_db();
+        let verdict = |mana_trigger: &dyn Fn(&mut GameScenario), draw: Option<&str>| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let tutor = scenario.add_real_card(P0, "Mystical Tutor", Zone::Hand, db);
+            mana_trigger(&mut scenario);
+            if let Some(draw) = draw {
+                scenario.add_real_card(P0, draw, Zone::Hand, db);
+            }
+            let mut state = scenario.build().state().clone();
+            state.active_player = P0;
+            state.priority_player = P0;
+            tutor_verdict(&state, tutor)
+        };
+        let birgi = |scenario: &mut GameScenario| {
+            scenario.add_real_card(P0, "Birgi, God of Storytelling", Zone::Battlefield, db);
+        };
+        let treasure_maker = |scenario: &mut GameScenario| {
+            scenario.add_creature_from_oracle(P0, "Treasure Maker", 1, 1, TREASURE_MAKER);
+        };
+        assert!(matches!(
+            verdict(&birgi, Some("Faithless Looting")),
+            PolicyVerdict::Score { .. }
+        ));
+        assert!(matches!(
+            verdict(&treasure_maker, Some("Opt")),
+            PolicyVerdict::Score { .. }
+        ));
+        assert!(
+            matches!(verdict(&|_| {}, Some("Opt")), PolicyVerdict::Reject { .. }),
+            "reach guard: the draw is unaffordable without the trigger's mana"
+        );
+        let lamp = |scenario: &mut GameScenario| {
+            scenario.add_enchantment_from_oracle(P0, "Lamp", "{1}, {T}: Draw a card.");
+        };
+        assert!(matches!(
+            verdict(
+                &|scenario| {
+                    birgi(scenario);
+                    lamp(scenario);
+                },
+                None
+            ),
+            PolicyVerdict::Score { .. }
+        ));
+        assert!(
+            matches!(verdict(&lamp, None), PolicyVerdict::Reject { .. }),
+            "reach guard: the activation is unaffordable without the trigger's mana"
+        );
+        assert!(matches!(
+            verdict(&birgi, None),
+            PolicyVerdict::Reject { .. }
+        ));
+        assert!(matches!(
+            verdict(&treasure_maker, None),
             PolicyVerdict::Reject { .. }
         ));
     }

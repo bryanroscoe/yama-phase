@@ -2681,7 +2681,7 @@ pub(super) struct CastTriggerPayoffs {
     pub(super) beyond_mana: bool,
     /// A cast trigger the spell sets off that only makes mana, which adds
     /// mana no pass counted (CR 106.4).
-    uncounted_mana: bool,
+    pub(super) uncounted_mana: bool,
 }
 
 /// CR 603.2 + CR 106.4 + CR 111.10a: what the AI's cast triggers `reach`
