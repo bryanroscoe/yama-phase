@@ -174,9 +174,11 @@ pub struct PaymentContinuationWitnessCounters {
     pub root_applies: usize,
     pub continuation_applies: usize,
     pub total_attempts: usize,
-    /// Whether the search skipped branches no payment needs: mana that pays
-    /// nothing owed, and a payment short of the useful mana left.
-    pub pruned: bool,
+    /// Whether pruning was enabled for the run: the search was allowed to skip
+    /// branches no payment needs (mana that pays nothing owed, and a payment
+    /// short of the useful mana left).
+    #[cfg(feature = "test-support")]
+    pub pruning_enabled: bool,
 }
 
 /// Classify the current payment carrier without guessing cross-carrier state.
@@ -858,7 +860,7 @@ fn witness_payment_continuations_inner(
     let pruning = PaymentPruning::capture(state, &root);
     #[cfg(feature = "test-support")]
     if let Some(counters) = &mut counters {
-        counters.pruned = pruning.is_some();
+        counters.pruning_enabled = pruning.is_some();
     }
     // An AI decision defers the lane of a root whose source can never help pay
     // (a dead source): once another lane is certified, replaying that lane's
@@ -2269,8 +2271,8 @@ fn continuous_effects_read_tap_or_pool(state: &GameState) -> bool {
 
 /// CR 601.2h: whether a cost the cast pays at its payment commit, after the
 /// mana abilities, reads tapped status or unspent mana: the filter of a
-/// sacrifice (a "sacrifice all" set is determined at the commit), the cost of a
-/// held tap, a required additional cost, or a life-gain cost still unpaid. A
+/// sacrifice (a "sacrifice all" set is determined at the commit), any held tap
+/// reservation, a required additional cost, or a life-gain cost still unpaid. A
 /// cast suspended mid-commit, or holding an activation's cost snapshot, isn't
 /// inspected, so it counts too.
 fn commit_costs_read_tap_or_pool(pending: &PendingCast) -> bool {
@@ -2356,9 +2358,9 @@ fn commit_costs_read_tap_or_pool(pending: &PendingCast) -> bool {
                     filter_reads_tap_or_pool(filter)
                 }
             })
-        || deferred_tapped_permanents
-            .iter()
-            .any(|tap| ability_cost_reads_tap_or_pool(&tap.cost))
+        // CR 701.26a: a held tap reservation is paid only by permanents still
+        // untapped at the commit.
+        || !deferred_tapped_permanents.is_empty()
         || deferred_required_additional_cost
             .as_ref()
             .is_some_and(ability_cost_reads_tap_or_pool)
@@ -2396,6 +2398,9 @@ fn filter_prop_reads_tap_or_pool(prop: &FilterProp) -> bool {
         | FilterProp::PtComparison { value: count, .. } => {
             crate::game::quantity::quantity_expr_uses_unspent_mana(count)
         }
+        FilterProp::WithKeyword { value } | FilterProp::WithoutKeyword { value } => {
+            keyword_reads_tap_or_pool(value)
+        }
         // No value of their own; the grammar walk reaches any nested filter.
         FilterProp::Token
         | FilterProp::NonToken
@@ -2418,9 +2423,7 @@ fn filter_prop_reads_tap_or_pool(prop: &FilterProp) -> bool {
         | FilterProp::ConvokedSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
-        | FilterProp::WithKeyword { .. }
         | FilterProp::HasKeywordKind { .. }
-        | FilterProp::WithoutKeyword { .. }
         | FilterProp::WithoutKeywordKind { .. }
         | FilterProp::CanEnchant { .. }
         | FilterProp::ManaValueParity { .. }
@@ -2556,14 +2559,19 @@ fn quantity_ref_reads_tap_or_pool(value: &QuantityRef) -> bool {
 }
 
 /// Whether a cost reads tapped status or unspent mana in a filter or value it
-/// carries. A tap or untap symbol reads its own source's status, and a cost
-/// that is an effect can't be inspected, so those count too.
+/// carries. A tap or untap symbol reads its own source's status, tapping other
+/// creatures reads theirs (CR 701.26a: only untapped permanents can be tapped),
+/// and a cost that is an effect can't be inspected, so those count too.
 fn ability_cost_reads_tap_or_pool(cost: &AbilityCost) -> bool {
     let optional =
         |filter: &Option<TargetFilter>| filter.as_ref().is_some_and(filter_reads_tap_or_pool);
     match cost {
         AbilityCost::Tap
         | AbilityCost::Untap
+        | AbilityCost::TapCreatures {
+            requirement: _,
+            filter: _,
+        }
         | AbilityCost::EffectCost { effect: _ }
         | AbilityCost::Unimplemented { description: _ } => true,
         AbilityCost::ManaDynamic {
@@ -2615,10 +2623,6 @@ fn ability_cost_reads_tap_or_pool(cost: &AbilityCost) -> bool {
             comparator: _,
             value: _,
             zone: _,
-        }
-        | AbilityCost::TapCreatures {
-            requirement: _,
-            filter,
         }
         | AbilityCost::UnattachFrom { filter, count: _ }
         | AbilityCost::Behold {
@@ -3455,17 +3459,10 @@ fn mana_ability_ignores_pure_steps(ability: &AbilityDefinition) -> bool {
 /// Whether `produced` adds a fixed amount of mana whose types read nothing a
 /// pure step changes. The permanents a production reads (CR 106.7: the mana
 /// they could produce, or their colors) count only through their
-/// characteristics unless its filter reads tapped status.
+/// characteristics unless its filter reads tapped status or unspent mana.
 fn production_ignores_pure_steps(produced: &ManaProduction) -> bool {
     let fixed = |count: &QuantityExpr| matches!(count, QuantityExpr::Fixed { .. });
-    let untimed = |filter: &TargetFilter| {
-        !filter_grammar_any(filter, &|node| {
-            matches!(
-                node,
-                FilterGrammarNode::Prop(FilterProp::Tapped | FilterProp::Untapped)
-            )
-        })
-    };
+    let untimed = |filter: &TargetFilter| !filter_reads_tap_or_pool(filter);
     match produced {
         ManaProduction::Fixed { .. }
         | ManaProduction::Mixed { .. }

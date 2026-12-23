@@ -8,11 +8,12 @@ use engine::ai_support::{
     PaymentContinuationBatchStatus, PaymentContinuationWitnessCounters,
 };
 use engine::game::engine::apply_as_current_for_simulation;
-use engine::game::scenario::{GameRunner, GameScenario, P0};
+use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::{
-    AbilityCost, Comparator, ContinuousModification, ControllerRef, Duration, FilterProp,
-    ManaModification, PtStat, PtValueScope, QuantityExpr, QuantityRef, ReplacementDefinition,
-    StaticCondition, StaticDefinition, TargetFilter, TriggerDefinition, TypedFilter,
+    AbilityCost, Comparator, ContinuousModification, ControllerRef, Duration, Effect, FilterProp,
+    ManaContribution, ManaModification, ManaProduction, PtStat, PtValueScope, QuantityExpr,
+    QuantityRef, ReplacementDefinition, StaticCondition, StaticDefinition, TargetFilter,
+    TriggerDefinition, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::game_state::{
@@ -20,11 +21,12 @@ use engine::types::game_state::{
     WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
+use engine::types::keywords::{Keyword, ProtectionTarget};
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType};
 use engine::types::phase::Phase;
 use engine::types::statics::{ActivationExemption, ProhibitionScope, StaticMode};
 use engine::types::triggers::TriggerMode;
-use engine::types::ReplacementEvent;
+use engine::types::{ReplacementEvent, TargetRef};
 use std::sync::Arc;
 
 const DRAW: &str = "Draw a card.";
@@ -132,8 +134,8 @@ impl Witnessed {
     }
 }
 
-fn pruned(state: &GameState) -> bool {
-    Witnessed::of(state).counters.pruned
+fn pruning_enabled(state: &GameState) -> bool {
+    Witnessed::of(state).counters.pruning_enabled
 }
 
 fn source(action: &GameAction) -> Option<ObjectId> {
@@ -185,7 +187,7 @@ fn a_pruned_search_certifies_every_source_of_owed_mana() {
         three_mountains_two_treasures_and_a_dual,
     );
     let witnessed = Witnessed::of(&state);
-    assert!(witnessed.counters.pruned);
+    assert!(witnessed.counters.pruning_enabled);
     assert!(witnessed.complete());
     for id in ids {
         assert!(witnessed.certifies_source(id), "{id:?}");
@@ -211,7 +213,7 @@ fn an_owed_color_choice_is_certified() {
         WaitingFor::ChooseManaColor { .. }
     ));
     let witnessed = Witnessed::of(&state);
-    assert!(witnessed.counters.pruned);
+    assert!(witnessed.counters.pruning_enabled);
     assert!(witnessed.complete());
     assert!(witnessed.certifies(&GameAction::ChooseManaColor {
         choice: ManaChoice::SingleColor(ManaType::Black),
@@ -228,7 +230,7 @@ fn the_pass_is_certified_once_the_pool_pays() {
     );
     activate(&mut state, ids[0], "the Mountain taps");
     let witnessed = Witnessed::of(&state);
-    assert!(witnessed.counters.pruned);
+    assert!(witnessed.counters.pruning_enabled);
     assert!(witnessed.certifies(&GameAction::PassPriority));
 }
 
@@ -242,7 +244,7 @@ fn a_payment_short_of_useful_mana_is_refused_without_a_continuation() {
             .collect()
     });
     let witnessed = Witnessed::of(&state);
-    assert!(witnessed.counters.pruned);
+    assert!(witnessed.counters.pruning_enabled);
     assert!(witnessed.complete());
     assert!(witnessed.batch.successors.iter().all(Option::is_none));
     assert_eq!(witnessed.counters.continuation_applies, 0);
@@ -256,7 +258,7 @@ fn pruned_with(extra: impl FnOnce(&mut GameScenario)) -> bool {
     });
     let witnessed = Witnessed::of(&state);
     assert!(witnessed.certifies_source(ids[0]), "the Mountain pays");
-    witnessed.counters.pruned
+    witnessed.counters.pruning_enabled
 }
 
 #[test]
@@ -359,7 +361,7 @@ fn a_hybrid_activation_cost_keeps_its_mana_useful() {
         ]
     });
     let witnessed = Witnessed::of(&state);
-    assert!(witnessed.counters.pruned);
+    assert!(witnessed.counters.pruning_enabled);
     assert!(
         witnessed.certifies_source(ids[0]),
         "the Plains pays the filter"
@@ -418,7 +420,10 @@ fn a_life_cost_counting_untapped_creatures_turns_pruning_off() {
         let mut runner = cast_manually(runner, spell);
         let state = runner.state().clone();
         let witnessed = Witnessed::of(&state);
-        assert_eq!(witnessed.counters.pruned, pruned_expected, "{amount:?}");
+        assert_eq!(
+            witnessed.counters.pruning_enabled, pruned_expected,
+            "{amount:?}"
+        );
         assert!(
             witnessed.certifies_source(font),
             "{amount:?}: the font pays"
@@ -458,7 +463,7 @@ fn a_sacrifice_that_raises_another_source_turns_pruning_off() {
                 .id(),
         ]
     });
-    assert!(!pruned(&state));
+    assert!(!pruning_enabled(&state));
     let (state, ids) = payment_state(vec![ManaCostShard::Green], |scenario| {
         vec![
             scenario
@@ -468,7 +473,7 @@ fn a_sacrifice_that_raises_another_source_turns_pruning_off() {
         ]
     });
     let witnessed = Witnessed::of(&state);
-    assert!(witnessed.counters.pruned);
+    assert!(witnessed.counters.pruning_enabled);
     assert!(
         witnessed.certifies_source(ids[0]),
         "the sacrifice still pays"
@@ -496,7 +501,7 @@ fn a_source_that_counts_the_board_turns_pruning_off() {
         ]
     });
     let witnessed = Witnessed::of(&state);
-    assert!(!witnessed.counters.pruned);
+    assert!(!witnessed.counters.pruning_enabled);
     assert!(witnessed.certifies_source(ids[0]));
 }
 
@@ -508,7 +513,7 @@ fn a_floating_mana_replacement_turns_pruning_off() {
         vec![scenario.add_basic_land(P0, ManaColor::Green)]
     });
     let witnessed = Witnessed::of(&state);
-    assert!(witnessed.counters.pruned);
+    assert!(witnessed.counters.pruning_enabled);
     assert!(
         witnessed.complete() && !witnessed.certifies_source(ids[0]),
         "reach: without the replacement the Forest can't pay {{B}}"
@@ -520,7 +525,7 @@ fn a_floating_mana_replacement_turns_pruning_off() {
             },
         ),
     );
-    assert!(!pruned(&state));
+    assert!(!pruning_enabled(&state));
 }
 
 const OMNATH: &str = "You don't lose unspent green mana as steps and phases end.\nOmnath gets +1/+1 for each unspent green mana you have.";
@@ -547,7 +552,7 @@ fn mana_that_raises_another_sources_amount_turns_pruning_off() {
         ]
     });
     let witnessed = Witnessed::of(&state);
-    assert!(!witnessed.counters.pruned);
+    assert!(!witnessed.counters.pruning_enabled);
     assert!(
         !(witnessed.complete() && !witnessed.certifies_source(ids[0])),
         "the first Forest is never called unpayable"
@@ -555,7 +560,7 @@ fn mana_that_raises_another_sources_amount_turns_pruning_off() {
     let mut state = state;
     activate(&mut state, ids[0], "the first Forest taps");
     let witnessed = Witnessed::of(&state);
-    assert!(!witnessed.counters.pruned);
+    assert!(!witnessed.counters.pruning_enabled);
     assert!(
         witnessed.certifies_source(ids[1]),
         "the second Forest's {{G}} is part of a payment"
@@ -578,7 +583,10 @@ fn an_effect_reading_tapped_status_turns_pruning_off() {
             vec![scenario.add_creature_from_oracle(P0, "Elf", 1, 1, ELF).id()]
         });
         let witnessed = Witnessed::of(&state);
-        assert_eq!(witnessed.counters.pruned, !anthem, "anthem {anthem}");
+        assert_eq!(
+            witnessed.counters.pruning_enabled, !anthem,
+            "anthem {anthem}"
+        );
         assert!(witnessed.certifies_source(ids[0]), "anthem {anthem}");
     }
 }
@@ -595,7 +603,7 @@ fn elf_and_mountain_payment(shards: Vec<ManaCostShard>) -> (GameState, ObjectId,
             scenario.add_basic_land(P0, ManaColor::Red),
         ]
     });
-    assert!(pruned(&state), "reach: the plain board is pruned");
+    assert!(pruning_enabled(&state), "reach: the plain board is pruned");
     (state, ids[0], ids[1])
 }
 
@@ -609,7 +617,7 @@ fn pruned_with_static(definition: StaticDefinition) -> bool {
         .expect("the creature is on the battlefield")
         .static_definitions
         .push(definition);
-    pruned(&state)
+    pruning_enabled(&state)
 }
 
 /// CR 611.2a + CR 611.2b: a transient effect lasting for as long as a
@@ -653,7 +661,7 @@ fn a_transient_effect_gated_on_tapping_turns_pruning_off() {
                 source_name: String::new(),
                 bound_actor: None,
             });
-        assert_eq!(pruned(&state), pruned_expected, "{duration:?}");
+        assert_eq!(pruning_enabled(&state), pruned_expected, "{duration:?}");
     }
 }
 
@@ -698,6 +706,194 @@ fn an_activation_ban_reading_tapped_status_turns_pruning_off() {
     }
 }
 
+/// CR 702.16a: a ban on activating the abilities of creatures with protection
+/// from untapped creatures carries a filter reading tapped status inside the
+/// keyword it matches, so it turns pruning off; a ban matching flying doesn't.
+#[test]
+fn an_activation_ban_matching_a_keyword_that_reads_tapped_status_turns_pruning_off() {
+    let protection_from_untapped_creatures =
+        Keyword::Protection(ProtectionTarget::Filter(creatures_with(vec![
+            FilterProp::Untapped,
+        ])));
+    for (keyword, pruned_expected) in [
+        (protection_from_untapped_creatures, false),
+        (Keyword::Flying, true),
+    ] {
+        for prop in [
+            FilterProp::WithKeyword {
+                value: keyword.clone(),
+            },
+            FilterProp::WithoutKeyword {
+                value: keyword.clone(),
+            },
+        ] {
+            let ban = StaticDefinition::new(StaticMode::CantBeActivated {
+                who: ProhibitionScope::Opponents,
+                source_filter: creatures_with(vec![prop.clone()]),
+                exemption: ActivationExemption::None,
+                kind: None,
+            });
+            assert_eq!(pruned_with_static(ban), pruned_expected, "{prop:?}");
+        }
+    }
+}
+
+const EXOTIC_ORCHARD: &str =
+    "{T}: Add one mana of any color that a land an opponent controls could produce.";
+
+/// CR 106.7 + CR 106.4: a source adding a color an opponent's permanents
+/// could produce, or have, counting only those with mana value less than the
+/// unspent red mana its controller has, adds nothing until `{R}` floats. The
+/// Mountain's `{R}`, which pays nothing owed, is what unlocks the `{G}`, so
+/// pruning is off and the Mountain is certified.
+#[test]
+fn a_mana_production_filter_reading_unspent_mana_turns_pruning_off() {
+    let cheaper_than_unspent_red = FilterProp::Cmc {
+        comparator: Comparator::LT,
+        value: QuantityExpr::Ref {
+            qty: QuantityRef::UnspentMana {
+                color: Some(ManaColor::Red),
+            },
+        },
+    };
+    for among_colors in [false, true] {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, "Witness Spell", true, DRAW)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Green],
+                generic: 0,
+            })
+            .id();
+        let mountain = scenario.add_basic_land(P0, ManaColor::Red);
+        let reader = scenario
+            .add_artifact_from_oracle(P0, "Mana Reader", EXOTIC_ORCHARD)
+            .id();
+        scenario.add_basic_land(P1, ManaColor::Green);
+        scenario
+            .add_creature(P1, "Green Token", 1, 1)
+            .with_color(vec![ManaColor::Green]);
+        let mut runner = scenario.build();
+        let object = runner
+            .state_mut()
+            .objects
+            .get_mut(&reader)
+            .expect("the reader is on the battlefield");
+        // The layers rebuild an object's abilities from its printed ones.
+        for abilities in [&mut object.base_abilities, &mut object.abilities] {
+            let Effect::Mana { produced, .. } = &mut *Arc::make_mut(abilities)[0].effect else {
+                panic!("reach: the reader has a mana ability");
+            };
+            if among_colors {
+                *produced = ManaProduction::AnyOneColorAmongPermanents {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    filter: TargetFilter::Typed(
+                        TypedFilter::creature()
+                            .controller(ControllerRef::Opponent)
+                            .properties(vec![cheaper_than_unspent_red.clone()]),
+                    ),
+                    contribution: ManaContribution::Base,
+                };
+            } else {
+                let ManaProduction::AnyProduceableBy {
+                    land_filter: TargetFilter::Typed(lands),
+                    ..
+                } = produced
+                else {
+                    panic!("reach: the reader adds what a land could produce, got {produced:?}");
+                };
+                lands.properties.push(cheaper_than_unspent_red.clone());
+            }
+        }
+        let state = cast_manually(runner, spell).state().clone();
+        let witnessed = Witnessed::of(&state);
+        assert!(
+            !witnessed.counters.pruning_enabled,
+            "among colors {among_colors}"
+        );
+        assert!(witnessed.complete(), "among colors {among_colors}");
+        assert!(
+            witnessed.certifies_source(mountain),
+            "among colors {among_colors}: the Mountain's {{R}} unlocks the {{G}}"
+        );
+        let mut floated = state.clone();
+        activate(&mut floated, mountain, "the Mountain taps");
+        assert!(
+            Witnessed::of(&floated).certifies_source(reader),
+            "among colors {among_colors}: floating {{R}} lets the reader add {{G}}"
+        );
+    }
+}
+
+const CRUEL_ALLIANCE: &str = "Teamwork 2 (As an additional cost to cast this spell, you may tap any number of creatures you control with total power 2 or more.)\nExile target creature with mana value 3 or less. If this spell was cast using teamwork, instead exile target creature and you gain 3 life.";
+
+/// CR 601.2h + CR 701.26a: a creature held for teamwork, which is decided
+/// before targets since it changes them, is tapped at the payment commit, which needs it still untapped then, so pruning is off while
+/// the reservation is held. The payment still finishes and taps it.
+#[test]
+fn a_held_tap_reservation_turns_pruning_off() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let victim = scenario
+        .add_creature(P1, "Victim", 5, 5)
+        .with_mana_cost(ManaCost::generic(5))
+        .id();
+    let tapper = scenario.add_creature(P0, "Teamwork Bear", 2, 2).id();
+    let swamp = scenario.add_basic_land(P0, ManaColor::Black);
+    let spell = scenario
+        .add_spell_to_hand(P0, "Cruel Alliance", false)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Black],
+            generic: 0,
+        })
+        .with_color(vec![ManaColor::Black])
+        .from_oracle_text_with_keywords(&[], CRUEL_ALLIANCE)
+        .id();
+    let mut runner = cast_manually(scenario.build(), spell);
+    loop {
+        let action = match &runner.state().waiting_for {
+            WaitingFor::OptionalCostChoice { .. } => GameAction::DecideOptionalCost { index: 0 },
+            WaitingFor::PayCost { .. } => GameAction::SelectCards {
+                cards: vec![tapper],
+            },
+            WaitingFor::TargetSelection { .. } => GameAction::ChooseTarget {
+                target: Some(TargetRef::Object(victim)),
+            },
+            WaitingFor::ManaPayment { .. } => break,
+            other => panic!("unexpected prompt {other:?}"),
+        };
+        runner.act(action).expect("the cast advances");
+    }
+    let state = runner.state().clone();
+    assert!(
+        !state
+            .pending_cast
+            .as_deref()
+            .expect("the cast is pending")
+            .deferred_tapped_permanents
+            .is_empty()
+            && !state.objects[&tapper].tapped,
+        "reach: the creature is held untapped for the payment"
+    );
+    let witnessed = Witnessed::of(&state);
+    assert!(!witnessed.counters.pruning_enabled);
+    assert!(witnessed.certifies_source(swamp));
+    runner
+        .act(activation(&state, swamp))
+        .expect("the Swamp taps for {B}");
+    runner
+        .act(GameAction::PassPriority)
+        .expect("the payment finishes");
+    assert_eq!(
+        runner.state().stack.back().map(|entry| entry.id),
+        Some(spell),
+        "the spell is cast: {:?}",
+        runner.state().waiting_for
+    );
+    assert!(runner.state().objects[&tapper].tapped);
+}
+
 /// CR 602.5 + CR 106.4: a ban on activating the abilities of creatures with
 /// power greater than the unspent red mana their controller has lifts once
 /// `{R}` floats, so the Mountain's `{R}` that pays nothing owed is what unlocks
@@ -736,7 +932,7 @@ fn an_activation_ban_reading_unspent_mana_turns_pruning_off() {
         "reach: the ban stops the creature with no red mana floating"
     );
     let witnessed = Witnessed::of(&state);
-    assert!(!witnessed.counters.pruned);
+    assert!(!witnessed.counters.pruning_enabled);
     assert!(witnessed.complete());
     assert!(
         witnessed.certifies_source(mountain),
@@ -796,7 +992,7 @@ fn a_source_chosen_for_a_deferred_sacrifice_is_searched_apart() {
         "reach: the sacrifice waits for the mana payment"
     );
     let witnessed = Witnessed::of(&state);
-    assert!(!witnessed.counters.pruned);
+    assert!(!witnessed.counters.pruning_enabled);
     assert!(
         !(witnessed.complete() && !witnessed.certifies_source(island)),
         "the Island is never called unpayable"
@@ -861,7 +1057,7 @@ fn tapping_a_creature_out_of_a_sacrifice_all_set_is_certified() {
         "reach: the sacrifice-all set waits for the mana payment"
     );
     let witnessed = Witnessed::of(&state);
-    assert!(!witnessed.counters.pruned);
+    assert!(!witnessed.counters.pruning_enabled);
     assert!(witnessed.complete());
     assert!(
         witnessed.certifies_source(keeper),
