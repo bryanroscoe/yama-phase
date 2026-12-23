@@ -3457,9 +3457,11 @@ fn mana_ability_ignores_pure_steps(ability: &AbilityDefinition) -> bool {
 }
 
 /// Whether `produced` adds a fixed amount of mana whose types read nothing a
-/// pure step changes. The permanents a production reads (CR 106.7: the mana
-/// they could produce, or their colors) count only through their
-/// characteristics unless its filter reads tapped status or unspent mana.
+/// pure step changes. The permanents whose colors a production reads count
+/// only through their characteristics unless its filter reads tapped status or
+/// unspent mana. A production of what other permanents could produce never
+/// does: CR 106.7 reads those permanents' own mana abilities, which may in turn
+/// read any permanent's status, an opponent's included.
 fn production_ignores_pure_steps(produced: &ManaProduction) -> bool {
     let fixed = |count: &QuantityExpr| matches!(count, QuantityExpr::Fixed { .. });
     let untimed = |filter: &TargetFilter| !filter_reads_tap_or_pool(filter);
@@ -3475,13 +3477,11 @@ fn production_ignores_pure_steps(produced: &ManaProduction) -> bool {
         | ManaProduction::NotedType { count }
         | ManaProduction::AnyCombinationOfObjectColors { count, .. }
         | ManaProduction::AnyInCommandersColorIdentity { count, .. } => fixed(count),
-        ManaProduction::AnyProduceableBy {
-            count, land_filter, ..
-        } => fixed(count) && untimed(land_filter),
         ManaProduction::AnyOneColorAmongPermanents { count, filter, .. } => {
             fixed(count) && untimed(filter)
         }
-        ManaProduction::DistinctColorsAmongPermanents { .. }
+        ManaProduction::AnyProduceableBy { .. }
+        | ManaProduction::DistinctColorsAmongPermanents { .. }
         | ManaProduction::TriggerEventManaType => false,
     }
 }

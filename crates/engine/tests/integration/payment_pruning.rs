@@ -745,7 +745,9 @@ const EXOTIC_ORCHARD: &str =
 /// could produce, or have, counting only those with mana value less than the
 /// unspent red mana its controller has, adds nothing until `{R}` floats. The
 /// Mountain's `{R}`, which pays nothing owed, is what unlocks the `{G}`, so
-/// pruning is off and the Mountain is certified.
+/// pruning is off and the Mountain is certified. (A source adding what
+/// permanents could produce turns pruning off whatever its filter reads; see
+/// the next test.)
 #[test]
 fn a_mana_production_filter_reading_unspent_mana_turns_pruning_off() {
     let cheaper_than_unspent_red = FilterProp::Cmc {
@@ -824,6 +826,107 @@ fn a_mana_production_filter_reading_unspent_mana_turns_pruning_off() {
             "among colors {among_colors}: floating {{R}} lets the reader add {{G}}"
         );
     }
+}
+
+/// CR 106.7: a source adding what a land an opponent controls could produce
+/// reads that land's own mana ability. Here the opposing land adds a color
+/// among tapped creatures its opponents control, so tapping the green creature
+/// for `{R}`, which pays nothing owed, lets the source add the second `{G}`.
+/// Pruning is off, the Forest's and the creature's roots are certified, and
+/// paying that way casts the spell.
+#[test]
+fn a_could_produce_source_turns_pruning_off() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let spell = scenario
+        .add_spell_to_hand_from_oracle(P0, "Witness Spell", true, DRAW)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Green; 2],
+            generic: 0,
+        })
+        .id();
+    let forest = scenario.add_basic_land(P0, ManaColor::Green);
+    let creature = scenario
+        .add_creature_from_oracle(P0, "Green Red Dork", 1, 1, "{T}: Add {R}.")
+        .with_color(vec![ManaColor::Green])
+        .id();
+    let orchard = scenario
+        .add_land_from_oracle(P0, "Exotic Orchard", EXOTIC_ORCHARD)
+        .id();
+    let opposing = scenario
+        .add_land_from_oracle(P1, "Opposing Land", "{T}: Add {C}.")
+        .id();
+    let mut runner = scenario.build();
+    let object = runner
+        .state_mut()
+        .objects
+        .get_mut(&opposing)
+        .expect("the opposing land is on the battlefield");
+    // The layers rebuild an object's abilities from its printed ones.
+    for abilities in [&mut object.base_abilities, &mut object.abilities] {
+        let Effect::Mana { produced, .. } = &mut *Arc::make_mut(abilities)[0].effect else {
+            panic!("reach: the opposing land has a mana ability");
+        };
+        *produced = ManaProduction::AnyOneColorAmongPermanents {
+            count: QuantityExpr::Fixed { value: 1 },
+            filter: TargetFilter::Typed(
+                TypedFilter::creature()
+                    .controller(ControllerRef::Opponent)
+                    .properties(vec![FilterProp::Tapped]),
+            ),
+            contribution: ManaContribution::Base,
+        };
+    }
+    let mut runner = cast_manually(runner, spell);
+    let state = runner.state().clone();
+    let witnessed = Witnessed::of(&state);
+    assert!(!witnessed.counters.pruning_enabled);
+    // Unpruned, the search certifies both paying roots inside its bound but
+    // can't also prove the source's own root unpayable there, so the batch
+    // isn't asserted complete.
+    assert!(
+        witnessed.certifies_source(forest),
+        "the Forest's {{G}} pays"
+    );
+    assert!(
+        witnessed.certifies_source(creature),
+        "the creature's {{R}} unlocks the second {{G}}"
+    );
+    for source_id in [forest, creature] {
+        let action = activation(runner.state(), source_id);
+        runner.act(action).expect("the source taps");
+    }
+    let green = candidates(runner.state())
+        .into_iter()
+        .find(|action| {
+            source(action) == Some(orchard)
+                && !matches!(
+                    action,
+                    GameAction::TapLandForMana { selection } if selection.mana_type != ManaType::Green
+                )
+        })
+        .expect("the source can add {G} once the creature is tapped");
+    runner.act(green).expect("the source taps");
+    if matches!(
+        runner.state().waiting_for,
+        WaitingFor::ChooseManaColor { .. }
+    ) {
+        runner
+            .act(GameAction::ChooseManaColor {
+                choice: ManaChoice::SingleColor(ManaType::Green),
+                count: 1,
+            })
+            .expect("green is offered");
+    }
+    runner
+        .act(GameAction::PassPriority)
+        .expect("the payment finishes");
+    assert_eq!(
+        runner.state().stack.back().map(|entry| entry.id),
+        Some(spell),
+        "the spell is cast: {:?}",
+        runner.state().waiting_for
+    );
 }
 
 const CRUEL_ALLIANCE: &str = "Teamwork 2 (As an additional cost to cast this spell, you may tap any number of creatures you control with total power 2 or more.)\nExile target creature with mana value 3 or less. If this spell was cast using teamwork, instead exile target creature and you gain 3 life.";
