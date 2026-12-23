@@ -2769,19 +2769,14 @@ fn entering_token_pays_off(
     types: &[String],
 ) -> Option<bool> {
     let token = token_face(types);
-    for trigger in token_entry_triggers {
-        if ctx.deadline_expired() {
-            return None;
-        }
-        let admits = trigger
-            .valid_card
-            .as_ref()
-            .is_none_or(|filter| filter_may_admit_own_token(filter, &token));
-        if admits {
-            return Some(true);
-        }
-    }
-    Some(false)
+    let pays_off = token_entry_triggers.iter().any(|trigger| {
+        ctx.deadline_expired()
+            || trigger
+                .valid_card
+                .as_ref()
+                .is_none_or(|filter| filter_may_admit_own_token(filter, &token))
+    });
+    (!ctx.deadline_expired()).then_some(pays_off)
 }
 
 /// The type line of a token of `types`, split as token creation splits it
@@ -16983,6 +16978,13 @@ mod tests {
         };
         assert_eq!(read(false), (Some(false), Some(true)));
         assert_eq!(read(true), (None, None));
+        let no_triggers = |expired: bool| {
+            in_policy_context(&state, ritual, expired, |ctx| {
+                entering_token_pays_off(ctx, &[], &treasure)
+            })
+        };
+        assert_eq!(no_triggers(false), Some(false));
+        assert_eq!(no_triggers(true), None);
     }
 
     /// `read` in the context of casting `ritual` on `state`, `expired`
