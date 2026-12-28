@@ -2371,13 +2371,11 @@ fn reincarnated_attacker_dropped_on_tax_accept_but_stable_ref_commits() {
 
     // Negative: bump the incarnation (simulate leave+re-enter, CR 400.7) before
     // accepting — the snapshot ref no longer matches, so the creature is dropped.
+    // The new object entered untapped (CR 110.5b), whatever the declared one was.
     let (mut reincarnated, attacker) = paused_single_taxed_attacker();
-    reincarnated
-        .state_mut()
-        .objects
-        .get_mut(&attacker)
-        .unwrap()
-        .incarnation += 1;
+    let reentered = reincarnated.state_mut().objects.get_mut(&attacker).unwrap();
+    reentered.incarnation += 1;
+    reentered.tapped = false;
     tap_all_p0_lands(&mut reincarnated);
     reincarnated
         .act(GameAction::PayCombatTax { accept: true })
@@ -3116,16 +3114,22 @@ fn legacy_injected_combat_tax_snapshot_drops_attacker_on_accept() {
     );
 
     // Legacy injection: rewrite the paused snapshot ref to the LEGACY sentinel that
-    // a pre-migration bare-`ObjectId` save deserializes to.
+    // a pre-migration bare-`ObjectId` save deserializes to. Such a save also dates
+    // from before attackers were tapped ahead of their tax: it names none and its
+    // attacker is untapped.
     let (mut legacy, attacker) = paused_single_taxed_attacker();
+    legacy.state_mut().objects[&attacker].tapped = false;
     match &mut legacy.state_mut().waiting_for {
         WaitingFor::CombatTaxPayment {
-            pending: CombatTaxPending::Attack { attacks, .. },
+            pending: CombatTaxPending::Attack {
+                attacks, tapped, ..
+            },
             ..
         } => {
             for (ref_mut, _target) in attacks.iter_mut() {
                 *ref_mut = ObjectIncarnationRef::of(attacker, LEGACY_INCARNATION);
             }
+            *tapped = None;
         }
         other => panic!("expected a paused attack tax, got {other:?}"),
     }

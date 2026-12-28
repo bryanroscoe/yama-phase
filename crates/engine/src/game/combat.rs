@@ -7004,13 +7004,23 @@ pub enum CombatTaxPosture {
 /// pre-spend mana choice exactly as the probe models it, so a replacement
 /// choice on an auto-tapped source and a choice-owing echo bonus are both
 /// payable here and the declaration commits only after they resolve.
+///
+/// CR 508.1f + CR 508.1h: the quote is read, and the mana found, with the chosen
+/// creatures already tapped by the declaration, as the prompt itself does.
 pub fn attack_tax_is_affordable(state: &GameState, attacks: &[(ObjectId, AttackTarget)]) -> bool {
-    let Some((total_cost, _)) = compute_attack_tax(state, attacks) else {
+    if compute_attack_tax(state, attacks).is_none() {
+        return true;
+    }
+    let mut declared = state.clone();
+    // A probe: nothing publishes this copy's events.
+    let _ = tap_declared_attackers(&mut declared, attacks);
+    super::layers::flush_layers(&mut declared);
+    let Some((total_cost, _)) = compute_attack_tax(&declared, attacks) else {
         return true;
     };
     super::casting::can_pay_effect_mana_cost_after_auto_tap(
-        state,
-        state.active_player,
+        &declared,
+        declared.active_player,
         ObjectId(0),
         &total_cost,
         super::casting::PausedManaPayment::Resumable,
@@ -7749,23 +7759,72 @@ pub fn declare_attackers_with_bands(
     events: &mut Vec<GameEvent>,
 ) -> Result<(), String> {
     validate_attack_declaration(state, attacks, bands)?;
+    let tapped = tap_declared_attackers(state, attacks);
+    events.extend(attacker_tap_events(&tapped));
     commit_attack_declaration(state, attacks, bands, events);
     Ok(())
 }
 
-/// CR 508.1f + CR 508.1k: commit a validated declaration — tap (vigilance-exempt),
-/// mark chosen creatures attacking, populate `CombatState`, emit `AttackersDeclared`,
-/// and record per-turn tracking. Pure mutation; NO validation (the caller has
-/// already run `validate_attack_declaration`, or resolved a snapshot).
+/// CR 508.1f: tap the creatures of a validated declaration. Attacking simply
+/// makes them tapped; it is no cost. CR 702.20b: vigilance keeps a creature
+/// untapped.
 ///
-/// CR 508.1f note: the tap is modeled here at commit time. On the tax path this is
-/// AFTER the CR 508.1i mana-ability window, which PRESERVES CURRENT SHIPPED
-/// BEHAVIOR (a known CR 508.1i self-mana simplification): deferring the tap past
-/// the mana-ability window lets an attacking creature with a mana ability tap
-/// ITSELF toward its own attack cost, which CR 508.1i forbids once the creature is
-/// tapped at 508.1f. This is NOT observationally equivalent to 508.1f-time tapping;
-/// fixing it is out of scope. Nothing between 508.1f and 508.1k receives priority,
-/// so the deviation is unobservable except through that self-mana edge case.
+/// Returns the creatures it tapped rather than publishing their tap events: until
+/// the attack is committed the declaration may still be undone (CR 508.1 +
+/// CR 733.1), and then no ability triggers on them. [`attacker_tap_events`] tells
+/// of the taps, [`undo_attacker_taps`] takes them back.
+#[must_use = "the taps are part of the declaration's events"]
+pub(super) fn tap_declared_attackers(
+    state: &mut GameState,
+    attacks: &[(ObjectId, AttackTarget)],
+) -> Vec<ObjectIncarnationRef> {
+    let mut tapped = Vec::new();
+    for (id, _) in attacks {
+        if let Some(obj) = state.objects.get_mut(id) {
+            if !obj.has_keyword(&Keyword::Vigilance) {
+                obj.tapped = true;
+                tapped.push(ObjectIncarnationRef::from_object(obj));
+            }
+        }
+    }
+    if !tapped.is_empty() {
+        // CR 613.1: a continuous effect may count tapped or untapped permanents.
+        state.layers_dirty.mark_full();
+    }
+    tapped
+}
+
+/// The tap events of the attackers [`tap_declared_attackers`] tapped.
+pub(super) fn attacker_tap_events(
+    tapped: &[ObjectIncarnationRef],
+) -> impl Iterator<Item = GameEvent> + '_ {
+    tapped.iter().map(|attacker| GameEvent::PermanentTapped {
+        object_id: attacker.object_id,
+        caused_by: None,
+        incarnation: Some(attacker.incarnation),
+    })
+}
+
+/// CR 733.1: untap the attackers an undone declaration had tapped, `tapped`
+/// being what [`tap_declared_attackers`] returned for it.
+pub(super) fn undo_attacker_taps(state: &mut GameState, tapped: &[ObjectIncarnationRef]) {
+    for attacker in tapped {
+        // CR 400.7: only the object that was tapped.
+        if attacker.is_current(state) {
+            if let Some(obj) = state.objects.get_mut(&attacker.object_id) {
+                obj.tapped = false;
+            }
+        }
+    }
+    state.layers_dirty.mark_full();
+}
+
+/// CR 508.1k: commit a validated declaration — mark chosen creatures attacking,
+/// populate `CombatState`, emit `AttackersDeclared`, and record per-turn tracking.
+/// Pure mutation; NO validation (the caller has already run
+/// `validate_attack_declaration`, or resolved a snapshot) and no tapping (the
+/// caller has already run [`tap_declared_attackers`], CR 508.1f, and puts its
+/// events ahead of these).
 pub(super) fn commit_attack_declaration(
     state: &mut GameState,
     attacks: &[(ObjectId, AttackTarget)],
@@ -7773,20 +7832,6 @@ pub(super) fn commit_attack_declaration(
     events: &mut Vec<GameEvent>,
 ) {
     let attacker_ids: Vec<ObjectId> = attacks.iter().map(|(id, _)| *id).collect();
-    // CR 508.1f: Tap attackers. CR 508.1k: Creatures become attacking creatures.
-    for &id in &attacker_ids {
-        if let Some(obj) = state.objects.get_mut(&id) {
-            // CR 702.20a: Vigilance prevents tapping on attack.
-            if !obj.has_keyword(&Keyword::Vigilance) {
-                obj.tapped = true;
-                events.push(GameEvent::PermanentTapped {
-                    object_id: id,
-                    caused_by: None,
-                    incarnation: Some(obj.incarnation),
-                });
-            }
-        }
-    }
 
     // Populate CombatState with per-creature defending players and attack targets
     let mut attackers: Vec<AttackerInfo> = attacks
@@ -7947,9 +7992,11 @@ pub(super) fn commit_attack_declaration(
 /// snapshot after the combat tax is accepted. Each proposed attacker/band member is
 /// resolved against the live object and kept ONLY if its incarnation still matches
 /// (CR 400.7: a creature that changed zones during the tax pause is a new object)
-/// AND it is still controlled by the attacking team (CR 508.1k). Requirements,
-/// restrictions, and taxes are NOT re-evaluated — the declaration was already
-/// validated before the pause.
+/// AND it is still a creature controlled by the attacking team (CR 508.1k). One
+/// that stopped being a creature while mana was made (CR 508.1i) can't attack
+/// (CR 506.3); it stays tapped, but never becomes an attacking creature.
+/// Requirements, restrictions, and taxes are NOT re-evaluated — the declaration
+/// was already validated before the pause.
 pub(super) fn commit_attack_declaration_from_snapshot(
     state: &mut GameState,
     snapshot_attacks: &[(
@@ -7959,10 +8006,15 @@ pub(super) fn commit_attack_declaration_from_snapshot(
     snapshot_bands: &[Vec<crate::types::identifiers::ObjectIncarnationRef>],
     events: &mut Vec<GameEvent>,
 ) -> Vec<(ObjectId, AttackTarget)> {
+    // CR 613.1: a mana ability activated during CR 508.1i can change derived
+    // characteristics, so settle layers before reading card types.
+    super::layers::flush_layers(state);
     let active_team = active_attacking_team(state);
     let resolves = |r: &crate::types::identifiers::ObjectIncarnationRef| -> bool {
         state.objects.get(&r.object_id).is_some_and(|obj| {
-            obj.incarnation == r.incarnation && active_team.contains(&obj.controller)
+            obj.incarnation == r.incarnation
+                && active_team.contains(&obj.controller)
+                && can_be_in_combat(obj)
         })
     };
     let attacks: Vec<(ObjectId, AttackTarget)> = snapshot_attacks
@@ -8298,12 +8350,19 @@ pub(super) fn commit_block_declaration_from_snapshot(
 /// controlled by the defending player. Tapped is deliberately allowed: CR 509.1a
 /// is not re-checked after payment.
 fn paid_blocker_still_blocks(state: &GameState, defender: PlayerId, blocker_id: ObjectId) -> bool {
-    state.objects.get(&blocker_id).is_some_and(|blocker| {
-        blocker.zone == Zone::Battlefield
-            && !blocker.is_phased_out()
-            && blocker.controller == defender
-            && blocker.card_types.core_types.contains(&CoreType::Creature)
-    })
+    state
+        .objects
+        .get(&blocker_id)
+        .is_some_and(|blocker| blocker.controller == defender && can_be_in_combat(blocker))
+}
+
+/// CR 506.3 + CR 506.4 + CR 702.26b: whether a chosen creature can become an
+/// attacking or blocking creature once its declaration's costs are paid: it is
+/// still a phased-in creature on the battlefield.
+fn can_be_in_combat(object: &GameObject) -> bool {
+    object.zone == Zone::Battlefield
+        && !object.is_phased_out()
+        && object.card_types.core_types.contains(&CoreType::Creature)
 }
 
 /// CR 509.1g + CR 506.4: the chosen attacker must still be an attacking
