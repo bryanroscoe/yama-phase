@@ -6,6 +6,7 @@ use crate::types::ability_visit::{
     granter_symbols, granter_symbols_mut, DefinitionNode, DefinitionNodeMut,
 };
 use crate::types::action_rejection::ActionRejection;
+use crate::types::definitions::clear_shared;
 use crate::types::display_only::DisplayOnly;
 use crate::types::events::{GameEvent, LibrarySearchCardFaceView, LibrarySearchCardView};
 use crate::types::game_state::{
@@ -6623,12 +6624,12 @@ fn hide_card(state: &mut GameState, obj_id: ObjectId) {
         obj.base_card_types = Default::default();
         obj.base_mana_cost = Default::default();
         obj.base_keywords.clear();
-        Arc::make_mut(&mut obj.base_abilities).clear();
-        Arc::make_mut(&mut obj.base_trigger_definitions).clear();
-        Arc::make_mut(&mut obj.base_replacement_definitions).clear();
-        Arc::make_mut(&mut obj.base_static_definitions).clear();
+        clear_shared(&mut obj.base_abilities);
+        clear_shared(&mut obj.base_trigger_definitions);
+        clear_shared(&mut obj.base_replacement_definitions);
+        clear_shared(&mut obj.base_static_definitions);
         obj.base_color.clear();
-        Arc::make_mut(&mut obj.abilities).clear();
+        clear_shared(&mut obj.abilities);
         obj.clear_keywords();
         obj.power = None;
         obj.toughness = None;
@@ -6706,7 +6707,7 @@ fn redact_face_down_identity_from_observer(obj: &mut crate::game::game_object::G
     // characteristic. Battlefield face-down permanents must keep their granted
     // runtime abilities/replacements.
     if obj.zone == Zone::Command {
-        Arc::make_mut(&mut obj.abilities).clear();
+        clear_shared(&mut obj.abilities);
         obj.trigger_definitions = Default::default();
         obj.static_definitions = Default::default();
         obj.replacement_definitions = Default::default();
