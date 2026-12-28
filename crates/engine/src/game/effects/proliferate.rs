@@ -120,20 +120,22 @@ fn drive_single_proliferate_action(
         return true;
     }
 
-    state
-        .install_direct_choice_frame(
-            ResolutionFrame::Proliferate(PendingProliferateActions {
-                actor,
-                source_id,
-                referent_set,
-                remaining: remaining_after_this,
-            }),
-            WaitingFor::ProliferateChoice {
-                player: actor,
-                eligible,
-            },
-        )
-        .expect("a proliferate owner installs with its own prompt");
+    super::with_resolving_prompt_source(source_id, || {
+        state
+            .install_direct_choice_frame(
+                ResolutionFrame::Proliferate(PendingProliferateActions {
+                    actor,
+                    source_id,
+                    referent_set,
+                    remaining: remaining_after_this,
+                }),
+                WaitingFor::ProliferateChoice {
+                    player: actor,
+                    eligible,
+                },
+            )
+            .expect("a proliferate owner installs with its own prompt");
+    });
     false
 }
 

@@ -4523,6 +4523,21 @@ impl ResolutionStack {
     /// `PostReplacement` frame on the stack, whose dispatch's retirement then
     /// records its entry's completion? A whole-stack reader, matched by
     /// incarnation (CR 400.7).
+    /// CR 614.6: whether any `PostReplacement` frame on the stack currently
+    /// holds a paused or dispatching drain (used to guard the legacy-save
+    /// fallback for `resolution_prompt_source`).
+    pub(crate) fn has_paused_post_replacement(&self) -> bool {
+        self.frames.iter().any(|frame| {
+            if let ResolutionFrame::PostReplacement(drains) = frame {
+                drains.drains().any(|drain| {
+                    matches!(drain.status, DrainStatus::Paused | DrainStatus::Dispatching)
+                })
+            } else {
+                false
+            }
+        })
+    }
+
     pub(crate) fn binds_parked_entrant(&self, entrant: ObjectIncarnationRef) -> bool {
         self.frames.iter().any(|frame| {
             if let ResolutionFrame::PostReplacement(drains) = frame {
@@ -9653,6 +9668,7 @@ impl LegacyReplacementTailsWire {
                         controller: None,
                         enclosing_discard_receipt: None,
                         parked_entrants: Vec::new(),
+                        ability_source: None,
                     },
                     ResidentDrainPolicy::Replace,
                 );

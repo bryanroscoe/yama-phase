@@ -938,6 +938,12 @@ pub enum ProposedEvent {
     Scry {
         player_id: PlayerId,
         count: u32,
+        /// CR 608.2c + CR 614.6: source object of the instruction or replacement
+        /// effect that proposed this scry, carried across replacement choices so
+        /// `ScryChoice` still attributes the asking source. Cleared on viewer
+        /// projections (`PendingReplacement::redact_scry_source_id`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<ObjectId>,
         #[serde(serialize_with = "crate::types::deterministic_serde::hash_set")]
         applied: HashSet<AppliedReplacementKey>,
     },

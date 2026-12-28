@@ -9570,6 +9570,7 @@ pub(super) fn resolve_post_replacement_chain(
     // Isolate before running the chain: an inherited resolution choice would
     // otherwise park its synchronous tail, even if the first effect completed.
     let caller_wait = state.waiting_for.clone();
+    let caller_prompt_source = state.resolution_prompt_source;
     let sentinel = WaitingFor::Priority {
         player: state.priority_player,
     };
@@ -9604,6 +9605,7 @@ pub(super) fn resolve_post_replacement_chain(
             state.chain_tracked_set_id = enclosing_tracked_set;
             state.resolving_modal_instruction = enclosing_modal_instruction;
             state.set_waiting_for(caller_wait);
+            state.resolution_prompt_source = caller_prompt_source;
             None
         }
         // A new child prompt may have exactly the same payload as caller_wait.
@@ -9709,6 +9711,7 @@ pub(crate) fn dispatch_pending_post_replacement_effect(
     //
     // `Resolved` carries captured targets (prevention follow-ups); `Template` is an
     // AST that resolves against `source` for ETB / Optional accept.
+    let ability_source = state.post_replacement_ability_source();
     let source = state.post_replacement_source().or(object_id);
     // CR 109.5: read BEFORE `begin_post_replacement_dispatch` takes the
     // continuation, exactly like `source` above — the resident accessor is a
@@ -9795,18 +9798,41 @@ pub(crate) fn dispatch_pending_post_replacement_effect(
                     events,
                 )
             }
-            PostReplacementContinuation::Template(effect_def) => apply_post_replacement_effect(
-                state,
-                &effect_def,
-                ContinuationSubjects {
-                    affected: source,
-                    controller: replacement_controller,
-                },
-                spell_resolution,
-                event.as_ref(),
-                replacement_applied,
-                events,
-            ),
+            PostReplacementContinuation::Template(effect_def) => {
+                if let Some(repl_source) = ability_source.filter(|&repl| Some(repl) != source) {
+                    effects::with_replacement_prompt_source_override(
+                        repl_source,
+                        source.unwrap_or(ObjectId(0)),
+                        || {
+                            apply_post_replacement_effect(
+                                state,
+                                &effect_def,
+                                ContinuationSubjects {
+                                    affected: source,
+                                    controller: replacement_controller,
+                                },
+                                spell_resolution,
+                                event.as_ref(),
+                                replacement_applied,
+                                events,
+                            )
+                        },
+                    )
+                } else {
+                    apply_post_replacement_effect(
+                        state,
+                        &effect_def,
+                        ContinuationSubjects {
+                            affected: source,
+                            controller: replacement_controller,
+                        },
+                        spell_resolution,
+                        event.as_ref(),
+                        replacement_applied,
+                        events,
+                    )
+                }
+            }
         })
     };
     if let Some(Some(capture)) = state.staged_library_shuffle_captures.iter_mut().next_back() {

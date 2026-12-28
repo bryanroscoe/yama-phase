@@ -1269,6 +1269,7 @@ fn mandatory_post_drain(
         controller,
         enclosing_discard_receipt: None,
         parked_entrants: Vec::new(),
+        ability_source: Some(source),
     }
 }
 
@@ -6058,12 +6059,13 @@ fn scry_applier(
     state: &mut GameState,
     _events: &mut Vec<GameEvent>,
 ) -> ApplyResult {
-    let (player_id, count, applied) = match event {
+    let (player_id, count, source_id, applied) = match event {
         ProposedEvent::Scry {
             player_id,
             count,
+            source_id,
             applied,
-        } => (player_id, count, applied),
+        } => (player_id, count, source_id, applied),
         other => return ApplyResult::Modified(other),
     };
 
@@ -6098,18 +6100,21 @@ fn scry_applier(
                 ApplyResult::Modified(ProposedEvent::Scry {
                     player_id,
                     count: new_count,
+                    source_id,
                     applied,
                 })
             }
             _ => ApplyResult::Modified(ProposedEvent::Scry {
                 player_id,
                 count,
+                source_id,
                 applied,
             }),
         },
         _ => ApplyResult::Modified(ProposedEvent::Scry {
             player_id,
             count,
+            source_id,
             applied,
         }),
     }
@@ -25894,6 +25899,7 @@ fn continue_replacement_impl(
                     controller: branch_controller,
                     enclosing_discard_receipt: None,
                     parked_entrants: Vec::new(),
+                    ability_source: Some(rid.source),
                 };
                 // CR 616.1: a damage batch settling its original choices holds the branch's
                 // action as it holds a mandatory one (`hold_damage_rider`).
@@ -28394,6 +28400,7 @@ mod tests {
                 ProposedEvent::Scry {
                     player_id: PlayerId(0),
                     count: 1,
+                    source_id: None,
                     applied: HashSet::new(),
                 },
                 vec![ReplacementEvent::Scry],
@@ -31364,6 +31371,7 @@ mod tests {
         let proposed = ProposedEvent::Scry {
             player_id: PlayerId(0),
             count: 3,
+            source_id: None,
             applied: HashSet::new(),
         };
 
@@ -31397,6 +31405,7 @@ mod tests {
         let proposed = ProposedEvent::Scry {
             player_id: PlayerId(0),
             count: 2,
+            source_id: None,
             applied: HashSet::new(),
         };
 
@@ -31426,11 +31435,13 @@ mod tests {
         let controller_event = ProposedEvent::Scry {
             player_id: PlayerId(0),
             count: 1,
+            source_id: None,
             applied: HashSet::new(),
         };
         let opponent_event = ProposedEvent::Scry {
             player_id: PlayerId(1),
             count: 1,
+            source_id: None,
             applied: HashSet::new(),
         };
 
@@ -33370,6 +33381,7 @@ mod tests {
                     controller: Some(PlayerId(0)),
                     enclosing_discard_receipt: None,
                     parked_entrants: Vec::new(),
+                    ability_source: None,
                 },
                 ResidentDrainPolicy::KeepResident,
             );

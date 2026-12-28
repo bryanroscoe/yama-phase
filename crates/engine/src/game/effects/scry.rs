@@ -39,6 +39,7 @@ pub fn resolve(
     let proposed = ProposedEvent::Scry {
         player_id: scry_player,
         count: scry_num as u32,
+        source_id: Some(super::effective_prompt_source(ability.source_id)),
         applied: HashSet::new(),
     };
 
@@ -172,10 +173,13 @@ fn apply_scry_after_replacement_without_draw(
     event: ProposedEvent,
     events: &mut Vec<GameEvent>,
 ) -> ReplacementResult {
-    let (player_id, instructed) = match event {
+    let (player_id, instructed, source_id) = match event {
         ProposedEvent::Scry {
-            player_id, count, ..
-        } => (player_id, count),
+            player_id,
+            count,
+            source_id,
+            ..
+        } => (player_id, count, source_id),
         event => return ReplacementResult::Execute(event),
     };
 
@@ -183,6 +187,7 @@ fn apply_scry_after_replacement_without_draw(
         return ReplacementResult::Execute(ProposedEvent::Scry {
             player_id,
             count: instructed,
+            source_id,
             applied: HashSet::new(),
         });
     };
@@ -204,6 +209,7 @@ fn apply_scry_after_replacement_without_draw(
         return ReplacementResult::Execute(ProposedEvent::Scry {
             player_id,
             count: 0,
+            source_id,
             applied: HashSet::new(),
         });
     }
@@ -215,14 +221,20 @@ fn apply_scry_after_replacement_without_draw(
         .copied()
         .collect::<Vec<_>>();
 
-    state.set_waiting_for(WaitingFor::ScryChoice {
+    let prompt = WaitingFor::ScryChoice {
         player: player_id,
         cards,
-    });
+    };
+    if let Some(source_id) = source_id {
+        super::with_resolving_prompt_source(source_id, || state.set_waiting_for(prompt));
+    } else {
+        state.set_waiting_for(prompt);
+    }
 
     ReplacementResult::Execute(ProposedEvent::Scry {
         player_id,
         count: count as u32,
+        source_id,
         applied: HashSet::new(),
     })
 }

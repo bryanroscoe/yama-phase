@@ -2043,11 +2043,11 @@ fn decision_subject(state: &GameState) -> Option<String> {
                 .first()
                 .and_then(|candidate| known_name(state, candidate.source_id))
         }
-        // CR 608.2c: these prompts hold only the cards they move or offer, and
-        // an instruction of the spell or ability resolving asks for them (Opt's
-        // "Scry 1", Consider's "Surveil 1"), so that spell or ability names
-        // them. Asked for outside a resolution (a draw replaced in the draw
-        // step), nothing is resolving and they name nothing.
+        // CR 608.2c + CR 614.6: these prompts hold only the cards they move or
+        // offer, and the engine reports the source of the instruction or
+        // replacement effect that asked for them (Opt's "Scry 1", Consider's
+        // "Surveil 1", Archmage Ascension's replacement search during Divination
+        // or the draw step, Twists and Turns's replacement scry during an explore).
         WaitingFor::ScryChoice { .. }
         | WaitingFor::SurveilChoice { .. }
         | WaitingFor::SearchChoice { .. }
@@ -2057,10 +2057,9 @@ fn decision_subject(state: &GameState) -> Option<String> {
         | WaitingFor::ProliferateChoice { .. }
         | WaitingFor::LearnChoice { .. }
         | WaitingFor::TimeTravelChoice { .. } => {
-            return state
-                .resolving_stack_entry
-                .as_ref()
-                .and_then(|entry| resolving_source_name(state, entry.source_id))
+            return engine::game::visibility::resolution_prompt_source_name(state)
+                .map(|name| one_line(&name))
+                .filter(|name| !name.is_empty());
         }
         // Decisions this rendering gives no subject: turn structure, game
         // setup and combat declarations, choices a game rule asks for (the

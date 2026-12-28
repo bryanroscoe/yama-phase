@@ -538,6 +538,8 @@ fn compare(a: &GameState, b: &GameState, first: bool) -> Vec<RepetitionField> {
         card_back_seats: _,
         // Display data, likewise set only on a viewer's projection.
         projected_stack_source_names: _,
+        // Display data, likewise set only on a viewer's projection.
+        projected_prompt_source_name: _,
         priority_player,
         turn_decision_controller,
         turn_decision_control_timestamp,
@@ -868,6 +870,8 @@ fn compare(a: &GameState, b: &GameState, first: bool) -> Vec<RepetitionField> {
         noted_numbers_this_resolution,
         // DisplayOnly: evidence of a chosen library order affects prompt wording only.
         arranged_libraries_this_resolution: _,
+        // DisplayOnly: source of the current resolution-owned prompt affects wording only.
+        resolution_prompt_source: _,
         last_chosen_damage_source,
         all_creature_types,
         all_card_names,

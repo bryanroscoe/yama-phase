@@ -6843,6 +6843,7 @@ pub(crate) fn admit_staged_state_based_deaths(
     });
     // CR 704.3: an old combat-assignment prompt is not a replacement child.
     let previous_waiting = state.waiting_for.clone();
+    let previous_prompt_source = state.resolution_prompt_source;
     state.set_waiting_for(WaitingFor::Priority {
         player: state.active_player,
     });
@@ -6860,6 +6861,7 @@ pub(crate) fn admit_staged_state_based_deaths(
             events.truncate(event_start);
             events.extend(scoped_events);
             state.set_waiting_for(previous_waiting);
+            state.resolution_prompt_source = previous_prompt_source;
             StagedFamilyOutcome::Settled
         }
     }

@@ -6718,6 +6718,7 @@ mod tests {
                 controller: None,
                 enclosing_discard_receipt: None,
                 parked_entrants: Vec::new(),
+                ability_source: None,
             },
             ResidentDrainPolicy::Replace,
         );
@@ -6769,6 +6770,7 @@ mod tests {
                 controller: None,
                 enclosing_discard_receipt: None,
                 parked_entrants: Vec::new(),
+                ability_source: None,
             },
             ResidentDrainPolicy::Replace,
         );

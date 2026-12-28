@@ -248,10 +248,32 @@ fn authority_matrix() -> Value {
             "classification": "out_of_closure_clone",
             "clone_site_ids": [
                 "crates/engine/src/analysis/repetition_delta.rs:540:compare:destructure",
-                "crates/engine/src/game/visibility.rs:2900:filter_state_for_scope:assign"
+                "crates/engine/src/game/visibility.rs:2902:filter_state_for_scope:assign"
             ],
             "provenance_ref": "crates/engine/src/game/visibility.rs::filter_state_for_scope",
             "reason": "Display-only source names for a viewer projection's stack entries. The reachable census sites are the assignment in filter_state_for_scope, which writes the local filtered clone and returns it by value, so it never mutates canonical state, and the repetition comparator's destructure of its own clones. The two non-reachable sites in game_state.rs are compile-time totality guards that destructure the field. It is not a P0 closure mutation authority and P2 must not reroute it."
+        }));
+    matrix["fields"]
+        .as_array_mut()
+        .expect("CR733 authority matrix must contain a fields array")
+        .push(serde_json::json!({
+            "field": "resolution_prompt_source",
+            "classification": "derived",
+            "rebuild_entry": "crate::game::effects::set_waiting_for",
+            "derivability": "Records the source object and pinned incarnation of the instruction or replacement effect that opened the current resolution-owned prompt as DisplayOnly evidence. Cleared on every viewer projection and when a non-matching prompt opens."
+        }));
+    matrix["fields"]
+        .as_array_mut()
+        .expect("CR733 authority matrix must contain a fields array")
+        .push(serde_json::json!({
+            "field": "projected_prompt_source_name",
+            "classification": "out_of_closure_clone",
+            "clone_site_ids": [
+                "crates/engine/src/analysis/repetition_delta.rs:542:compare:destructure",
+                "crates/engine/src/game/visibility.rs:2904:filter_state_for_scope:assign"
+            ],
+            "provenance_ref": "crates/engine/src/game/visibility.rs::filter_state_for_scope",
+            "reason": "Display-only asking-source name for a viewer projection's resolution-owned prompt. The reachable census sites are the assignment in filter_state_for_scope, which writes the local filtered clone and returns it by value, so it never mutates canonical state, and the repetition comparator's destructure of its own clones. The two non-reachable sites in game_state.rs are compile-time totality guards that destructure the field. It is not a P0 closure mutation authority and P2 must not reroute it."
         }));
     matrix["fields"]
         .as_array_mut()

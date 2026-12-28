@@ -18080,12 +18080,14 @@ fn resolve_effect_step_with_damage_run(
     )>,
     events: &mut Vec<GameEvent>,
 ) -> Result<EffectStep, EffectError> {
-    crate::game::zones::within_instruction(
-        state,
-        events,
-        Some(crate::game::zones::InstructionNode::of(ability)),
-        |state, events| resolve_effect_node(state, ability, joined_damage, events),
-    )
+    with_resolving_prompt_source(ability.source_id, || {
+        crate::game::zones::within_instruction(
+            state,
+            events,
+            Some(crate::game::zones::InstructionNode::of(ability)),
+            |state, events| resolve_effect_node(state, ability, joined_damage, events),
+        )
+    })
 }
 
 fn resolve_effect_node(
@@ -31681,7 +31683,103 @@ fn prompt_cause(state: &mut GameState) -> RulesExecutionNodeRef {
 
 /// Sets the current prompt; an unchanged prompt is written through the applier and records
 /// nothing.
+#[derive(Clone, Copy, Debug)]
+enum PromptSourceFrame {
+    Direct(ObjectId),
+    ReplacementOverride {
+        replacement_source: ObjectId,
+        rebound_from: ObjectId,
+    },
+}
+
+thread_local! {
+    /// Lexical stack of the object whose instruction or replacement effect is
+    /// currently executing (CR 608.2c + CR 614.6). Follows the single-threaded,
+    /// RAII-unwound pattern of `POST_REPLACEMENT_DISPATCH_LIVE`.
+    static PROMPT_SOURCE_STACK: std::cell::RefCell<Vec<PromptSourceFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PromptSourceGuard;
+
+impl PromptSourceGuard {
+    fn push(frame: PromptSourceFrame) -> Self {
+        PROMPT_SOURCE_STACK.with(|stack| stack.borrow_mut().push(frame));
+        Self
+    }
+}
+
+impl Drop for PromptSourceGuard {
+    fn drop(&mut self) {
+        PROMPT_SOURCE_STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+pub(crate) fn effective_prompt_source(ability_source: ObjectId) -> ObjectId {
+    PROMPT_SOURCE_STACK.with(|stack| {
+        for frame in stack.borrow().iter().rev() {
+            if let PromptSourceFrame::ReplacementOverride {
+                replacement_source,
+                rebound_from,
+            } = *frame
+            {
+                if rebound_from == ability_source {
+                    return replacement_source;
+                }
+            }
+        }
+        ability_source
+    })
+}
+
+pub(crate) fn with_resolving_prompt_source<R>(source_id: ObjectId, f: impl FnOnce() -> R) -> R {
+    let effective = effective_prompt_source(source_id);
+    let _guard = PromptSourceGuard::push(PromptSourceFrame::Direct(effective));
+    f()
+}
+
+pub(crate) fn with_replacement_prompt_source_override<R>(
+    replacement_source: ObjectId,
+    rebound_from: ObjectId,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _guard = PromptSourceGuard::push(PromptSourceFrame::ReplacementOverride {
+        replacement_source,
+        rebound_from,
+    });
+    f()
+}
+
+fn current_resolving_prompt_source() -> Option<ObjectId> {
+    PROMPT_SOURCE_STACK.with(|stack| match stack.borrow().last().copied() {
+        Some(PromptSourceFrame::Direct(id)) => Some(id),
+        Some(PromptSourceFrame::ReplacementOverride {
+            replacement_source, ..
+        }) => Some(replacement_source),
+        None => None,
+    })
+}
+
 pub(crate) fn set_waiting_for(state: &mut GameState, next: WaitingFor) {
+    let next_prompt_source = if next.is_resolution_owned_choice() {
+        if let Some(source_id) = current_resolving_prompt_source() {
+            crate::types::display_only::DisplayOnly::new(Some(
+                crate::types::game_state::ResolutionPromptSource::capture(state, source_id),
+            ))
+        } else if state
+            .waiting_for
+            .same_resolution_owned_choice_variant(&next)
+        {
+            state.resolution_prompt_source
+        } else {
+            crate::types::display_only::DisplayOnly::default()
+        }
+    } else {
+        crate::types::display_only::DisplayOnly::default()
+    };
+    state.resolution_prompt_source = next_prompt_source;
     if position_eq(&state.waiting_for, &next) {
         let unchanged = ResolvedPromptTransition::Prompt {
             expected_old: next.clone(),

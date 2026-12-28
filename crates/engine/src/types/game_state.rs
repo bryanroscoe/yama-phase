@@ -36090,6 +36090,218 @@ pub enum ProjectedStackSourceName {
     Nameless,
 }
 
+/// CR 113.7a + CR 608.2c + CR 614.6: the source object of the instruction or
+/// replacement effect that asked for the current resolution-owned prompt,
+/// pinned to the incarnation active when the prompt opened.
+///
+/// Display-only metadata: cleared on every viewer projection (never crosses
+/// the client wire, never part of rules equality) and projected to
+/// `projected_prompt_source_name` for viewer consumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ResolutionPromptSource {
+    pub source_id: ObjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
+}
+
+impl ResolutionPromptSource {
+    pub(crate) fn capture(state: &GameState, source_id: ObjectId) -> Self {
+        Self {
+            source_id,
+            incarnation: state.objects.get(&source_id).map(|obj| obj.incarnation),
+        }
+    }
+}
+
+/// Discriminant of the nine resolution-owned prompts whose asking source is
+/// tracked on `GameState::resolution_prompt_source` (CR 608.2c + CR 614.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolutionOwnedChoiceKind {
+    Scry,
+    Surveil,
+    Search,
+    LibraryTopArrangement,
+    TopOrBottom,
+    ClashCardPlacement,
+    Proliferate,
+    Learn,
+    TimeTravel,
+}
+
+impl WaitingFor {
+    /// Exhaustive classification of the nine resolution-owned prompts whose
+    /// asking source the engine tracks explicitly so replacement-owned prompts
+    /// never inherit an unrelated `resolving_stack_entry` (CR 608.2c + CR 614.6).
+    fn resolution_owned_choice_kind(&self) -> Option<ResolutionOwnedChoiceKind> {
+        match self {
+            Self::Priority { .. } => None,
+            Self::ResolveAllConsent { .. } => None,
+            Self::ResolveAllReady { .. } => None,
+            Self::MeldPairChoice { .. } => None,
+            Self::MeldAttackTargetChoice { .. } => None,
+            Self::EntryAttackTargetChoice { .. } => None,
+            Self::EntryBlockingAttackerChoice { .. } => None,
+            Self::MulliganDecision { .. } => None,
+            Self::OpeningHandBottomCards { .. } => None,
+            Self::ManaPayment { .. } => None,
+            Self::ManaSourceSelection { .. } => None,
+            Self::AssistChoosePlayer { .. } => None,
+            Self::AssistPayment { .. } => None,
+            Self::ChooseXValue { .. } => None,
+            Self::TargetSelection { .. } => None,
+            Self::DeclareAttackers { .. } => None,
+            Self::DeclareBlockers { .. } => None,
+            Self::UntapChoice { .. } => None,
+            Self::ChooseUntapSubset { .. } => None,
+            Self::ExertChoice { .. } => None,
+            Self::EnlistChoice { .. } => None,
+            Self::GameOver { .. } => None,
+            Self::ReplacementChoice { .. } => None,
+            Self::ReplacementDecisionOrder { .. } => None,
+            Self::EntryControllerChoice { .. } => None,
+            Self::OrderTriggers { .. } => None,
+            Self::CopyTargetChoice { .. } => None,
+            Self::ExploreChoice { .. } => None,
+            Self::ReturnAsAuraTarget { .. } => None,
+            Self::ChooseTokenHost { .. } => None,
+            Self::EquipTarget { .. } => None,
+            Self::CrewVehicle { .. } => None,
+            Self::StationTarget { .. } => None,
+            Self::SaddleMount { .. } => None,
+            Self::LibraryTopArrangement { .. } => {
+                Some(ResolutionOwnedChoiceKind::LibraryTopArrangement)
+            }
+            Self::ScryChoice { .. } => Some(ResolutionOwnedChoiceKind::Scry),
+            Self::RippleRevealChoice { .. } => None,
+            Self::RippleBottomOrder { .. } => None,
+            Self::RevealUntilBottomOrder { .. } => None,
+            Self::DigBottomOrder { .. } => None,
+            Self::ArrangePlanarDeckTopChoice { .. } => None,
+            Self::RedistributeLifeTotals { .. } => None,
+            Self::CoinFlipKeepChoice { .. } => None,
+            Self::DieKeepChoice { .. } => None,
+            Self::DigChoice { .. } => None,
+            Self::DigRestSplitChoice { .. } => None,
+            Self::SurveilChoice { .. } => Some(ResolutionOwnedChoiceKind::Surveil),
+            Self::RevealChoice { .. } => None,
+            Self::SearchChoice { .. } => Some(ResolutionOwnedChoiceKind::Search),
+            Self::SearchPartitionChoice { .. } => None,
+            Self::OutsideGameChoice { .. } => None,
+            Self::ChooseFromZoneChoice { .. } => None,
+            Self::BeholdChoice { .. } => None,
+            Self::EmpowerJaceChoice { .. } => None,
+            Self::MemberOrderChoice { .. } => None,
+            Self::ChooseOneOfBranch { .. } => None,
+            Self::ConniveDiscard { .. } => None,
+            Self::DiscardChoice { .. } => None,
+            Self::HeroEventChoice { .. } => None,
+            Self::EffectZoneChoice { .. } => None,
+            Self::DrawnThisTurnTopdeckChoice { .. } => None,
+            Self::LearnChoice { .. } => Some(ResolutionOwnedChoiceKind::Learn),
+            Self::ManifestDreadChoice { .. } => None,
+            Self::TriggerTargetSelection { .. } => None,
+            Self::BetweenGamesSideboard { .. } => None,
+            Self::BetweenGamesChoosePlayDraw { .. } => None,
+            Self::ChooseStartingPlayer { .. } => None,
+            Self::ChooseDrawStepOrder { .. } => None,
+            Self::NamedChoice { .. } => None,
+            Self::OpponentGuess { .. } => None,
+            Self::SpellbookDraft { .. } => None,
+            Self::DamageSourceChoice { .. } => None,
+            Self::ModeChoice { .. } => None,
+            Self::DiscardToHandSize { .. } => None,
+            Self::OptionalCostChoice { .. } => None,
+            Self::ChooseGiftRecipient { .. } => None,
+            Self::SpliceOffer { .. } => None,
+            Self::DefilerPayment { .. } => None,
+            Self::OrderCostReductions { .. } => None,
+            Self::CastOffer { .. } => None,
+            Self::ModalFaceChoice { .. } => None,
+            Self::AlternativeCastChoice { .. } => None,
+            Self::MutateMergeChoice { .. } => None,
+            Self::CipherEncodeChoice { .. } => None,
+            Self::CastingVariantChoice { .. } => None,
+            Self::ChoosePermanentTypeSlot { .. } => None,
+            Self::MultiTargetSelection { .. } => None,
+            Self::AbilityModeChoice { .. } => None,
+            Self::OptionalEffectChoice { .. } => None,
+            Self::ResolutionOptionalPaymentChoice { .. } => None,
+            Self::PairChoice { .. } => None,
+            Self::TributeChoice { .. } => None,
+            Self::MiracleReveal { .. } => None,
+            Self::OpponentMayChoice { .. } => None,
+            Self::LoopShortcut { .. } => None,
+            Self::RespondToShortcut { .. } => None,
+            Self::PrecastCopyShortcutOffer { .. } => None,
+            Self::RespondToPrecastCopyShortcut { .. } => None,
+            Self::UnlessPayment { .. } => None,
+            Self::UnlessPaymentChooseCost { .. } => None,
+            Self::WardDiscardChoice { .. } => None,
+            Self::UnlessBlightChoice { .. } => None,
+            Self::WardSacrificeChoice { .. } => None,
+            Self::UnlessBounceChoice { .. } => None,
+            Self::ChooseRingBearer { .. } => None,
+            Self::ChooseRoomDoor { .. } => None,
+            Self::ChooseDungeon { .. } => None,
+            Self::ChooseDungeonRoom { .. } => None,
+            Self::SpecializeColor { .. } => None,
+            Self::PayCost { .. } => None,
+            Self::ActivationCostOneOfChoice { .. } => None,
+            Self::CostTypeChoice { .. } => None,
+            Self::BlightChoice { .. } => None,
+            Self::PayManaAbilityMana { .. } => None,
+            Self::ManaAbilityManaPayment { .. } => None,
+            Self::ChooseManaColor { .. } => None,
+            Self::CollectEvidenceChoice { .. } => None,
+            Self::HarmonizeTapChoice { .. } => None,
+            Self::RevealUntilKeptChoice { .. } => None,
+            Self::RepeatDecision { .. } => None,
+            Self::TopOrBottomChoice { .. } => Some(ResolutionOwnedChoiceKind::TopOrBottom),
+            Self::PopulateChoice { .. } => None,
+            Self::ClashChooseOpponent { .. } => None,
+            Self::ChooseFromZoneOpponentChooser { .. } => None,
+            Self::ChooseAnnouncingOpponent { .. } => None,
+            Self::ClashCardPlacement { .. } => Some(ResolutionOwnedChoiceKind::ClashCardPlacement),
+            Self::PhysicalContest { .. } => None,
+            Self::VoteChoice { .. } => None,
+            Self::SeparatePilesChooseOpponent { .. } => None,
+            Self::SeparatePilesPartition { .. } => None,
+            Self::SeparatePilesChoice { .. } => None,
+            Self::SecretAgendaChoice { .. } => None,
+            Self::CompanionReveal { .. } => None,
+            Self::ChooseLegend { .. } => None,
+            Self::CommanderZoneChoice { .. } => None,
+            Self::BattleProtectorChoice { .. } => None,
+            Self::ProliferateChoice { .. } => Some(ResolutionOwnedChoiceKind::Proliferate),
+            Self::TimeTravelChoice { .. } => Some(ResolutionOwnedChoiceKind::TimeTravel),
+            Self::ChooseObjectsSelection { .. } => None,
+            Self::CategoryChoice { .. } => None,
+            Self::EachPlayerCopyChosenSelection { .. } => None,
+            Self::KeepWithinTotalPowerChoice { .. } => None,
+            Self::KeepExactPermanentsChoice { .. } => None,
+            Self::CopyRetarget { .. } => None,
+            Self::AssignCombatDamage { .. } => None,
+            Self::AssignBlockerDamage { .. } => None,
+            Self::DistributeAmong { .. } => None,
+            Self::MoveCountersDistribution { .. } => None,
+            Self::RemoveCountersChoice { .. } => None,
+            Self::PayAmountChoice { .. } => None,
+            Self::RetargetChoice { .. } => None,
+            Self::CombatTaxPayment { .. } => None,
+            Self::PhyrexianPayment { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_resolution_owned_choice(&self) -> bool {
+        self.resolution_owned_choice_kind().is_some()
+    }
+
+    pub(crate) fn same_resolution_owned_choice_variant(&self, other: &Self) -> bool {
+        self.resolution_owned_choice_kind()
+            .is_some_and(|kind| Some(kind) == other.resolution_owned_choice_kind())
+    }
+}
+
 /// Engine-authored identity for a synthesized triggered ability whose display
 /// needs a fact unavailable on ordinary Oracle-defined triggers.
 ///
@@ -38290,6 +38502,11 @@ declare_game_state! {
     #[serde(skip)]
     pub(crate) projected_stack_source_names:
         DisplayOnly<Option<std::collections::BTreeMap<ObjectId, ProjectedStackSourceName>>>,
+    /// Viewer-projected asking-source display name for the current
+    /// resolution-owned prompt (CR 608.2c + CR 614.6). In-memory projection
+    /// only: never serialized and never part of rules equality.
+    #[serde(skip)]
+    pub(crate) projected_prompt_source_name: DisplayOnly<Option<ProjectedStackSourceName>>,
 
     // Shared zones
     pub battlefield: im::Vector<ObjectId>,
@@ -40401,6 +40618,13 @@ declare_game_state! {
     /// back in a chosen Dig order during this resolution. Display evidence only.
     #[serde(default, skip_serializing_if = "DisplayOnly::is_empty")]
     pub arranged_libraries_this_resolution: DisplayOnly<BTreeSet<PlayerId>>,
+
+    /// CR 608.2c + CR 614.6: source object (and pinned incarnation) of the
+    /// instruction or replacement effect that asked for the current
+    /// resolution-owned prompt. Display evidence only; cleared on every
+    /// viewer projection so it never crosses the client wire.
+    #[serde(default, skip_serializing_if = "DisplayOnly::is_none")]
+    pub(crate) resolution_prompt_source: DisplayOnly<Option<ResolutionPromptSource>>,
 
     /// CR 609.7a-b: The most recently chosen damage source and its source
     /// filter. Set by `DamageSourceChoice`, consumed by prevention/replacement
@@ -44853,6 +45077,13 @@ pub struct PostReplacementDrain {
     /// unless a retire hands it on to the drain that owns the rest of the entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked_entrants: Vec<crate::types::identifiers::ObjectIncarnationRef>,
+
+    /// CR 614.6: the object whose replacement ability produced this drain,
+    /// preserved even when `clear_post_replacement_source` clears `source` for
+    /// zone-change `SelfRef` rebinding so prompt attribution names the
+    /// replacing permanent rather than the affected object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ability_source: Option<crate::types::identifiers::ObjectId>,
 }
 
 /// CR 608.2c: where the producer tail waits for its staged population.
@@ -44988,6 +45219,7 @@ impl PostReplacementDrain {
             controller: None,
             enclosing_discard_receipt: None,
             parked_entrants: Vec::new(),
+            ability_source: None,
         }
     }
 
@@ -45006,6 +45238,7 @@ impl PostReplacementDrain {
             controller: None,
             enclosing_discard_receipt: None,
             parked_entrants: vec![entrant],
+            ability_source: None,
         }
     }
 
@@ -46238,6 +46471,25 @@ impl PendingReplacement {
     pub(crate) fn redact_terminal_spell_report(&mut self) {
         if self.terminal_spell_report().is_some() {
             self.delivery_boundary = None;
+        }
+    }
+
+    /// CR 400.2 + CR 608.2c + CR 614.6: drop `ProposedEvent::Scry.source_id`
+    /// from both the mutable proposal and its pinned delivery boundary so a
+    /// viewer projection never carries a potentially hidden scry source ID.
+    pub(crate) fn redact_scry_source_id(&mut self) {
+        if let ProposedEvent::Scry { source_id, .. } = &mut self.proposed {
+            *source_id = None;
+        }
+        if let Some(boundary) = self.delivery_boundary.as_deref_mut() {
+            match boundary {
+                ReplacementBoundary::Event(event)
+                | ReplacementBoundary::FinalSpellMove { event, .. } => {
+                    if let ProposedEvent::Scry { source_id, .. } = event {
+                        *source_id = None;
+                    }
+                }
+            }
         }
     }
 
@@ -51861,6 +52113,7 @@ impl GameState {
             replacement_quantity_overflow: None,
             active_auto_tap_row_policy: None,
             projected_stack_source_names: DisplayOnly::default(),
+            projected_prompt_source_name: DisplayOnly::default(),
             battlefield: im::Vector::new(),
             stack: im::Vector::new(),
             stack_paid_facts: HashMap::new(),
@@ -52133,6 +52386,7 @@ impl GameState {
             placed_sticker_this_resolution: None,
             noted_numbers_this_resolution: Vec::new(),
             arranged_libraries_this_resolution: Default::default(),
+            resolution_prompt_source: DisplayOnly::default(),
             last_chosen_damage_source: None,
             all_creature_types: Vec::new(),
             all_card_names: Arc::from([]),
@@ -53674,6 +53928,14 @@ impl GameState {
             .and_then(|drain| drain.controller)
     }
 
+    /// CR 614.6: the object whose replacement ability produced the resident
+    /// drain, preserved even after `clear_post_replacement_source`.
+    pub fn post_replacement_ability_source(&self) -> Option<crate::types::identifiers::ObjectId> {
+        self.active_post_replacement_drains()?
+            .resident()
+            .and_then(|drain| drain.ability_source)
+    }
+
     /// CR 615.5 + CR 609.7: the resident drain's *prevented-event* source — the
     /// damage dealer, not the shield.
     pub fn post_replacement_event_source(&self) -> Option<crate::types::identifiers::ObjectId> {
@@ -53740,6 +54002,7 @@ impl GameState {
         // pre-filter fingerprint.
         self.noted_numbers_this_resolution.hash(&mut h);
         // Exclude arranged_libraries_this_resolution (display evidence only).
+        // Exclude resolution_prompt_source (display evidence only).
         self.stack.len().hash(&mut h);
         self.objects.len().hash(&mut h);
         // im::Vector<ObjectId>: Hash, ordered.
@@ -56656,6 +56919,7 @@ impl GameState {
             replacement_quantity_overflow: _,
             active_auto_tap_row_policy: _,
             projected_stack_source_names: _,
+            projected_prompt_source_name: _,
             battlefield: _,
             stack_paid_facts: _,
             exile: _,
@@ -56884,6 +57148,7 @@ impl GameState {
             placed_sticker_this_resolution: _,
             noted_numbers_this_resolution: _,
             arranged_libraries_this_resolution: _,
+            resolution_prompt_source: _,
             last_chosen_damage_source: _,
             all_creature_types: _,
             all_card_names: _,
@@ -58049,6 +58314,7 @@ fn _gamestate_partition_is_total(s: &GameState) {
         replacement_quantity_overflow: _,
         active_auto_tap_row_policy: _,
         projected_stack_source_names: _,
+        projected_prompt_source_name: _,
         battlefield: _,
         stack: _,
         stack_paid_facts: _,
@@ -58339,6 +58605,7 @@ fn _gamestate_partition_is_total(s: &GameState) {
         placed_sticker_this_resolution: _,
         noted_numbers_this_resolution: _,
         arranged_libraries_this_resolution: _,
+        resolution_prompt_source: _,
         last_chosen_damage_source: _,
         all_creature_types: _,
         all_card_names: _,
@@ -59125,6 +59392,7 @@ impl PartialEq for GameState {
             && self.placed_sticker_this_resolution == other.placed_sticker_this_resolution
             && self.noted_numbers_this_resolution == other.noted_numbers_this_resolution
         // Exclude arranged_libraries_this_resolution (display evidence only).
+        // Exclude resolution_prompt_source (display evidence only).
             && self.last_revealed_ids == other.last_revealed_ids
             && self.private_look_ids == other.private_look_ids
             && self.private_look_player == other.private_look_player

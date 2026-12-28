@@ -801,6 +801,7 @@ fn offer_selection(state: &mut GameState, player: PlayerId) -> Result<(), Effect
         .pending_scoped_library_search
         .as_mut()
         .expect("selection advance retains pending scoped search");
+    let ability_source_id = pending.ability.source_id;
     let ScopedLibrarySearchPhase::CollectSelections {
         prepared_choices,
         current_player,
@@ -815,17 +816,19 @@ fn offer_selection(state: &mut GameState, player: PlayerId) -> Result<(), Effect
         .expect("advanced scoped choice remains prepared")
         .offered_count = Some(cards.len());
     *current_player = Some(choice.player);
-    state.set_waiting_for(WaitingFor::SearchChoice {
-        player: choice.player,
-        library_owner: choice.library_owner,
-        count: choice.count.min(cards.len()),
-        cards,
-        reveal: choice.reveal,
-        up_to: choice.up_to,
-        allows_partial_find: choice.allows_partial_find,
-        constraint: choice.constraint,
-        ordering_hint: choice.ordering_hint,
-        split: None,
+    super::with_resolving_prompt_source(ability_source_id, || {
+        state.set_waiting_for(WaitingFor::SearchChoice {
+            player: choice.player,
+            library_owner: choice.library_owner,
+            count: choice.count.min(cards.len()),
+            cards,
+            reveal: choice.reveal,
+            up_to: choice.up_to,
+            allows_partial_find: choice.allows_partial_find,
+            constraint: choice.constraint,
+            ordering_hint: choice.ordering_hint,
+            split: None,
+        });
     });
     state.priority_player = choice.player;
     Ok(())

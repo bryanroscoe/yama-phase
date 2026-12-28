@@ -101,6 +101,19 @@ pub fn rules_projection<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<
     project(value, &mut IgnoreOmissions).map(Projected::or_null)
 }
 
+/// Project one keyed entry (a struct field or map entry) under the rules
+/// projection: returns `Ok(None)` when the entry value itself is a
+/// [`DisplayOnly`] carrier so the enclosing object omits the entry, matching
+/// [`rules_projection`] on the enclosing struct or map.
+pub fn rules_projection_entry<T: Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<Option<Value>> {
+    match project(value, &mut IgnoreOmissions)? {
+        Projected::Omitted => Ok(None),
+        Projected::Kept(value) => Ok(Some(value)),
+    }
+}
+
 /// What a rules projection omitted. A [`DisplayOnly`] value is non-empty when its ordinary
 /// rules projection is not `null` (for the placement rule's `DisplayOnly<Option<T>>`, a
 /// `Some`).
@@ -1225,6 +1238,18 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<CanonicalDigest>(encoded).unwrap(),
             digest
+        );
+    }
+
+    #[test]
+    fn rules_projection_entry_omits_display_only_and_keeps_rules_values() {
+        assert_eq!(
+            rules_projection_entry(&DisplayOnly::new(Some(42u32))).unwrap(),
+            None
+        );
+        assert_eq!(
+            rules_projection_entry(&42u32).unwrap(),
+            Some(serde_json::json!(42))
         );
     }
 }

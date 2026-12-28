@@ -7936,6 +7936,225 @@ mod tests {
         }
     }
 
+    /// CR 608.2c + CR 614.6 + CR 701.23a: when Archmage Ascension replaces
+    /// Divination's draw with a library search, the replaced draw never
+    /// happens and the search prompt names Archmage Ascension rather than
+    /// Divination — both live and after a canonical save/load round-trip —
+    /// while the client-projected JSON omits `resolution_prompt_source`.
+    #[test]
+    fn a_replacement_search_during_a_spell_names_the_replacement_not_the_spell() {
+        use engine::game::scenario::GameScenario;
+        use engine::types::counter::CounterType;
+        use engine::types::game_state::GameState;
+        use engine::types::mana::ManaCost;
+
+        const ARCHMAGE_ASCENSION: &str = "At the beginning of each end step, if you drew two or more cards this turn, you may put a quest counter on this enchantment.\nAs long as this enchantment has six or more quest counters on it, if you would draw a card, you may instead search your library for a card, put that card into your hand, then shuffle.";
+        const DIVINATION: &str = "Draw two cards.";
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_card_to_library_top(PlayerId(0), "Island");
+        scenario.add_card_to_library_top(PlayerId(0), "Plains");
+        let ascension = scenario
+            .add_enchantment_from_oracle(PlayerId(0), "Archmage Ascension", ARCHMAGE_ASCENSION)
+            .id();
+        scenario.with_counter(ascension, CounterType::Generic("quest".to_string()), 6);
+        let divination = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Divination", false, DIVINATION)
+            .with_mana_cost(ManaCost::generic(0))
+            .id();
+        let mut runner = scenario.build();
+
+        runner.cast(divination).commit();
+        pass_until_prompt(&mut runner, |waiting_for| {
+            matches!(waiting_for, WaitingFor::ReplacementChoice { .. })
+        });
+        runner
+            .act(GameAction::ChooseReplacement { index: 0 })
+            .expect("accept Archmage Ascension replacement");
+        assert!(
+            matches!(runner.state().waiting_for, WaitingFor::SearchChoice { .. }),
+            "expected SearchChoice after accepting Archmage Ascension, got {:?}",
+            runner.state().waiting_for
+        );
+        let state = runner.state();
+        assert!(
+            state
+                .resolving_stack_entry
+                .as_ref()
+                .is_some_and(|entry| entry.id == divination),
+            "reach guard: Divination is still on resolving_stack_entry"
+        );
+        assert_eq!(
+            engine::game::visibility::resolution_prompt_source_name(state).as_deref(),
+            Some("Archmage Ascension")
+        );
+        let prompt = live_decision_prompt(state, PlayerId(0));
+        assert!(
+            prompt.contains("Search Choice for Archmage Ascension"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Divination"), "{prompt}");
+
+        // Canonical save/load preserves attribution; viewer wire JSON omits raw id.
+        let saved = serde_json::to_string(state).expect("canonical state serializes");
+        let reloaded: GameState =
+            serde_json::from_str(&saved).expect("canonical state deserializes");
+        let reloaded_prompt = live_decision_prompt(&reloaded, PlayerId(0));
+        assert!(
+            reloaded_prompt.contains("Search Choice for Archmage Ascension"),
+            "{reloaded_prompt}"
+        );
+        assert!(!reloaded_prompt.contains("Divination"), "{reloaded_prompt}");
+
+        let visible = filter_state_for_viewer(state, PlayerId(0));
+        assert_eq!(
+            engine::game::visibility::resolution_prompt_source_name(&visible).as_deref(),
+            Some("Archmage Ascension")
+        );
+        let visible_json = serde_json::to_value(&visible).expect("viewer projection serializes");
+        assert!(
+            visible_json.get("resolution_prompt_source").is_none(),
+            "viewer projection must omit resolution_prompt_source"
+        );
+        assert!(state.objects.contains_key(&ascension));
+    }
+
+    /// CR 608.2c + CR 614.6 + CR 701.23a: Archmage Ascension replacing the
+    /// turn's draw-step draw (with nothing on `resolving_stack_entry`) still
+    /// names Archmage Ascension on the search prompt.
+    #[test]
+    fn a_replacement_search_in_the_draw_step_names_the_replacement_source() {
+        use engine::game::scenario::GameScenario;
+        use engine::types::counter::CounterType;
+
+        const ARCHMAGE_ASCENSION: &str = "At the beginning of each end step, if you drew two or more cards this turn, you may put a quest counter on this enchantment.\nAs long as this enchantment has six or more quest counters on it, if you would draw a card, you may instead search your library for a card, put that card into your hand, then shuffle.";
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::Upkeep);
+        scenario.add_card_to_library_top(PlayerId(0), "Island");
+        scenario.add_card_to_library_top(PlayerId(0), "Plains");
+        let ascension = scenario
+            .add_enchantment_from_oracle(PlayerId(0), "Archmage Ascension", ARCHMAGE_ASCENSION)
+            .id();
+        scenario.with_counter(ascension, CounterType::Generic("quest".to_string()), 6);
+        let mut runner = scenario.build();
+
+        for _ in 0..8 {
+            match &runner.state().waiting_for {
+                WaitingFor::Priority { .. } => {
+                    runner
+                        .act(GameAction::PassPriority)
+                        .expect("advance to draw step");
+                }
+                WaitingFor::ReplacementChoice { .. } => break,
+                other => panic!("unexpected prompt before draw replacement: {other:?}"),
+            }
+        }
+        assert!(
+            matches!(
+                runner.state().waiting_for,
+                WaitingFor::ReplacementChoice { .. }
+            ),
+            "expected ReplacementChoice in draw step, got {:?}",
+            runner.state().waiting_for
+        );
+        runner
+            .act(GameAction::ChooseReplacement { index: 0 })
+            .expect("accept Archmage Ascension in draw step");
+        let state = runner.state();
+        assert!(
+            matches!(state.waiting_for, WaitingFor::SearchChoice { .. }),
+            "expected SearchChoice, got {:?}",
+            state.waiting_for
+        );
+        assert!(
+            state.resolving_stack_entry.is_none(),
+            "reach guard: no spell or ability is resolving during the draw step"
+        );
+        let prompt = live_decision_prompt(state, PlayerId(0));
+        assert!(
+            prompt.contains("Search Choice for Archmage Ascension"),
+            "{prompt}"
+        );
+    }
+
+    /// CR 608.2c + CR 614.6 + CR 701.22a + CR 701.44a: when Twists and Turns
+    /// replaces Merfolk Branchwalker's ETB explore with "you scry 1, then that
+    /// creature explores", the scry prompt names Twists and Turns rather than
+    /// Merfolk Branchwalker even though Branchwalker's trigger is resolving.
+    #[test]
+    fn a_replacement_scry_during_an_explore_names_the_replacement_not_the_trigger() {
+        use engine::game::scenario::GameScenario;
+        use engine::types::mana::ManaCost;
+
+        const TWISTS_AND_TURNS: &str = "If a creature you control would explore, instead you scry 1, then that creature explores.\nWhen this enchantment enters, target creature you control explores.\nWhen a land you control enters, if you control seven or more lands, transform this enchantment.";
+        const MERFOLK_BRANCHWALKER: &str = "When this creature enters, it explores. (Reveal the top card of your library. Put that card into your hand if it's a land. Otherwise, put a +1/+1 counter on this creature, then put the card back or put it into your graveyard.)";
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_card_to_library_top(PlayerId(0), "Forest");
+        scenario.add_card_to_library_top(PlayerId(0), "Island");
+        scenario.add_enchantment_from_oracle(PlayerId(0), "Twists and Turns", TWISTS_AND_TURNS);
+        let branchwalker = scenario
+            .add_creature_to_hand_from_oracle(
+                PlayerId(0),
+                "Merfolk Branchwalker",
+                2,
+                1,
+                MERFOLK_BRANCHWALKER,
+            )
+            .with_mana_cost(ManaCost::generic(0))
+            .id();
+        let mut runner = scenario.build();
+
+        runner.cast(branchwalker).commit();
+        for _ in 0..8 {
+            match &runner.state().waiting_for {
+                WaitingFor::Priority { .. } => {
+                    runner
+                        .act(GameAction::PassPriority)
+                        .expect("advance to scry");
+                }
+                WaitingFor::ScryChoice { .. } => break,
+                other => panic!("unexpected prompt during Branchwalker explore: {other:?}"),
+            }
+        }
+        let state = runner.state();
+        assert!(
+            matches!(state.waiting_for, WaitingFor::ScryChoice { .. }),
+            "expected ScryChoice from Twists and Turns, got {:?}",
+            state.waiting_for
+        );
+        assert!(
+            state
+                .resolving_stack_entry
+                .as_ref()
+                .is_some_and(|entry| entry.source_id == branchwalker),
+            "reach guard: Branchwalker's ETB trigger is still on resolving_stack_entry"
+        );
+        assert_eq!(
+            engine::game::visibility::resolution_prompt_source_name(state).as_deref(),
+            Some("Twists and Turns")
+        );
+        let prompt = live_decision_prompt(state, PlayerId(0));
+        let waiting_section = prompt
+            .split("--- THE GAME IS WAITING ON YOU FOR ---")
+            .nth(1)
+            .expect("waiting section")
+            .split("\n--- ")
+            .next()
+            .expect("end of waiting section");
+        assert!(
+            waiting_section.contains("Scry Choice for Twists and Turns"),
+            "{waiting_section}"
+        );
+        assert!(
+            !waiting_section.contains("Merfolk Branchwalker"),
+            "{waiting_section}"
+        );
+    }
+
     /// Willbender and Quicksilver Dagger, verbatim Oracle text.
     const WILLBENDER: &str = "Morph {1}{U} (You may cast this card face down as a 2/2 creature \
         for {3}. Turn it face up any time for its morph cost.)\n\

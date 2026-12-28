@@ -2220,6 +2220,7 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
     filtered.pending_die_roll_instruction = None;
     filtered.pending_resolution_completion = None;
     filtered.arranged_libraries_this_resolution = Default::default();
+    filtered.resolution_prompt_source = DisplayOnly::default();
     filtered.resolving_stack_outcome = None;
     filtered.return_result_frames.clear();
     filtered.active_return_result_occurrence = None;
@@ -2384,6 +2385,7 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
     } else if let Some(pending) = &mut filtered.pending_replacement {
         pending.damage_delivery_owner = None;
         pending.redact_terminal_spell_report();
+        pending.redact_scry_source_id();
     }
     if let Some(post) = &mut filtered.pending_damage_post_loss {
         post.damage_delivery_owner = None;
@@ -2899,6 +2901,11 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
     // hidden source's exit LKI.
     filtered.projected_stack_source_names =
         DisplayOnly::new(project_stack_source_names(state, &hidden_zone_change_ids));
+    filtered.projected_prompt_source_name = DisplayOnly::new(project_prompt_source_name(
+        state,
+        &hidden_zone_change_ids,
+        &hidden_identity_ids,
+    ));
     redact_hidden_identity_side_tables(
         &mut filtered,
         &hidden_zone_change_ids,
@@ -9042,6 +9049,124 @@ fn project_stack_source_names(
         })
         .collect();
     (!names.is_empty()).then_some(names)
+}
+
+/// CR 113.7a + CR 400.2 + CR 608.2c + CR 614.6: the asking-source display
+/// name for the current resolution-owned prompt. On a viewer projection,
+/// reads `projected_prompt_source_name` computed before hidden side tables
+/// were redacted; on canonical state, resolves directly with full visibility.
+pub fn resolution_prompt_source_name(state: &GameState) -> Option<String> {
+    if !state.waiting_for.is_resolution_owned_choice() {
+        return None;
+    }
+    if state.viewer_serialization.is_some() {
+        return match state.projected_prompt_source_name.get() {
+            Some(ProjectedStackSourceName::Named(name)) if !name.is_empty() => Some(name.clone()),
+            Some(ProjectedStackSourceName::Named(_))
+            | Some(ProjectedStackSourceName::Nameless)
+            | None => None,
+        };
+    }
+    let empty = HashSet::new();
+    match project_prompt_source_name(state, &empty, &empty) {
+        Some(ProjectedStackSourceName::Named(name)) if !name.is_empty() => Some(name),
+        Some(ProjectedStackSourceName::Named(_))
+        | Some(ProjectedStackSourceName::Nameless)
+        | None => None,
+    }
+}
+
+/// CR 113.7a + CR 400.2 + CR 608.2c + CR 614.6: project the asking source for
+/// the current resolution-owned prompt before `redact_hidden_identity_side_tables`
+/// removes hidden exit LKI. When `resolution_prompt_source` is absent (legacy
+/// saves), falls back to `resolving_stack_entry` only when no post-replacement
+/// drain is paused or dispatching.
+fn project_prompt_source_name(
+    state: &GameState,
+    hidden_zone_change_ids: &HashSet<ObjectId>,
+    hidden_identity_ids: &HashSet<ObjectId>,
+) -> Option<ProjectedStackSourceName> {
+    if !state.waiting_for.is_resolution_owned_choice() {
+        return None;
+    }
+    let source = if let Some(recorded) = *state.resolution_prompt_source.get() {
+        recorded
+    } else if !state.resolution_stack.has_paused_post_replacement() {
+        let entry = state.resolving_stack_entry.as_ref()?;
+        crate::types::game_state::ResolutionPromptSource {
+            source_id: entry.source_id,
+            incarnation: None,
+        }
+    } else {
+        return None;
+    };
+
+    // Case 1: matches the resolving stack entry — reuse its pinned/projected
+    // source name authority (triggered/activated/keyword-action abilities).
+    // Spells return `Unrecorded` and fall through to the object lookup below.
+    if let Some(entry) = state
+        .resolving_stack_entry
+        .as_ref()
+        .filter(|entry| entry.source_id == source.source_id)
+    {
+        match crate::game::triggers::stack_entry_pinned_source_name(state, entry, source.source_id)
+        {
+            StackSourceName::Named(name) if !name.is_empty() => {
+                return Some(ProjectedStackSourceName::Named(name.to_string()));
+            }
+            StackSourceName::Nameless => return Some(ProjectedStackSourceName::Nameless),
+            StackSourceName::Named(_) | StackSourceName::Unrecorded => {}
+        }
+    }
+
+    // Case 2: object / incarnation lookup. A departed incarnation delegates to
+    // `incarnation_display_name` (matching `projected_keyword_action_source_name`):
+    // hand/library keeps no exit LKI, battlefield exit LKI is public per
+    // CR 113.7a + CR 400.7, and `projected_prompt_source_name` carries no id.
+    let obj = state.objects.get(&source.source_id);
+    if let Some(pinned_inc) = source.incarnation {
+        if obj.is_none_or(|o| o.incarnation != pinned_inc) {
+            return match crate::game::triggers::incarnation_display_name(
+                state,
+                source.source_id,
+                pinned_inc,
+            ) {
+                StackSourceName::Named(name) => {
+                    Some(ProjectedStackSourceName::Named(name.to_string()))
+                }
+                StackSourceName::Nameless => Some(ProjectedStackSourceName::Nameless),
+                StackSourceName::Unrecorded => None,
+            };
+        }
+    }
+    if let Some(obj) = obj {
+        if crate::game::triggers::is_nameless_face_down(obj) {
+            return Some(ProjectedStackSourceName::Nameless);
+        }
+        if hidden_zone_change_ids.contains(&source.source_id)
+            || hidden_identity_ids.contains(&source.source_id)
+        {
+            return None;
+        }
+        return if !obj.name.is_empty() && obj.name != HIDDEN_CARD_NAME {
+            Some(ProjectedStackSourceName::Named(obj.name.clone()))
+        } else {
+            None
+        };
+    }
+    let lki = state.lki_cache.get(&source.source_id)?;
+    if hidden_zone_change_ids.contains(&source.source_id)
+        || hidden_identity_ids.contains(&source.source_id)
+    {
+        return None;
+    }
+    if lki.name.is_empty() {
+        Some(ProjectedStackSourceName::Nameless)
+    } else if lki.name != HIDDEN_CARD_NAME {
+        Some(ProjectedStackSourceName::Named(lki.name.clone()))
+    } else {
+        None
+    }
 }
 
 /// CR 113.7a + CR 405.1 + CR 702.6a / CR 702.122a / CR 702.171a / CR 702.184a:

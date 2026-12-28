@@ -5801,3 +5801,164 @@ fn a_paused_casts_deferred_sacrifice_names_no_granter_returned_to_hand() {
         assert_no_stack_link_to(state, viewer, silverquill);
     }
 }
+
+/// CR 400.2 + CR 608.2c + CR 614.6: viewer projections clear
+/// `resolution_prompt_source` (omitting it from serialized wire JSON) and
+/// clear `ProposedEvent::Scry.source_id` on `pending_replacement` for every
+/// viewer, including the prompted player.
+#[test]
+fn viewer_projection_clears_resolution_prompt_source_and_scry_replacement_source_id() {
+    use engine::game::visibility::resolution_prompt_source_name;
+    use engine::types::ability::{
+        AbilityDefinition, AbilityKind, Effect, QuantityExpr, ReplacementDefinition, TargetFilter,
+    };
+    use engine::types::proposed_event::ProposedEvent;
+    use engine::types::replacements::ReplacementEvent;
+
+    const ARCHMAGE_ASCENSION: &str = "At the beginning of each end step, if you drew two or more cards this turn, you may put a quest counter on this enchantment.\nAs long as this enchantment has six or more quest counters on it, if you would draw a card, you may instead search your library for a card, put that card into your hand, then shuffle.";
+    const DIVINATION: &str = "Draw two cards.";
+    const OPT: &str = "Scry 1. (Look at the top card of your library. You may put that card on the bottom.)\nDraw a card.";
+
+    // Part 1: real SearchChoice from Archmage Ascension omits resolution_prompt_source on wire
+    // while retaining the projected display name.
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_card_to_library_top(P0, "Island");
+    scenario.add_card_to_library_top(P0, "Plains");
+    let ascension = scenario
+        .add_enchantment_from_oracle(P0, "Archmage Ascension", ARCHMAGE_ASCENSION)
+        .id();
+    scenario.with_counter(ascension, CounterType::Generic("quest".to_string()), 6);
+    let divination = scenario
+        .add_spell_to_hand_from_oracle(P0, "Divination", false, DIVINATION)
+        .with_mana_cost(ManaCost::generic(0))
+        .id();
+    let mut runner = scenario.build();
+    runner.cast(divination).commit();
+    for _ in 0..8 {
+        match &runner.state().waiting_for {
+            WaitingFor::Priority { .. } => {
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            WaitingFor::ReplacementChoice { .. } => {
+                runner
+                    .act(GameAction::ChooseReplacement { index: 0 })
+                    .expect("accept Archmage Ascension");
+                break;
+            }
+            other => panic!("unexpected prompt before Archmage Ascension: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::SearchChoice { .. }
+    ));
+    for viewer in [P0, P1, SPECTATOR] {
+        let filtered = filter_state_for_viewer(runner.state(), viewer);
+        let json = serde_json::to_value(&filtered).expect("projection serializes");
+        assert!(
+            json.get("resolution_prompt_source").is_none(),
+            "{viewer:?} wire JSON must omit resolution_prompt_source"
+        );
+        assert_eq!(
+            resolution_prompt_source_name(&filtered).as_deref(),
+            Some("Archmage Ascension"),
+            "{viewer:?} receives projected prompt source name"
+        );
+    }
+
+    // Part 2: real ReplacementChoice over ProposedEvent::Scry clears source_id for every viewer,
+    // including the prompted player P0 whose pending_replacement stays populated.
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_card_to_library_top(P0, "Island");
+    let repl_source = scenario.add_creature(P0, "Scry Replacer", 1, 1).id();
+    let opt = scenario
+        .add_spell_to_hand_from_oracle(P0, "Opt", true, OPT)
+        .with_mana_cost(ManaCost::generic(0))
+        .id();
+    let mut runner = scenario.build();
+    let repl = ReplacementDefinition::new(ReplacementEvent::Scry)
+        .mode(engine::types::ability::ReplacementMode::Optional { decline: None })
+        .execute(AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::Scry {
+                count: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Controller,
+            },
+        ));
+    runner
+        .state_mut()
+        .objects
+        .get_mut(&repl_source)
+        .expect("replacer exists")
+        .replacement_definitions
+        .push(repl);
+    runner.cast(opt).commit();
+    for _ in 0..8 {
+        if matches!(
+            runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ) {
+            break;
+        }
+        runner
+            .act(GameAction::PassPriority)
+            .expect("advance to scry replacement");
+    }
+    let state = runner.state();
+    assert!(
+        matches!(
+            state.waiting_for,
+            WaitingFor::ReplacementChoice { player: P0, .. }
+        ),
+        "expected scry ReplacementChoice, got {:?}",
+        state.waiting_for
+    );
+    let raw_pending = state
+        .pending_replacement
+        .as_ref()
+        .expect("canonical pending_replacement exists");
+    assert!(
+        matches!(
+            raw_pending.proposed,
+            ProposedEvent::Scry { source_id: Some(id), .. } if id == opt
+        ),
+        "reach guard: canonical ProposedEvent::Scry carries Opt source_id, got {:?}",
+        raw_pending.proposed
+    );
+
+    let p0_view = filter_state_for_viewer(state, P0);
+    let p0_pending = p0_view
+        .pending_replacement
+        .as_ref()
+        .expect("prompted player P0 retains pending_replacement");
+    assert!(
+        matches!(
+            p0_pending.proposed,
+            ProposedEvent::Scry {
+                source_id: None,
+                ..
+            }
+        ),
+        "P0 projection must redact ProposedEvent::Scry.source_id, got {:?}",
+        p0_pending.proposed
+    );
+    assert!(
+        matches!(
+            p0_pending.delivery_boundary_event(),
+            ProposedEvent::Scry {
+                source_id: None,
+                ..
+            }
+        ),
+        "P0 delivery boundary must redact ProposedEvent::Scry.source_id"
+    );
+    for viewer in [P1, SPECTATOR] {
+        let filtered = filter_state_for_viewer(state, viewer);
+        assert!(
+            filtered.pending_replacement.is_none(),
+            "{viewer:?} must not receive pending_replacement"
+        );
+    }
+}

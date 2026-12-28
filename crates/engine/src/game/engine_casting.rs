@@ -223,6 +223,16 @@ impl CastUndoForm {
             Self::Rules => crate::types::display_only::rules_projection(value),
         }
     }
+
+    fn to_entry_value<T: serde::Serialize + ?Sized>(
+        self,
+        value: &T,
+    ) -> serde_json::Result<Option<serde_json::Value>> {
+        match self {
+            Self::Exact => serde_json::to_value(value).map(Some),
+            Self::Rules => crate::types::display_only::rules_projection_entry(value),
+        }
+    }
 }
 
 /// Whether the descriptor being written keeps a comparison list.
@@ -1442,7 +1452,9 @@ impl CastUndoEntries<'_> {
     ) -> Result<(), serde_json::Error> {
         match self.members.fate(&key) {
             EntryFate::Kept => {
-                self.inner.insert(key, self.form.to_value(value)?);
+                if let Some(projected) = self.form.to_entry_value(value)? {
+                    self.inner.insert(key, projected);
+                }
                 Ok(())
             }
             EntryFate::Omitted => Ok(()),

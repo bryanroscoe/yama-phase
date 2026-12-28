@@ -13770,7 +13770,7 @@ impl<'a> StackSourceName<'a> {
 /// hidden-card placeholder over a face-down object's `name`, so that field is
 /// not the name the object has. A face-down card in a hand or library is a
 /// hidden card, not a nameless one, and is not covered here.
-fn is_nameless_face_down(object: &GameObject) -> bool {
+pub(crate) fn is_nameless_face_down(object: &GameObject) -> bool {
     object.face_down && matches!(object.zone, Zone::Battlefield | Zone::Stack)
 }
 
