@@ -491,6 +491,12 @@ fn stack_entry_line(
 /// engine's referent classification (`stack_entry_referents`) says which, so
 /// only declared targets read "targeting". An entry that refers to nothing (a
 /// crew activation) lists nothing.
+///
+/// CR 400.7 + CR 608.2b: when the engine currency flag
+/// (`StackTargetDisplay::current`) is `false`, `stack_facts` formats the
+/// engine-supplied stale label (from the pinned incarnation's exit LKI, or
+/// `"Unknown"` when hidden/unavailable) as no longer that object instead of
+/// resolving the storage `ObjectId` through `object_label` on the live board.
 fn stack_facts(
     state: &GameState,
     entry: &StackEntry,
@@ -519,9 +525,13 @@ fn stack_facts(
             .iter()
             .map(|target| match target.target {
                 TargetRef::Player(player) => seat_label(player, viewer),
-                TargetRef::Object(id) => {
+                TargetRef::Object(id) if target.current => {
                     object_label(state, viewer, id).unwrap_or_else(|| one_line(&target.label))
                 }
+                // CR 400.7 + CR 608.2b: the pinned object left its zone, so its
+                // storage ID may now belong to a new incarnation on the board
+                // (e.g., after Cloudshift). Do not resolve it against live state.
+                TargetRef::Object(_) => stale_target_label(&target.label),
             })
             .collect();
         facts.push(format!("{relation} {}", targets.join(", ")));
@@ -549,6 +559,17 @@ fn stack_facts(
         String::new()
     } else {
         format!(" [{}]", facts.join("; "))
+    }
+}
+
+/// CR 400.7 + CR 608.2b: format the engine-supplied label for a stack referent
+/// whose currency flag is `false` as no longer that object.
+fn stale_target_label(raw_label: &str) -> String {
+    let name = one_line(raw_label);
+    if name.is_empty() {
+        "unknown (no longer that object)".to_string()
+    } else {
+        format!("{name} (no longer that object)")
     }
 }
 
@@ -1439,6 +1460,9 @@ mod tests {
     use engine::types::format::FormatConfig;
     use engine::types::identifiers::CardId;
 
+    const LIGHTNING_BOLT: &str = "Lightning Bolt deals 3 damage to any target.";
+    const SABOTAGE_STRATEGIST: &str = "Flying, vigilance\nWhenever one or more creatures attack you, those creatures get -1/-0 until end of turn.\nExhaust — {5}{U}{U}: Put three +1/+1 counters on this creature. (Activate each exhaust ability only once.)";
+
     fn rendered(state: &GameState, viewer: PlayerId) -> String {
         let visible = filter_state_for_viewer(state, viewer);
         render_board(&visible, viewer, None, &[], &GameRenderOptions::default())
@@ -2189,12 +2213,6 @@ mod tests {
         use engine::types::mana::ManaCost;
         use engine::types::phase::Phase;
 
-        const SABOTAGE_STRATEGIST: &str = "Flying, vigilance\nWhenever one or more \
-            creatures attack you, those creatures get -1/-0 until end of turn.\nExhaust — \
-            {5}{U}{U}: Put three +1/+1 counters on this creature. (Activate each exhaust \
-            ability only once.)";
-        const LIGHTNING_BOLT: &str = "Lightning Bolt deals 3 damage to any target.";
-
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
         let bears = scenario
@@ -2243,6 +2261,803 @@ mod tests {
             board.contains("Lightning Bolt (controlled by Player 0) [targeting You]"),
             "{board}"
         );
+    }
+
+    /// CR 400.7 + CR 608.2b: a blinked target or held referent returns as a new
+    /// object, so the stack prompt marks the old slot instead of naming the
+    /// live creature reusing that `ObjectId`.
+    #[test]
+    fn a_blinked_stack_target_reads_as_no_longer_that_object() {
+        use engine::game::combat::AttackTarget;
+        use engine::game::scenario::{GameRunner, GameScenario};
+        use engine::types::actions::GameAction;
+        use engine::types::game_state::WaitingFor;
+        use engine::types::mana::ManaCost;
+        use engine::types::phase::Phase;
+
+        const CLOUDSHIFT: &str =
+            "Exile target creature you control, then return that card to the battlefield under your control.";
+        const REDIRECT: &str = "You may choose new targets for target spell.";
+
+        fn pass_until_priority(runner: &mut GameRunner, player: PlayerId) {
+            for _ in 0..16 {
+                if matches!(runner.state().waiting_for, WaitingFor::Priority { player: p } if p == player)
+                {
+                    return;
+                }
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            panic!(
+                "priority never reached {player:?}: {:?}",
+                runner.state().waiting_for
+            );
+        }
+
+        fn resolve_source(runner: &mut GameRunner, source: ObjectId) {
+            for _ in 0..32 {
+                if !runner
+                    .state()
+                    .stack
+                    .iter()
+                    .any(|entry| entry.source_id == source)
+                {
+                    return;
+                }
+                runner.act(GameAction::PassPriority).expect("resolve");
+            }
+            panic!("source {source:?} never left the stack");
+        }
+
+        fn target_current(state: &GameState, viewer: PlayerId, entry: ObjectId) -> bool {
+            let visible = filter_state_for_viewer(state, viewer);
+            let views = derive_views(&visible, Some(viewer));
+            let detail = views
+                .stack_entry_details
+                .get(&entry)
+                .expect("stack entry detail");
+            assert_eq!(detail.targets.len(), 1, "expected one referent slot");
+            detail.targets[0].current
+        }
+
+        // Declared target blinked by Cloudshift, then retargeted by Redirect.
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let bears = scenario
+            .add_creature(PlayerId(1), "Grizzly Bears", 2, 2)
+            .id();
+        let bolt = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Lightning Bolt", true, LIGHTNING_BOLT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let cloudshift = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(1), "Cloudshift", true, CLOUDSHIFT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let redirect = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Redirect", true, REDIRECT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+
+        runner.cast(bolt).target_object(bears).commit();
+        let bolt_entry = runner.state().stack.back().expect("Bolt on the stack").id;
+        assert!(target_current(runner.state(), PlayerId(1), bolt_entry));
+        let before = rendered(runner.state(), PlayerId(1));
+        assert!(
+            before.contains("Lightning Bolt (controlled by Player 0) [targeting Grizzly Bears (controlled by You"),
+            "{before}"
+        );
+
+        pass_until_priority(&mut runner, PlayerId(1));
+        runner.cast(cloudshift).target_object(bears).commit();
+        resolve_source(&mut runner, cloudshift);
+
+        assert_eq!(
+            runner.state().objects[&bears].zone,
+            Zone::Battlefield,
+            "Cloudshift returned Grizzly Bears to the battlefield"
+        );
+        assert!(
+            !target_current(runner.state(), PlayerId(1), bolt_entry),
+            "Bolt's target slot must be stale after Cloudshift"
+        );
+        let p1_stale = rendered(runner.state(), PlayerId(1));
+        assert!(
+            p1_stale.contains(
+                "Lightning Bolt (controlled by Player 0) [targeting Grizzly Bears (no longer that object)]"
+            ),
+            "{p1_stale}"
+        );
+        assert!(
+            !p1_stale.contains("[targeting Grizzly Bears (controlled by"),
+            "{p1_stale}"
+        );
+        let p0_stale = rendered(runner.state(), PlayerId(0));
+        assert!(
+            p0_stale.contains(
+                "Lightning Bolt (controlled by You) [targeting Grizzly Bears (no longer that object)]"
+            ),
+            "{p0_stale}"
+        );
+        assert!(
+            !p0_stale.contains("[targeting Grizzly Bears (controlled by"),
+            "{p0_stale}"
+        );
+
+        pass_until_priority(&mut runner, PlayerId(0));
+        runner.cast(redirect).target_object(bolt_entry).commit();
+        for _ in 0..8 {
+            let action = match &runner.state().waiting_for {
+                WaitingFor::Priority { .. } => GameAction::PassPriority,
+                WaitingFor::OptionalEffectChoice { .. } => {
+                    GameAction::DecideOptionalEffect { accept: true }
+                }
+                WaitingFor::RetargetChoice { .. } => break,
+                other => panic!("unexpected Redirect prompt: {other:?}"),
+            };
+            runner
+                .act(action)
+                .expect("advance Redirect to its target choice");
+        }
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::RetargetChoice { .. }
+        ));
+        runner
+            .act(GameAction::RetargetSpell {
+                new_targets: vec![Some(TargetRef::Object(bears))],
+            })
+            .expect("Redirect can choose the returned Bears");
+
+        assert!(
+            target_current(runner.state(), PlayerId(1), bolt_entry),
+            "Bolt's target slot must be current again after Redirect"
+        );
+        let p1_retargeted = rendered(runner.state(), PlayerId(1));
+        assert!(
+            p1_retargeted.contains(
+                "Lightning Bolt (controlled by Player 0) [targeting Grizzly Bears (controlled by You"
+            ),
+            "{p1_retargeted}"
+        );
+        assert!(
+            !p1_retargeted.contains("no longer that object"),
+            "{p1_retargeted}"
+        );
+
+        // Held referent blinked by Cloudshift (Sabotage Strategist trigger).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let bears = scenario
+            .add_creature(PlayerId(0), "Grizzly Bears", 2, 2)
+            .id();
+        let strategist = {
+            let mut builder = scenario.add_creature(PlayerId(1), "Sabotage Strategist", 2, 2);
+            builder.from_oracle_text_with_keywords(
+                &["Exhaust", "Flying", "Vigilance"],
+                SABOTAGE_STRATEGIST,
+            );
+            builder.id()
+        };
+        let cloudshift = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Cloudshift", true, CLOUDSHIFT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+        runner.advance_to_combat();
+        runner
+            .declare_attackers(&[(bears, AttackTarget::Player(PlayerId(1)))])
+            .expect("Grizzly Bears attack");
+        let trigger_entry = loop {
+            if let Some(entry) = runner
+                .state()
+                .stack
+                .iter()
+                .find(|entry| entry.source_id == strategist)
+            {
+                break entry.id;
+            }
+            runner
+                .act(GameAction::PassPriority)
+                .expect("pass until the trigger is on the stack");
+        };
+        let trigger_before = rendered(runner.state(), PlayerId(1));
+        assert!(
+            trigger_before.contains("[affecting Grizzly Bears (controlled by Player 0"),
+            "{trigger_before}"
+        );
+        pass_until_priority(&mut runner, PlayerId(0));
+        runner.cast(cloudshift).target_object(bears).commit();
+        resolve_source(&mut runner, cloudshift);
+
+        assert!(
+            !target_current(runner.state(), PlayerId(1), trigger_entry),
+            "Strategist trigger's held referent must be stale after Cloudshift"
+        );
+        let trigger_stale = rendered(runner.state(), PlayerId(1));
+        assert!(
+            trigger_stale.contains("[affecting Grizzly Bears (no longer that object)]"),
+            "{trigger_stale}"
+        );
+        assert!(
+            !trigger_stale.contains("[affecting Grizzly Bears (controlled by"),
+            "{trigger_stale}"
+        );
+
+        // Empty-label fallback.
+        assert_eq!(stale_target_label(""), "unknown (no longer that object)");
+        assert_eq!(
+            stale_target_label("Grizzly Bears"),
+            "Grizzly Bears (no longer that object)"
+        );
+    }
+
+    /// CR 400.2 + CR 400.7 + CR 608.2b + CR 704.5d: a dead token, a departed
+    /// Clone copy, and a bounced creature hidden from the opponent each keep
+    /// their stale status and exit-LKI name (or `"Unknown"` when hidden) with
+    /// no raw `"Object N"` id and no reverted/live successor name.
+    #[test]
+    fn a_departed_token_copy_or_bounced_target_keeps_its_stale_label() {
+        use engine::game::scenario::{GameRunner, GameScenario};
+        use engine::types::actions::GameAction;
+        use engine::types::game_state::WaitingFor;
+        use engine::types::mana::ManaCost;
+        use engine::types::phase::Phase;
+
+        const RAISE_THE_ALARM: &str = "Create two 1/1 white Soldier creature tokens.";
+        const CLONE: &str =
+            "You may have this creature enter as a copy of any creature on the battlefield.";
+        const UNSUMMON: &str = "Return target creature to its owner's hand.";
+
+        fn pass_until_priority(runner: &mut GameRunner, player: PlayerId) {
+            for _ in 0..16 {
+                if matches!(runner.state().waiting_for, WaitingFor::Priority { player: p } if p == player)
+                {
+                    return;
+                }
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            panic!(
+                "priority never reached {player:?}: {:?}",
+                runner.state().waiting_for
+            );
+        }
+
+        fn resolve_source(runner: &mut GameRunner, source: ObjectId) {
+            for _ in 0..32 {
+                if !runner
+                    .state()
+                    .stack
+                    .iter()
+                    .any(|entry| entry.source_id == source)
+                {
+                    return;
+                }
+                runner.act(GameAction::PassPriority).expect("resolve");
+            }
+            panic!("source {source:?} never left the stack");
+        }
+
+        fn target_slot(
+            state: &GameState,
+            viewer: PlayerId,
+            entry: ObjectId,
+        ) -> engine::game::derived_views::StackTargetDisplay {
+            let visible = filter_state_for_viewer(state, viewer);
+            let views = derive_views(&visible, Some(viewer));
+            let detail = views
+                .stack_entry_details
+                .get(&entry)
+                .expect("stack entry detail");
+            assert_eq!(detail.targets.len(), 1, "expected one referent slot");
+            detail.targets[0].clone()
+        }
+
+        // Subtest A: dead token target (Raise the Alarm + two Lightning Bolts).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let alarm = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(1), "Raise the Alarm", true, RAISE_THE_ALARM)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let bolt1 = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Lightning Bolt", true, LIGHTNING_BOLT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let bolt2 = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Lightning Bolt", true, LIGHTNING_BOLT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+        pass_until_priority(&mut runner, PlayerId(1));
+        runner.cast(alarm).resolve();
+        let token = runner
+            .state()
+            .objects
+            .values()
+            .find(|obj| obj.zone == Zone::Battlefield && obj.is_token && obj.name == "Soldier")
+            .expect("Soldier token created")
+            .id;
+
+        pass_until_priority(&mut runner, PlayerId(0));
+        runner.cast(bolt1).target_object(token).commit();
+        let bolt1_entry = runner.state().stack.back().expect("Bolt 1 on stack").id;
+        pass_until_priority(&mut runner, PlayerId(0));
+        runner.cast(bolt2).target_object(token).commit();
+        resolve_source(&mut runner, bolt2);
+
+        assert!(
+            !runner.state().objects.contains_key(&token),
+            "Soldier token ceased to exist after lethal damage"
+        );
+        let slot = target_slot(runner.state(), PlayerId(1), bolt1_entry);
+        assert!(!slot.current, "dead token target must be stale");
+        assert_eq!(slot.label, "Soldier");
+        let p1_token = rendered(runner.state(), PlayerId(1));
+        assert!(
+            p1_token.contains("[targeting Soldier (no longer that object)]"),
+            "{p1_token}"
+        );
+        assert!(!p1_token.contains("Object "), "{p1_token}");
+
+        // Subtest B: departed copy target (Clone copying Grizzly Bears + two Lightning Bolts).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let bears = scenario
+            .add_creature(PlayerId(1), "Grizzly Bears", 2, 2)
+            .id();
+        let clone = scenario
+            .add_creature_to_hand_from_oracle(PlayerId(0), "Clone", 0, 0, CLONE)
+            .with_mana_cost(ManaCost::zero())
+            .with_subtypes(vec!["Shapeshifter"])
+            .id();
+        let bolt1 = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(1), "Lightning Bolt", true, LIGHTNING_BOLT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let bolt2 = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(1), "Lightning Bolt", true, LIGHTNING_BOLT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+        pass_until_priority(&mut runner, PlayerId(0));
+        let _ = runner
+            .cast(clone)
+            .replacement_choice(0)
+            .copy_target(bears)
+            .resolve();
+        assert_eq!(runner.state().objects[&clone].zone, Zone::Battlefield);
+        assert_eq!(runner.state().objects[&clone].name, "Grizzly Bears");
+
+        pass_until_priority(&mut runner, PlayerId(1));
+        runner.cast(bolt1).target_object(clone).commit();
+        let bolt1_entry = runner.state().stack.back().expect("Bolt 1 on stack").id;
+        pass_until_priority(&mut runner, PlayerId(1));
+        runner.cast(bolt2).target_object(clone).commit();
+        resolve_source(&mut runner, bolt2);
+
+        assert_eq!(runner.state().objects[&clone].zone, Zone::Graveyard);
+        assert_eq!(runner.state().objects[&clone].name, "Clone");
+        let slot = target_slot(runner.state(), PlayerId(1), bolt1_entry);
+        assert!(!slot.current, "departed copy target must be stale");
+        assert_eq!(slot.label, "Grizzly Bears");
+        let p1_copy = rendered(runner.state(), PlayerId(1));
+        assert!(
+            p1_copy.contains("[targeting Grizzly Bears (no longer that object)]"),
+            "{p1_copy}"
+        );
+        assert!(!p1_copy.contains("[targeting Clone"), "{p1_copy}");
+
+        // Subtest C: bounced target hidden from opponent (Lightning Bolt + Unsummon).
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let bears = scenario
+            .add_creature(PlayerId(1), "Grizzly Bears", 2, 2)
+            .id();
+        let bolt = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Lightning Bolt", true, LIGHTNING_BOLT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let unsummon = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(1), "Unsummon", true, UNSUMMON)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+        runner.cast(bolt).target_object(bears).commit();
+        let bolt_entry = runner.state().stack.back().expect("Bolt on stack").id;
+        pass_until_priority(&mut runner, PlayerId(1));
+        runner.cast(unsummon).target_object(bears).commit();
+        resolve_source(&mut runner, unsummon);
+
+        assert_eq!(runner.state().objects[&bears].zone, Zone::Hand);
+        let p1_slot = target_slot(runner.state(), PlayerId(1), bolt_entry);
+        assert!(!p1_slot.current);
+        assert_eq!(p1_slot.label, "Grizzly Bears");
+        let p1_bounced = rendered(runner.state(), PlayerId(1));
+        assert!(
+            p1_bounced.contains(
+                "Lightning Bolt (controlled by Player 0) [targeting Grizzly Bears (no longer that object)]"
+            ),
+            "{p1_bounced}"
+        );
+
+        let p0_slot = target_slot(runner.state(), PlayerId(0), bolt_entry);
+        assert!(
+            !p0_slot.current,
+            "redacted hidden target must be non-current"
+        );
+        assert_eq!(p0_slot.label, "Unknown");
+        let p0_bounced = rendered(runner.state(), PlayerId(0));
+        assert!(
+            p0_bounced.contains(
+                "Lightning Bolt (controlled by You) [targeting Unknown (no longer that object)]"
+            ),
+            "{p0_bounced}"
+        );
+        let stack_section = p0_bounced
+            .split("--- STACK (top resolves first) ---")
+            .nth(1)
+            .expect("stack section")
+            .split(
+                "
+--- ",
+            )
+            .next()
+            .expect("end of stack section");
+        assert!(!stack_section.contains("Grizzly Bears"), "{stack_section}");
+    }
+
+    /// CR 400.7 + CR 608.2b + CR 708.2a + CR 708.5: a face-down Willbender
+    /// targeted by Lightning Bolt and blinked face up by Cloudshift leaves a
+    /// nameless exit LKI, so the stale stack slot reads as `Unknown` rather
+    /// than leaking the returned creature's face-up name.
+    #[test]
+    fn a_blinked_face_down_target_reads_as_unknown_without_leaking_its_name() {
+        use engine::game::scenario::{GameRunner, GameScenario};
+        use engine::types::actions::GameAction;
+        use engine::types::game_state::WaitingFor;
+        use engine::types::keywords::Keyword;
+        use engine::types::mana::{ManaCost, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        const WILLBENDER: &str = "Morph {1}{U} (You may cast this card face down as a 2/2 creature for {3}. Turn it face up any time for its morph cost.)\nWhen this creature is turned face up, change the target of target spell or ability with a single target.";
+        const CLOUDSHIFT: &str =
+            "Exile target creature you control, then return that card to the battlefield under your control.";
+
+        fn pass_until_priority(runner: &mut GameRunner, player: PlayerId) {
+            for _ in 0..16 {
+                if matches!(runner.state().waiting_for, WaitingFor::Priority { player: p } if p == player)
+                {
+                    return;
+                }
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            panic!(
+                "priority never reached {player:?}: {:?}",
+                runner.state().waiting_for
+            );
+        }
+
+        fn resolve_source(runner: &mut GameRunner, source: ObjectId) {
+            for _ in 0..32 {
+                if !runner
+                    .state()
+                    .stack
+                    .iter()
+                    .any(|entry| entry.source_id == source)
+                {
+                    return;
+                }
+                runner.act(GameAction::PassPriority).expect("resolve");
+            }
+            panic!("source {source:?} never left the stack");
+        }
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..3 {
+            scenario.add_land_from_oracle(PlayerId(0), "Island", "{T}: Add {U}.");
+        }
+        let willbender = scenario
+            .add_creature_to_hand_from_oracle(PlayerId(0), "Willbender", 1, 2, WILLBENDER)
+            .with_keyword(Keyword::Morph(engine::types::keywords::MorphCost::Mana(
+                ManaCost::Cost {
+                    shards: vec![ManaCostShard::Blue],
+                    generic: 1,
+                },
+            )))
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 1,
+            })
+            .id();
+        let bolt = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(1), "Lightning Bolt", true, LIGHTNING_BOLT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let cloudshift = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Cloudshift", true, CLOUDSHIFT)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+
+        let willbender_cid = runner.state().objects[&willbender].card_id;
+        runner
+            .act(GameAction::PlayFaceDown {
+                object_id: willbender,
+                card_id: willbender_cid,
+            })
+            .expect("cast Willbender face down via morph");
+        resolve_source(&mut runner, willbender);
+        assert_eq!(runner.state().objects[&willbender].zone, Zone::Battlefield);
+        assert!(
+            runner.state().objects[&willbender].face_down,
+            "Willbender must enter face down"
+        );
+
+        pass_until_priority(&mut runner, PlayerId(1));
+        runner.cast(bolt).target_object(willbender).commit();
+        let bolt_entry = runner.state().stack.back().expect("Bolt on stack").id;
+        pass_until_priority(&mut runner, PlayerId(0));
+        runner.cast(cloudshift).target_object(willbender).commit();
+        resolve_source(&mut runner, cloudshift);
+
+        assert_eq!(runner.state().objects[&willbender].zone, Zone::Battlefield);
+        assert!(
+            !runner.state().objects[&willbender].face_down,
+            "Cloudshift must return Willbender face up"
+        );
+        for viewer in [PlayerId(0), PlayerId(1)] {
+            let visible = filter_state_for_viewer(runner.state(), viewer);
+            let views = derive_views(&visible, Some(viewer));
+            let detail = views
+                .stack_entry_details
+                .get(&bolt_entry)
+                .expect("Bolt stack entry detail");
+            assert_eq!(detail.targets.len(), 1);
+            assert!(
+                !detail.targets[0].current,
+                "blinked face-down target must be stale for {viewer:?}"
+            );
+            assert_eq!(
+                detail.targets[0].label, "Unknown",
+                "nameless exit LKI must not leak face-up Willbender to {viewer:?}"
+            );
+            let board = rendered(runner.state(), viewer);
+            let stack_section = board
+                .split("--- STACK (top resolves first) ---")
+                .nth(1)
+                .expect("stack section")
+                .split("\n--- ")
+                .next()
+                .expect("end of stack section");
+            assert!(
+                stack_section.contains("[targeting Unknown (no longer that object)]"),
+                "{viewer:?}: {stack_section}"
+            );
+            assert!(
+                !stack_section.contains("Willbender"),
+                "{viewer:?}: {stack_section}"
+            );
+        }
+    }
+
+    /// CR 400.2: a live held referent that began in a hidden zone (Volatile
+    /// Rift triggering on a creature drawn into its owner's hand) stays
+    /// current in the opponent's projection — redaction must not report it as
+    /// `"no longer that object"`.
+    #[test]
+    fn a_redacted_live_held_referent_stays_neutral_and_does_not_claim_departure() {
+        use engine::game::scenario::GameScenario;
+        use engine::types::actions::GameAction;
+        use engine::types::mana::ManaCost;
+        use engine::types::phase::Phase;
+
+        const VOLATILE_RIFT: &str = "Vivid \u{2014} Whenever a creature card is put into your hand from your library, it perpetually gets +X/+0, where X is the number of colors among permanents you control.";
+        const DEMONIC_TUTOR: &str =
+            "Search your library for a card, put that card into your hand, then shuffle.";
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let rift = scenario
+            .add_enchantment_from_oracle(PlayerId(0), "Volatile Rift", VOLATILE_RIFT)
+            .id();
+        let bears = scenario
+            .add_creature_to_library_top(PlayerId(0), "Grizzly Bears", 2, 2)
+            .id();
+        let tutor = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Demonic Tutor", false, DEMONIC_TUTOR)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+
+        runner.cast(tutor).commit();
+        for _ in 0..16 {
+            match &runner.state().waiting_for {
+                engine::types::game_state::WaitingFor::Priority { .. } => {
+                    runner.act(GameAction::PassPriority).expect("pass priority");
+                }
+                engine::types::game_state::WaitingFor::SearchChoice { .. } => {
+                    runner
+                        .act(GameAction::SelectCards { cards: vec![bears] })
+                        .expect("choose Grizzly Bears");
+                    break;
+                }
+                other => panic!("unexpected prompt while tutoring: {other:?}"),
+            }
+        }
+        assert_eq!(runner.state().objects[&bears].zone, Zone::Hand);
+        let trigger_entry = runner
+            .state()
+            .stack
+            .iter()
+            .find(|entry| entry.source_id == rift)
+            .expect("Volatile Rift trigger on the stack")
+            .id;
+
+        let owner_visible = filter_state_for_viewer(runner.state(), PlayerId(0));
+        let owner_views = derive_views(&owner_visible, Some(PlayerId(0)));
+        let owner_slot = &owner_views.stack_entry_details[&trigger_entry].targets[0];
+        assert!(owner_slot.current);
+        assert_eq!(owner_slot.label, "Grizzly Bears");
+        let owner_board = rendered(runner.state(), PlayerId(0));
+        assert!(
+            owner_board.contains("[affecting Grizzly Bears"),
+            "{owner_board}"
+        );
+        assert!(
+            !owner_board.contains("no longer that object"),
+            "{owner_board}"
+        );
+
+        let opp_visible = filter_state_for_viewer(runner.state(), PlayerId(1));
+        let opp_views = derive_views(&opp_visible, Some(PlayerId(1)));
+        let opp_slot = &opp_views.stack_entry_details[&trigger_entry].targets[0];
+        assert_eq!(
+            opp_slot.target,
+            engine::types::ability::TargetRef::Object(ObjectId(0))
+        );
+        assert!(
+            opp_slot.current,
+            "redacted live held referent must not be reported non-current"
+        );
+        assert_eq!(opp_slot.label, "Unknown");
+        let opp_board = rendered(runner.state(), PlayerId(1));
+        let opp_stack = opp_board
+            .split("--- STACK (top resolves first) ---")
+            .nth(1)
+            .expect("stack section")
+            .split("\n--- ")
+            .next()
+            .expect("end of stack section");
+        assert!(opp_stack.contains("[affecting Unknown]"), "{opp_stack}");
+        assert!(!opp_stack.contains("no longer that object"), "{opp_stack}");
+        assert!(!opp_stack.contains("Grizzly Bears"), "{opp_stack}");
+    }
+
+    /// CR 400.2 + CR 400.7: when Unsummon bounces Sabotage Strategist's
+    /// attacking held referent, the owner sees it as stale with its exit-LKI
+    /// name while the opponent sees `[affecting Unknown]` neutrally with no
+    /// hidden-card name leak.
+    #[test]
+    fn a_bounced_held_referent_stays_stale_for_owner_and_neutral_for_opponent() {
+        use engine::game::combat::AttackTarget;
+        use engine::game::scenario::{GameRunner, GameScenario};
+        use engine::types::actions::GameAction;
+        use engine::types::game_state::WaitingFor;
+        use engine::types::mana::ManaCost;
+        use engine::types::phase::Phase;
+
+        const UNSUMMON: &str = "Return target creature to its owner's hand.";
+
+        fn pass_until_priority(runner: &mut GameRunner, player: PlayerId) {
+            for _ in 0..16 {
+                if matches!(runner.state().waiting_for, WaitingFor::Priority { player: p } if p == player)
+                {
+                    return;
+                }
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            panic!(
+                "priority never reached {player:?}: {:?}",
+                runner.state().waiting_for
+            );
+        }
+
+        fn resolve_source(runner: &mut GameRunner, source: ObjectId) {
+            for _ in 0..32 {
+                if !runner
+                    .state()
+                    .stack
+                    .iter()
+                    .any(|entry| entry.source_id == source)
+                {
+                    return;
+                }
+                runner.act(GameAction::PassPriority).expect("resolve");
+            }
+            panic!("source {source:?} never left the stack");
+        }
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let bears = scenario
+            .add_creature(PlayerId(1), "Grizzly Bears", 2, 2)
+            .id();
+        let strategist = {
+            let mut builder = scenario.add_creature(PlayerId(0), "Sabotage Strategist", 2, 2);
+            builder.from_oracle_text_with_keywords(
+                &["Exhaust", "Flying", "Vigilance"],
+                SABOTAGE_STRATEGIST,
+            );
+            builder.id()
+        };
+        let unsummon = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(1), "Unsummon", true, UNSUMMON)
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+        runner.state_mut().active_player = PlayerId(1);
+        runner.state_mut().priority_player = PlayerId(1);
+        runner.state_mut().waiting_for = WaitingFor::Priority {
+            player: PlayerId(1),
+        };
+        runner.advance_to_combat();
+        runner
+            .declare_attackers(&[(bears, AttackTarget::Player(PlayerId(0)))])
+            .expect("Grizzly Bears attack");
+        let trigger_entry = loop {
+            if let Some(entry) = runner
+                .state()
+                .stack
+                .iter()
+                .find(|entry| entry.source_id == strategist)
+            {
+                break entry.id;
+            }
+            runner
+                .act(GameAction::PassPriority)
+                .expect("pass until Strategist trigger is on the stack");
+        };
+        pass_until_priority(&mut runner, PlayerId(1));
+        runner.cast(unsummon).target_object(bears).commit();
+        resolve_source(&mut runner, unsummon);
+        assert_eq!(runner.state().objects[&bears].zone, Zone::Hand);
+
+        let owner_visible = filter_state_for_viewer(runner.state(), PlayerId(1));
+        let owner_views = derive_views(&owner_visible, Some(PlayerId(1)));
+        let owner_slot = &owner_views.stack_entry_details[&trigger_entry].targets[0];
+        assert!(!owner_slot.current);
+        assert_eq!(owner_slot.label, "Grizzly Bears");
+        let owner_board = rendered(runner.state(), PlayerId(1));
+        assert!(
+            owner_board.contains("[affecting Grizzly Bears (no longer that object)]"),
+            "{owner_board}"
+        );
+
+        let opp_visible = filter_state_for_viewer(runner.state(), PlayerId(0));
+        let opp_views = derive_views(&opp_visible, Some(PlayerId(0)));
+        let opp_slot = &opp_views.stack_entry_details[&trigger_entry].targets[0];
+        assert_eq!(
+            opp_slot.target,
+            engine::types::ability::TargetRef::Object(ObjectId(0))
+        );
+        assert!(
+            opp_slot.current,
+            "redacted held referent must stay neutral for the opponent"
+        );
+        assert_eq!(opp_slot.label, "Unknown");
+        let opp_board = rendered(runner.state(), PlayerId(0));
+        let opp_stack = opp_board
+            .split("--- STACK (top resolves first) ---")
+            .nth(1)
+            .expect("stack section")
+            .split("\n--- ")
+            .next()
+            .expect("end of stack section");
+        assert!(opp_stack.contains("[affecting Unknown]"), "{opp_stack}");
+        assert!(!opp_stack.contains("no longer that object"), "{opp_stack}");
+        assert!(!opp_stack.contains("Grizzly Bears"), "{opp_stack}");
     }
 
     /// What a stack entry has locked in reads beside it: its chosen modes,

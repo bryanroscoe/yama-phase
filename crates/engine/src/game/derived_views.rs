@@ -46,10 +46,10 @@ use crate::game::topology::{self, Side};
 use crate::game::triggers::StackSourceName;
 use crate::game::turn_control::DecisionBinding;
 use crate::types::ability::{
-    keyed_target_pin_is_current, AbilityCost, AbilityDefinition, AbilityKind, AbilityProvenance,
-    AbilityTag, ActivationRestriction, CharacteristicSetRef, ContinuousModification,
-    CounterCostSelection, Duration, Effect, GameRestriction, KeywordAction, ProhibitedActivity,
-    RestrictionPlayerScope, TargetFilter, TargetRef,
+    AbilityCost, AbilityDefinition, AbilityKind, AbilityProvenance, AbilityTag,
+    ActivationRestriction, CharacteristicSetRef, ContinuousModification, CounterCostSelection,
+    Duration, Effect, GameRestriction, KeywordAction, ProhibitedActivity, RestrictionPlayerScope,
+    TargetFilter, TargetRef,
 };
 use crate::types::actions::GameAction;
 use crate::types::attribution::EffectRef;
@@ -103,7 +103,8 @@ pub struct StackTargetDisplay {
     /// CR 400.7 + CR 608.2b: whether this slot still names the pinned object.
     /// Uses the positional announcement pin for a declared target, or the
     /// keyed referent pin for an undeclared one. This is not a resolution-legality
-    /// check. Player and unpinned targets stay current.
+    /// check. A declared target redacted to `ObjectId(0)` is marked non-current;
+    /// player targets and other unpinned slots stay current.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub current: bool,
 }
@@ -5397,6 +5398,70 @@ pub fn stack_entry_referents(state: &GameState, entry: &StackEntry) -> Option<St
     }
 }
 
+/// CR 115.9b + CR 400.2 + CR 400.7 + CR 608.2b: each declared target (or held
+/// referent when none was declared) paired with its announcement/keyed pin and
+/// whether that slot still names the live object. Only a redacted declared
+/// target (`ObjectId(0)`) is reported non-current (CR 115.1: declared targets
+/// originate in public zones); a redacted undeclared held referent stays
+/// current because held referents can originate in hidden zones. Shared by
+/// `stack_entry_target_currency` and `stack_entry_targets` so currency and
+/// stale exit-LKI labels stay aligned.
+fn stack_entry_target_slots(
+    state: &GameState,
+    entry: &StackEntry,
+) -> Vec<(TargetRef, Option<ObjectIncarnationRef>, bool)> {
+    let declared = match &entry.kind {
+        StackEntryKind::KeywordAction { action } => action.declared_target_entries(),
+        StackEntryKind::Spell { .. }
+        | StackEntryKind::ActivatedAbility { .. }
+        | StackEntryKind::TriggeredAbility { .. }
+        | StackEntryKind::CombatDamage { .. } => {
+            let Some(ability) = effective_stack_ability(state, entry).ability else {
+                return Vec::new();
+            };
+            let declared = declared_target_entries_in_chain(ability);
+            if declared.is_empty() {
+                return map_targets_in_chain(ability, |node, target| {
+                    let (pin, current) = match target {
+                        // CR 400.2: viewer projection replaces a hidden referent with
+                        // ObjectId(0) and drops its pin so no hidden incarnation leaks.
+                        // Held referents can start in hidden zones, so redaction alone
+                        // does not mean the object departed.
+                        TargetRef::Object(ObjectId(0)) => (None, true),
+                        TargetRef::Object(id) => {
+                            let pin = node
+                                .target_incarnations
+                                .iter()
+                                .find(|pin| pin.object_id == *id)
+                                .copied();
+                            let current = pin.is_none_or(|pin| pin.is_current(state));
+                            (pin, current)
+                        }
+                        TargetRef::Player(_) => (None, true),
+                    };
+                    (target.clone(), pin, current)
+                });
+            }
+            declared
+        }
+    };
+    declared
+        .into_iter()
+        .map(|entry| {
+            // CR 400.2 + CR 400.7 + CR 608.2b: a redacted hidden target
+            // (`ObjectId(0)`) is not a live visible object; any other target
+            // whose announced incarnation is no longer the live object names a
+            // new object; player and unpinned non-zero targets are current.
+            let current = match entry.target {
+                TargetRef::Player(_) => true,
+                TargetRef::Object(ObjectId(0)) => false,
+                TargetRef::Object(_) => entry.pin.is_none_or(|pin| pin.is_current(state)),
+            };
+            (entry.target, entry.pin, current)
+        })
+        .collect()
+}
+
 /// CR 115.9b + CR 400.7 + CR 608.2b: each declared target of a stack entry,
 /// paired with whether its positional announcement pin still names the live
 /// object. For an object target, this uses the same announcement-pin check as
@@ -5412,51 +5477,72 @@ pub(crate) fn stack_entry_target_currency(
     state: &GameState,
     entry: &StackEntry,
 ) -> Vec<(TargetRef, bool)> {
-    let declared = match &entry.kind {
-        StackEntryKind::KeywordAction { action } => action.declared_target_entries(),
-        StackEntryKind::Spell { .. }
-        | StackEntryKind::ActivatedAbility { .. }
-        | StackEntryKind::TriggeredAbility { .. }
-        | StackEntryKind::CombatDamage { .. } => {
-            let Some(ability) = effective_stack_ability(state, entry).ability else {
-                return Vec::new();
-            };
-            let declared = declared_target_entries_in_chain(ability);
-            if declared.is_empty() {
-                return map_targets_in_chain(ability, |node, target| {
-                    let current = match target {
-                        TargetRef::Object(id) => {
-                            keyed_target_pin_is_current(&node.target_incarnations, *id, state)
-                        }
-                        TargetRef::Player(_) => true,
-                    };
-                    (target.clone(), current)
-                });
-            }
-            declared
-        }
-    };
-    declared
+    stack_entry_target_slots(state, entry)
         .into_iter()
-        .map(|entry| {
-            // CR 400.7 + CR 608.2b: a target whose announced incarnation is no
-            // longer the live object names a new object; player and unpinned
-            // targets are current.
-            let current = entry.pin.is_none_or(|pin| pin.is_current(state));
-            (entry.target, current)
-        })
+        .map(|(target, _, current)| (target, current))
         .collect()
 }
 
 fn stack_entry_targets(state: &GameState, entry: &StackEntry) -> Vec<StackTargetDisplay> {
-    stack_entry_target_currency(state, entry)
+    stack_entry_target_slots(state, entry)
         .into_iter()
-        .map(|(target, current)| StackTargetDisplay {
-            label: target_label(state, &target),
+        .map(|(target, pin, current)| StackTargetDisplay {
+            label: if current {
+                target_label(state, &target)
+            } else {
+                stale_target_display_label(state, &target, pin)
+            },
             target,
             current,
         })
         .collect()
+}
+
+/// CR 400.7 + CR 608.2b: name a non-current stack referent from the pinned
+/// incarnation's exit LKI (`lki_by_incarnation`) so a dead token does not
+/// degrade to `"Object N"` and a departed or blinked copy keeps the name it
+/// had when targeted rather than its reverted or successor name. Falls back
+/// to `"Unknown"` for redacted hidden cards (`ObjectId(0)`), nameless
+/// face-down departures (CR 708.2a), or objects with no remaining record.
+fn stale_target_display_label(
+    state: &GameState,
+    target: &TargetRef,
+    pin: Option<ObjectIncarnationRef>,
+) -> String {
+    let TargetRef::Object(object_id) = target else {
+        return target_label(state, target);
+    };
+    if *object_id == ObjectId(0) {
+        return "Unknown".to_string();
+    }
+    if let Some(pin) = pin.filter(|pin| pin.object_id != ObjectId(0)) {
+        if let Some(lki) =
+            super::filter::exit_lki_for_incarnation(state, pin.object_id, pin.incarnation)
+        {
+            return if lki.name.is_empty() {
+                "Unknown".to_string()
+            } else {
+                lki.name.clone()
+            };
+        }
+    }
+    if let Some(lki) = super::filter::legacy_lki_for_unversioned_object(state, *object_id) {
+        return if lki.name.is_empty() {
+            "Unknown".to_string()
+        } else {
+            lki.name.clone()
+        };
+    }
+    // Fallback when no exit LKI was retained for the departed incarnation
+    // (e.g., a synthetic state or a zone change that bypassed LKI capture):
+    // use the live object's public name if available. Never expose hidden
+    // placeholders or raw `"Object N"` ids.
+    if let Some(obj) = state.objects.get(object_id) {
+        if !obj.name.is_empty() && obj.name != super::visibility::HIDDEN_CARD_NAME {
+            return obj.name.clone();
+        }
+    }
+    "Unknown".to_string()
 }
 
 fn target_label(state: &GameState, target: &TargetRef) -> String {
