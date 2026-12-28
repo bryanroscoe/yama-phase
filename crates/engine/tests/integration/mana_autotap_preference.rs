@@ -403,6 +403,53 @@ fn autotap_leaves_mana_for_a_signet_activation_cost_that_pays_colored_mana() {
     outcome.assert_life_delta(P0, -2);
 }
 
+/// CR 605.3a + CR 601.2g: Azorius Signet and any two basics pay `{1}{W}{U}`: one
+/// basic pays the Signet's `{1}`, and its `{W}{U}` and the other basic pay the
+/// spell, whichever colours the basics make and whichever permanent came first.
+#[test]
+fn autotap_pays_with_a_signet_and_any_two_basics() {
+    use ManaColor::{Blue, Green, White};
+    let mut unpaid = Vec::new();
+    for basics in [
+        [Green, Green],
+        [White, Blue],
+        [Blue, White],
+        [White, White],
+        [Blue, Blue],
+        [White, Green],
+        [Green, White],
+        [Blue, Green],
+        [Green, Blue],
+    ] {
+        for signet_first in [false, true] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            let add_signet = |scenario: &mut GameScenario| {
+                scenario.add_artifact_from_oracle(P0, "Azorius Signet", AZORIUS_SIGNET_ORACLE);
+            };
+            if signet_first {
+                add_signet(&mut scenario);
+            }
+            for color in basics {
+                scenario.add_basic_land(P0, color);
+            }
+            if !signet_first {
+                add_signet(&mut scenario);
+            }
+            let mage = reflector_mage_in_hand(&mut scenario);
+            let paid = scenario
+                .build()
+                .cast(mage)
+                .try_resolve()
+                .is_ok_and(|outcome| outcome.state().objects[&mage].zone == Zone::Battlefield);
+            if !paid {
+                unpaid.push((basics, signet_first));
+            }
+        }
+    }
+    assert!(unpaid.is_empty(), "auto-pay fails with {unpaid:?}");
+}
+
 /// Two Forests fund a `{1}{W}{U}` spell with the Signet: one pays the Signet's
 /// `{1}`, the other the spell's. Ancient Tomb is not needed.
 #[test]
