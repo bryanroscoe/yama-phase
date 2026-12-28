@@ -20,12 +20,17 @@
 //!   it enchants: CR 303.4a, CR 613.1b), and one that names no target: destroy,
 //!   exile, bounce, damage or take all of a kind (CR 701.8a, CR 406.1,
 //!   CR 120.3), or the seat sacrificing one of a kind, alone or as one of each
-//!   player or each opponent (CR 701.21a); or
+//!   player or each opponent (CR 701.21a). It covers the opponents' -X/-X
+//!   effects, Auras among them, and -1/-1 counters too, aimed or on all of a
+//!   kind, once together
+//!   they would kill a creature of the combo: its toughness brought to 0 or
+//!   less (CR 704.5f), or to the damage already marked on it (CR 704.5g); or
 //! - the seat loses without it ([`combat_or_stack_threatens_loss`]): the
 //!   opponents' spells and abilities on the stack and the creatures attacking
 //!   the seat, together, would cost it its life (CR 120.3a, CR 119.3,
 //!   CR 510.1a, CR 104.3b), with an amount only resolution decides (an X not
-//!   yet chosen) taken as lethal; poison it out (CR 702.90b, CR 104.3d) or deal
+//!   yet chosen) taken as lethal; poison it out (CR 120.3b, CR 120.3g,
+//!   CR 104.3d) or deal
 //!   it lethal commander damage (CR 903.10a); or one makes the seat lose the
 //!   game (CR 104.3e) or an opponent win it (CR 104.2b, CR 104.1).
 //!
@@ -38,20 +43,25 @@
 //! A seat with no complete combo, and every seat without a catalog, decides as
 //! it did without this policy.
 
+use std::borrow::Cow;
+
+use engine::game::combat_damage::forecast_defender_damage;
 use engine::game::commander::commander_lethal_headroom;
+use engine::game::effects::pump::{pt_change, pump_all_affected_objects};
 use engine::game::effects::stack_reach::stack_entry_node_reach;
 use engine::game::effects::{matches_player_scope, resolve_player_for_context_ref};
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
+use engine::game::lethal_damage::is_destroyed_by_lethal_damage;
 use engine::game::players::poison_loss_measure;
-use engine::game::quantity::resolve_quantity_with_targets;
+use engine::game::quantity::{resolve_quantity, resolve_quantity_with_targets};
 use engine::types::ability::{
-    AbilityKind, ContinuousModification, ControllerRef, Effect, PreventionScope, QuantityExpr,
-    ResolvedAbility, TargetFilter, TargetRef, TypeFilter,
+    AbilityKind, ContinuousModification, ControllerRef, Effect, FilterProp, PreventionScope,
+    PtValue, QuantityExpr, ResolvedAbility, TargetFilter, TargetRef, TypeFilter,
 };
 use engine::types::attack_target::AttackTarget;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::GameState;
+use engine::types::game_state::{GameState, StackEntry, StackEntryKind};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
 use engine::types::player::{Player, PlayerId};
@@ -63,7 +73,7 @@ use crate::features::DeckFeatures;
 use super::context::{collect_resolved_abilities, PolicyContext};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::self_protection_classify::is_self_protection_effect;
-use super::stack_awareness::{nodes_acting_on, removes_or_damages};
+use super::stack_awareness::{judged_reaches, nodes_acting_on, removes_or_damages};
 
 pub struct ComboProtectionReservePolicy;
 
@@ -200,9 +210,9 @@ fn at_instant_speed(object: &GameObject) -> bool {
 }
 
 /// Whether an opponent's spell or ability on the stack would counter, destroy,
-/// exile, bounce, sacrifice or damage one of `cards`: a permanent `player`
-/// controls, or a spell or ability of `player`'s on the stack (by its source's
-/// name). CR 701.6a, CR 701.8a, CR 120.3.
+/// exile, bounce, sacrifice, damage or shrink to death one of `cards`: a
+/// permanent `player` controls, or a spell or ability of `player`'s on the stack
+/// (by its source's name). CR 701.6a, CR 701.8a, CR 120.3, CR 704.5f.
 fn combo_card_threatened(state: &GameState, player: PlayerId, cards: &[&str]) -> bool {
     let named = |object: &GameObject| {
         cards
@@ -233,6 +243,7 @@ fn combo_card_threatened(state: &GameState, player: PlayerId, cards: &[&str]) ->
             .iter()
             .filter(|entry| entry.controller != player)
             .any(|entry| takes_control_of_any(state, entry, &permanents))
+        || shrinks_any_to_death(state, player, &permanents)
     {
         return true;
     }
@@ -248,25 +259,215 @@ fn combo_card_threatened(state: &GameState, player: PlayerId, cards: &[&str]) ->
             .any(|node| sweeps_any(state, node, player, &permanents))
 }
 
+/// Whether the opponents' spells and abilities on the stack, together, would
+/// take enough toughness from a creature among `permanents`, which `player`
+/// controls, to kill it: down to 0 or less (CR 704.5f), or to no more than the
+/// damage marked on it (CR 704.5g). An X not yet chosen is taken as enough.
+fn shrinks_any_to_death(state: &GameState, player: PlayerId, permanents: &[ObjectId]) -> bool {
+    if permanents.is_empty() {
+        return false;
+    }
+    let shrinks: Vec<Shrink<'_>> = state
+        .stack
+        .iter()
+        .filter(|entry| entry.controller != player)
+        .flat_map(|entry| {
+            let announced_x = entry.ability().and_then(|root| root.chosen_x);
+            judged_reaches(state, entry, may_shrink)
+                .into_iter()
+                .filter(|reach| !reach.ruled_out)
+                .map(move |reach| Shrink {
+                    node: with_announced_x(reach.node, announced_x),
+                    acted_on: reach.acted_on,
+                })
+        })
+        .collect();
+    let auras: Vec<(ObjectId, i32)> = state
+        .stack
+        .iter()
+        .filter(|entry| entry.controller != player)
+        .flat_map(|entry| aura_shrinks(state, entry))
+        .collect();
+    if shrinks.is_empty() && auras.is_empty() {
+        return false;
+    }
+    permanents
+        .iter()
+        .filter_map(|id| state.objects.get(id))
+        .filter(|object| object.card_types.core_types.contains(&CoreType::Creature))
+        .any(|creature| {
+            let enchanted = auras
+                .iter()
+                .filter(|(id, _)| *id == creature.id)
+                .map(|(_, taken)| Some(*taken));
+            let taken = shrinks
+                .iter()
+                .map(|shrink| shrink.toughness_taken(state, creature.id))
+                .chain(enchanted)
+                .try_fold(0i32, |sum, taken| Some(sum.saturating_add(taken?)));
+            let left = match (creature.toughness, taken) {
+                (Some(toughness), Some(taken)) if taken > 0 => toughness.saturating_sub(taken),
+                (_, None) => return true,
+                _ => return false,
+            };
+            let mut shrunk = creature.clone();
+            shrunk.toughness = Some(left);
+            left <= 0
+                || is_destroyed_by_lethal_damage(state, &shrunk, creature.damage_marked, false, &[])
+        })
+}
+
+/// The creatures `entry`, when it is an Aura spell, will enchant, which it
+/// targets as it is cast (CR 303.4a), each with the toughness the Aura's own
+/// "enchanted creature gets -N/-N" will take from it (CR 613.4c).
+fn aura_shrinks(state: &GameState, entry: &StackEntry) -> Vec<(ObjectId, i32)> {
+    let aura = state
+        .objects
+        .get(&entry.source_id)
+        .filter(|source| is_aura(source) && matches!(entry.kind, StackEntryKind::Spell { .. }));
+    let (Some(aura), Some(root)) = (aura, entry.ability()) else {
+        return Vec::new();
+    };
+    let change: i32 = aura
+        .static_definitions
+        .iter_unchecked()
+        .filter(|definition| {
+            definition.condition.is_none()
+                && matches!(
+                    &definition.affected,
+                    Some(TargetFilter::Typed(affected))
+                        if affected.properties.contains(&FilterProp::EnchantedBy)
+                )
+        })
+        .flat_map(|definition| &definition.modifications)
+        .map(|modification| match modification {
+            ContinuousModification::AddToughness { value } => *value,
+            ContinuousModification::AddDynamicToughness { value } => {
+                resolve_quantity(state, value, entry.controller, entry.source_id)
+            }
+            _ => 0,
+        })
+        .fold(0, i32::saturating_add);
+    if change >= 0 {
+        return Vec::new();
+    }
+    root.targets
+        .iter()
+        .filter_map(|target| match target {
+            TargetRef::Object(id) => Some((*id, change.saturating_neg())),
+            TargetRef::Player(_) => None,
+        })
+        .collect()
+}
+
+fn is_aura(object: &GameObject) -> bool {
+    object
+        .card_types
+        .subtypes
+        .iter()
+        .any(|subtype| subtype == "Aura")
+}
+
+/// An instruction of an opponent's on the stack that may lower toughness.
+struct Shrink<'a> {
+    /// The instruction, with X as its spell announced it.
+    node: Cow<'a, ResolvedAbility>,
+    /// What an instruction aimed at one object acts on.
+    acted_on: Vec<TargetRef>,
+}
+
+impl Shrink<'_> {
+    /// CR 613.4c + CR 122.1a: the toughness this instruction would take from
+    /// `creature`; 0 when it does not reach it or raises its toughness. `None`
+    /// while the amount rests on an X not yet chosen.
+    fn toughness_taken(&self, state: &GameState, creature: ObjectId) -> Option<i32> {
+        let node = &*self.node;
+        let reached = match &node.effect {
+            Effect::PumpAll { target, .. } => {
+                pump_all_affected_objects(state, node, target).contains(&creature)
+            }
+            Effect::PutCounterAll { target, .. } => {
+                matches_target_filter(state, creature, target, &FilterContext::from_ability(node))
+            }
+            _ => self.acted_on.contains(&TargetRef::Object(creature)),
+        };
+        if !reached {
+            return Some(0);
+        }
+        let known = |expr: &QuantityExpr| node.chosen_x.is_some() || !expr.contains_x();
+        let change = match &node.effect {
+            Effect::Pump { toughness, .. } | Effect::PumpAll { toughness, .. } => match toughness {
+                PtValue::Quantity(expr) if !known(expr) => return None,
+                _ => pt_change(toughness, state, node, Some(creature))?,
+            },
+            Effect::PutCounter {
+                counter_type,
+                count,
+                ..
+            }
+            | Effect::PutCounterAll {
+                counter_type,
+                count,
+                ..
+            } => {
+                let each = counter_type
+                    .power_toughness_delta()
+                    .map_or(0, |(_, toughness)| toughness);
+                // CR 601.2d: counters distributed among targets were divided as the
+                // spell was cast.
+                let put = match &node.distribution {
+                    Some(shares) => shares
+                        .iter()
+                        .filter(|(target, _)| *target == TargetRef::Object(creature))
+                        .map(|(_, share)| i32::try_from(*share).unwrap_or(i32::MAX))
+                        .fold(0, i32::saturating_add),
+                    None if !known(count) => return None,
+                    None => resolve_quantity_with_targets(state, count, node).max(0),
+                };
+                put.saturating_mul(each)
+            }
+            _ => 0,
+        };
+        Some(change.saturating_neg().max(0))
+    }
+}
+
+/// Whether `effect` may lower a creature's toughness: a pump, whose amount says
+/// which way, or counters that take from it (CR 122.1a).
+fn may_shrink(effect: &Effect) -> bool {
+    match effect {
+        Effect::Pump { .. } | Effect::PumpAll { .. } => true,
+        Effect::PutCounter { counter_type, .. } | Effect::PutCounterAll { counter_type, .. } => {
+            counter_type
+                .power_toughness_delta()
+                .is_some_and(|(_, toughness)| toughness < 0)
+        }
+        _ => false,
+    }
+}
+
+/// CR 601.2b: `node` with X as its spell announced it. X is chosen once, on the
+/// spell's root (`announced_x`), for every later instruction of the spell too.
+fn with_announced_x(node: &ResolvedAbility, announced_x: Option<u32>) -> Cow<'_, ResolvedAbility> {
+    if node.chosen_x.is_some() || announced_x.is_none() {
+        return Cow::Borrowed(node);
+    }
+    let mut bound = node.clone();
+    bound.chosen_x = announced_x;
+    Cow::Owned(bound)
+}
+
 /// Whether `entry`, an opponent's spell or ability, would take control of one
 /// of `permanents` it targets (CR 613.1b): a theft instruction ("gain control
 /// of target …", or an exchange of control, CR 701.12b), or an Aura spell whose
 /// static ability gives its controller the permanent it will enchant, which it
 /// targets as it is cast (CR 303.4a).
-fn takes_control_of_any(
-    state: &GameState,
-    entry: &engine::types::game_state::StackEntry,
-    permanents: &[ObjectId],
-) -> bool {
+fn takes_control_of_any(state: &GameState, entry: &StackEntry, permanents: &[ObjectId]) -> bool {
     let Some(root) = entry.ability() else {
         return false;
     };
     let steals_enchanted = state.objects.get(&entry.source_id).is_some_and(|source| {
-        source
-            .card_types
-            .subtypes
-            .iter()
-            .any(|subtype| subtype == "Aura")
+        is_aura(source)
             && source
                 .static_definitions
                 .iter_unchecked()
@@ -486,13 +687,14 @@ struct CombatLoss {
 /// What the creatures attacking `seat` would cost it in combat damage
 /// (CR 510.1a): before blockers are declared every creature attacking it,
 /// tapped or not (CR 508.1k); after, the unblocked ones (CR 509.1h) and the
-/// blocked ones with trample (CR 702.19b). One with double strike deals its
-/// damage twice (CR 702.4b). Damage from a source with infect gives poison
-/// counters instead of costing life (CR 702.90b). `None` when a commander's
-/// damage reaches the commander damage the seat loses to (CR 903.10a). A
-/// blocked trampler is counted at its whole power, not only the excess over
-/// its blockers' toughness: the estimate errs toward releasing protection to
-/// survive, never toward holding it.
+/// blocked ones with trample (CR 702.19b). What each deals is the engine's
+/// forecast ([`forecast_defender_damage`]): twice with double strike
+/// (CR 702.4b), as poison instead of life with infect (CR 120.3b), and with
+/// toxic as poison besides (CR 120.3g). `None` when a commander's damage reaches
+/// the commander damage the seat loses to (CR 903.10a). A blocked trampler is
+/// counted as if unblocked, not only at the excess over its blockers' toughness:
+/// the estimate errs toward releasing protection to survive, never toward
+/// holding it.
 fn combat_loss(state: &GameState, seat: &Player) -> Option<CombatLoss> {
     let mut loss = CombatLoss::default();
     let Some(combat) = state.combat.as_ref() else {
@@ -509,25 +711,15 @@ fn combat_loss(state: &GameState, seat: &Player) -> Option<CombatLoss> {
         if attacker.blocked && !creature.has_keyword(&Keyword::Trample) {
             continue;
         }
-        let strikes = if creature.has_keyword(&Keyword::DoubleStrike) {
-            2
-        } else {
-            1
-        };
-        let damage = u32::try_from(strikes * creature.power.unwrap_or(0).max(0)).unwrap_or(0);
-        if damage == 0 {
-            continue;
-        }
-        if commander_lethal_headroom(state, seat.id, creature.id)
-            .is_some_and(|headroom| damage >= headroom)
+        let dealt = forecast_defender_damage(state, creature.id, &[]);
+        if dealt.damage > 0
+            && commander_lethal_headroom(state, seat.id, creature.id)
+                .is_some_and(|headroom| dealt.damage >= headroom)
         {
             return None;
         }
-        if creature.has_keyword(&Keyword::Infect) {
-            loss.poison = loss.poison.saturating_add(damage);
-        } else {
-            loss.life += i64::from(damage);
-        }
+        loss.life += i64::from(dealt.life_loss);
+        loss.poison = loss.poison.saturating_add(dealt.poison);
     }
     Some(loss)
 }
@@ -590,15 +782,11 @@ fn life_lost(
     if let QuantityExpr::Fixed { value } = amount {
         return Some(i64::from((*value).max(0)));
     }
-    let value = match (amount.contains_x(), node.chosen_x, announced_x) {
-        (false, _, _) | (true, Some(_), _) => resolve_quantity_with_targets(state, amount, node),
-        (true, None, Some(x)) => {
-            let mut bound = node.clone();
-            bound.chosen_x = Some(x);
-            resolve_quantity_with_targets(state, amount, &bound)
-        }
-        (true, None, None) => return None,
-    };
+    let node = with_announced_x(node, announced_x);
+    if amount.contains_x() && node.chosen_x.is_none() {
+        return None;
+    }
+    let value = resolve_quantity_with_targets(state, amount, &node);
     Some(i64::from(value.max(0)))
 }
 
@@ -623,7 +811,7 @@ mod tests {
     use crate::test_support::shared_integration_card_db;
 
     /// What P1 casts before P0 decides whether to counter it.
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy)]
     enum P1Casts {
         /// Hill Giant: a creature spell, no threat to the combo.
         Creature,
@@ -656,6 +844,19 @@ mod tests {
         WinTheGame,
         /// An instant reading "You lose the game.": P1 loses, not P0.
         LoseTheGameSelf,
+        /// An instant with this text, aimed at Grizzly Bears.
+        AtTheBears(&'static str),
+        /// An instant with this text and no target.
+        OnEveryCreature(&'static str),
+        /// An Aura on Grizzly Bears whose text is this after "Enchant creature".
+        EnchantTheBears(&'static str),
+        /// Splendid Agony ("Distribute two -1/-1 counters among one or two target
+        /// creatures."), this many of them on Grizzly Bears and the rest on P1's
+        /// Hill Giant.
+        SplendidAgony(u32),
+        /// Toxic Deluge ("As an additional cost to cast this spell, pay X life.
+        /// / All creatures get -X/-X until end of turn.") for this X.
+        ToxicDeluge(u32),
         /// Nothing: the stack is empty when P0 decides.
         Nothing,
         /// Steal Artifact ("Enchant artifact / You control enchanted
@@ -688,6 +889,7 @@ mod tests {
                 P1Casts::WrathOfGod | P1Casts::FarewellArtifacts => "Plains",
                 P1Casts::EdictAtP0
                 | P1Casts::Exsanguinate(_)
+                | P1Casts::ToxicDeluge(_)
                 | P1Casts::InnocentBlood
                 | P1Casts::LilianasTriumph => "Swamp",
                 P1Casts::StealArtifactOnTheMonolith
@@ -792,8 +994,11 @@ mod tests {
         let attackers: Vec<ObjectId> = (0..fixture.attackers)
             .map(|_| scenario.add_real_card(P1, "Hill Giant", Zone::Battlefield, db))
             .collect();
-        let p1_creature = matches!(fixture.p1_casts, P1Casts::SwitcherooTheBears)
-            .then(|| scenario.add_real_card(P1, "Hill Giant", Zone::Battlefield, db));
+        let p1_creature = matches!(
+            fixture.p1_casts,
+            P1Casts::SwitcherooTheBears | P1Casts::SplendidAgony(_)
+        )
+        .then(|| scenario.add_real_card(P1, "Hill Giant", Zone::Battlefield, db));
         let spell = match fixture.p1_casts {
             P1Casts::Nothing => None,
             P1Casts::LoseTheGameAtP0 => Some(
@@ -816,6 +1021,31 @@ mod tests {
                     .add_spell_to_hand_from_oracle(P1, "Concession", true, "You lose the game.")
                     .id(),
             ),
+            P1Casts::AtTheBears(text) | P1Casts::OnEveryCreature(text) => Some(
+                scenario
+                    .add_spell_to_hand_from_oracle(P1, "Wither", true, text)
+                    .id(),
+            ),
+            P1Casts::EnchantTheBears(text) => Some(
+                scenario
+                    .add_enchantment_to_hand_from_oracle(P1, "Blight", "")
+                    .with_subtypes(vec!["Aura"])
+                    .from_oracle_text_with_keywords(
+                        &["Enchant"],
+                        &format!("Enchant creature\n{text}"),
+                    )
+                    .id(),
+            ),
+            P1Casts::SplendidAgony(_) => Some(
+                scenario
+                    .add_spell_to_hand_from_oracle(
+                        P1,
+                        "Splendid Agony",
+                        true,
+                        "Distribute two -1/-1 counters among one or two target creatures.",
+                    )
+                    .id(),
+            ),
             other => {
                 let name = match other {
                     P1Casts::Creature => "Hill Giant",
@@ -835,7 +1065,12 @@ mod tests {
                     P1Casts::SubjugateTheHobbits => "Subjugate the Hobbits",
                     P1Casts::InnocentBlood => "Innocent Blood",
                     P1Casts::LilianasTriumph => "Liliana's Triumph",
-                    P1Casts::LoseTheGameAtP0
+                    P1Casts::ToxicDeluge(_) => "Toxic Deluge",
+                    P1Casts::AtTheBears(_)
+                    | P1Casts::EnchantTheBears(_)
+                    | P1Casts::SplendidAgony(_)
+                    | P1Casts::OnEveryCreature(_)
+                    | P1Casts::LoseTheGameAtP0
                     | P1Casts::WinTheGame
                     | P1Casts::LoseTheGameSelf
                     | P1Casts::Nothing => unreachable!(),
@@ -862,8 +1097,20 @@ mod tests {
                     P1Casts::ShatterTheMonolith | P1Casts::StealArtifactOnTheMonolith => {
                         cast.target_object(monolith)
                     }
-                    P1Casts::ControlMagicOnTheBears | P1Casts::ActOfTreasonOnTheBears => {
-                        cast.target_object(bears())
+                    P1Casts::ControlMagicOnTheBears
+                    | P1Casts::ActOfTreasonOnTheBears
+                    | P1Casts::EnchantTheBears(_)
+                    | P1Casts::AtTheBears(_) => cast.target_object(bears()),
+                    P1Casts::SplendidAgony(share) => {
+                        let giant = p1_creature.expect("fixture premise: P1 controls a Hill Giant");
+                        if share < 2 {
+                            cast.target_objects(&[bears(), giant]).distribute_among(&[
+                                (TargetRef::Object(bears()), share),
+                                (TargetRef::Object(giant), 2 - share),
+                            ])
+                        } else {
+                            cast.target_object(bears())
+                        }
                     }
                     P1Casts::SwitcherooTheBears => cast.target_objects(&[
                         bears(),
@@ -873,7 +1120,7 @@ mod tests {
                         cast.target_player(P0)
                     }
                     P1Casts::FarewellArtifacts => cast.modes(&[0]),
-                    P1Casts::Exsanguinate(x) => cast.x(x),
+                    P1Casts::Exsanguinate(x) | P1Casts::ToxicDeluge(x) => cast.x(x),
                     P1Casts::BlazeAtP0(x) => cast.x(x).target_player(P0),
                     P1Casts::Creature
                     | P1Casts::Shatterstorm
@@ -884,6 +1131,7 @@ mod tests {
                     | P1Casts::InnocentBlood
                     | P1Casts::LilianasTriumph
                     | P1Casts::SubjugateTheHobbits
+                    | P1Casts::OnEveryCreature(_)
                     | P1Casts::Nothing => cast,
                 };
                 cast.commit();
@@ -1103,6 +1351,124 @@ mod tests {
             reason(Fixture::new(P1Casts::WrathOfGod)),
             (true, "combo_protection_reserved")
         );
+    }
+
+    /// CR 704.5f + CR 122.1a: -X/-X and -1/-1 counters kill Grizzly Bears, a
+    /// 2/2 piece, once they take 2 toughness, aimed (Disfigure's text), divided as
+    /// the spell is cast (Splendid Agony, CR 601.2d), from an Aura (Dead Weight's
+    /// text, CR 303.4a) or on every creature (Toxic Deluge). One that leaves the
+    /// Bears alive, raises their toughness, or waits on a condition that fails
+    /// (CR 608.2c; P1's lands are Mountains) is no threat to the combo.
+    #[test]
+    fn a_complete_combo_spends_its_counterspell_on_a_shrink_that_kills_a_piece() {
+        const IF_P1_HAS_A_MOUNTAIN: &str =
+            "If you control a Mountain, all creatures get -2/-2 until end of turn.";
+        const IF_P1_HAS_A_FOREST: &str =
+            "If you control a Forest, all creatures get -2/-2 until end of turn.";
+        const MORE_IF_P1_HAS_A_MOUNTAIN: &str =
+            "All creatures get -1/-1 until end of turn. If you \
+             control a Mountain, all creatures get -2/-2 until end of turn instead.";
+        const MORE_IF_P1_HAS_A_FOREST: &str = "All creatures get -1/-1 until end of turn. If you \
+             control a Forest, all creatures get -2/-2 until end of turn instead.";
+        let with_bears = |p1_casts| {
+            reason(Fixture {
+                bears_in_combo: true,
+                ..Fixture::new(p1_casts)
+            })
+        };
+        for kills in [
+            P1Casts::AtTheBears("Target creature gets -2/-2 until end of turn."),
+            P1Casts::AtTheBears("Put two -1/-1 counters on target creature."),
+            P1Casts::OnEveryCreature("All creatures get -2/-2 until end of turn."),
+            P1Casts::OnEveryCreature("Put two -1/-1 counters on each creature."),
+            P1Casts::OnEveryCreature(IF_P1_HAS_A_MOUNTAIN),
+            P1Casts::OnEveryCreature(MORE_IF_P1_HAS_A_MOUNTAIN),
+            P1Casts::ToxicDeluge(2),
+            P1Casts::SplendidAgony(2),
+            P1Casts::EnchantTheBears("Enchanted creature gets -2/-2."),
+            P1Casts::EnchantTheBears(
+                "Enchanted creature gets -1/-1 for each Mountain you control.",
+            ),
+        ] {
+            assert_eq!(
+                with_bears(kills),
+                (false, "combo_protection_answers_threat"),
+                "{kills:?}"
+            );
+        }
+        for spares in [
+            P1Casts::AtTheBears("Target creature gets -1/-1 until end of turn."),
+            P1Casts::AtTheBears("Target creature gets -2/-0 until end of turn."),
+            P1Casts::AtTheBears("Target creature gets +2/+2 until end of turn."),
+            P1Casts::AtTheBears("Put a -1/-1 counter on target creature."),
+            P1Casts::OnEveryCreature("All creatures get -1/-1 until end of turn."),
+            P1Casts::OnEveryCreature(IF_P1_HAS_A_FOREST),
+            P1Casts::OnEveryCreature(MORE_IF_P1_HAS_A_FOREST),
+            P1Casts::ToxicDeluge(1),
+            P1Casts::SplendidAgony(1),
+            P1Casts::EnchantTheBears("Enchanted creature gets -1/-1."),
+            P1Casts::EnchantTheBears("Enchanted creature gets -2/-0."),
+            P1Casts::EnchantTheBears("Enchanted creature gets -1/-1 for each Forest you control."),
+        ] {
+            assert_eq!(
+                with_bears(spares),
+                (true, "combo_protection_reserved"),
+                "{spares:?}"
+            );
+        }
+        // The Bears are no piece, and the Monolith is no creature.
+        assert_eq!(
+            reason(Fixture::new(P1Casts::ToxicDeluge(2))),
+            (true, "combo_protection_reserved")
+        );
+    }
+
+    /// CR 704.5g: with 1 damage marked on them, Grizzly Bears die to -1/-1.
+    #[test]
+    fn a_shrink_down_to_the_damage_marked_on_a_piece_is_a_threat() {
+        let shrink = P1Casts::AtTheBears("Target creature gets -1/-1 until end of turn.");
+        let marked = |damage: u32| {
+            reason_after(
+                Fixture {
+                    bears_in_combo: true,
+                    ..Fixture::new(shrink)
+                },
+                move |state| {
+                    let bears = state
+                        .objects
+                        .values()
+                        .find(|object| object.name == "Grizzly Bears")
+                        .expect("fixture premise: Grizzly Bears are in play")
+                        .id;
+                    state.objects[&bears].damage_marked = damage;
+                },
+            )
+        };
+        assert_eq!(marked(1), (false, "combo_protection_answers_threat"));
+        assert_eq!(marked(0), (true, "combo_protection_reserved"));
+    }
+
+    /// CR 120.3g + CR 104.3d: an attacker with toxic 3 gives P0, at 7 poison,
+    /// its last three counters, whatever its power.
+    #[test]
+    fn toxic_that_would_poison_the_seat_out_releases_protection() {
+        let attacked_at = |poison: u32| {
+            reason_after(
+                Fixture {
+                    attackers: 1,
+                    ..Fixture::new(P1Casts::Nothing)
+                },
+                move |state| {
+                    let attacker = state.combat.as_ref().expect("combat").attackers[0].object_id;
+                    let giant = state.objects.get_mut(&attacker).expect("the attacker");
+                    giant.keywords.push(Keyword::Toxic(3));
+                    state.format_config.poison_counter_threshold = Some(10);
+                    state.players[0].poison_counters = poison;
+                },
+            )
+        };
+        assert_eq!(attacked_at(7), (false, "combo_protection_survival"));
+        assert_eq!(attacked_at(6), (true, "combo_protection_reserved"));
     }
 
     /// CR 406.1: exiling every artifact takes Basalt Monolith (Farewell, its

@@ -30,6 +30,10 @@ pub struct NodeReach<'a> {
     pub node: &'a ResolvedAbility,
     /// What the node's resolver acts on (see [`stack_entry_node_reach`]).
     pub acted_on: Vec<TargetRef>,
+    /// CR 608.2c: whether the node's own instruction is known not to run: its
+    /// condition fails, or an "instead" takes its place, or it is an "instead"
+    /// whose condition fails. An empty `acted_on` alone does not say so.
+    pub ruled_out: bool,
 }
 
 /// CR 608.2c: each node of `entry`'s chain (the node, then its `sub_ability`
@@ -192,6 +196,9 @@ enum Runs {
     NotItself,
     /// It does not run; the nodes below it are not answered.
     No,
+    /// Only its resolution decides; neither it nor the nodes below it are
+    /// answered.
+    Undecided,
 }
 
 impl Walk<'_> {
@@ -220,12 +227,15 @@ impl Walk<'_> {
             _ => Some(false),
         };
         let swapped = swap == Some(true);
+        let instead_fails = board.is_some() && swap == Some(false);
         let performed = match instead.filter(|_| swapped) {
             Some((_, sub)) => Cow::Owned(apply_instead_swap(&bound, sub)),
             None => Cow::Borrowed(bound.as_ref()),
         };
         let board = board.filter(|_| swap.is_some() && resolves_once_as_bound(&performed));
-        let runs = board.map_or(Runs::No, |board| self.runs(board, &performed, before));
+        let runs = board.map_or(Runs::Undecided, |board| {
+            self.runs(board, &performed, before)
+        });
         let acted_on = match (board, &runs) {
             (Some(board), Runs::Yes) => {
                 let declared = if swapped {
@@ -246,7 +256,7 @@ impl Walk<'_> {
             instruction_writes(board, &performed, &acted_on, &before.written)
                 .map(|own| before.written.clone().and(own))
         });
-        let board = board.filter(|_| !matches!(runs, Runs::No));
+        let board = board.filter(|_| matches!(runs, Runs::Yes | Runs::NotItself));
         let (own, instead_answer) = if swapped {
             (Vec::new(), acted_on)
         } else {
@@ -255,6 +265,7 @@ impl Walk<'_> {
         reaches.push(NodeReach {
             node,
             acted_on: own,
+            ruled_out: swapped || matches!(runs, Runs::No | Runs::NotItself),
         });
         for (edge, child) in node.child_links() {
             let prepared_child = prepared
@@ -278,6 +289,7 @@ impl Walk<'_> {
                 reaches.push(NodeReach {
                     node: child,
                     acted_on: instead_answer.clone(),
+                    ruled_out: instead_fails,
                 });
                 push_unanswered_below(child, reaches);
                 continue;
@@ -291,6 +303,7 @@ impl Walk<'_> {
                 reaches.push(NodeReach {
                     node: child,
                     acted_on: Vec::new(),
+                    ruled_out: false,
                 });
                 push_unanswered_below(child, reaches);
                 continue;
@@ -327,8 +340,10 @@ impl Walk<'_> {
     /// runs, in its order.
     fn runs(&self, board: &GameState, ability: &ResolvedAbility, before: &Before) -> Runs {
         if let Some(condition) = &ability.condition {
-            if self.condition_holds(board, condition, ability, before) != Some(true) {
-                return Runs::No;
+            match self.condition_holds(board, condition, ability, before) {
+                Some(true) => {}
+                Some(false) => return Runs::No,
+                None => return Runs::Undecided,
             }
         }
         if super::fails_shared_quality(board, ability) {
@@ -403,6 +418,7 @@ fn push_unanswered_below<'a>(node: &'a ResolvedAbility, reaches: &mut Vec<NodeRe
         reaches.push(NodeReach {
             node: child,
             acted_on: Vec::new(),
+            ruled_out: false,
         });
         push_unanswered_below(child, reaches);
     }
