@@ -12,6 +12,7 @@ use engine::types::game_state::{CombatTaxContext, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
 use engine::types::phase::Phase;
+use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 
 const LLANOWAR_ELVES_ORACLE: &str = "{T}: Add {G}.";
@@ -370,4 +371,104 @@ fn sole_blocker_sacrificed_to_pay_its_own_block_tax_leaves_attacker_unblocked() 
         17,
         "CR 510.1b: the unblocked raider deals its 3 damage to P1"
     );
+}
+
+/// CR 802.4 + CR 800.4a: a defending player who leaves while asked for a block tax
+/// takes only that block along. The next defending player still declares blockers.
+#[test]
+fn leaving_at_a_block_tax_leaves_the_next_defender_its_blocks() {
+    let p2 = PlayerId(2);
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let taxing = add_block_tax_attacker(&mut scenario);
+    let bear = scenario.add_creature(P0, "Bear", 2, 2).id();
+    let [guard, other_guard] =
+        [P1, p2].map(|player| scenario.add_creature(player, "Guard", 1, 4).id());
+    scenario.add_basic_land(p2, ManaColor::White);
+    let mut runner = scenario.build();
+
+    runner.advance_to_combat();
+    runner
+        .act(GameAction::DeclareAttackers {
+            attacks: vec![
+                (bear, AttackTarget::Player(P1)),
+                (taxing, AttackTarget::Player(p2)),
+            ],
+            bands: vec![],
+        })
+        .expect("P0 may attack both opponents");
+    while matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+        runner
+            .act(GameAction::PassPriority)
+            .expect("the priority holder may pass");
+    }
+    declare_taxed_blocks(&mut runner, vec![(guard, bear)]);
+    runner
+        .act(GameAction::Concede { player_id: P1 })
+        .expect("a player may concede at any time");
+
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::DeclareBlockers { player, .. } if player == p2
+        ),
+        "P2 declares blockers next, got {:?}",
+        runner.state().waiting_for
+    );
+    runner
+        .act(GameAction::DeclareBlockers {
+            assignments: vec![(other_guard, taxing)],
+        })
+        .expect("a legal taxed block");
+    runner
+        .act(GameAction::PayCombatTax { accept: true })
+        .expect("the Plains pays the {1}");
+    assert!(blocks(&runner, other_guard, taxing));
+}
+
+/// CR 802.4 + CR 509.2a + CR 800.4a: when the last defending player leaves at the block
+/// tax, the declaration is over and combat goes on without it.
+#[test]
+fn the_last_defender_leaving_at_a_block_tax_ends_the_declaration() {
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let taxing = add_block_tax_attacker(&mut scenario);
+    let guard = scenario.add_creature(P1, "Guard", 1, 4).id();
+    let mut runner = scenario.build();
+
+    runner.advance_to_combat();
+    runner
+        .act(GameAction::DeclareAttackers {
+            attacks: vec![(taxing, AttackTarget::Player(P1))],
+            bands: vec![],
+        })
+        .expect("a legal attack");
+    while matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+        runner
+            .act(GameAction::PassPriority)
+            .expect("the priority holder may pass");
+    }
+    declare_taxed_blocks(&mut runner, vec![(guard, taxing)]);
+    runner
+        .act(GameAction::Concede { player_id: P1 })
+        .expect("a player may concede at any time");
+
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::Priority { player: P0 }
+        ),
+        "the active player gets priority, got {:?}",
+        runner.state().waiting_for
+    );
+    assert_eq!(runner.state().phase, Phase::DeclareBlockers);
+    for _ in 0..20 {
+        if runner.state().phase == Phase::PostCombatMain {
+            break;
+        }
+        runner
+            .act(GameAction::PassPriority)
+            .expect("combat goes on for the players left");
+    }
+    assert_eq!(runner.state().phase, Phase::PostCombatMain);
 }

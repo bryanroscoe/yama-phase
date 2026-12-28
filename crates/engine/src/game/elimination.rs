@@ -6,7 +6,7 @@ use crate::types::ability::{Effect, EventOutcomes, ResolvedAbility, TargetFilter
 use crate::types::counter::CounterType;
 use crate::types::events::{GameEvent, LossReason};
 use crate::types::game_state::{
-    ActiveSearchDecisionAuthority, CostResume, EventLosses, GameEnd, GameState,
+    ActiveSearchDecisionAuthority, CombatTaxContext, CostResume, EventLosses, GameEnd, GameState,
     LeavingGameDeparture, PayCostKind, PendingCast, PendingCostMoveResume,
     PendingSacrificeCostCompletion, SpellAlternativeCostElection, StackEntryKind, WaitingFor,
     ZoneDeparture,
@@ -1686,24 +1686,32 @@ pub(crate) fn eliminate_players(
                     {
                         Some(super::combat::build_declare_attackers_waiting_for(state))
                     }
-                    // CR 509.1 + CR 805.10d + CR 509.2a: the remaining defending players still
+                    // CR 802.4 + CR 805.10d + CR 509.2a: the remaining defending players still
                     // declare blockers, and once none remains the declaration completes.
-                    WaitingFor::DeclareBlockers { .. } => {
-                        super::engine_combat::next_blocker_or_finish_declaration(state, events)
-                            .map(Some)
-                            .unwrap_or_else(|error| {
-                                debug_assert!(
-                                    false,
-                                    "blocker declaration completion failed after a departure: {error}"
-                                );
-                                None
-                            })
-                    }
+                    WaitingFor::DeclareBlockers { .. }
+                    | WaitingFor::CombatTaxPayment {
+                        context: CombatTaxContext::Blocking,
+                        ..
+                    } => super::engine_combat::next_blocker_or_finish_declaration(state, events)
+                        .map(Some)
+                        .unwrap_or_else(|error| {
+                            debug_assert!(
+                                false,
+                                "blocker declaration completion failed after a departure: {error}"
+                            );
+                            None
+                        }),
                     // CR 510.2 + CR 805.10f: the remaining assignments are announced before
                     // combat damage is dealt, with no priority in between.
                     WaitingFor::AssignCombatDamage { .. }
                     | WaitingFor::AssignBlockerDamage { .. } => {
                         super::combat_damage::resolve_combat_damage(state, events)
+                    }
+                    // CR 508.1g + CR 800.4a: the declaration ends with its player, and so do
+                    // the events it kept for its attack triggers. The next attack has its own.
+                    WaitingFor::ExertChoice { .. } | WaitingFor::EnlistChoice { .. } => {
+                        state.pending_attack_trigger_events.clear();
+                        None
                     }
                     _ => None,
                 };

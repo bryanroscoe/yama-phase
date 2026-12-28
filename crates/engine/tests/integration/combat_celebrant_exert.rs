@@ -17,7 +17,9 @@
 
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::types::actions::GameAction;
+use engine::types::game_state::WaitingFor;
 use engine::types::phase::Phase;
+use engine::types::player::PlayerId;
 
 use super::rules::AttackTarget;
 
@@ -126,4 +128,62 @@ fn non_exert_attacker_is_not_prompted() {
         "ExertChoice",
         "a vanilla attacker must not trigger the exert prompt"
     );
+}
+
+/// CR 508.1g + CR 800.4a: a player who leaves while asked whether to exert takes the
+/// unfinished attack along. The next player's attack still triggers its own abilities.
+#[test]
+fn conceding_at_the_exert_choice_leaves_the_next_attack_its_triggers() {
+    let p2 = PlayerId(2);
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    for player in [P0, P1, p2] {
+        scenario.with_library_top(player, &["Wastes"; 5]);
+    }
+    let celebrant = scenario
+        .add_creature_from_oracle(P0, "Combat Celebrant", 4, 1, COMBAT_CELEBRANT)
+        .id();
+    let herald = scenario
+        .add_creature_from_oracle(
+            P1,
+            "Herald",
+            2,
+            2,
+            "Whenever this creature attacks, you gain 1 life.",
+        )
+        .id();
+    let mut runner = scenario.build();
+
+    runner.advance_to_combat();
+    runner
+        .act(GameAction::DeclareAttackers {
+            attacks: vec![(celebrant, AttackTarget::Player(P1))],
+            bands: vec![],
+        })
+        .expect("a legal attack");
+    assert_eq!(runner.waiting_for_kind(), "ExertChoice");
+    runner
+        .act(GameAction::Concede { player_id: P0 })
+        .expect("a player may concede at any time");
+
+    for _ in 0..60 {
+        if matches!(
+            runner.state().waiting_for,
+            WaitingFor::DeclareAttackers { player: P1, .. }
+        ) {
+            break;
+        }
+        runner
+            .act(GameAction::PassPriority)
+            .expect("nobody has anything to do before P1's attack");
+    }
+    let life_before = runner.life(P1);
+    runner
+        .act(GameAction::DeclareAttackers {
+            attacks: vec![(herald, AttackTarget::Player(p2))],
+            bands: vec![],
+        })
+        .expect("a legal attack");
+    runner.advance_until_stack_empty();
+    assert_eq!(runner.life(P1), life_before + 1, "the Herald triggered");
 }
