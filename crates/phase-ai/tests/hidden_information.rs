@@ -16,23 +16,28 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use engine::ai_support::{visible_identity_test, AiDecisionContract};
+use engine::analysis::loop_check::ShortcutResponse;
 use engine::database::{CardDatabase, ComboTable};
 use engine::game::deck_loading::{
-    load_and_hydrate_decks, resolve_deck_list, DeckList, PlayerDeckList,
+    load_and_hydrate_decks, resolve_deck_list, DeckEntry, DeckList, PlayerDeckList,
 };
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
 use engine::types::format::FormatConfig;
-use engine::types::game_state::{GameState, RandomDraw, WaitingFor};
+use engine::types::game_state::{
+    GameState, LoopDetectionMode, PlayerDeckPool, RandomDraw, WaitingFor,
+};
 use engine::types::identifiers::ObjectId;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 use phase_ai::auto_play::{eligible_ai_decision, run_ai_action};
 use phase_ai::choose_action_with_session_diagnostic;
+use phase_ai::combo::CatalogCombo;
 use phase_ai::config::{create_config_for_players, AiConfig, AiDifficulty, Platform};
 use phase_ai::session::AiSession;
 use rand::rngs::SmallRng;
@@ -94,12 +99,22 @@ fn twin(state: &GameState, viewer: PlayerId, seed: u64) -> GameState {
 /// The action `owner`'s seat takes at `state` and the receipt that ranks every
 /// candidate, from a fresh session and the same private random stream.
 fn decision(state: &GameState, owner: PlayerId, config: &AiConfig) -> (Option<GameAction>, String) {
+    decision_with(state, owner, config, &AiSession::arc_from_game(state))
+}
+
+/// [`decision`] by a seat that remembers `session`.
+fn decision_with(
+    state: &GameState,
+    owner: PlayerId,
+    config: &AiConfig,
+    session: &Arc<AiSession>,
+) -> (Option<GameAction>, String) {
     let contract = AiDecisionContract::issue(state, owner);
     let selection = choose_action_with_session_diagnostic(
         state,
         config,
         &mut SmallRng::seed_from_u64(SEED),
-        &AiSession::arc_from_game(state),
+        session,
         &contract,
     );
     let receipt = serde_json::to_string_pretty(&selection.receipt).expect("receipt serializes");
@@ -453,4 +468,179 @@ fn drawing_does_not_read_the_next_card() {
             &["Island", "Island", "Island", "Lightning Bolt"],
         ],
     );
+}
+
+/// CR 101.1 + CR 101.4b: a player knows the choices made before its own, but
+/// Wheel of Misfortune says its numbers are chosen in secret. The second player to
+/// choose decides alike whatever the first one chose.
+#[test]
+fn choosing_a_number_does_not_read_a_number_chosen_in_secret() {
+    let db = card_db();
+    assert_boards_decide_alike(
+        P1,
+        AiDifficulty::VeryHard,
+        |chosen| {
+            let mut board = Board::new(&db);
+            let wheel = board
+                .scenario
+                .add_real_card(P0, "Wheel of Misfortune", Zone::Hand, &db);
+            board
+                .put(P0, Zone::Battlefield, &["Mountain"; 3])
+                .put(P0, Zone::Library, &["Mountain"; 10])
+                .put(P1, Zone::Hand, &["Lightning Bolt", "Mountain"])
+                .put(P1, Zone::Library, &["Mountain"; 10]);
+            let mut runner = board.build();
+            runner.cast(wheel).commit();
+            runner.pass_both_players();
+            runner
+                .act(GameAction::ChooseOption {
+                    choice: chosen[0].to_owned(),
+                })
+                .expect("P0 chooses first");
+            assert!(
+                matches!(
+                    runner.state().waiting_for,
+                    WaitingFor::NamedChoice { player: P1, .. }
+                ),
+                "P1 chooses next, got {}",
+                runner.waiting_for_kind()
+            );
+            runner.state().clone()
+        },
+        [&["0"], &["13"]],
+    );
+}
+
+/// P0 with Basalt Monolith ("{T}: Add {C}{C}{C}." and "{3}: Untap this
+/// artifact.") on the battlefield, `hand` in hand and `library` in its library,
+/// against two open Islands and three cards. Every seat's deck list is known,
+/// as a host that loads decks makes it (CR 401.1).
+fn combo_board(db: &CardDatabase, hand: &[&str], library: &[&str]) -> GameState {
+    let mut board = Board::new(db);
+    board
+        .put(P0, Zone::Battlefield, &["Basalt Monolith"])
+        .put(P0, Zone::Battlefield, &["Island"; 5])
+        .put(P0, Zone::Hand, hand)
+        .put(P0, Zone::Library, library)
+        .put(P1, Zone::Battlefield, &["Island"; 2])
+        .put(P1, Zone::Hand, &["Island"; 3])
+        .put(P1, Zone::Library, &["Counterspell"; 4])
+        .put(P1, Zone::Library, &["Island"; 16]);
+    let mut state = board.build().state().clone();
+    state.loop_detection = LoopDetectionMode::Interactive;
+    for player in [P0, P1] {
+        let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
+        for card in state.objects.values().filter(|card| card.owner == player) {
+            *counts.entry(card.name.clone()).or_default() += 1;
+        }
+        let list: Vec<DeckEntry> = counts
+            .into_iter()
+            .map(|(name, count)| DeckEntry {
+                card: db.get_face_by_name(&name).expect("a real card").clone(),
+                count,
+            })
+            .collect();
+        let list = Arc::new(list);
+        state.deck_pools.retain(|pool| pool.player != player);
+        state.deck_pools.push(PlayerDeckPool {
+            player,
+            registered_main: Arc::clone(&list),
+            current_main: list,
+            ..PlayerDeckPool::default()
+        });
+    }
+    state
+}
+
+/// A session whose P0 deck holds the Basalt Monolith + Power Artifact combo.
+fn combo_session(state: &GameState) -> Arc<AiSession> {
+    Arc::new(AiSession::from_game(state).with_combos(
+        P0,
+        vec![CatalogCombo {
+            id: "monolith".to_owned(),
+            cards: vec!["Basalt Monolith".to_owned(), "Power Artifact".to_owned()],
+        }],
+    ))
+}
+
+/// A combo in the seat's hand and on its board, played out to the win: every
+/// decision on the way (rehearsing the combo, finding the line, playing its
+/// steps) is the same whatever the opponent holds and however the seat's library
+/// lies. The opponent answers nothing, so nothing hidden comes to light.
+#[test]
+fn a_combo_is_played_out_alike_whatever_is_hidden() {
+    let db = card_db();
+    let config = measured(AiDifficulty::Medium, 2);
+    let state = combo_board(
+        &db,
+        &["Power Artifact", "Walking Ballista"],
+        &[
+            "Island",
+            "Opt",
+            "Counterspell",
+            "Grizzly Bears",
+            "Brainstorm",
+        ],
+    );
+    let sessions = [combo_session(&state), combo_session(&state)];
+    let mut games = [
+        GameRunner::from_state(state.clone()),
+        GameRunner::from_state(twin(&state, P0, 0)),
+    ];
+    let hidden = |game: &GameRunner| -> Vec<String> {
+        let state = game.state();
+        let held = state.players[1].hand.iter();
+        held.chain(state.library_of(P0))
+            .map(|id| state.objects[id].name.clone())
+            .collect()
+    };
+    assert_ne!(hidden(&games[0]), hidden(&games[1]), "reach: other cards");
+    for taken in 0..200 {
+        if let WaitingFor::GameOver { winner } = games[0].state().waiting_for {
+            assert_eq!(winner, Some(P0), "the combo wins");
+            assert!(taken > 0);
+            return;
+        }
+        let action = match games[0].state().waiting_for {
+            WaitingFor::RespondToShortcut { player: P1, .. } => GameAction::RespondToShortcut {
+                response: ShortcutResponse::Accept,
+            },
+            WaitingFor::Priority { player: P1 } => GameAction::PassPriority,
+            _ => {
+                let [one, other] = [0, 1]
+                    .map(|game| decision_with(games[game].state(), P0, &config, &sessions[game]));
+                assert_eq!(one, other, "action {taken}");
+                one.0.expect("P0 owes a decision")
+            }
+        };
+        for game in &mut games {
+            game.act(action.clone())
+                .unwrap_or_else(|error| panic!("action {taken}, {action:?}: {error}"));
+        }
+    }
+    panic!("the combo did not win in 200 actions");
+}
+
+/// A combo whose missing half is in the seat's library, with card draw in hand:
+/// whether the next cards hold it is hidden (CR 401.2), so the seat decides
+/// alike with it on top and at the bottom.
+#[test]
+fn a_combo_seat_does_not_read_where_its_missing_piece_lies() {
+    let db = card_db();
+    let config = measured(AiDifficulty::Medium, 2);
+    let mut library = vec!["Power Artifact"];
+    library.extend(["Island"; 9]);
+    let on_top = combo_board(&db, &["Brainstorm", "Walking Ballista"], &library);
+    let mut at_the_bottom = on_top.clone();
+    let order = on_top.library_of(P0).iter().rev().copied().collect();
+    *at_the_bottom.library_of_mut(P0) = order;
+    let top_card = |state: &GameState| state.objects[&state.library_of(P0)[0]].name.clone();
+    assert_eq!(
+        [&on_top, &at_the_bottom].map(top_card),
+        ["Power Artifact", "Island"]
+    );
+    let [one, other] = [&on_top, &at_the_bottom]
+        .map(|state| decision_with(state, P0, &config, &combo_session(state)));
+    assert!(one.0.is_some(), "the seat owes a decision");
+    assert_eq!(one, other);
 }

@@ -3771,7 +3771,7 @@ pub(super) fn handle_resolution_choice(
                 // allow-raw-zone: scry reorder never leaves the library (CR 701.22a).
                 player_state.library.push_back(card_id);
             }
-            state.advance_library_knowledge_epoch(player);
+            state.advance_library_knowledge_after_placement(player, &all_cards);
             // CR 701.22a: the player looked at these cards and chose where each
             // one went, top and bottom, so it knows them there.
             let audience = super::turn_control::decision_audience_for_player(state, player);
@@ -6492,7 +6492,9 @@ pub(super) fn handle_resolution_choice(
                 // CR 701.20d: This direct library reorder has the same
                 // information boundary as the shared reorder helper. Advance
                 // product knowledge before any unkept cards leave the library.
-                state.advance_library_knowledge_epoch(library_owner);
+                // Which of the looked-at cards were kept is hidden, so nobody
+                // who knew one of them still knows its place.
+                state.advance_library_knowledge_after_placement(library_owner, &cards);
                 // CR 701.20e: the looking player knows where each card it looked at
                 // is now, but for a remainder put on the bottom at random.
                 let looker = super::turn_control::decision_audience_for_player(state, player);
@@ -9759,6 +9761,19 @@ pub(super) fn handle_resolution_choice(
                 // CR 401.4 + CR 101.4: for an owner arrangement, `chosen` is the
                 // whole collected multi-owner arrangement, moved here at once.
                 EffectKind::PutAtLibraryPosition => {
+                    // CR 401.4 + CR 101.1: who the instruction had arrange another
+                    // player's cards.
+                    let arranged_for_owner: Vec<_> = owner_arranged_batches
+                        .iter()
+                        .flatten()
+                        .filter(|batch| batch.chooser() != batch.owner)
+                        .map(|batch| {
+                            let members = batch.members.iter();
+                            let cards: Vec<ObjectId> =
+                                members.map(|member| member.identity.object_id).collect();
+                            (batch.chooser(), cards)
+                        })
+                        .collect();
                     // CR 730.3a: every owner batch folds physical cards to one
                     // permanent departure, even outside the seeded position domain.
                     let departures = owner_arranged_batches.as_ref().map(|batches| {
@@ -9832,6 +9847,14 @@ pub(super) fn handle_resolution_choice(
                         Some(completion),
                         events,
                     );
+                    // The move taught each owner where its cards went, as the player
+                    // who arranges them. Here another player did, and only it knows.
+                    for (arranger, cards) in arranged_for_owner {
+                        state.forget_library_cards(&cards);
+                        let audience =
+                            super::turn_control::decision_audience_for_player(state, arranger);
+                        state.remember_card_identities(audience, &cards);
+                    }
                     return Ok(ResolutionChoiceOutcome::WaitingFor(
                         state.waiting_for.clone(),
                     ));

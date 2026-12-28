@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use engine::ai_support::{imagined_position, known_position, visible_identity_test};
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
+use engine::types::ability::ChosenAttribute;
 use engine::types::actions::GameAction;
 use engine::types::game_state::{GameState, RandomDraw, WaitingFor};
 use engine::types::identifiers::ObjectId;
@@ -163,6 +164,145 @@ fn an_opponents_unseen_cards_are_named_nowhere() {
     }
 }
 
+/// CR 406.3: Necropotence's card went from the library into exile and from there
+/// into its owner's hand without anybody else seeing it.
+#[test]
+fn a_card_taken_back_from_face_down_exile_is_named_nowhere() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let necropotence = scenario
+        .add_enchantment_from_oracle(
+            P0,
+            "Necropotence",
+            "Skip your draw step.\nWhenever you discard a card, exile that card from your \
+             graveyard.\nPay 1 life: Exile the top card of your library face down. Put that card \
+             into your hand at the beginning of your next end step.",
+        )
+        .id();
+    scenario.with_library_top(P0, &["Secret Card", "Wastes", "Wastes"]);
+    let mut runner = scenario.build();
+    runner.activate(necropotence, 0).resolve();
+    runner.advance_to_end_step();
+    runner.advance_until_stack_empty();
+    let state = runner.state();
+    let moved = |state: &GameState| {
+        state
+            .zone_changes_this_turn
+            .iter()
+            .filter(|change| change.from_zone == Some(Zone::Exile) && change.to_zone == Zone::Hand)
+            .map(|change| change.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(moved(state), ["Secret Card"], "reach: it is back in hand");
+    for view in [imagined_position(state, P1), known_position(state, P1)] {
+        assert_eq!(places_naming(&view, "Secret Card"), Vec::<String>::new());
+        assert_eq!(moved(&view).len(), 1, "that a card moved is public");
+    }
+    assert!(!places_naming(&imagined_position(state, P0), "Secret Card").is_empty());
+}
+
+/// Wheel of Misfortune: "Each player secretly chooses a number 0 or greater". The
+/// second player to choose can't tell which number the first one chose.
+#[test]
+fn a_number_another_player_chose_in_secret_is_not_in_it() {
+    let choosing = |number: &str| -> GameState {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let wheel = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Wheel of Misfortune",
+                false,
+                "Each player secretly chooses a number 0 or greater, then all players reveal \
+                 those numbers simultaneously and determine the highest and lowest numbers \
+                 revealed this way. Wheel of Misfortune deals damage equal to the highest number \
+                 to each player who chose that number. Each player who didn't choose the lowest \
+                 number discards their hand, then draws seven cards.",
+            )
+            .id();
+        let mut runner = scenario.build();
+        runner.cast(wheel).commit();
+        runner.pass_both_players();
+        runner
+            .act(GameAction::ChooseOption {
+                choice: number.to_owned(),
+            })
+            .expect("P0 chooses first");
+        assert!(
+            matches!(
+                runner.state().waiting_for,
+                WaitingFor::NamedChoice { player: P1, .. }
+            ),
+            "P1 chooses next, got {}",
+            runner.waiting_for_kind()
+        );
+        runner.state().clone()
+    };
+    let chosen = |state: &GameState| state.players[0].chosen_attributes.clone();
+    let [low, high] = ["1", "13"].map(choosing);
+    assert_eq!(chosen(&low), [ChosenAttribute::Number(1)]);
+    assert_eq!(chosen(&high), [ChosenAttribute::Number(13)]);
+    for view in [imagined_position, known_position] {
+        assert_eq!(chosen(&view(&low, P0)), chosen(&low), "its own choice");
+        assert_eq!(chosen(&view(&low, P1)), chosen(&view(&high, P1)));
+        assert_eq!(chosen(&view(&low, P1)).len(), 1, "that P0 chose is known");
+    }
+}
+
+/// Truth or Consequences: "Each player secretly votes for truth or consequences".
+#[test]
+fn another_players_secret_vote_is_not_in_it() {
+    let voting = |vote: &str| -> GameState {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Truth or Consequences",
+                false,
+                "Secret council — Each player secretly votes for truth or consequences, \
+                 then those votes are revealed. You draw cards equal to the number of truth \
+                 votes. Then choose an opponent at random. Truth or Consequences deals 3 damage \
+                 to that player for each consequences vote.",
+            )
+            .id();
+        let mut runner = scenario.build();
+        runner.cast(spell).commit();
+        runner.pass_both_players();
+        runner
+            .act(GameAction::ChooseOption {
+                choice: vote.to_owned(),
+            })
+            .expect("P0 votes first");
+        runner.state().clone()
+    };
+    let count = |state: &GameState| -> (Vec<u32>, usize) {
+        let WaitingFor::VoteChoice {
+            player: P1,
+            tallies,
+            ballots,
+            ..
+        } = &state.waiting_for
+        else {
+            panic!("P1 votes next, got {}", state.waiting_for.variant_name());
+        };
+        (tallies.clone(), ballots.len())
+    };
+    let votes = ["truth", "consequences"].map(voting);
+    assert_eq!(
+        votes.each_ref().map(count),
+        [(vec![1, 0], 1), (vec![0, 1], 1)]
+    );
+    for state in &votes {
+        assert_eq!(
+            count(&imagined_position(state, P0)),
+            count(state),
+            "its own"
+        );
+        assert_eq!(count(&imagined_position(state, P1)), (vec![0, 0], 0));
+    }
+}
+
 /// CR 401.2: a seat knows which cards its library holds, not their order.
 #[test]
 fn a_seats_own_library_keeps_its_cards_and_loses_its_order() {
@@ -316,6 +456,10 @@ fn a_card_exiled_unseen_is_not_given_away_by_the_library() {
         "the seat imagines the same library whichever card is out of it"
     );
     assert_eq!(imagined.library_of(P0).len(), LIBRARY.len() - 1);
+    assert_eq!(
+        imagined.next_object_id, bolt_exiled.next_object_id,
+        "an object the copy makes has the id the game would give it"
+    );
     let text = exiled(&imagined);
     assert!(
         !LIBRARY.contains(&text.as_str()),

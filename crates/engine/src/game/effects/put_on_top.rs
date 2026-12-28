@@ -611,7 +611,7 @@ pub fn resolve(
         | LibraryPosition::BeneathTop { .. }
         | LibraryPosition::RandomWithinTop { .. } => to_place.to_vec(),
     };
-    let requests = placement_order
+    let requests: Vec<ZoneMoveRequest> = placement_order
         .into_iter()
         .map(|object_id| {
             ZoneMoveRequest::effect(object_id, Zone::Library, ability.source_id)
@@ -661,6 +661,7 @@ pub fn resolve(
             .collect(),
         LibraryPosition::Bottom | LibraryPosition::RandomWithinTop { .. } => Vec::new(),
     };
+    let put_in_sight = zone_pipeline::cards_put_in_sight(state, &requests);
     zone_pipeline::move_objects_simultaneously_then(
         state,
         requests,
@@ -674,6 +675,7 @@ pub fn resolve(
     let audience =
         crate::game::turn_control::decision_audience_for_player(state, ability.controller);
     state.remember_card_identities(audience, &chosen_from_library);
+    zone_pipeline::remember_cards_put_in_sight(state, put_in_sight);
 
     Ok(())
 }

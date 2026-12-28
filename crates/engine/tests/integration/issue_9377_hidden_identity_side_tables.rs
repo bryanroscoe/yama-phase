@@ -130,6 +130,25 @@ fn library_top(state: &GameState, player: PlayerId) -> Option<ObjectId> {
         .and_then(|p| p.library.front().copied())
 }
 
+/// Shuffle P0's library. Everyone sees a spell put a public card there and knows it
+/// until the library is shuffled (CR 401.2, CR 701.24a); then it is hidden from every
+/// player, its owner too.
+fn shuffle_the_tucked_card_away(runner: &mut GameRunner) {
+    let named = |runner: &GameRunner, viewer: PlayerId| {
+        let state = runner.state();
+        let top = library_top(state, P0).expect("a card was tucked");
+        filter_state_for_viewer(state, viewer).objects[&top].name != HIDDEN
+    };
+    for viewer in [P0, P1] {
+        assert!(named(runner, viewer), "{viewer:?} saw which card it is");
+    }
+    let state = runner.state_mut();
+    engine::game::effects::change_zone::shuffle_library(state, P0, &mut Vec::new());
+    for viewer in [P0, P1] {
+        assert!(!named(runner, viewer), "{viewer:?} no longer knows it");
+    }
+}
+
 fn cast_records_for(
     state: &GameState,
     player: PlayerId,
@@ -364,7 +383,8 @@ fn stack_to_hand_bounce_redacts_spell_side_tables_for_opponent_and_spectator() {
 }
 
 /// Build Test A2's board: Lightning Bolt countered by Memory Lapse onto the
-/// top of P0's library. Returns (runner, bolt, lapse, extra hand cards).
+/// top of P0's library, which is then shuffled. Returns (runner, bolt, lapse, extra
+/// hand cards).
 fn bolt_tucked_by_memory_lapse(
     extra_hand: &[&str],
 ) -> Option<(GameRunner, ObjectId, ObjectId, Vec<ObjectId>)> {
@@ -395,11 +415,13 @@ fn bolt_tucked_by_memory_lapse(
         Some(bolt),
         "reach-guard: the Bolt is on top of its owner's library"
     );
+    shuffle_the_tucked_card_away(&mut runner);
     Some((runner, bolt, lapse, extras))
 }
 
-/// Test A2: a spell countered onto the top of its owner's library. The library
-/// is hidden from its owner too (CR 401.2), so every viewer gets the redaction.
+/// Test A2: a spell countered onto the top of its owner's library, which is then
+/// shuffled. The library is hidden from its owner too (CR 401.2), so every viewer
+/// gets the redaction.
 #[test]
 fn stack_to_library_tuck_redacts_spell_side_tables_for_every_viewer() {
     let Some((runner, bolt, lapse, _)) = bolt_tucked_by_memory_lapse(&[]) else {
@@ -505,7 +527,8 @@ fn battlefield_to_hand_bounce_blanks_battlefield_entry_record() {
     );
 }
 
-/// Test B2: a resolved creature tucked into its owner's library (Time Ebb).
+/// Test B2: a resolved creature tucked into its owner's library (Time Ebb), which is
+/// then shuffled.
 #[test]
 fn battlefield_to_library_tuck_blanks_battlefield_entry_record_for_owner_too() {
     let Some(db) = load_db() else {
@@ -525,6 +548,7 @@ fn battlefield_to_library_tuck_blanks_battlefield_entry_record_for_owner_too() {
 
     runner.cast(bears).resolve();
     runner.cast(ebb).target_objects(&[bears]).resolve();
+    shuffle_the_tucked_card_away(&mut runner);
 
     let raw = runner.state().clone();
     assert_eq!(
@@ -1613,7 +1637,8 @@ fn counter_ledger_blanks_recipient_bounced_to_hand() {
 }
 
 /// Test K2: CR 401.2: Time Ebb puts the countered-upon Bears on top of its
-/// owner's library, hidden from every viewer including the owner.
+/// owner's library, which is then shuffled: hidden from every viewer including the
+/// owner.
 #[test]
 fn counter_ledger_blanks_recipient_tucked_into_library_for_every_viewer() {
     let Some(db) = load_db() else {
@@ -1636,6 +1661,7 @@ fn counter_ledger_blanks_recipient_tucked_into_library_for_every_viewer() {
     settle(&mut runner);
     commit_cast(&mut runner, ebb, Some(TargetRef::Object(bears)));
     settle(&mut runner);
+    shuffle_the_tucked_card_away(&mut runner);
 
     let raw = runner.state().clone();
     assert_eq!(raw.objects[&bears].zone, Zone::Library, "reach-guard");

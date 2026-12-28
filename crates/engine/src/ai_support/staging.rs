@@ -9,17 +9,19 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use super::candidates::sampled_numbers;
 use crate::game::deck_loading::create_object_from_card_face;
 use crate::game::game_object::GameObject;
 use crate::game::printed_cards::populate_back_face_if_dfc;
 use crate::game::visibility::{
-    blank_unseen_object, identity_projection_for_viewer, redact_unseen_moves, IdentityProjection,
+    blank_unseen_object, identity_projection_for_viewer, redact_unseen_moves,
+    viewer_has_private_access_to_player, IdentityProjection,
 };
 use crate::game::zone_pipeline::{move_object, ZoneMoveRequest, ZoneMoveResult};
-use crate::types::ability::{Effect, ThisWayCause};
+use crate::types::ability::{ChosenAttribute, Effect, ThisWayCause, VoteVisibility};
 use crate::types::card::CardFace;
 use crate::types::card_type::{CoreType, Supertype};
-use crate::types::game_state::{GameRng, GameState};
+use crate::types::game_state::{GameRng, GameState, WaitingFor};
 use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
@@ -51,9 +53,19 @@ use crate::types::zones::Zone;
 /// keys by that card (casts from the command zone, a declined return, the
 /// combat damage it dealt). The turn's record of moves doesn't name a blank card
 /// either where the move showed it to nobody (a draw).
+///
+/// What another player chose in secret is left out too: a number it has not
+/// revealed yet (Wheel of Misfortune) is replaced by one `viewer` guesses, and a
+/// secret vote (Truth or Consequences) is not counted.
 pub fn known_position(state: &GameState, viewer: PlayerId) -> GameState {
     let projections = identity_projection_for_viewer(state, viewer);
-    blank_unseen(state, projections, &HashSet::new(), KNOWN_POSITION_SEED)
+    blank_unseen(
+        state,
+        viewer,
+        projections,
+        &HashSet::new(),
+        KNOWN_POSITION_SEED,
+    )
 }
 
 /// The position `viewer` decides from: [`known_position`], with the cards of its
@@ -99,6 +111,7 @@ pub fn imagined_position(state: &GameState, viewer: PlayerId) -> GameState {
     let imagined = imagined_library(state, viewer, &slots, &elsewhere);
     let mut view = blank_unseen(
         state,
+        viewer,
         projections,
         &slots,
         imagination(state, viewer, &"generator"),
@@ -121,6 +134,9 @@ pub fn imagined_position(state: &GameState, viewer: PlayerId) -> GameState {
         })
         .collect();
     *view.library_of_mut(viewer) = order;
+    // Printing a card takes an object id and gives it back. An object the copy
+    // goes on to make gets the id the game would give it.
+    view.next_object_id = state.next_object_id;
     view
 }
 
@@ -243,10 +259,12 @@ fn imagination(state: &GameState, viewer: PlayerId, subject: &impl Hash) -> u64 
     hasher.finish()
 }
 
-/// A clone of `state` with every object `projections` hides blanked, but for the
-/// ones in `spared`, and a generator started from `seed`.
+/// A clone of `state` with every object `projections` hides from `viewer`
+/// blanked, but for the ones in `spared`, without what other players chose in
+/// secret, and with a generator started from `seed`.
 fn blank_unseen(
     state: &GameState,
+    viewer: PlayerId,
     projections: BTreeMap<ObjectId, IdentityProjection>,
     spared: &HashSet<ObjectId>,
     seed: u64,
@@ -263,7 +281,61 @@ fn blank_unseen(
         }
     }
     redact_unseen_moves(&mut view, &unseen);
+    forget_secret_choices(&mut view, state, viewer);
     view
+}
+
+/// Take what other players chose in secret in `state` out of `view`.
+///
+/// CR 101.4b lets a player know the choices made before theirs, and a card that
+/// has them made secretly overrides that (CR 101.1). A number a player
+/// has not revealed (`ChosenAttribute::Number`; the reveal turns it into
+/// `RevealedNumber`) becomes one `viewer` imagines, from the numbers the current
+/// prompt offers or, where it offers none, from the sample an AI picks its own
+/// from. In a secret vote only `viewer`'s own ballots are left, and counted.
+///
+/// A number kept on an object (The Toymaker's Trap) needs no guess here: it is
+/// secret only while an `OpponentGuess` prompt asks for it, which an AI answers
+/// at random.
+fn forget_secret_choices(view: &mut GameState, state: &GameState, viewer: PlayerId) {
+    let offered: Vec<u32> = match &state.waiting_for {
+        WaitingFor::NamedChoice { options, .. } => options
+            .iter()
+            .filter_map(|option| option.parse().ok())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let sample = if offered.is_empty() {
+        sampled_numbers(state, 0)
+    } else {
+        offered
+    };
+    for player in view.players.iter_mut() {
+        if viewer_has_private_access_to_player(state, viewer, player.id) {
+            continue;
+        }
+        for (index, attribute) in player.chosen_attributes.iter_mut().enumerate() {
+            if let ChosenAttribute::Number(number) = attribute {
+                let pick = imagination(state, viewer, &("number", player.id, index));
+                *number = sample[(pick % sample.len() as u64) as usize];
+            }
+        }
+    }
+    if let WaitingFor::VoteChoice {
+        tallies,
+        ballots,
+        visibility: VoteVisibility::Secret,
+        ..
+    } = &mut view.waiting_for
+    {
+        ballots.retain(|(voter, _)| viewer_has_private_access_to_player(state, viewer, *voter));
+        tallies.fill(0);
+        for (_, choice) in ballots.iter() {
+            if let Some(tally) = tallies.get_mut(*choice as usize) {
+                *tally += 1;
+            }
+        }
+    }
 }
 
 /// Remove every commander attribute of the blank card `id` in `view`

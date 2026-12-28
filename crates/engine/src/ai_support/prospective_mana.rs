@@ -825,7 +825,9 @@ impl FrozenCandidate {
 struct SearchBinding {
     player: PlayerId,
     library_owner: Option<PlayerId>,
-    cards: Vec<ObjectIncarnationRef>,
+    /// The cards offered, by object and name. A library a seat imagines
+    /// ([`super::imagined_position`]) may hold another card under the same id.
+    cards: Vec<(ObjectIncarnationRef, String)>,
     count: usize,
     reveal: bool,
     up_to: bool,
@@ -851,13 +853,14 @@ impl SearchBinding {
         else {
             return None;
         };
-        let mut offered: Vec<ObjectIncarnationRef> = cards
+        let mut offered: Vec<(ObjectIncarnationRef, String)> = cards
             .iter()
-            .filter_map(|id| state.objects.get(id).map(ObjectIncarnationRef::from_object))
+            .filter_map(|id| state.objects.get(id))
+            .map(|card| (ObjectIncarnationRef::from_object(card), card.name.clone()))
             .collect();
         // The cards offered, not the order they lie in the library
         // ([`same_prompt`]).
-        offered.sort_unstable_by_key(|card| card.object_id);
+        offered.sort_unstable_by_key(|(card, _)| card.object_id);
         Some(Self {
             player: *player,
             library_owner: *library_owner,
@@ -950,7 +953,7 @@ pub fn certify_fetch_then_cast(
     let actor = authorized_submitter_for_player(&continuation.state, continuation.owner);
     let mut best: Option<(CertifiedFetchPrompt, f64)> = None;
 
-    for binding in &continuation.search.cards {
+    for (binding, _) in &continuation.search.cards {
         let action = GameAction::SelectCards {
             cards: vec![binding.object_id],
         };

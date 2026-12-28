@@ -364,8 +364,8 @@ fn choose_action_with_session_inner(
 
 /// The position every decision for `ai_player` is taken from: the game as the
 /// player who makes the decision sees it
-/// ([`engine::ai_support::imagined_position`]), the one that controls
-/// `ai_player`'s choices while another player does (CR 723.5).
+/// ([`engine::ai_support::imagined_position`]). While another player controls
+/// `ai_player`, that player makes its choices (CR 723.5).
 ///
 /// The game the engine hands an AI holds every hand and library. Each public
 /// entry point of this module takes this copy first and decides from nothing
@@ -377,7 +377,8 @@ fn deciding_position(state: &GameState, ai_player: PlayerId) -> GameState {
     engine::ai_support::imagined_position(state, authorized_viewer(state, ai_player))
 }
 
-/// The player whose sight a decision for `ai_player` is made with (CR 723.5).
+/// The player whose sight a decision for `ai_player` is made with: whoever
+/// controls it, who sees what it sees (CR 723.4), or `ai_player` itself.
 fn authorized_viewer(state: &GameState, ai_player: PlayerId) -> PlayerId {
     engine::game::turn_control::authorized_submitter_for_player(state, ai_player)
 }
@@ -621,9 +622,9 @@ fn decide_action(
     // CR 608.2d (hidden information): the guesser has no legal access to the
     // committed value / chosen-card identity — it is genuinely a guess. The AI
     // MUST NOT score guess branches via `score_candidates`: the committed value
-    // is part of the prompt's own state, which `deciding_position` (it hides
-    // cards) leaves in place, so a search would read it and always guess
-    // correctly. Uniform random is rules-fair and the information-theoretic
+    // is part of the prompt's own state, which `deciding_position` leaves in
+    // place (it hides cards, secret numbers and secret votes), so a search would
+    // read it and always guess correctly. Uniform random is rules-fair and the information-theoretic
     // optimum, and uses the caller-owned RNG so seeded measurement runs remain
     // reproducible. Parallel to the TributeChoice / SearchChoice / ChooseManaColor
     // pre-emptions above.
@@ -867,7 +868,7 @@ fn random_card_predicate_guess(
     // the prompt's raw `options`, so it lands inside the domain the action
     // boundary accepts. Uniformity is what makes this rules-fair — the AI has no
     // legal access to the committed value, and scoring the branches would read
-    // it (`deciding_position` hides cards, not a committed choice) — and the
+    // it (`deciding_position` leaves a committed choice in place) — and the
     // enumerator issues one `ChooseOption` per legal answer, so sampling the
     // issued set is the same distribution over the same answers.
     let guesses: Vec<GameAction> = issued
@@ -7861,6 +7862,14 @@ mod tests {
 
     #[test]
     fn prospective_fetch_choice_survives_to_the_real_search_prompt() {
+        // CR 401.2: the seat imagines one order of its library and the game
+        // holds another. One of these two is not the order it imagines.
+        for reversed in [false, true] {
+            assert_fetch_choice_survives_to_the_search_prompt(reversed);
+        }
+    }
+
+    fn assert_fetch_choice_survives_to_the_search_prompt(reversed: bool) {
         let db = integration_card_db();
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
@@ -7881,6 +7890,9 @@ mod tests {
         }
         let mut runner = scenario.build();
         rehydrate_game_from_card_db(runner.state_mut(), &db);
+        if reversed {
+            reverse_library(runner.state_mut(), P0);
+        }
         let config = create_config(AiDifficulty::Medium, Platform::Native);
         let session = AiSession::arc_from_game(runner.state());
         let mut rng = SmallRng::seed_from_u64(17);
@@ -22177,6 +22189,62 @@ one on the bottom of your library.";
         let mut runner = scenario.build();
         rehydrate_game_from_card_db(runner.state_mut(), db);
         runner
+    }
+
+    /// `player`'s library, bottom card first.
+    fn reverse_library(state: &mut GameState, player: PlayerId) {
+        let reversed = state.library_of(player).iter().rev().copied().collect();
+        *state.library_of_mut(player) = reversed;
+    }
+
+    /// CR 401.2 + CR 701.23a: a fetch is certified over the library its seat
+    /// imagines. The certificate answers the search the game then asks for when
+    /// it offers the same cards, whatever their order, and answers nothing when
+    /// a card it offers is another card than the seat imagined.
+    #[test]
+    fn a_certified_fetch_answers_the_cards_it_was_certified_over() {
+        let imagined = fetch_route_board(FetchlandOnBoard::MistyRainforest)
+            .state()
+            .clone();
+        let casts = hand_identity_bindings(&imagined, P0);
+        let (fetch, certificate) = validated_candidate_actions_for_semantic_owner(&imagined, P0)
+            .into_iter()
+            .find_map(|candidate| {
+                let (certificate, _) =
+                    certify_fetch_then_cast(&imagined, &candidate, &casts, |_, _| 0.0)?;
+                Some((candidate.action, certificate))
+            })
+            .expect("reach: Misty Rainforest is certified");
+        let answer = |state: GameState| {
+            let mut runner = GameRunner::from_state(state);
+            runner.act(fetch.clone()).expect("the fetch is activated");
+            runner.resolve_top();
+            assert!(
+                matches!(runner.state().waiting_for, WaitingFor::SearchChoice { .. }),
+                "reach: the search, got {}",
+                runner.waiting_for_kind()
+            );
+            certificate.action_for(runner.state(), P0)
+        };
+
+        let picked = answer(imagined.clone());
+        assert!(matches!(picked, Some(GameAction::SelectCards { .. })));
+        let mut reordered = imagined.clone();
+        reverse_library(&mut reordered, P0);
+        assert_eq!(answer(reordered), picked);
+
+        // The Forest and the Island trade places, each under the other's id.
+        let mut traded = imagined.clone();
+        let library: Vec<ObjectId> = traded.library_of(P0).iter().copied().collect();
+        let [one, other] = library[..] else {
+            panic!("fixture: a library of two cards");
+        };
+        for (id, card) in [(one, other), (other, one)] {
+            let mut object = imagined.objects[&card].clone();
+            object.id = id;
+            traded.objects.insert(id, object);
+        }
+        assert_eq!(answer(traded), None);
     }
 
     /// Whether [`fetch_route_board`] puts a fetchland under the AI's control.

@@ -1308,20 +1308,29 @@ pub(crate) fn blank_unseen_object(
 }
 
 /// CR 400.2 + CR 406.3 + CR 708.5: blank, in the turn's records of moves (the
-/// list of this turn's moves and the rules journal), what a move out of a library
-/// or a hand that showed nobody else the card says about a card in `unseen`: one
-/// into a library, a hand or exile, or one onto the battlefield or the stack face
-/// down. A move the whole table saw (a creature dying before its card was
-/// shuffled away) keeps its record. Every record stays, with the object and the
-/// zones it names, which are public.
+/// list of this turn's moves and the rules journal), what a move out of a
+/// library or a hand, or of a face-down card out of exile, that showed nobody
+/// else the card says about a card in `unseen`: one into a library, a hand or
+/// exile, or one onto the battlefield or the stack face down. A move the whole
+/// table saw (a creature dying before its card was shuffled away) keeps its
+/// record. Every record stays, with the object and the zones it names, which are
+/// public.
+///
+/// CR 608.2h: what is remembered of a face-down card as it left exile is dropped
+/// with its record. Nothing is remembered of a card that leaves a library or a
+/// hand.
 pub(crate) fn redact_unseen_moves(view: &mut GameState, unseen: &HashSet<ObjectId>) {
     let out_of_sight = |record: &crate::types::game_state::ZoneChangeRecord| {
-        matches!(record.from_zone, Some(Zone::Library | Zone::Hand))
-            && (matches!(record.to_zone, Zone::Library | Zone::Hand | Zone::Exile)
-                || record
-                    .trigger_source_context
-                    .as_ref()
-                    .is_some_and(|source| source.face_down))
+        let face_down = record
+            .trigger_source_context
+            .as_ref()
+            .is_some_and(|source| source.face_down);
+        let into_hiding = matches!(record.to_zone, Zone::Library | Zone::Hand | Zone::Exile);
+        match record.from_zone {
+            Some(Zone::Library | Zone::Hand) => into_hiding || face_down,
+            Some(Zone::Exile) => into_hiding && face_down,
+            _ => false,
+        }
     };
     let unseen_move = |record: &crate::types::game_state::ZoneChangeRecord| {
         unseen.contains(&record.object_id) && out_of_sight(record)
@@ -1334,10 +1343,38 @@ pub(crate) fn redact_unseen_moves(view: &mut GameState, unseen: &HashSet<ObjectI
         .map(|(position, _)| position)
         .collect();
     for position in positions {
-        redact_zone_change_record(&mut view.zone_changes_this_turn[position]);
+        let record = &mut view.zone_changes_this_turn[position];
+        let left = record
+            .trigger_source_context
+            .as_ref()
+            .map(|source| source.identity.reference);
+        redact_zone_change_record(record);
+        if let Some(left) = left {
+            forget_last_known(view, left);
+        }
     }
     view.resolved_rules_journal
         .edit_moved_cards(unseen_move, redact_zone_change_record);
+}
+
+/// Drop what `view` remembers of `left` as it last existed (CR 608.2h). The
+/// records of its latest departure go too, unless they are of another one.
+fn forget_last_known(view: &mut GameState, left: ObjectIncarnationRef) {
+    let id = left.object_id;
+    let known = view
+        .lki_by_incarnation
+        .get_mut(&id)
+        .and_then(|history| history.remove(&left.incarnation));
+    if known.is_some() && view.lki_cache.get(&id) == known.as_ref() {
+        view.lki_cache.remove(&id);
+    }
+    let copiable = view
+        .lki_copiable_values_by_incarnation
+        .get_mut(&id)
+        .and_then(|history| history.remove(&left.incarnation));
+    if copiable.is_some() && view.lki_copiable_values.get(&id) == copiable.as_ref() {
+        view.lki_copiable_values.remove(&id);
+    }
 }
 
 /// Returns a filtered copy of the game state for the given viewer.
@@ -3451,11 +3488,8 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
     // `VoteResolved` fires the public tally lives in the event log, so there is
     // no residual state leak.
     //
-    // NOTE (D6 limitation): this scrubs the per-viewer snapshot only. The local
-    // WASM AI computes over the unfiltered thread-local state and can therefore
-    // read a human's earlier secret ballot — an accepted hidden-information gap
-    // (the AI already sees full hidden state for its own search). Multiplayer
-    // human↔human secrecy IS enforced here.
+    // This scrubs the per-viewer snapshot only. An AI computes over its own
+    // copy, which `ai_support::imagined_position` takes the ballots out of.
     if let WaitingFor::VoteChoice {
         player,
         remaining_votes,

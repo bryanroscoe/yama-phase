@@ -15536,6 +15536,13 @@ impl GameState {
         self.product_knowledge_state.facts.append(&mut undisturbed);
     }
 
+    /// Nobody knows where in a library `cards` are any more.
+    pub(crate) fn forget_library_cards(&mut self, cards: &[ObjectId]) {
+        self.product_knowledge_state
+            .facts
+            .retain(|fact| fact.zone != Zone::Library || !cards.contains(&fact.identity.object_id));
+    }
+
     pub(crate) fn library_knowledge_epoch(&self, owner: PlayerId) -> u64 {
         let owner = self.zone_storage_seat(Zone::Library, owner);
         self.product_knowledge_state

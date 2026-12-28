@@ -417,11 +417,14 @@ fn drive_counters(
     }
     if !requests.is_empty() {
         let batch_depth = state.resolution_stack.capture_child_boundary();
+        // Memory Lapse puts a spell the whole table saw on top of a library.
+        let put_in_sight = zone_pipeline::cards_put_in_sight(state, &requests);
         let result = if population.countered.len() > 1 {
             zone_pipeline::move_countered_population(state, requests, events)
         } else {
             zone_pipeline::move_objects_returning_group(state, requests, events)
         };
+        zone_pipeline::remember_cards_put_in_sight(state, put_in_sight);
         if let BatchDeliveryResult::NeedsChoice(parked) = result {
             state.staged_population_parent =
                 Some(crate::types::game_state::StagedPopulationParent {

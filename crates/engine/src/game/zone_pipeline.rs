@@ -12777,6 +12777,56 @@ pub(crate) fn resume_entry_attack_seat(state: &mut GameState) {
     }
 }
 
+/// The cards of `requests`, one instruction's moves, that the whole table can
+/// follow into a library: a face-up card in a public zone (CR 400.2) that goes
+/// to a stated place there. A card that goes into the same library with others
+/// is left out, as only the player who arranges them sees their order
+/// (CR 401.4), and so is one put at random. Read before the move and handed to
+/// [`remember_cards_put_in_sight`] after it.
+pub(crate) fn cards_put_in_sight(state: &GameState, requests: &[ZoneMoveRequest]) -> Vec<ObjectId> {
+    let library_of = |request: &ZoneMoveRequest| {
+        let card = state.objects.get(&request.object_id)?;
+        (request.to == Zone::Library).then(|| state.zone_storage_seat(Zone::Library, card.owner))
+    };
+    requests
+        .iter()
+        .filter(|request| {
+            let Some(library) = library_of(request) else {
+                return false;
+            };
+            let stated = request
+                .placement
+                .as_ref()
+                .is_some_and(|place| !matches!(place, LibraryPosition::RandomWithinTop { .. }));
+            let alone = requests
+                .iter()
+                .filter(|other| library_of(other) == Some(library))
+                .count()
+                == 1;
+            let card = &state.objects[&request.object_id];
+            stated
+                && alone
+                && card.zone.is_public()
+                && !card.face_down
+                && card.merged_components.is_empty()
+        })
+        .map(|request| request.object_id)
+        .collect()
+}
+
+/// Every player knows the cards [`cards_put_in_sight`] named where they now are
+/// in a library. One that went somewhere else instead needs no memory of it.
+pub(crate) fn remember_cards_put_in_sight(state: &mut GameState, mut cards: Vec<ObjectId>) {
+    cards.retain(|id| {
+        state
+            .objects
+            .get(id)
+            .is_some_and(|card| card.zone == Zone::Library)
+    });
+    let table: Vec<PlayerId> = state.players.iter().map(|player| player.id).collect();
+    state.remember_card_identities(table, &cards);
+}
+
 /// CR 401.7: a stated library depth is bounded by the insertion/reorder authority.
 fn library_position_index(position: &LibraryPosition) -> Option<usize> {
     match position {

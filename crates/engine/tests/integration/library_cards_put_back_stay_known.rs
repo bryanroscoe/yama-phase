@@ -213,3 +213,139 @@ fn a_tutored_card_put_on_top_is_known() {
     assert_eq!(top[0].0, 0);
     assert_eq!(known(&runner, P1), named(&[]));
 }
+
+/// P0 casts `spells` one after the other, answering every look at the library with
+/// the cards in the order shown and never shuffling. A name with a text beside it
+/// is a card the fixture doesn't hold.
+fn after_looks(spells: &[(&str, Option<&str>)]) -> Option<GameRunner> {
+    let db = shared_card_db()?;
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    for name in LIBRARY {
+        scenario.add_real_card(P0, name, Zone::Library, db);
+    }
+    let spells: Vec<ObjectId> = spells
+        .iter()
+        .map(|(name, text)| match text {
+            Some(text) => scenario
+                .add_spell_to_hand_from_oracle(P0, name, false, text)
+                .id(),
+            None => scenario.add_real_card(P0, name, Zone::Hand, db),
+        })
+        .collect();
+    scenario.with_mana_pool(
+        P0,
+        vec![ManaUnit::new(ManaType::Blue, ObjectId(0), false, vec![]); spells.len()],
+    );
+    let mut runner = scenario.build();
+    for spell in spells {
+        runner.cast(spell).commit();
+        for _ in 0..12 {
+            let action = match &runner.state().waiting_for {
+                WaitingFor::Priority { .. } if runner.state().stack.is_empty() => break,
+                WaitingFor::Priority { .. } => GameAction::PassPriority,
+                WaitingFor::DigChoice { cards, .. } | WaitingFor::ScryChoice { cards, .. } => {
+                    GameAction::SelectCards {
+                        cards: cards.clone(),
+                    }
+                }
+                WaitingFor::OptionalEffectChoice { .. } => {
+                    GameAction::DecideOptionalEffect { accept: false }
+                }
+                other => unexpected(other),
+            };
+            runner.act(action).expect("the answer is legal");
+        }
+    }
+    Some(runner)
+}
+
+const INDEX: (&str, Option<&str>) = (
+    "Index",
+    Some("Look at the top five cards of your library, then put them back in any order."),
+);
+
+/// CR 701.20e: Index leaves five cards known. Looking at the top of them again
+/// says nothing new about the ones below, which the seat still knows.
+#[test]
+fn a_second_look_keeps_what_was_known_below_it() {
+    // Ponder looks at the top three and draws one of them.
+    let Some(runner) = after_looks(&[INDEX, ("Ponder", None)]) else {
+        return;
+    };
+    assert_eq!(
+        known(&runner, P0),
+        named(&[(0, "Shock"), (1, "Island"), (2, "Mountain"), (3, "Forest")])
+    );
+    assert_eq!(known(&runner, P1), named(&[]));
+
+    // Opt scries one, kept on top here, and draws it.
+    let Some(runner) = after_looks(&[INDEX, ("Opt", None)]) else {
+        return;
+    };
+    assert_eq!(
+        known(&runner, P0),
+        named(&[(0, "Shock"), (1, "Island"), (2, "Mountain"), (3, "Forest")])
+    );
+}
+
+/// CR 400.2: everybody saw the creature Griptide ("Put target creature on top of
+/// its owner's library.") put there.
+#[test]
+fn a_permanent_put_on_top_is_known_to_everyone() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let bear = scenario.add_creature(P1, "Bear", 2, 2).id();
+    scenario.with_library_top(P1, &["Wastes"; 3]);
+    let griptide = scenario
+        .add_spell_to_hand_from_oracle(
+            P0,
+            "Griptide",
+            true,
+            "Put target creature on top of its owner's library.",
+        )
+        .id();
+    let mut runner = scenario.build();
+    runner.cast(griptide).target_object(bear).resolve();
+    let state = runner.state();
+    let library: Vec<ObjectId> = state.library_of(P1).iter().copied().collect();
+    assert_eq!(library[0], bear);
+    for viewer in [P0, P1] {
+        for (place, card) in library.iter().enumerate() {
+            assert_eq!(
+                state.viewer_knows_card_identity(viewer, *card),
+                place == 0,
+                "{viewer:?}, place {place}"
+            );
+        }
+    }
+}
+
+/// CR 400.2: everybody saw the spell Memory Lapse put on top of its owner's
+/// library.
+#[test]
+fn a_spell_countered_onto_a_library_is_known_to_everyone() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let bear = scenario
+        .add_creature_to_hand_from_oracle(P0, "Bear", 2, 2, "")
+        .id();
+    scenario.with_library_top(P0, &["Wastes"; 3]);
+    let lapse = scenario
+        .add_spell_to_hand_from_oracle(
+            P0,
+            "Memory Lapse",
+            true,
+            "Counter target spell. If that spell is countered this way, put it on top of its \
+             owner's library instead of into that player's graveyard.",
+        )
+        .id();
+    let mut runner = scenario.build();
+    runner.cast(bear).commit();
+    runner.cast(lapse).target_object(bear).resolve();
+    let state = runner.state();
+    assert_eq!(state.library_of(P0)[0], bear);
+    for viewer in [P0, P1] {
+        assert!(state.viewer_knows_card_identity(viewer, bear), "{viewer:?}");
+    }
+}
