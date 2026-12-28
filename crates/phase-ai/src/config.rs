@@ -198,15 +198,16 @@ pub struct SearchConfig {
     /// Set to 0 to always run projections.
     pub projection_min_budget_ms: u128,
     /// Number of determinized opponent-hidden-zone samples to average the
-    /// `score_candidates` ensemble over. `0` disables determinization entirely
-    /// (perfect-information search, byte-identical to the pre-feature path) — the
-    /// disabled sentinel, matching the `max_nodes`/`rollout_samples` numeric-knob
-    /// convention rather than a bool flag. `K > 0` replaces the opponent's real
-    /// hidden hand/library with K resampled plausible worlds and means the
-    /// per-action scores across them (§7 of the determinization plan). Every
-    /// shipped preset sets `0` (perfect-information search) as of the 2026-07-18
-    /// product decision — determinized sampling costs the difficulty ladder its
-    /// monotonicity when shipped. `K > 0` remains an experiment/measurement knob:
+    /// `score_candidates` ensemble over. `0` disables determinization entirely:
+    /// one search of the position the seat sees, where the opponents' unseen
+    /// cards are blank (`search::deciding_position`) — the disabled sentinel,
+    /// matching the `max_nodes`/`rollout_samples` numeric-knob convention rather
+    /// than a bool flag. `K > 0` fills those blanks in K resampled plausible
+    /// worlds and means the per-action scores across them (§7 of the
+    /// determinization plan). Either way the real hidden cards are never read
+    /// (CR 400.2). Every shipped preset sets `0`: determinized sampling cost the
+    /// difficulty ladder its monotonicity when shipped (2026-07-18). `K > 0`
+    /// remains an experiment/measurement knob:
     /// set it directly on `SearchConfig` after construction (as the `search.rs`
     /// ensemble tests do) to exercise the retained machinery.
     pub determinization_samples: u32,
@@ -1516,8 +1517,8 @@ pub fn create_config(difficulty: AiDifficulty, platform: Platform) -> AiConfig {
                 time_budget_ms: AI_SEARCH_TIME_BUDGET_MS,
                 threat_awareness: ThreatAwareness::ArchetypeOnly,
                 projection_min_budget_ms: 2000,
-                // K=0: perfect-information search. Product decision 2026-07-18 —
-                // all search tiers ship the strength floor; determinized sampling
+                // K=0: one search of the position the seat sees, its opponents'
+                // unseen cards blank. Product decision 2026-07-18: determinized sampling
                 // (K>0) remains config-reachable for experiments/measurement but
                 // cost the ladder its monotonicity when shipped (see
                 // .agents/ai-strength/u1-all-tiers-cheat/PLAN.md).
@@ -1547,8 +1548,8 @@ pub fn create_config(difficulty: AiDifficulty, platform: Platform) -> AiConfig {
                 time_budget_ms: AI_SEARCH_TIME_BUDGET_MS,
                 threat_awareness: ThreatAwareness::Full,
                 projection_min_budget_ms: 2000,
-                // K=0: perfect-information search. Product decision 2026-07-18 —
-                // all search tiers ship the strength floor; determinized sampling
+                // K=0: one search of the position the seat sees, its opponents'
+                // unseen cards blank. Product decision 2026-07-18: determinized sampling
                 // (K>0) remains config-reachable for experiments/measurement but
                 // cost the ladder its monotonicity when shipped (see
                 // .agents/ai-strength/u1-all-tiers-cheat/PLAN.md).
@@ -1583,8 +1584,8 @@ pub fn create_config(difficulty: AiDifficulty, platform: Platform) -> AiConfig {
                 time_budget_ms: AI_SEARCH_TIME_BUDGET_MS,
                 threat_awareness: ThreatAwareness::Full,
                 projection_min_budget_ms: 2000,
-                // K=0: perfect-information search. Product decision 2026-07-18 —
-                // all search tiers ship the strength floor; determinized sampling
+                // K=0: one search of the position the seat sees, its opponents'
+                // unseen cards blank. Product decision 2026-07-18: determinized sampling
                 // (K>0) remains config-reachable for experiments/measurement but
                 // cost the ladder its monotonicity when shipped (see
                 // .agents/ai-strength/u1-all-tiers-cheat/PLAN.md).
@@ -1617,8 +1618,8 @@ pub fn create_config(difficulty: AiDifficulty, platform: Platform) -> AiConfig {
                 // == AI_SEARCH_TIME_BUDGET_MS: projections only at turn start,
                 // before nodes consume the budget
                 projection_min_budget_ms: 1500,
-                // K=0: perfect-information search. Product decision 2026-07-18 —
-                // all search tiers ship the strength floor; determinized sampling
+                // K=0: one search of the position the seat sees, its opponents'
+                // unseen cards blank. Product decision 2026-07-18: determinized sampling
                 // (K>0) remains config-reachable for experiments/measurement but
                 // cost the ladder its monotonicity when shipped (see
                 // .agents/ai-strength/u1-all-tiers-cheat/PLAN.md).
@@ -1819,8 +1820,7 @@ mod tests {
         assert_eq!(config.search.max_depth, 2);
         assert_eq!(config.search.max_nodes, 24);
         assert_eq!(config.search.rollout_depth, 1);
-        // Every shipped preset is perfect-information search (K=0); Medium is no
-        // longer a special "floor" but the universal setting (product decision
+        // Every shipped preset samples no worlds (K=0; product decision
         // 2026-07-18).
         assert_eq!(config.search.determinization_samples, 0);
     }
@@ -1833,7 +1833,7 @@ mod tests {
         assert_eq!(config.search.max_depth, 3);
         assert_eq!(config.search.max_nodes, 48);
         assert_eq!(config.search.rollout_depth, 2);
-        // Hard ships perfect-information search (K=0) like every tier.
+        // Hard samples no worlds (K=0), like every tier.
         assert_eq!(config.search.determinization_samples, 0);
     }
 
@@ -1861,9 +1861,9 @@ mod tests {
     }
 
     #[test]
-    fn all_search_tiers_ship_perfect_information() {
-        // Product decision 2026-07-18: every shipped preset is K=0 (perfect-info
-        // "strength floor") on every platform and player count. K>0 is an
+    fn no_search_tier_samples_hidden_worlds() {
+        // Product decision 2026-07-18: every shipped preset is K=0 on every
+        // platform and player count. K>0 is an
         // experiment/measurement knob only — the ensemble machinery is covered by
         // search.rs ensemble tests, which set K manually.
         for diff in [

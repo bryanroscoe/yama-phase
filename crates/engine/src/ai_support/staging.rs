@@ -5,8 +5,19 @@
 //! it to rehearse a combination of cards before it has drawn them, so it knows
 //! which of its deck's combinations it can actually play.
 
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use crate::game::deck_loading::create_object_from_card_face;
+use crate::game::game_object::GameObject;
+use crate::game::printed_cards::populate_back_face_if_dfc;
+use crate::game::visibility::{
+    blank_unseen_object, identity_projection_for_viewer, redact_unseen_moves, IdentityProjection,
+};
 use crate::game::zone_pipeline::{move_object, ZoneMoveRequest, ZoneMoveResult};
 use crate::types::ability::{Effect, ThisWayCause};
+use crate::types::card::CardFace;
 use crate::types::card_type::{CoreType, Supertype};
 use crate::types::game_state::{GameRng, GameState};
 use crate::types::identifiers::ObjectId;
@@ -38,21 +49,220 @@ use crate::types::zones::Zone;
 /// a blank card would say which hidden card it is, so the copy keeps none of
 /// it there: not the flag, not the tax shown on it, and no record the game
 /// keys by that card (casts from the command zone, a declined return, the
-/// combat damage it dealt).
+/// combat damage it dealt). The turn's record of moves doesn't name a blank card
+/// either where the move showed it to nobody (a draw).
 pub fn known_position(state: &GameState, viewer: PlayerId) -> GameState {
-    use crate::game::visibility::{identity_projection_for_viewer, IdentityProjection};
-    let mut view = crate::game::visibility::proposer_hidden_view(state, viewer);
-    view.rng_seed = KNOWN_POSITION_SEED;
-    view.rng_word_pos = 0;
-    view.rng = GameRng::seed_from_u64(KNOWN_POSITION_SEED);
-    for (id, projection) in identity_projection_for_viewer(state, viewer) {
-        if matches!(
-            projection,
-            IdentityProjection::Hidden | IdentityProjection::FaceDownRedacted
-        ) {
-            forget_commander(&mut view, id);
+    let projections = identity_projection_for_viewer(state, viewer);
+    blank_unseen(state, projections, &HashSet::new(), KNOWN_POSITION_SEED)
+}
+
+/// The position `viewer` decides from: [`known_position`], with the cards of its
+/// own library it cannot see put in an order it imagines instead of blanked.
+///
+/// A player may not look at a library, its own included (CR 401.2), but knows
+/// which cards it has left: the ones it registered that it has not seen
+/// anywhere else. So those cards are real here, which is what lets an analysis
+/// follow a library search or weigh a draw, and only their order is made up. A
+/// card `viewer` knows the place of (one it looked at and put back, a revealed
+/// top card) keeps that place. Where some card of `viewer`'s is out of its sight
+/// elsewhere (exiled face down with no permission to look, CR 406.3; under a
+/// face-down permanent another player controls, CR 708.5; from a shared library,
+/// in another player's hand), `viewer` cannot tell which of its unseen cards
+/// that is, so the library is filled from all of them, printed from the
+/// registered deck list. The card elsewhere stays blank.
+///
+/// The order and the copy's generator are picked by a hash of the game's seed,
+/// the turn and `viewer`. They are the same at every decision `viewer` takes in
+/// a turn, so its plans hold together, and two games of the same decks imagine
+/// different ones. They say nothing about the real order or the game's next
+/// random result, which only the hidden cards and the real generator hold.
+///
+/// Opponents' hands and libraries are blank, so playing the copy on never plays
+/// a card `viewer` has not seen.
+pub fn imagined_position(state: &GameState, viewer: PlayerId) -> GameState {
+    let projections = identity_projection_for_viewer(state, viewer);
+    let library = state.library_of(viewer);
+    let slots: HashSet<ObjectId> = library
+        .iter()
+        .copied()
+        .filter(|id| projections.contains_key(id))
+        .collect();
+    let elsewhere: Vec<ObjectId> = projections
+        .iter()
+        .filter(|(id, projection)| {
+            !matches!(projection, IdentityProjection::FaceDownRevealed)
+                && !slots.contains(id)
+                && could_be_in_library_of(state, **id, viewer)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let imagined = imagined_library(state, viewer, &slots, &elsewhere);
+    let mut view = blank_unseen(
+        state,
+        projections,
+        &slots,
+        imagination(state, viewer, &"generator"),
+    );
+    let mut next = imagined.into_iter();
+    let order: im::Vector<ObjectId> = library
+        .iter()
+        .map(|id| {
+            if !slots.contains(id) {
+                return *id;
+            }
+            // One imagined card per slot, by construction.
+            let Some((slot, printed)) = next.next() else {
+                return *id;
+            };
+            if let Some(face) = printed {
+                print_library_card(&mut view, viewer, slot, face);
+            }
+            slot
+        })
+        .collect();
+    *view.library_of_mut(viewer) = order;
+    view
+}
+
+/// Whether `viewer` must allow that the unseen card `id`, which is not in its
+/// library, is one it would otherwise expect there: a card it owns, or, where
+/// the format's players share one library (CR 400.1), any card drawn from it.
+fn could_be_in_library_of(state: &GameState, id: ObjectId, viewer: PlayerId) -> bool {
+    state.objects.get(&id).is_some_and(|card| {
+        !card.is_token
+            && !matches!(card.zone, Zone::Library | Zone::Command)
+            && state.zone_storage_seat(Zone::Library, card.owner)
+                == state.zone_storage_seat(Zone::Library, viewer)
+    })
+}
+
+/// The cards `viewer` imagines in its library's unseen places (`slots`), top
+/// first, one for each: the object that stands there and, where it stands for a
+/// card that is really in `elsewhere`, the registered card to print on it.
+///
+/// Every candidate card is ranked by [`imagination`] over its name and which
+/// copy of that name it is, so the result depends on which unseen cards there
+/// are, not on where any of them is.
+fn imagined_library<'a>(
+    state: &'a GameState,
+    viewer: PlayerId,
+    slots: &HashSet<ObjectId>,
+    elsewhere: &[ObjectId],
+) -> Vec<(ObjectId, Option<&'a CardFace>)> {
+    let mut unseen: Vec<(&str, ObjectId, Option<&CardFace>)> = slots
+        .iter()
+        .filter_map(|id| Some((state.objects.get(id)?.name.as_str(), *id, None)))
+        .collect();
+    unseen.extend(elsewhere.iter().filter_map(|id| {
+        let face = registered_face(state, viewer, state.objects.get(id)?)?;
+        Some((face.name.as_str(), *id, Some(face)))
+    }));
+    unseen.sort_unstable_by_key(|(name, id, _)| (*name, *id));
+    let mut copy = 0;
+    let mut previous = None;
+    let mut ranked: Vec<(u64, usize)> = Vec::with_capacity(unseen.len());
+    for (index, (name, _, _)) in unseen.iter().enumerate() {
+        copy = if previous == Some(*name) { copy + 1 } else { 0 };
+        previous = Some(*name);
+        ranked.push((imagination(state, viewer, &(*name, copy)), index));
+    }
+    ranked.sort_unstable();
+    ranked.truncate(slots.len());
+
+    let mut spare: Vec<ObjectId> = slots.iter().copied().collect();
+    spare.sort_unstable();
+    let placed: HashSet<ObjectId> = ranked
+        .iter()
+        .map(|(_, index)| unseen[*index])
+        .filter(|(_, _, face)| face.is_none())
+        .map(|(_, id, _)| id)
+        .collect();
+    spare.retain(|id| !placed.contains(id));
+    let mut spare = spare.into_iter();
+    ranked
+        .into_iter()
+        .filter_map(|(_, index)| match unseen[index] {
+            (_, id, None) => Some((id, None)),
+            (_, _, Some(face)) => Some((spare.next()?, Some(face))),
+        })
+        .collect()
+}
+
+/// The card of `viewer`'s registered deck list that `card` is, by the name
+/// printed on it: a face-down card has no name of its own (CR 708.2) and keeps
+/// the printed one on its other face.
+fn registered_face<'a>(
+    state: &'a GameState,
+    viewer: PlayerId,
+    card: &GameObject,
+) -> Option<&'a CardFace> {
+    let name = match &card.back_face {
+        Some(printed) if card.face_down => &printed.name,
+        _ => &card.name,
+    };
+    let pool = state.deck_pool_of(viewer)?;
+    pool.current_main
+        .iter()
+        .chain(pool.current_commander.iter())
+        .map(|entry| &entry.card)
+        .find(|face| face.name == *name)
+}
+
+/// Put the printed card `face` of `player`'s deck list into `game` as the
+/// library card `slot`, in its place: same id, same position. The card gets
+/// its other face from the game's card database where there is one (CR 712 +
+/// CR 715).
+pub fn print_library_card(
+    game: &mut GameState,
+    player: PlayerId,
+    slot: ObjectId,
+    face: &CardFace,
+) -> Option<ObjectId> {
+    let id = create_object_from_card_face(game, face, player);
+    if let Some(db) = game.card_db.clone() {
+        if let Some(object) = game.objects.get_mut(&id) {
+            populate_back_face_if_dfc(object, db.arc(), face);
         }
     }
+    game.library_of_mut(player).retain(|card| *card != id);
+    let mut object = game.objects.remove(&id)?;
+    object.id = slot;
+    game.objects.insert(slot, object);
+    Some(slot)
+}
+
+/// What `viewer` imagines about `subject` this turn: a hash over the game's
+/// seed, the turn and `viewer`, so it is fixed for the turn and reads nothing
+/// hidden about the position.
+fn imagination(state: &GameState, viewer: PlayerId, subject: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    state.rng_seed.hash(&mut hasher);
+    state.turn_number.hash(&mut hasher);
+    viewer.hash(&mut hasher);
+    subject.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A clone of `state` with every object `projections` hides blanked, but for the
+/// ones in `spared`, and a generator started from `seed`.
+fn blank_unseen(
+    state: &GameState,
+    projections: BTreeMap<ObjectId, IdentityProjection>,
+    spared: &HashSet<ObjectId>,
+    seed: u64,
+) -> GameState {
+    let mut view = state.clone();
+    view.rng_seed = seed;
+    view.rng_word_pos = 0;
+    view.rng = GameRng::seed_from_u64(seed);
+    let mut unseen = HashSet::new();
+    for (id, projection) in projections {
+        if !spared.contains(&id) && blank_unseen_object(&mut view, id, projection) {
+            forget_commander(&mut view, id);
+            unseen.insert(id);
+        }
+    }
+    redact_unseen_moves(&mut view, &unseen);
     view
 }
 
@@ -261,11 +471,7 @@ fn practice_lands(state: &GameState, player: PlayerId, setup: &PracticeSetup<'_>
 /// that has no trigger watching it tap or make mana
 /// (CR 106.12a + CR 605.1b + CR 701.26a), which would put an ability on the
 /// stack or change a life total in the middle of a rehearsal.
-fn clean_practice_land(
-    state: &GameState,
-    land: &crate::game::game_object::GameObject,
-    player: PlayerId,
-) -> bool {
+fn clean_practice_land(state: &GameState, land: &GameObject, player: PlayerId) -> bool {
     crate::game::mana_sources::object_taps_cleanly_for_mana_now(state, land, player)
         && !land.trigger_definitions.iter_all().any(|entry| {
             crate::game::mana_sources::trigger_mode_observes_mana_activation(

@@ -346,8 +346,9 @@ fn choose_action_with_session_inner(
     durable_pact_routes: bool,
     diagnostics: bool,
 ) -> AiDecisionSelection {
+    let seen = deciding_position(state, contract.semantic_owner);
     let selection = decide_action(
-        state,
+        &seen,
         config,
         rng,
         session,
@@ -356,9 +357,29 @@ fn choose_action_with_session_inner(
         diagnostics,
     );
     if selection.action == Some(GameAction::CancelCast) {
-        remember_withdrawn_cast(state, contract.semantic_owner, session);
+        remember_withdrawn_cast(&seen, contract.semantic_owner, session);
     }
     selection
+}
+
+/// The position every decision for `ai_player` is taken from: the game as the
+/// player who makes the decision sees it
+/// ([`engine::ai_support::imagined_position`]), the one that controls
+/// `ai_player`'s choices while another player does (CR 723.5).
+///
+/// The game the engine hands an AI holds every hand and library. Each public
+/// entry point of this module takes this copy first and decides from nothing
+/// else, so no heuristic, search or combo line behind it can read a card its
+/// seat may not see (CR 400.2, CR 401.2, CR 402.3), and none has to remember
+/// not to. Object ids are the real game's, so an action chosen here is one the
+/// real game's contract holds.
+fn deciding_position(state: &GameState, ai_player: PlayerId) -> GameState {
+    engine::ai_support::imagined_position(state, authorized_viewer(state, ai_player))
+}
+
+/// The player whose sight a decision for `ai_player` is made with (CR 723.5).
+fn authorized_viewer(state: &GameState, ai_player: PlayerId) -> PlayerId {
+    engine::game::turn_control::authorized_submitter_for_player(state, ai_player)
 }
 
 /// The engine's cancel-cast affordance withdraws the spell `ai_player` is
@@ -599,9 +620,10 @@ fn decide_action(
 
     // CR 608.2d (hidden information): the guesser has no legal access to the
     // committed value / chosen-card identity — it is genuinely a guess. The AI
-    // MUST NOT score guess branches via `score_candidates` (eval/search runs on
-    // the UNFILTERED GameState and would read the secret, always guessing
-    // correctly). Uniform random is rules-fair and the information-theoretic
+    // MUST NOT score guess branches via `score_candidates`: the committed value
+    // is part of the prompt's own state, which `deciding_position` (it hides
+    // cards) leaves in place, so a search would read it and always guess
+    // correctly. Uniform random is rules-fair and the information-theoretic
     // optimum, and uses the caller-owned RNG so seeded measurement runs remain
     // reproducible. Parallel to the TributeChoice / SearchChoice / ChooseManaColor
     // pre-emptions above.
@@ -845,7 +867,7 @@ fn random_card_predicate_guess(
     // the prompt's raw `options`, so it lands inside the domain the action
     // boundary accepts. Uniformity is what makes this rules-fair — the AI has no
     // legal access to the committed value, and scoring the branches would read
-    // it (eval and search run on the UNFILTERED `GameState`) — and the
+    // it (`deciding_position` hides cards, not a committed choice) — and the
     // enumerator issues one `ChooseOption` per legal answer, so sampling the
     // issued set is the same distribution over the same answers.
     let guesses: Vec<GameAction> = issued
@@ -1051,11 +1073,10 @@ fn certified_lethal_action(
 /// The next step of a reducer-certified lethal line from this priority
 /// decision, certified inside the information model the search uses.
 ///
-/// CR 400.2: with determinization enabled (`K > 0`), the certification never
-/// reads the opponent's real hidden hand or library — it runs on each of the
-/// same K sampled worlds the scoring ensemble uses, and a step is taken only
-/// when every sample certifies it. With `K == 0` (every shipped preset) it runs
-/// on the state itself, as the search does.
+/// A line is certified only from what `ai_player`'s seat knows
+/// ([`certain_position`]). With determinization enabled (`K > 0`) it must also
+/// hold in each of K sampled worlds of the opponents' cards, and a step is taken
+/// only when every sample certifies it.
 pub(crate) fn certified_lethal_priority_action(
     state: &GameState,
     ai_player: PlayerId,
@@ -1080,9 +1101,13 @@ pub(crate) fn certified_lethal_priority_action(
     };
     let k = config.search.determinization_samples;
     if k == 0 {
-        return lethal_in(state, actions);
+        // Most positions hold no line at all, and the search's own position
+        // says so without building the copy that decides.
+        lethal_in(state, actions)?;
+        return lethal_in(&certain_position(state, ai_player), actions);
     }
-    agreed_across_samples(state, ai_player, k, deadline, |sample| {
+    let certain = certain_position(state, ai_player);
+    agreed_across_samples(&certain, ai_player, k, deadline, |sample| {
         let allowed: Vec<_> = engine::ai_support::flat_priority_actions(sample)
             .into_iter()
             .filter(|action| root_action_is_allowed(sample, ai_player, action))
@@ -1095,7 +1120,7 @@ pub(crate) fn certified_lethal_priority_action(
 }
 
 /// The answer to the AI's own cast prompt (mode, X, or target) that keeps a
-/// certified lethal line alive, decided inside the same information model as
+/// certified lethal line alive, decided from the same knowledge as
 /// [`certified_lethal_priority_action`].
 fn certified_lethal_prompt_action(
     state: &GameState,
@@ -1124,9 +1149,26 @@ fn certified_lethal_prompt_action(
         crate::reach::lethal_prompt_action(world, ai_player, &issued, &admission)
     };
     match config.search.determinization_samples {
-        0 => answer_in(state),
-        k => agreed_across_samples(state, ai_player, k, deadline, answer_in),
+        0 => {
+            answer_in(state)?;
+            answer_in(&certain_position(state, ai_player))
+        }
+        k => agreed_across_samples(
+            &certain_position(state, ai_player),
+            ai_player,
+            k,
+            deadline,
+            answer_in,
+        ),
     }
+}
+
+/// `state` with nothing in it but what `ai_player`'s seat knows: the cards of
+/// its own library are blank too, unlike in [`deciding_position`]. A line that
+/// wins here wins whatever the next cards are, so a certificate can't rest on a
+/// draw the seat only imagines (CR 401.2).
+fn certain_position(state: &GameState, ai_player: PlayerId) -> GameState {
+    engine::ai_support::known_position(state, authorized_viewer(state, ai_player))
 }
 
 #[cfg(test)]
@@ -3061,8 +3103,9 @@ pub fn score_candidates(
     config: &AiConfig,
 ) -> Vec<(GameAction, f64)> {
     let session = AiSession::arc_from_game(state);
-    let mut scored = score_candidates_with_session(state, ai_player, config, &session);
-    remove_certified_pact_roots(state, ai_player, &mut scored);
+    let seen = deciding_position(state, ai_player);
+    let mut scored = score_candidates_with_session(&seen, ai_player, config, &session);
+    remove_certified_pact_roots(&seen, ai_player, &mut scored);
     scored
 }
 
@@ -3075,20 +3118,25 @@ pub fn score_candidates(
 /// The caller then uses [`choose_action_with_issued_contract`] on the authoritative
 /// worker, which performs proposal drafting and route arming atomically with
 /// root selection.
+///
+/// Each worker's game carries a seed of its own, so each scores from its own
+/// imagined order of the seat's library ([`deciding_position`]) and the merged
+/// scores average over them.
 pub fn score_candidates_for_parallel_worker(
     state: &GameState,
     ai_player: PlayerId,
     config: &AiConfig,
     session: Option<&Arc<AiSession>>,
 ) -> Vec<(GameAction, f64)> {
-    if has_certified_pact_root(state, ai_player) {
+    let seen = deciding_position(state, ai_player);
+    if has_certified_pact_root(&seen, ai_player) {
         return Vec::new();
     }
 
     let session = session
         .cloned()
         .unwrap_or_else(|| AiSession::arc_from_game(state));
-    score_candidates_with_session(state, ai_player, config, &session)
+    score_candidates_with_session(&seen, ai_player, config, &session)
 }
 
 /// Canonical serialization key for aggregating action scores across
@@ -5300,8 +5348,8 @@ fn deterministic_choice_in(
         // hands the arrangement to the library's OWNER, who for a cross-player
         // dig is a different player than CR 701.20e's looker — so `by_value_desc`
         // above must not run over a segment this AI was never shown. Like the
-        // `OpponentGuess` pre-emption in `choose_action`, the defect is that
-        // eval/search reads the UNFILTERED `GameState`: sorting a blind pile
+        // `OpponentGuess` pre-emption in `choose_action`, the defect would be
+        // answering from cards this AI was not shown: sorting a blind pile
         // "best first" is a real information leak, observable to an attentive
         // opponent as a consistent best-card-first arrangement. Pre-empt it by
         // submitting the pile in its already-parked encounter order (the
@@ -11151,7 +11199,7 @@ mod tests {
     #[test]
     fn determinized_search_ignores_real_opponent_hand() {
         // D (the crux): the opponent's REAL hand holds Negate — "Counter target
-        // noncreature spell." — whose castability the perfect-information eval
+        // noncreature spell." — whose castability the eval of the state as given
         // reads through `zone_bonus` (opponent hand quality). Under
         // determinization the AI scores a RESAMPLED opponent hand (all cheap,
         // castable) instead, so the K>0 scores differ from the K=0 (real-hand)
@@ -20936,7 +20984,7 @@ mod tests {
     // `crates/engine/tests/integration/telling_time_rest_split.rs`
     // (`an_order_only_prompt_does_not_show_the_arranging_owner_the_card_faces`):
     // the client projection stopped leaking the faces, but `deterministic_choice`
-    // runs on the UNFILTERED `GameState` and was still ordering the blind pile
+    // answers for whatever state it is handed and was still ordering the blind pile
     // best-card-first — a leak an attentive opponent reads straight off the
     // arrangement. Same class as the `OpponentGuess` pre-emption in
     // `choose_action`.

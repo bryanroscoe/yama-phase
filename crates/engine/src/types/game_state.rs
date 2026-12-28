@@ -15506,6 +15506,36 @@ impl GameState {
         self.canonicalize_library_knowledge_epoch(owner);
     }
 
+    /// [`Self::advance_library_knowledge_epoch`] for an instruction that puts
+    /// `placed` at a stated place in `owner`'s library. Where it puts them is
+    /// public (CR 400.2 hides the faces, not the count above a card), and the
+    /// other cards keep their order, so whoever knew one of those still knows it.
+    /// Who knows a placed card is for the caller to say.
+    pub(crate) fn advance_library_knowledge_after_placement(
+        &mut self,
+        owner: PlayerId,
+        placed: &[ObjectId],
+    ) {
+        let library = self.zone_storage_seat(Zone::Library, owner);
+        let mut undisturbed: Vec<ProductKnowledgeFact> = self
+            .product_knowledge_state
+            .facts
+            .iter()
+            .filter(|fact| {
+                self.zone_storage_seat(Zone::Library, fact.owner) == library
+                    && self.is_current_library_fact(fact)
+                    && !placed.contains(&fact.identity.object_id)
+            })
+            .cloned()
+            .collect();
+        self.advance_library_knowledge_epoch(owner);
+        let epoch = Some(self.library_knowledge_epoch(owner));
+        for fact in &mut undisturbed {
+            fact.library_epoch = epoch;
+        }
+        self.product_knowledge_state.facts.append(&mut undisturbed);
+    }
+
     pub(crate) fn library_knowledge_epoch(&self, owner: PlayerId) -> u64 {
         let owner = self.zone_storage_seat(Zone::Library, owner);
         self.product_knowledge_state

@@ -7,7 +7,7 @@ use crate::game::quantity::resolve_quantity_with_targets;
 use crate::game::zone_pipeline::{self, ZoneMoveRequest};
 use crate::types::ability::{
     Effect, EffectError, EffectKind, LibraryPosition, QuantityExpr, ResolvedAbility,
-    TargetChoiceTiming, TargetFilter,
+    TargetChoiceTiming, TargetFilter, TargetRef,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{BatchCompletion, GameState, WaitingFor};
@@ -642,6 +642,25 @@ pub fn resolve(
             }
             _ => None,
         };
+    // CR 701.23a + CR 701.20e: a library card this ability was handed is one its
+    // controller chose while looking at that library (Vampiric Tutor, whose
+    // shuffle comes between), so the controller knows it at a stated place.
+    let chosen_from_library: Vec<ObjectId> = match &position {
+        LibraryPosition::Top
+        | LibraryPosition::NthFromTop { .. }
+        | LibraryPosition::BeneathTop { .. } => to_place
+            .iter()
+            .copied()
+            .filter(|id| {
+                ability.targets.contains(&TargetRef::Object(*id))
+                    && state
+                        .objects
+                        .get(id)
+                        .is_some_and(|card| card.zone == Zone::Library)
+            })
+            .collect(),
+        LibraryPosition::Bottom | LibraryPosition::RandomWithinTop { .. } => Vec::new(),
+    };
     zone_pipeline::move_objects_simultaneously_then(
         state,
         requests,
@@ -652,6 +671,9 @@ pub fn resolve(
         }),
         events,
     );
+    let audience =
+        crate::game::turn_control::decision_audience_for_player(state, ability.controller);
+    state.remember_card_identities(audience, &chosen_from_library);
 
     Ok(())
 }

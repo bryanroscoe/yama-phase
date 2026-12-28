@@ -1,14 +1,13 @@
 //! Determinized opponent sampling for the AI planning path.
 //!
-//! The engine's authoritative `GameState` carries every player's *real* hidden
-//! zones (hand + library). If the AI search reads them during simulation it is
-//! cheating with perfect information. This module produces an
-//! **AI-simulation-only** clone in which every opponent's genuinely-unknown
-//! hidden-zone cards are resampled to a plausible assignment consistent with
-//! public information + the sanctioned `deck_knowledge` model + engine reveal
-//! sets. The untouched beam/rollout search then runs on the sampled state, and
-//! the ensemble wrapper (`search::score_candidates_with_session`) averages
-//! across K samples.
+//! Every decision is taken from the position the deciding seat sees, where the
+//! opponents' unseen cards are blank (`search::deciding_position`). This module
+//! fills them in: it produces an **AI-simulation-only** clone in which every
+//! opponent's genuinely-unknown hidden-zone cards are resampled to a plausible
+//! assignment consistent with public information + the sanctioned
+//! `deck_knowledge` model + engine reveal sets. The untouched beam/rollout
+//! search then runs on the sampled state, and the ensemble wrapper
+//! (`search::score_candidates_with_session`) averages across K samples.
 //!
 //! CR 400.2 (hand and library are hidden zones), CR 401.2 (library order is
 //! unknown), CR 401.3 / CR 402.1 (library and hand SIZE are public — preserved
@@ -50,12 +49,12 @@
 //! | `counters` / `stickers` | Not carried by hidden-zone cards in normal play; candidate gen/eval read them only for battlefield permanents. |
 //! | `casting_permissions` | Governs whether a specific object may be cast; no AI candidate references a resampled unknown card by identity (pin-invariant), so a stale permission cannot enable an illegal cheat candidate. |
 //!
-//! # Shipping status (2026-07-18)
+//! # Shipping status
 //!
-//! All difficulty tier presets ship `determinization_samples = 0`
-//! (perfect-information search) as a deliberate strength decision while players
-//! win ~80% of games vs the AI. This module remains the config-reachable
-//! sampling primitive for experiments and measurement runs — reached by setting
+//! All difficulty tier presets ship `determinization_samples = 0`: they search
+//! the seat's own position, the opponents' unseen cards blank, with no sampled
+//! worlds. This module remains the config-reachable sampling primitive for
+//! experiments and measurement runs — reached by setting
 //! `SearchConfig::determinization_samples > 0` directly — and is exercised by the
 //! `search.rs` ensemble tests, which set K manually.
 
@@ -107,7 +106,7 @@ pub fn determinize_opponents(
         // Candidate faces from the opponent's decklist (decklist order).
         let mut pool = deck_knowledge::unknown_hidden_pool(&sim, opponent, &known);
         if pool.is_empty() || slots.is_empty() {
-            // No decklist / nothing unknown for this opponent: keep real state.
+            // No decklist / nothing unknown for this opponent: keep what is there.
             continue;
         }
 
@@ -128,7 +127,7 @@ pub fn determinize_opponents(
         }
         // `slots.len()` may exceed `pool.len()` only on decklist inconsistency
         // (e.g. copies/tokens counted elsewhere); `zip` truncates and the
-        // trailing slots keep their real identity — a rare, bounded residual.
+        // trailing slots keep what `state` holds there, blanks in a decision.
     }
 
     sim

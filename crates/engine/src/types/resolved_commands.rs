@@ -2652,6 +2652,35 @@ impl ResolvedRulesJournal {
         &self.entries
     }
 
+    /// Rewrite with `edit` what the journal keeps about the card of each recorded
+    /// move `picks` accepts. The command around it, which says which object moved
+    /// where and is what the journal's index reads, is out of `edit`'s reach.
+    pub(crate) fn edit_moved_cards(
+        &mut self,
+        picks: impl Fn(&ZoneChangeRecord) -> bool,
+        edit: impl Fn(&mut ZoneChangeRecord),
+    ) {
+        let picked: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                matches!(&entry.command, Some(ResolvedRulesCommand::ZoneChange(command))
+                    if picks(&command.zone_change_record))
+            })
+            .map(|(position, _)| position)
+            .collect();
+        for position in picked {
+            if let Some(ResolvedRulesCommand::ZoneChange(command)) = self
+                .entries
+                .get_mut(position)
+                .and_then(|entry| entry.command.as_mut())
+            {
+                edit(&mut command.zone_change_record);
+            }
+        }
+    }
+
     pub fn nodes(&self) -> &im::Vector<SettlementNode> {
         &self.nodes
     }

@@ -3772,6 +3772,10 @@ pub(super) fn handle_resolution_choice(
                 player_state.library.push_back(card_id);
             }
             state.advance_library_knowledge_epoch(player);
+            // CR 701.22a: the player looked at these cards and chose where each
+            // one went, top and bottom, so it knows them there.
+            let audience = super::turn_control::decision_audience_for_player(state, player);
+            state.remember_card_identities(audience, &all_cards);
             // CR 701.22a + CR 701.22d: a scry event occurs only after the
             // controller has completed its top/bottom choices. Keep both the
             // clamped look count and an explicit `Some(0)` bottom count on the
@@ -6489,6 +6493,13 @@ pub(super) fn handle_resolution_choice(
                 // information boundary as the shared reorder helper. Advance
                 // product knowledge before any unkept cards leave the library.
                 state.advance_library_knowledge_epoch(library_owner);
+                // CR 701.20e: the looking player knows where each card it looked at
+                // is now, but for a remainder put on the bottom at random.
+                let looker = super::turn_control::decision_audience_for_player(state, player);
+                state.remember_card_identities(looker.iter().copied(), &kept);
+                if move_unkept_to.is_none() && rest_order != DigRestOrder::Random {
+                    state.remember_card_identities(looker, &unkept);
+                }
                 if !rest_remainder.is_route() {
                     // CR 701.20a + CR 701.20e: the unchosen looked-at cards stay
                     // in the library, so their reveal ends with the instruction
@@ -13807,6 +13818,9 @@ fn surveil_keep_on_top(
     top_cards: &[ObjectId],
 ) {
     zones::reorder_within_library(state, player, top_cards, Some(0));
+    // CR 701.25a: the player looked at these cards and ordered them itself.
+    let audience = super::turn_control::decision_audience_for_player(state, player);
+    state.remember_card_identities(audience, top_cards);
 }
 
 fn resume_with_error_propagation(

@@ -1279,18 +1279,65 @@ pub(crate) fn proposer_hidden_view_as_of(
 ) -> GameState {
     let mut view = state.clone();
     for (obj_id, projection) in identity_projection_for_viewer(projection_source, proposer) {
-        match projection {
-            IdentityProjection::Hidden => hide_card(&mut view, obj_id),
-            IdentityProjection::FaceDownRedacted => {
-                if let Some(obj) = view.objects.get_mut(&obj_id) {
-                    redact_face_down_identity_from_observer(obj);
-                }
-            }
-            // CR 708.2a: the driven clone may carry no name for a face-down permanent.
-            IdentityProjection::FaceDownRevealed => {}
-        }
+        blank_unseen_object(&mut view, obj_id, projection);
     }
     view
+}
+
+/// Blank `obj_id` in `view`, a clone that is played on, as `projection` says the
+/// viewer may see it. `false` when the viewer may look at it, so nothing changed.
+pub(crate) fn blank_unseen_object(
+    view: &mut GameState,
+    obj_id: ObjectId,
+    projection: IdentityProjection,
+) -> bool {
+    match projection {
+        IdentityProjection::Hidden => {
+            hide_card(view, obj_id);
+            true
+        }
+        IdentityProjection::FaceDownRedacted => {
+            if let Some(obj) = view.objects.get_mut(&obj_id) {
+                redact_face_down_identity_from_observer(obj);
+            }
+            true
+        }
+        // CR 708.2a: the driven clone may carry no name for a face-down permanent.
+        IdentityProjection::FaceDownRevealed => false,
+    }
+}
+
+/// CR 400.2 + CR 406.3 + CR 708.5: blank, in the turn's records of moves (the
+/// list of this turn's moves and the rules journal), what a move out of a library
+/// or a hand that showed nobody else the card says about a card in `unseen`: one
+/// into a library, a hand or exile, or one onto the battlefield or the stack face
+/// down. A move the whole table saw (a creature dying before its card was
+/// shuffled away) keeps its record. Every record stays, with the object and the
+/// zones it names, which are public.
+pub(crate) fn redact_unseen_moves(view: &mut GameState, unseen: &HashSet<ObjectId>) {
+    let out_of_sight = |record: &crate::types::game_state::ZoneChangeRecord| {
+        matches!(record.from_zone, Some(Zone::Library | Zone::Hand))
+            && (matches!(record.to_zone, Zone::Library | Zone::Hand | Zone::Exile)
+                || record
+                    .trigger_source_context
+                    .as_ref()
+                    .is_some_and(|source| source.face_down))
+    };
+    let unseen_move = |record: &crate::types::game_state::ZoneChangeRecord| {
+        unseen.contains(&record.object_id) && out_of_sight(record)
+    };
+    let positions: Vec<usize> = view
+        .zone_changes_this_turn
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| unseen_move(record))
+        .map(|(position, _)| position)
+        .collect();
+    for position in positions {
+        redact_zone_change_record(&mut view.zone_changes_this_turn[position]);
+    }
+    view.resolved_rules_journal
+        .edit_moved_cards(unseen_move, redact_zone_change_record);
 }
 
 /// Returns a filtered copy of the game state for the given viewer.
