@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::game::game_object::{CreatureTypeGrant, ObjectIncarnationRefExt};
 use crate::game::triggers::StackSourceName;
+use crate::types::ability::DamageInstructionResult;
 use crate::types::ability_visit::{
     granter_symbols, granter_symbols_mut, DefinitionNode, DefinitionNodeMut,
 };
@@ -34,6 +35,17 @@ fn redact_parent_target_iteration_members(ability: &mut crate::types::ability::R
     ability.context.parent_target_iteration_members = None;
     ability.context.damage_delivery_owner = None;
     ability.context.revealed_cards_by_player = None;
+    match ability.context.direct_damage_result.as_mut() {
+        Some(
+            DamageInstructionResult::AwaitingDelivery {
+                exact_recipients, ..
+            }
+            | DamageInstructionResult::Dealt {
+                exact_recipients, ..
+            },
+        ) => *exact_recipients = None,
+        Some(DamageInstructionResult::ContinuationPortion) | None => {}
+    }
     for (_, child) in ability.child_links_mut() {
         redact_parent_target_iteration_members(child);
     }
@@ -13799,7 +13811,7 @@ mod tests {
     }
 
     #[test]
-    fn unless_payment_projection_redacts_private_iteration_members() {
+    fn unless_payment_projection_redacts_private_iteration_members_and_damage_receipts() {
         let mut state = GameState::new_two_player(42);
         let mut pending = ResolvedAbility::new(
             Effect::Unimplemented {
@@ -13811,6 +13823,10 @@ mod tests {
             PlayerId(0),
         );
         pending.context.parent_target_iteration_members = Some(vec![ObjectId(1), ObjectId(2)]);
+        pending.context.direct_damage_result = Some(DamageInstructionResult::Dealt {
+            recipient: None,
+            exact_recipients: Some(Arc::new(vec![ObjectIncarnationRef::of(ObjectId(11), 2)])),
+        });
         state.waiting_for = WaitingFor::UnlessPayment {
             player: PlayerId(0),
             cost: AbilityCost::PayLife {
@@ -13831,6 +13847,16 @@ mod tests {
         assert_eq!(
             pending_effect.context.parent_target_iteration_members, None,
             "a viewer snapshot must not expose the private look-result object ids"
+        );
+        assert!(
+            matches!(
+                pending_effect.context.direct_damage_result,
+                Some(DamageInstructionResult::Dealt {
+                    exact_recipients: None,
+                    ..
+                })
+            ),
+            "the viewer keeps the result tag but receives no private damage receipts"
         );
     }
 

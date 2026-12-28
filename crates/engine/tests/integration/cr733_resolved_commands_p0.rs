@@ -248,7 +248,7 @@ fn authority_matrix() -> Value {
             "classification": "out_of_closure_clone",
             "clone_site_ids": [
                 "crates/engine/src/analysis/repetition_delta.rs:540:compare:destructure",
-                "crates/engine/src/game/visibility.rs:2888:filter_state_for_scope:assign"
+                "crates/engine/src/game/visibility.rs:2900:filter_state_for_scope:assign"
             ],
             "provenance_ref": "crates/engine/src/game/visibility.rs::filter_state_for_scope",
             "reason": "Display-only source names for a viewer projection's stack entries. The reachable census sites are the assignment in filter_state_for_scope, which writes the local filtered clone and returns it by value, so it never mutates canonical state, and the repetition comparator's destructure of its own clones. The two non-reachable sites in game_state.rs are compile-time totality guards that destructure the field. It is not a P0 closure mutation authority and P2 must not reroute it."
@@ -259,7 +259,7 @@ fn authority_matrix() -> Value {
         .push(serde_json::json!({
             "field": "viewer_serialization",
             "classification": "out_of_closure_clone",
-            "clone_site_ids": ["crates/engine/src/game/visibility.rs:2006:filter_state_for_scope:assign"],
+            "clone_site_ids": ["crates/engine/src/game/visibility.rs:2018:filter_state_for_scope:assign"],
             "provenance_ref": "crates/engine/src/game/visibility.rs::filter_state_for_scope",
             "reason": "Only the filtered clone receives the serialization policy, including for unseated viewers. The comparison destructure ignores it. Neither site writes authoritative game state."
         }));
@@ -280,6 +280,20 @@ fn authority_matrix() -> Value {
                 "scope": "previous-turn damage ledger rotated from damage_dealt_this_turn at committed turn boundaries."
             }],
             "composition_policy": "semantic keyed edit; rotate from damage_dealt_this_turn only at a committed turn boundary after turn-skip exits."
+        }));
+    // The compressed P0 snapshot predates the lexical pre-entry facts of a
+    // detached staged batch (`detached_staged_entry`): copied from the owner's
+    // `population_devour_snapshot` and `pre_choice_player_life`, installed and
+    // restored within one synchronous scheduler consultation, recheck or
+    // delivery run, never serialized and never persisted.
+    matrix["fields"]
+        .as_array_mut()
+        .expect("CR733 authority matrix must contain a fields array")
+        .push(serde_json::json!({
+            "field": "detached_staged_entry",
+            "classification": "derived",
+            "rebuild_entry": "crate::game::zone_pipeline::with_detached_staged_entry",
+            "derivability": "A synchronous lexical view of a detached staged battlefield batch's population_devour_snapshot and pre_choice_player_life (CR 614.12 + CR 616.1): installed and restored within one scheduler consultation, recheck or delivery run and never serialized, so no command carries it."
         }));
     // The resolution_stack row owns the rules operands of frame transitions.
     // The nested pending_look, predecessor_look and completed_look are derived
