@@ -426,6 +426,7 @@ mod twice_instead_repeat_for;
 mod twilight_prophet_upkeep_drain_1375;
 mod twinflame_paused_copy_referent;
 mod twinned_vision_cast_origin;
+mod two_headed_giant_shared_block;
 mod two_headed_giant_teammate_priority;
 mod type_phrase_union_rows;
 mod typed_graveyard_exile_x_cost;
