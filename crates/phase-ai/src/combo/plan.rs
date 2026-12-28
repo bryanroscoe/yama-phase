@@ -349,7 +349,7 @@ fn rehearse_within(
             SetOutResult::Unspent(unspent_here) => {
                 // A combo that makes its resource and has nothing to spend
                 // it on would make it again from hand.
-                let made = matches!(unspent_here, Unspent::Made(..));
+                let made = !unspent_here.made.is_empty();
                 unspent.push((battlefield, hand, unspent_here));
                 if made {
                     break;
@@ -377,18 +377,22 @@ fn rehearse_within(
             deadline: clock.payoffs,
             work: clock.work,
         };
-        let (axes, lands) = match &unspent {
-            Unspent::Made(made, lands) => (made.clone(), *lands),
-            Unspent::Repeated(lands) => (set_out.events(), *lands),
-        };
-        if let Some(outcome) = set_out.set_out_payoffs(&axes, lands, &mut payoffs_left) {
-            return Some(Rehearsed {
-                outcome,
-                cut_short: false,
-            });
+        // What the certificate says the loop makes, then what the combo's
+        // abilities make happen each time around, then what the spells it casts
+        // over again do.
+        let mut tried = Vec::new();
+        for axes in [&unspent.made, &set_out.events(), &unspent.recast] {
+            if let Some(outcome) =
+                set_out.set_out_payoffs(axes, unspent.lands, &mut tried, &mut payoffs_left)
+            {
+                return Some(Rehearsed {
+                    outcome,
+                    cut_short: false,
+                });
+            }
         }
-        if let Unspent::Made(made, _) = unspent {
-            made_any = Some(made);
+        if !unspent.made.is_empty() {
+            made_any = Some(unspent.made);
         }
     }
     let outcome = match made_any {
@@ -423,15 +427,18 @@ enum SetOutResult {
     Nothing,
 }
 
-/// A loop nothing spent, with the lands its practice positions had.
-enum Unspent {
-    /// The loop made these without bound and found no win, as the combo
-    /// stands or with the deck's X spells in hand.
-    Made(BTreeSet<AxisKey>, usize),
-    /// The engine offered the loop only as a plain repeat (CR 732.2a): its
-    /// certificate named nothing it makes without bound, as nothing in play
-    /// cares yet about what it does each time around.
-    Repeated(usize),
+/// A loop nothing spent: it found no win, as the combo stands or with the
+/// deck's X spells in hand.
+struct Unspent {
+    /// What the loop made without bound. Empty when the engine offered it only
+    /// as a plain repeat (CR 732.2a): its certificate named nothing, as nothing
+    /// in play cares yet about what it does each time around.
+    made: BTreeSet<AxisKey>,
+    /// What the spells the loop casts over again make happen each time around
+    /// ([`certify::LineSearch::recast`]).
+    recast: BTreeSet<AxisKey>,
+    /// The lands its practice positions had.
+    lands: usize,
 }
 
 impl SetOut<'_> {
@@ -455,12 +462,15 @@ impl SetOut<'_> {
         }
         if first.made.is_empty() {
             if first.looped {
-                return SetOutResult::Unspent(Unspent::Repeated(lands));
+                return SetOutResult::Unspent(Unspent {
+                    made: first.made,
+                    recast: first.recast,
+                    lands,
+                });
             }
             *out_of_work |= matches!(first.outcome, SearchOutcome::OutOfBudget);
             return SetOutResult::Nothing;
         }
-        let made = first.made;
 
         // The combo makes something and has nothing to spend it on. Try again
         // with the deck's X spells in hand.
@@ -475,7 +485,11 @@ impl SetOut<'_> {
                 }
             }
         }
-        SetOutResult::Unspent(Unspent::Made(made, lands))
+        SetOutResult::Unspent(Unspent {
+            made: first.made,
+            recast: first.recast,
+            lands,
+        })
     }
 
     /// The events the combo's own cards make happen each time around
@@ -494,20 +508,22 @@ impl SetOut<'_> {
     }
 
     /// The combo set out again with each of up to `payoffs_left` permanents
-    /// that may spend `made` ([`battlefield_payoffs`]) on the battlefield
-    /// beside it, one at a time, until one wins; `None` when none does. A
-    /// permanent that cannot be set out takes no try.
+    /// that may spend `made` ([`battlefield_payoffs`]) and that `tried` does
+    /// not name on the battlefield beside it, one at a time, until one wins;
+    /// `None` when none does. Each one tried is added to `tried`. A permanent
+    /// that cannot be set out takes no try.
     fn set_out_payoffs(
         &self,
         made: &BTreeSet<AxisKey>,
         lands: usize,
+        tried: &mut Vec<String>,
         payoffs_left: &mut usize,
     ) -> Option<Rehearsal> {
-        if *payoffs_left == 0 || self.deadline.expired() {
+        if made.is_empty() || *payoffs_left == 0 || self.deadline.expired() {
             return None;
         }
-        let payoffs =
-            battlefield_payoffs(self.base, self.player, &self.combo.cards, made, usize::MAX);
+        let named = [self.combo.cards.as_slice(), tried.as_slice()].concat();
+        let payoffs = battlefield_payoffs(self.base, self.player, &named, made, usize::MAX);
         for (name, payoff) in payoffs {
             if *payoffs_left == 0 || self.deadline.expired() {
                 break;
@@ -533,6 +549,7 @@ impl SetOut<'_> {
             if let SearchOutcome::Found(steps) = &search.outcome {
                 return Some(self.won_in(game, steps, &search, Some(name)));
             }
+            tried.push(name);
         }
         None
     }
@@ -3821,10 +3838,10 @@ mod tests {
         );
     }
 
-    /// The Altar loop (Phyrexian Altar, Gravecrawler, Walking Corpse) in P0's hand, Zulaport
-    /// Cutthroat and Swamps in its library, P0 to act in its main phase with loop detection
-    /// interactive: the loop wins only with Zulaport set out ahead of it.
-    fn altar_rehearsal_game() -> GameState {
+    /// The Altar loop (Phyrexian Altar, Gravecrawler, Walking Corpse) in P0's hand, `payoff`
+    /// and Swamps in its library, P0 to act in its main phase with loop detection
+    /// interactive: the loop wins only with the payoff set out ahead of it.
+    fn altar_rehearsal_game(payoff: &str) -> GameState {
         use engine::game::scenario::GameScenario;
         use engine::game::scenario_db::GameScenarioDbExt;
         use engine::types::game_state::{LoopDetectionMode, WaitingFor};
@@ -3834,7 +3851,7 @@ mod tests {
         for card in ["Phyrexian Altar", "Gravecrawler", "Walking Corpse"] {
             scenario.add_real_card(P0, card, Zone::Hand, db);
         }
-        scenario.add_real_card(P0, "Zulaport Cutthroat", Zone::Library, db);
+        scenario.add_real_card(P0, payoff, Zone::Library, db);
         for _ in 0..4 {
             scenario.add_real_card(P0, "Swamp", Zone::Library, db);
         }
@@ -3847,6 +3864,28 @@ mod tests {
         state
     }
 
+    /// CR 603.6a: the Altar loop casts Gravecrawler from the graveyard every lap, so Impact
+    /// Tremors ("Whenever a creature you control enters, this enchantment deals 1 damage to
+    /// each opponent.") spends it as well as a drain on deaths does. No ability of the combo
+    /// makes a creature enter; the recast does.
+    #[test]
+    fn a_loop_that_recasts_a_creature_pays_off_on_entries() {
+        let state = altar_rehearsal_game("Impact Tremors");
+        let altar = combo(
+            "altar",
+            &["Phyrexian Altar", "Gravecrawler", "Walking Corpse"],
+        );
+        let rehearsed = rehearse(&state, P0, &altar);
+        assert!(
+            matches!(&rehearsed, Some(Rehearsal::Wins { setup, .. }) if setup == &["Impact Tremors"]),
+            "{rehearsed:?}"
+        );
+        // Impact Tremors watches its controller's creatures enter; Soul Warden watches the
+        // same, and gains life instead of ending the game.
+        let state = altar_rehearsal_game("Soul Warden");
+        assert_eq!(rehearse(&state, P0, &altar), Some(Rehearsal::NoWin));
+    }
+
     /// A payoff pass the clock cuts off leaves main's answer standing: the Altar loop's own
     /// searches ran within the clock and found no win, so the combo is kept as not winning
     /// (as main kept it), not left to be rehearsed again every turn, and the seat's next
@@ -3854,7 +3893,7 @@ mod tests {
     /// Zulaport Cutthroat set out ahead of the loop.
     #[test]
     fn a_payoff_pass_the_clock_cuts_off_still_keeps_mains_answer() {
-        let state = altar_rehearsal_game();
+        let state = altar_rehearsal_game("Zulaport Cutthroat");
         let altar = combo(
             "altar",
             &["Phyrexian Altar", "Gravecrawler", "Walking Corpse"],
