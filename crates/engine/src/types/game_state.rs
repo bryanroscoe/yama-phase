@@ -17267,6 +17267,12 @@ pub enum CombatTaxPending {
         /// `band_id` via `commit_attack_declaration_from_snapshot` and groups the
         /// band for blocking (CR 702.22h).
         bands: Vec<Vec<crate::types::identifiers::ObjectIncarnationRef>>,
+        /// CR 508.1f: the attackers the declaration has tapped so far. Paying the
+        /// tax publishes their taps with the declaration; declining it takes them
+        /// back (CR 733.1). `None` in a game saved before attackers were tapped
+        /// ahead of the tax, where paying it still has to tap them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tapped: Option<Vec<ObjectIncarnationRef>>,
     },
     /// CR 400.7 + CR 509.1d: Both sides of each proposed block pair are
     /// snapshotted. A blocker or attacker that leaves and re-enters during the

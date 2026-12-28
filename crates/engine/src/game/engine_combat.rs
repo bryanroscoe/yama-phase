@@ -10,6 +10,7 @@ use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
 
 use super::engine::{begin_pending_trigger_target_selection, EngineError};
+use super::game_object::ObjectIncarnationRefExt;
 use super::priority;
 use super::triggers;
 use super::turns;
@@ -31,9 +32,17 @@ pub(super) fn handle_declare_attackers(
     super::combat::validate_attack_declaration(state, attacks, bands)
         .map_err(EngineError::InvalidAction)?;
 
+    // CR 508.1f: the chosen creatures are tapped before any cost to attack is
+    // totalled (CR 508.1h) or mana is made for it (CR 508.1i), so an attacker
+    // without vigilance has no {T} left to give to its own tax. The tap events are
+    // published with the rest of the declaration, once it can no longer be undone.
+    let tapped = super::combat::tap_declared_attackers(state, attacks);
+    // CR 508.1h + CR 613.1: a tax that counts permanents reads them as they are now.
+    super::layers::flush_layers(state);
+
     // CR 508.1g + CR 508.1h: enumerate the UnlessPay statics (Ghostly Prison,
     // Propaganda, Sphere of Safety, …) and lock the aggregate total. If any tax
-    // applies, pause WITHOUT tapping/committing — snapshot the (already-validated)
+    // applies, pause WITHOUT committing — snapshot the (already-validated)
     // proposal as `ObjectIncarnationRef`s (CR 508.1k + CR 400.7) so a creature that
     // changes zones during the pause is dropped on accept rather than attacking
     // from a stale id.
@@ -48,12 +57,14 @@ pub(super) fn handle_declare_attackers(
             pending: CombatTaxPending::Attack {
                 attacks: snap_attacks,
                 bands: snap_bands,
+                tapped: Some(tapped),
             },
         });
     }
 
-    // CR 508.1f + CR 508.1k: no tax — commit the validated declaration now.
+    // CR 508.1k: no tax — commit the validated declaration now.
     let declaration_start = events.len();
+    events.extend(super::combat::attacker_tap_events(&tapped));
     super::combat::commit_attack_declaration(state, attacks, bands, events);
     continue_declare_attackers_after_commit(state, player, attacks, declaration_start, events)
 }
@@ -480,10 +491,18 @@ pub(super) fn handle_pay_combat_tax(
 
     match pending {
         // CR 508.1d: declining the attack tax discards the WHOLE proposal (a player
-        // is never required to pay). No tap, no partial commit, no
+        // is never required to pay). No partial commit, no
         // `declined_taxed_attackers` filter — rebuild a fresh `DeclareAttackers`
         // prompt so the active player re-declares.
-        CombatTaxPending::Attack { attacks, bands: _ } => {
+        CombatTaxPending::Attack {
+            attacks,
+            bands: _,
+            tapped,
+        } => {
+            // CR 508.1 + CR 733.1: the game returns to the moment before the
+            // declaration, so the attackers it tapped (CR 508.1f) are untapped
+            // again and nothing sees them tap.
+            super::combat::undo_attacker_taps(state, &tapped.unwrap_or_default());
             let dropped: Vec<ObjectId> = attacks.iter().map(|(r, _)| r.object_id).collect();
             events.push(GameEvent::CombatTaxDeclined { player, dropped });
             let _ = context;
@@ -560,11 +579,24 @@ fn accept_combat_tax(
         total_mana_value: total_cost.mana_value(),
     });
     match pending {
-        CombatTaxPending::Attack { attacks, bands } => {
+        CombatTaxPending::Attack {
+            attacks,
+            bands,
+            tapped,
+        } => {
             // CR 508.1k + CR 400.7: commit the already-validated snapshot,
             // keeping only current-incarnation, still-team-controlled refs.
             // Requirements/restrictions/taxes are NOT re-evaluated.
             let declaration_start = events.len();
+            let tapped = tapped.unwrap_or_else(|| {
+                let declared: Vec<_> = attacks
+                    .iter()
+                    .filter(|(attacker, _)| attacker.is_current(state))
+                    .map(|(attacker, target)| (attacker.object_id, *target))
+                    .collect();
+                super::combat::tap_declared_attackers(state, &declared)
+            });
+            events.extend(super::combat::attacker_tap_events(&tapped));
             let committed = super::combat::commit_attack_declaration_from_snapshot(
                 state, &attacks, &bands, events,
             );

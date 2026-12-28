@@ -126,6 +126,7 @@ mod attachment_relative_clause;
 mod attack_damage_preview;
 mod attack_owner_riders;
 mod attack_target_latch;
+mod attack_tax_tapped_attackers;
 mod attacked_player_referent;
 mod attacks_a_player_alone;
 mod auntie_ool_minus_one_counter_trigger;
