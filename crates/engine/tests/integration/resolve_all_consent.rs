@@ -42,6 +42,7 @@ use engine::types::interaction::{
     InteractionPresentationSurface, InteractionResponse, InteractionSessionId,
     InteractionSubmission,
 };
+use engine::types::log::{LogCategory, LogImportance, LogSegment, LogVisibility};
 use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::{Phase, PhaseStop, PhaseStopScope};
 use engine::types::player::PlayerId;
@@ -498,6 +499,7 @@ fn browser_partial_priority_equip_uses_the_shared_session_instead_of_a_prefix_pr
     // It makes the proof checkpoint intentionally fail closed, but it must not
     // erase the human request to continue through ordinary engine auto-pass.
     state.pending_trigger_event_batch = vec![GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: ObjectId(398),
         target: TargetRef::Player(P0),
         amount: 4,
@@ -729,6 +731,7 @@ fn four_player_nested_land_choices_settle_before_cleanup_wraps_once() {
 fn restored_mid_stack_priority_discards_an_orphaned_trigger_event_carrier() {
     let (mut state, _, _) = browser_partial_priority_equip_state();
     state.pending_trigger_event_batch = vec![GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: ObjectId(398),
         target: TargetRef::Player(P0),
         amount: 4,
@@ -3025,6 +3028,7 @@ fn the_blessing_is_granted_before_the_story_as_the_upkeep_begins() {
     state.waiting_for = WaitingFor::Priority { player: P1 };
 
     let mut events = Vec::new();
+    let mut blessing_rows = Vec::new();
     for _ in 0..50 {
         if state.active_player == P0 && state.phase == Phase::Upkeep {
             if let WaitingFor::Priority { .. } = state.waiting_for {
@@ -3042,7 +3046,13 @@ fn the_blessing_is_granted_before_the_story_as_the_upkeep_begins() {
             }
             other => panic!("unexpected prompt {other:?}"),
         };
-        events.extend(result.expect("the action applies").events);
+        let result = result.expect("the action applies");
+        events.extend(result.events);
+        blessing_rows.extend(result.log_entries.into_iter().filter(|row| {
+            row.segments.iter().any(
+                |segment| matches!(segment, LogSegment::Text(text) if text.contains("city's blessing")),
+            )
+        }));
     }
     assert_eq!(
         (state.active_player, state.phase),
@@ -3060,6 +3070,22 @@ fn the_blessing_is_granted_before_the_story_as_the_upkeep_begins() {
             < position(&GameEvent::EnduringStoryGained { player_id: P0 })
     );
     assert!(state.city_blessing.contains(&P0) && state.enduring_story.contains(&P0));
+    let [blessing] = blessing_rows.as_slice() else {
+        panic!("expected one city's blessing row, got {blessing_rows:?}");
+    };
+    assert_eq!(
+        blessing.segments,
+        [
+            LogSegment::PlayerName {
+                player_id: P0,
+                name: "Player 1".into()
+            },
+            LogSegment::Text(" gets the city's blessing".into()),
+        ]
+    );
+    assert_eq!(blessing.category, LogCategory::Special);
+    assert_eq!(blessing.presentation.importance, LogImportance::Context);
+    assert_eq!(blessing.presentation.visibility, LogVisibility::Public);
     assert_eq!(
         state
             .stack

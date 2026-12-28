@@ -315,7 +315,7 @@ fn parse_cost_components(text: &str, components: Vec<&str>, channel: CostChannel
         // CR 601.2b: "Sacrifice A, B, and C" splits into ["Sacrifice A", "B", "C"].
         // Bare noun-phrase continuations after a verb-cost are additional instances
         // of that same cost. Applies to Sacrifice, Exile, and TapCreatures.
-        fixup_bare_noun_continuations(&mut costs);
+        fixup_bare_noun_continuations(&mut costs, channel);
         return AbilityCost::Composite { costs };
     }
 
@@ -493,7 +493,7 @@ fn is_from_among_remove_counter_cost(text: &str) -> bool {
 /// a verb-cost (Sacrifice, Exile, TapCreatures) are continuations of that verb,
 /// not independent costs. E.g., "Sacrifice a green creature, a white creature,
 /// and a blue creature" splits into three parts but only the first has the verb.
-fn fixup_bare_noun_continuations(costs: &mut [AbilityCost]) {
+fn fixup_bare_noun_continuations(costs: &mut [AbilityCost], channel: CostChannel) {
     #[derive(Clone, Copy)]
     enum PrecedingVerb {
         Sacrifice,
@@ -550,6 +550,34 @@ fn fixup_bare_noun_continuations(costs: &mut [AbilityCost]) {
                         costs[i] = cost;
                     }
                     continue;
+                }
+                // CR 700.7 + CR 201.5 + CR 201.5a: a demonstrative or by-name
+                // reference identifies one object; a granted ability's by-name
+                // reference can identify its granter. So the omitted-verb leg of
+                // "sacrifice two lands and this artifact" is that object, never a
+                // choice among permanents, and it does not inherit the zone the
+                // previous leg printed.
+                if let Ok((_, filter)) = parse_continuation_self_reference(
+                    lower.trim().trim_end_matches('.').trim(),
+                    channel,
+                ) {
+                    match verb {
+                        PrecedingVerb::Sacrifice => {
+                            costs[i] = AbilityCost::Sacrifice(SacrificeCost::count(filter, 1));
+                            continue;
+                        }
+                        PrecedingVerb::Exile { .. } => {
+                            costs[i] = AbilityCost::Exile {
+                                count: 1,
+                                zone: None,
+                                filter: Some(filter),
+                            };
+                            continue;
+                        }
+                        // No printed tap cost names its source this way, and
+                        // discard continuations are handled above.
+                        PrecedingVerb::TapCreatures { .. } | PrecedingVerb::Discard => {}
+                    }
                 }
                 // CR 601.2b/f + #2343 (Mechtitan Core): a continuation that names an
                 // explicit count of two or more objects ("four other artifact
@@ -632,6 +660,26 @@ fn fixup_bare_noun_continuations(costs: &mut [AbilityCost]) {
             }
         }
     }
+}
+
+/// CR 700.7 + CR 201.5 + CR 201.5a: a whole omitted-verb cost leg that is exactly
+/// a demonstrative or by-name reference to the ability's source, or a granted
+/// ability's by-name reference to its granter. The "this <type>"
+/// spelling is admitted only behind its `this ` head, so the effect-side pronoun
+/// arms of [`parse_self_reference`] never apply to a cost; bare "it" is decided
+/// by `channel` alone.
+fn parse_continuation_self_reference<'a>(
+    input: &'a str,
+    channel: CostChannel,
+) -> OracleResult<'a, TargetFilter> {
+    all_consuming(alt((
+        |i| parse_cost_self_reference_for(i, channel),
+        preceded(
+            peek(tag::<_, _, OracleError<'a>>("this ")),
+            parse_self_reference,
+        ),
+    )))
+    .parse(input)
 }
 
 /// CR 601.2b + CR 701.9a: a bare continuation of a hand-discard cost leg
@@ -1409,9 +1457,8 @@ pub(crate) fn parse_single_cost_in(text: &str, channel: CostChannel) -> AbilityC
         // CR 107.3a + CR 118.8: "Exile X card(s) from your graveyard" — variable
         // count announced during casting (Harvest Pyre). One "x " head feeds two
         // forms: the unconditional bare-zone form, which has no filter to carry,
-        // and the typed form below, which is scoped to a spell's additional cost
-        // because the engine's activation path (`cost_needs_activation_x_announcement`)
-        // does not yet announce X for an activation's exile cost (CR 602.1a).
+        // and the typed form below, which is scoped to the costs that announce
+        // this X: a spell's additional cost and an activation cost (CR 602.1a).
         if let Some(((), rest_after_x)) =
             nom_on_lower(rest, &rest_lower, |i| value((), tag("x ")).parse(i))
         {
@@ -1434,11 +1481,14 @@ pub(crate) fn parse_single_cost_in(text: &str, channel: CostChannel) -> AbilityC
                     filter: None,
                 };
             }
-            // CR 118.8 + CR 107.3a + CR 601.2b: only a spell's additional cost
-            // announces this graveyard-exile X. An activation's pre-colon cost
-            // (CR 602.1a) keeps the numeric fallback's 0 until the engine models
-            // X announcement for this cost class.
-            if channel == CostChannel::SpellAdditionalCost {
+            // CR 118.8 + CR 602.1a + CR 107.3a + CR 601.2b: a spell's additional
+            // cost and an activation's pre-colon cost announce this
+            // graveyard-exile X. The remaining channels keep the numeric
+            // fallback's 0.
+            if matches!(
+                channel,
+                CostChannel::SpellAdditionalCost | CostChannel::ActivatedAbility
+            ) {
                 // CR 107.3a + CR 601.2b: "Exile X <type> cards from your graveyard"
                 // (Haunting Misery, Chill Haunting) carries the same announced
                 // count with the printed type restriction. Gated on the filter's
@@ -4727,6 +4777,157 @@ mod tests {
         assert_ne!(exile, exile_source, "the pronoun must not bind the source");
     }
 
+    fn composite_legs(cost: AbilityCost) -> Vec<AbilityCost> {
+        let rendered = format!("{cost:?}");
+        let AbilityCost::Composite { costs } = cost else {
+            panic!("expected a composite cost, got {rendered}");
+        };
+        costs
+    }
+
+    fn sacrifice_source() -> AbilityCost {
+        AbilityCost::Sacrifice(SacrificeCost::count(TargetFilter::SelfRef, 1))
+    }
+
+    fn exile_source() -> AbilityCost {
+        AbilityCost::Exile {
+            count: 1,
+            zone: None,
+            filter: Some(TargetFilter::SelfRef),
+        }
+    }
+
+    /// CR 700.7 + CR 201.5 + CR 602.1a: the three printed costs that name the
+    /// source in an omitted-verb leg. Every earlier leg keeps its count, filter and zone.
+    #[test]
+    fn source_spending_costs_bind_the_omitted_verb_source_leg() {
+        for noun in ["this artifact", "~"] {
+            let legs = composite_legs(parse_activation_cost(&format!(
+                "{{T}}, Sacrifice two lands and {noun}"
+            )));
+            let prefix = composite_legs(parse_activation_cost("{T}, Sacrifice two lands"));
+            assert_eq!(legs.len(), 3, "{noun}: {legs:?}");
+            assert_eq!(legs[..2], prefix[..], "{noun}");
+            assert_eq!(legs[2], sacrifice_source(), "{noun}");
+        }
+
+        for noun in ["this creature", "~"] {
+            let legs = composite_legs(parse_activation_cost(&format!(
+                "{{T}}, Exile two cards from your graveyard and {noun}"
+            )));
+            assert_eq!(legs.len(), 3, "{noun}: {legs:?}");
+            assert!(
+                matches!(
+                    legs[1],
+                    AbilityCost::Exile {
+                        count: 2,
+                        zone: Some(Zone::Graveyard),
+                        ..
+                    }
+                ),
+                "{noun}: {legs:?}"
+            );
+            assert_eq!(legs[2], exile_source(), "{noun}");
+
+            let legs = composite_legs(parse_activation_cost(&format!(
+                "Sacrifice a creature named Feral Shadow, a creature named Breathstealer, \
+                 and {noun}"
+            )));
+            assert_eq!(legs.len(), 3, "{noun}: {legs:?}");
+            for named in &legs[..2] {
+                assert!(
+                    matches!(
+                        named,
+                        AbilityCost::Sacrifice(SacrificeCost {
+                            target: TargetFilter::Typed(_),
+                            ..
+                        })
+                    ),
+                    "{noun}: a named leg stays a choice: {legs:?}"
+                );
+            }
+            assert_eq!(legs[2], sacrifice_source(), "{noun}");
+        }
+    }
+
+    /// CR 201.5a + CR 118.12: the continuation leg reads the same self-reference
+    /// authority as an explicit leg, so the granting object stays distinct and a
+    /// bare "it" is left unbound on the resolution channel.
+    #[test]
+    fn source_spending_costs_continuation_respects_granter_and_channel() {
+        let granted = composite_legs(parse_activation_cost(&format!(
+            "Sacrifice a creature and {GRANTING_SELF_PLACEHOLDER}"
+        )));
+        assert_eq!(
+            granted[1],
+            AbilityCost::Sacrifice(SacrificeCost::count(
+                TargetFilter::GrantingObject { bound: None },
+                1
+            ))
+        );
+
+        // Grammar control: no printed omitted-verb leg names a granter. The
+        // printed explicit-verb siblings are Deconstruction Hammer ("Sacrifice
+        // Deconstruction Hammer") and The Dominion Bracelet ("Exile The Dominion
+        // Bracelet"), CR 201.5a.
+        let exiled = composite_legs(parse_activation_cost(&format!(
+            "{{T}}, Exile two cards from your graveyard and {GRANTING_SELF_PLACEHOLDER}"
+        )));
+        assert_eq!(
+            exiled.last(),
+            Some(&AbilityCost::Exile {
+                count: 1,
+                zone: None,
+                filter: Some(TargetFilter::GrantingObject { bound: None }),
+            })
+        );
+
+        // The recognizer takes a whole leg only: each token it accepts is
+        // refused once a qualifier follows it.
+        for token in ["~", GRANTING_SELF_PLACEHOLDER, "this artifact"] {
+            assert!(
+                parse_continuation_self_reference(token, CostChannel::SourceCost).is_ok(),
+                "{token}"
+            );
+            let qualified = format!("{token} you control");
+            assert!(
+                parse_continuation_self_reference(&qualified, CostChannel::SourceCost).is_err(),
+                "{qualified}"
+            );
+        }
+
+        // Grammar control: no printed sacrifice cost uses this omitted-verb "and it" form.
+        // Ior Ruin Expedition prints "and sacrifice it" in a cost; Gorbag of Minas Morgul
+        // prints "you may sacrifice it" during resolution (CR 113.7 + CR 608.2c).
+        let on_source = composite_legs(parse_oracle_cost("Sacrifice a creature and it"));
+        assert_eq!(on_source[1], sacrifice_source());
+
+        // Reach-guard: the host token binds on the resolution channel too.
+        let host = composite_legs(parse_oracle_cost_in(
+            "Sacrifice a creature and ~",
+            CostChannel::ResolutionPayment,
+        ));
+        assert_eq!(host[1], sacrifice_source());
+        let pronoun = composite_legs(parse_oracle_cost_in(
+            "Sacrifice a creature and it",
+            CostChannel::ResolutionPayment,
+        ));
+        assert_ne!(pronoun[1], sacrifice_source(), "{pronoun:?}");
+
+        // A qualified phrase is not an exact reference to the source.
+        let typed = composite_legs(parse_oracle_cost("Sacrifice a creature and an artifact"));
+        assert!(
+            matches!(
+                &typed[1],
+                AbilityCost::Sacrifice(SacrificeCost {
+                    target: TargetFilter::Typed(filter),
+                    ..
+                }) if filter.type_filters == [TypeFilter::Artifact]
+            ),
+            "{typed:?}"
+        );
+    }
+
     /// CR 201.5a: the granter arm still wins — a granted body naming its
     /// granting object is `GrantingObject`, never `SelfRef` (Deconstruction
     /// Hammer class). The host token must keep working beside it (reach-guard).
@@ -5021,35 +5222,46 @@ mod tests {
         );
     }
 
-    /// CR 602.1a + CR 107.3a: an activated ability's pre-colon cost keeps the
-    /// base numeric fallback for "Exile X <type> cards from your graveyard"
-    /// (Winter, Cursed Rider's Exhaust). The announced-X marker is scoped to a
-    /// spell's additional cost (`CostChannel::SpellAdditionalCost`).
+    /// CR 602.1a + CR 107.3a: an activated ability's pre-colon "Exile X <type>
+    /// cards from your graveyard" carries the announced-X marker and keeps its
+    /// type restriction (Winter, Cursed Rider's Exhaust; Ludevic, Necrogenius).
     #[test]
-    fn cost_activation_exile_x_artifact_cards_from_graveyard_keeps_base_zero() {
-        match parse_oracle_cost("{2}{U}{B}, {T}, Exile X artifact cards from your graveyard") {
-            AbilityCost::Composite { costs } => {
-                let Some(AbilityCost::Exile {
-                    count,
-                    zone,
-                    filter,
-                }) = costs
-                    .iter()
-                    .find(|cost| matches!(cost, AbilityCost::Exile { .. }))
-                else {
-                    panic!("expected the exile leg: {costs:?}")
-                };
-                assert_eq!(*count, 0, "activation keeps the base numeric fallback");
-                assert_eq!(*zone, Some(Zone::Graveyard));
-                let Some(TargetFilter::Typed(tf)) = filter else {
-                    panic!("the artifact restriction must survive as a typed filter");
-                };
-                assert!(tf.type_filters.contains(&TypeFilter::Artifact));
-                assert!(tf.properties.contains(&FilterProp::InZone {
+    fn cost_activation_exile_x_artifact_cards_from_graveyard_announces_x() {
+        for (text, card_type) in [
+            (
+                "{2}{U}{B}, {T}, Exile X artifact cards from your graveyard",
+                TypeFilter::Artifact,
+            ),
+            (
+                "{X}{U}{U}{B}{B}, Exile X creature cards from your graveyard",
+                TypeFilter::Creature,
+            ),
+        ] {
+            let AbilityCost::Composite { costs } = parse_activation_cost(text) else {
+                panic!("expected a composite cost: {text}")
+            };
+            let Some(AbilityCost::Exile {
+                count,
+                zone,
+                filter,
+            }) = costs
+                .iter()
+                .find(|cost| matches!(cost, AbilityCost::Exile { .. }))
+            else {
+                panic!("expected the exile leg: {costs:?}")
+            };
+            assert_eq!(*count, EXILE_COST_X, "{text}");
+            assert_eq!(*zone, Some(Zone::Graveyard), "{text}");
+            let Some(TargetFilter::Typed(tf)) = filter else {
+                panic!("the type restriction must survive as a typed filter: {text}");
+            };
+            assert!(tf.type_filters.contains(&card_type), "{text}");
+            assert!(
+                tf.properties.contains(&FilterProp::InZone {
                     zone: Zone::Graveyard
-                }));
-            }
-            other => panic!("Expected Composite exhaust cost, got {other:?}"),
+                }),
+                "{text}"
+            );
         }
     }
 

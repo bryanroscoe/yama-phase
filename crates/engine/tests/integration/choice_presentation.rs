@@ -530,14 +530,19 @@ fn bident_draw_prompt_does_not_credit_a_blinked_clone_returning_as_memnite() {
     blink_bident_attacker(&mut r, clone, blink, Some(memnite));
 }
 
-// CR 302.6: wait until Clone can attack or activate a tap ability.
+fn advance_to_end_without_attacks(r: &mut GameRunner) {
+    r.advance_to_end_step();
+    if matches!(r.state().waiting_for, WaitingFor::DeclareAttackers { .. }) {
+        r.declare_attackers(&[]).unwrap();
+        r.advance_to_end_step();
+    }
+}
+
+// CR 302.6: A creature must have been controlled since the turn began
+// to attack or activate an ability with a tap symbol.
 fn advance_to_next_p0_turn(r: &mut GameRunner) {
     for _ in 0..2 {
-        r.advance_to_end_step();
-        if matches!(r.state().waiting_for, WaitingFor::DeclareAttackers { .. }) {
-            r.declare_attackers(&[]).unwrap();
-            r.advance_to_end_step();
-        }
+        advance_to_end_without_attacks(r);
         r.advance_to_phase(Phase::PreCombatMain);
     }
     assert_eq!(r.state().active_player, P0);
@@ -1056,6 +1061,8 @@ fn optional_modal_trigger_precedes_mode_selection() {
     r.advance_to_combat();
     assert!(r.state().pending_trigger.is_some());
     generic(&r, P0);
+    decide(&mut r, false);
+    finish_draw(&mut r);
 }
 #[test]
 fn optional_scoped_search_moves_to_the_next_participant() {
@@ -1073,6 +1080,8 @@ fn optional_scoped_search_moves_to_the_next_participant() {
     generic(&r, P0);
     decide(&mut r, false);
     generic(&r, P1);
+    decide(&mut r, false);
+    finish_draw(&mut r);
 }
 #[test]
 fn opponent_poll_reoffer_changes_the_only_authorized_viewer() {
@@ -3978,7 +3987,12 @@ fn selvala_equal_power_does_not_offer_a_draw() {
     assert_eq!(r.state().library_of(P0).len(), 2);
 }
 
+mod bargain;
 mod buyback;
+mod casualty;
+mod conspire;
 mod kicker;
 mod offspring;
 mod repeatable;
+mod resolution_payment;
+mod teamwork;

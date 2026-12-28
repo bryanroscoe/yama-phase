@@ -2284,63 +2284,84 @@ fn current_twincast_copy_retarget_restores_untouched() {
     );
 }
 
-/// C7: a current three-player save at Mizzix's Mastery's copy of Harmless
-/// Offering, announcing its targets (`CopyRetarget`, Announce mode). The
-/// prompt offers the recipient slot; it restores untouched and the announced
-/// opponent gains the Forest.
+/// C7: a current three-player save at Panoptic Mirror's copy of Harmless
+/// Offering, announcing its targets (`TargetSelection`). The prompt offers the
+/// recipient slot; it restores untouched and the announced opponent gains the
+/// Forest.
 #[test]
 fn current_mizzix_copy_announcement_restores_untouched() {
     let db = shared_card_db().expect("integration card DB");
     let mut scenario = GameScenario::new_n_player(3, 7);
-    scenario.at_phase(Phase::PreCombatMain);
+    scenario.at_phase(Phase::End);
     let forest = scenario.add_basic_land(P0, ManaColor::Green);
-    let offering = scenario.add_real_card(P0, "Harmless Offering", Zone::Graveyard, db);
-    let mastery = scenario.add_real_card(P0, "Mizzix's Mastery", Zone::Hand, db);
+    let offering = scenario.add_real_card(P0, "Harmless Offering", Zone::Hand, db);
+    let mirror = scenario.add_real_card(P0, "Panoptic Mirror", Zone::Battlefield, db);
+    for p in [P0, P1, P2] {
+        scenario.add_card_to_library_top(p, "Plains");
+        scenario.add_card_to_library_top(p, "Plains");
+    }
     scenario.with_mana_pool(
         P0,
         vec![
             mana(ManaType::Colorless),
             mana(ManaType::Colorless),
             mana(ManaType::Colorless),
-            mana(ManaType::Red),
         ],
     );
     let mut runner = scenario.build();
-    runner.cast(mastery).target_object(offering).commit();
-    for _ in 0..16 {
+    // Start in P2's End step so activating Panoptic Mirror's Imprint and
+    // passing advances straight into P0's Upkeep trigger.
+    runner.state_mut().active_player = P2;
+    runner.state_mut().priority_player = P0;
+    runner.state_mut().waiting_for = WaitingFor::Priority { player: P0 };
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: mirror,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("activate Panoptic Mirror imprint");
+    for _ in 0..48 {
         match runner.state().waiting_for.clone() {
-            WaitingFor::CopyRetarget { .. } => break,
+            WaitingFor::TargetSelection { .. } => break,
+            WaitingFor::ChooseXValue { .. } => {
+                runner
+                    .act(GameAction::ChooseX { value: 3 })
+                    .expect("imprint X = 3 for Harmless Offering");
+            }
+            WaitingFor::OptionalEffectChoice { .. } => {
+                runner
+                    .act(GameAction::DecideOptionalEffect { accept: true })
+                    .expect("accept imprint / copy / cast");
+            }
             WaitingFor::ChooseFromZoneChoice { .. } => {
                 runner
                     .act(GameAction::SelectCards {
                         cards: vec![offering],
                     })
-                    .expect("cast the copy of Harmless Offering");
+                    .expect("imprint Harmless Offering");
             }
             WaitingFor::Priority { .. } => {
                 runner
                     .act(GameAction::PassPriority)
-                    .expect("Mizzix's Mastery resolves");
+                    .expect("advance to Panoptic Mirror upkeep trigger");
             }
             other => panic!("unexpected prompt: {other:?}"),
         }
     }
-    let WaitingFor::CopyRetarget {
-        mode, target_slots, ..
-    } = runner.state().waiting_for.clone()
+    let WaitingFor::TargetSelection { target_slots, .. } = runner.state().waiting_for.clone()
     else {
         panic!(
-            "expected CopyRetarget, got {:?}",
+            "expected TargetSelection, got {:?}",
             runner.state().waiting_for
         );
     };
-    assert_eq!(mode, Some(CopyChoiceMode::Announce));
     assert!(
         target_slots
             .iter()
-            .any(|slot| !slot.legal_alternatives.is_empty()
+            .any(|slot| !slot.legal_targets.is_empty()
                 && slot
-                    .legal_alternatives
+                    .legal_targets
                     .iter()
                     .all(|target| matches!(target, TargetRef::Player(_)))),
         "REACH: the current announcement offers the recipient slot: {target_slots:?}"

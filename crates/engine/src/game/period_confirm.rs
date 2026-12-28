@@ -8,6 +8,7 @@
 //! period a shortcut may repeat.
 
 use crate::game::object_reads::Reader;
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,8 @@ use crate::analysis::resource::{
     admitted_only_as_self_multiplying, certify_instructed_library_departure,
     driving_resources_non_decreasing_carried, frame_without, survived_repetitions, AnswerCards,
     CertifiedInstructedDeparture, CleanupBound, CleanupPair, CounterClass, ExecutedSources,
-    ObjectClass, ObjectGrowthVerdict, PredictedDeparture, RecurrenceCover, ResourceVector,
+    FunctioningComparator, ObjectClass, ObjectGrowthVerdict, PredictedDeparture, RecurrenceCover,
+    ResourceVector,
 };
 use crate::game::engine::{
     announced_target_pins, apply_for_seat_with_mode, certify_object_growth_frames,
@@ -32,23 +34,21 @@ use crate::game::engine::{
     replay_bounded_offer, EngineError, PeriodSign, PublicFinalizeMode, SimulationProbeGuard,
     MAX_OBJECT_GROWTH,
 };
-use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::game::mana_payment::{select_convoke_taps, ConvokeTapOrder};
 use crate::game::play_trace::{
     self, AnswerOptionality, CostChoices, CostMove, EntryKind, NamedSpan, PeriodReach, PlayLocus,
     PromptClass, TraceEntry,
 };
 use crate::types::ability::LifeGainBasis;
-use crate::types::ability::{ObjectSelectionCardinality, TargetRef};
+use crate::types::ability::{CoinFlipCall, Comparator, ObjectSelectionCardinality, TargetRef};
 use crate::types::actions::GameAction;
-use crate::types::events::{GameEvent, LossReason};
+use crate::types::events::{CoinFlipReading, GameEvent, LossReason};
 use crate::types::game_state::{
     CostResume, GameState, ManaChoiceContext, MayTriggerAutoChoiceRecord, PayCostKind,
     PriorityPassingMode, PriorityYield, ReplacementAutoChoiceRecord, StackEntry, StackEntryKind,
     WaitingFor, YieldTarget,
 };
-use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
-use crate::types::mana::ManaSourceSelection;
+use crate::types::identifiers::ObjectId;
 use crate::types::phase::PhaseStop;
 use crate::types::player::PlayerId;
 use crate::types::resolved_commands::DrawnResult;
@@ -104,6 +104,10 @@ pub(crate) struct PeriodItem {
     next_object_id: u64,
     /// Ids from here up to `next_object_id` were minted in the period before it was recorded.
     minted_since: u64,
+    /// Ids from here up to `next_object_id` were minted in the repetition before it was recorded,
+    /// which an id the replay no longer holds is rebound from.
+    #[serde(default)]
+    repetition_since: u64,
     cost_move: Option<CostMove>,
     /// The decision point the answer was made at, which the every-option proof enumerates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,23 +118,74 @@ pub(crate) struct PeriodItem {
     /// CR 603.3d: for a trigger's target answer, the trigger's source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger_source: Option<ObjectId>,
+    /// For a play: the entry on top of the stack it was made over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    top: Option<TopOfStack>,
 }
 
 impl PeriodItem {
-    /// CR 400.7: an object the period minted before this item was recorded is the replay's object
-    /// minted at the same point; every other object is the one recorded.
+    /// CR 732.2a + CR 117.3c + CR 405.5: a recorded play is made at its seat's priority, with the
+    /// stack at its depth and the entry it held priority over on top.
+    fn due(&self, replay: &GameState, end: &FrameEnd) -> bool {
+        let depth = end.depth_at(replay);
+        matches!(replay.waiting_for, WaitingFor::Priority { player } if player == self.seat)
+            && self.play == Some((depth, PromptClass::Priority))
+            && (depth <= end.standing_depth || top_of_stack(replay) == self.top)
+    }
+
+    /// CR 400.7 + CR 111.7: an object the period minted before this item was recorded, or one the
+    /// repetition minted that the replay no longer holds, is the replay's object minted at the
+    /// same point; every other object is the one recorded.
     fn rebound_id(&self, id: ObjectId, replay: &GameState) -> ObjectId {
-        if (self.minted_since..self.next_object_id).contains(&id.0) {
-            ObjectId(id.0.wrapping_add(replay.next_object_id.wrapping_sub(self.next_object_id)))
+        rebound_minted(
+            id,
+            self.minted(id, replay),
+            replay.next_object_id.wrapping_sub(self.next_object_id),
+        )
+    }
+
+    /// The ids `rebound_id` rebinds when it reads `id`: from the repetition's floor when the replay
+    /// no longer holds `id`, otherwise from the period's.
+    fn minted(&self, id: ObjectId, replay: &GameState) -> std::ops::Range<u64> {
+        let since = if replay.objects.contains_key(&id) {
+            self.minted_since
         } else {
-            id
-        }
+            self.repetition_since.min(self.minted_since)
+        };
+        since..self.next_object_id
+    }
+
+    /// CR 400.7: whether `id` is an object the period minted before this item was recorded, or
+    /// one the repetition minted that the replay no longer holds, a new object in each repetition.
+    fn minted_before(&self, id: ObjectId, replay: &GameState) -> bool {
+        self.minted(id, replay).contains(&id.0)
     }
 
     /// The source of the trigger this target answer was made for, as `replay` names it.
     fn rebound_trigger_source(&self, replay: &GameState) -> Option<ObjectId> {
         self.trigger_source.map(|id| self.rebound_id(id, replay))
     }
+
+    /// CR 603.3d + CR 601.2c: a target answer belongs to the trigger it was announced for, or to
+    /// the cast or activation (CR 602.2b) when it was announced for none.
+    fn answers_prompt(&self, replay: &GameState) -> bool {
+        let prompt_trigger = match &replay.waiting_for {
+            WaitingFor::TriggerTargetSelection { source_id, .. } => *source_id,
+            _ => None,
+        };
+        !matches!(
+            self.action,
+            GameAction::ChooseTarget { .. } | GameAction::SelectTargets { .. }
+        ) || self.rebound_trigger_source(replay) == prompt_trigger
+    }
+}
+
+/// CR 405.5: the least stack depth `items` make a play at, above which a performance stacks.
+fn floor_of(items: &[PeriodItem]) -> usize {
+    crate::game::extremum::least(
+        (items.iter()).filter_map(|item| item.play.map(|(depth, _)| depth)),
+    )
+    .unwrap_or(0)
 }
 
 /// CR 732.2a: the plays and answers of a confirmed period, as an offer carries them to its take.
@@ -140,6 +195,9 @@ pub struct ConfirmedPeriod {
     /// How far past its step the period runs before it comes round again.
     #[serde(default)]
     reach: PeriodReach,
+    /// The least stack height the period reaches, beneath which the entries stand through it.
+    #[serde(default)]
+    standing_depth: usize,
     /// CR 732.2a: the game choices the first replayed cycle's prompts were answered with, which a
     /// recorded take performs.
     #[serde(default)]
@@ -762,9 +820,21 @@ pub(crate) enum CountedBy {
     /// without bound has no count.
     #[default]
     Threshold,
-    /// The counting replay, by performing the period: the seats that left the game in each
-    /// repetition it performed, the one that ended the count included.
-    Replay { departures: Vec<PredictedDeparture> },
+    /// The counting replay, by performing the period. Boxed because the offer rides inline in
+    /// `GameState`, whose stack budget `types/game_state_size.rs` bounds.
+    Replay(Box<Replayed>),
+}
+
+/// CR 732.2a: what the counting replay recorded of the repetitions it counted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Replayed {
+    /// The seats that left the game in each repetition it performed, the one that ended the count
+    /// included.
+    departures: Vec<PredictedDeparture>,
+    /// The holder's library after each repetition counted, from the first, while the
+    /// count recorded every one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    libraries: Vec<u32>,
 }
 
 impl CountedBy {
@@ -777,6 +847,25 @@ impl CountedBy {
 impl Eq for ConfirmedPeriod {}
 
 impl ConfirmedPeriod {
+    /// CR 405.5: the least stack depth the period makes a play at.
+    pub(crate) fn floor(&self) -> usize {
+        floor_of(&self.items)
+    }
+
+    /// CR 732.2a: `proposer`'s recorded answers that answer the prompt `state` holds, each naming
+    /// the objects `state` holds for it.
+    pub(crate) fn proposer_answers<'a>(
+        &'a self,
+        proposer: PlayerId,
+        state: &'a GameState,
+    ) -> impl Iterator<Item = GameAction> + 'a {
+        (self.items.iter())
+            .filter(move |item| {
+                item.seat == proposer && item.play.is_none() && item.answers_prompt(state)
+            })
+            .map(move |item| rebound(item, state))
+    }
+
     /// Whether no period was confirmed; a confirmed period of passes alone has no items.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty() && self.performance.is_none()
@@ -850,7 +939,20 @@ impl ConfirmedPeriod {
     pub(crate) fn replayed_departures(&self) -> Option<&[PredictedDeparture]> {
         match &self.counted_by {
             CountedBy::Threshold => None,
-            CountedBy::Replay { departures } => Some(departures),
+            CountedBy::Replay(replayed) => Some(&replayed.departures),
+        }
+    }
+
+    /// CR 121.4 + CR 732.2a: the cards its holder's library held after repetition `repetition` (1
+    /// is the offer's first) of the counting replay's count from the offer frame; `None` for a
+    /// period the replay did not count or a repetition its record does not reach.
+    pub(crate) fn replayed_library(&self, repetition: u32) -> Option<u32> {
+        match &self.counted_by {
+            CountedBy::Threshold => None,
+            CountedBy::Replay(replayed) => repetition
+                .checked_sub(1)
+                .and_then(|i| replayed.libraries.get(i as usize))
+                .copied(),
         }
     }
 }
@@ -1007,6 +1109,10 @@ fn period_items(
     } else {
         0
     };
+    let per_repetition = entries
+        .get(span.end)
+        .map_or(frame.next_object_id, |entry| entry.next_object_id)
+        .saturating_sub(entries[span.start].next_object_id);
     (span.start + rotation..span.end)
         .chain(span.start..span.start + rotation)
         .filter_map(|at| {
@@ -1031,13 +1137,16 @@ fn period_items(
                     mandatory_answer: false,
                     next_object_id: entry.next_object_id + minted,
                     minted_since: entry.next_object_id,
+                    repetition_since: entry.next_object_id,
                     cost_move: None,
                     point: None,
                     ordered: None,
                     trigger_source: None,
+                    top: entry.top.clone(),
                 });
             }
             let minted_since = entries[at.saturating_sub(len)].next_object_id;
+            let repetition_since = entry.next_object_id.saturating_sub(per_repetition);
             let (action, play, cost_move, mandatory_answer, point, ordered, trigger_source) =
                 match &entry.kind {
                     EntryKind::Play { action, .. } => (
@@ -1080,13 +1189,31 @@ fn period_items(
                 mandatory_answer,
                 next_object_id: entry.next_object_id,
                 minted_since,
+                repetition_since,
                 cost_move,
                 point,
                 ordered,
                 trigger_source,
+                top: entry.top.clone(),
             })
         })
         .collect()
+}
+
+/// CR 405.2 + CR 405.5: entries are put on top and only the top resolves, so those beneath the
+/// least stack height the span reaches stand through its period.
+fn period_standing(entries: &im::Vector<TraceEntry>, span: NamedSpan, frame: &GameState) -> usize {
+    let end = entries
+        .get(span.end)
+        .map_or(frame.stack.len(), |entry| entry.depth);
+    (span.start..span.end)
+        .map(|at| match entries[at].kind {
+            EntryKind::Resolution { .. } => entries[at].depth.saturating_sub(1),
+            EntryKind::Play { .. } | EntryKind::Answer { .. } | EntryKind::Remembered { .. } => {
+                entries[at].depth
+            }
+        })
+        .fold(end, usize::min)
 }
 
 /// CR 400.7: the recorded action with each object the period minted before it replaced by the
@@ -1095,71 +1222,41 @@ fn rebound(item: &PeriodItem, replay: &GameState) -> GameAction {
     renamed(&item.action, |id| item.rebound_id(id, replay), replay)
 }
 
-/// `action` with each object it names replaced by the one `map` gives for it. CR 400.7: a mana
-/// source selection whose source is replaced names that object as `state` holds it.
+/// CR 400.7 + CR 111.7: `id` when outside `minted`; inside it, the object minted `shift` ids later.
+pub(crate) fn rebound_minted(id: ObjectId, minted: std::ops::Range<u64>, shift: u64) -> ObjectId {
+    if minted.contains(&id.0) {
+        ObjectId(id.0.wrapping_add(shift))
+    } else {
+        id
+    }
+}
+
+/// `action` with each object it names replaced by the one `map` gives for it. CR 400.7: an
+/// incarnation pin whose object is replaced names that object as `state` holds it, and one whose
+/// replacement `state` does not hold keeps the object recorded.
 fn renamed(
     action: &GameAction,
     map: impl Fn(ObjectId) -> ObjectId,
     state: &GameState,
 ) -> GameAction {
-    let target = |t: &TargetRef| match t {
-        TargetRef::Object(id) => TargetRef::Object(map(*id)),
-        TargetRef::Player(p) => TargetRef::Player(*p),
-    };
-    let selected = |selection: &ManaSourceSelection| {
-        let id = map(selection.source.object_id);
-        ManaSourceSelection {
-            source: state
-                .objects
-                .get(&id)
-                .filter(|_| id != selection.source.object_id)
-                .map_or(selection.source, ObjectIncarnationRef::from_object),
-            ..selection.clone()
+    use crate::types::actions::{ObjectRefMut, ObjectRefs};
+    let mut renamed = action.clone();
+    let mut keep_next = false;
+    renamed.for_each_object_ref_mut(&mut |object| match object {
+        ObjectRefMut::Incarnation(id, epoch) => {
+            let mapped = map(id);
+            match state.objects.get(&mapped) {
+                Some(object) if mapped != id => *epoch = object.incarnation,
+                _ => keep_next = mapped != id,
+            }
         }
-    };
-    match action {
-        GameAction::ChooseTarget { target: chosen } => GameAction::ChooseTarget {
-            target: chosen.as_ref().map(target),
-        },
-        GameAction::SelectTargets { targets } => GameAction::SelectTargets {
-            targets: targets.iter().map(target).collect(),
-        },
-        GameAction::SelectCards { cards } => GameAction::SelectCards {
-            cards: cards.iter().copied().map(map).collect(),
-        },
-        GameAction::ActivateAbility {
-            source_id,
-            ability_index,
-            payment_mode,
-        } => GameAction::ActivateAbility {
-            source_id: map(*source_id),
-            ability_index: *ability_index,
-            payment_mode: *payment_mode,
-        },
-        GameAction::TapLandForMana {
-            selection,
-            payment_mode,
-        } => GameAction::TapLandForMana {
-            selection: selected(selection),
-            payment_mode: *payment_mode,
-        },
-        GameAction::ActivateManaSource { selection } => GameAction::ActivateManaSource {
-            selection: selected(selection),
-        },
-        GameAction::CastSpell {
-            object_id,
-            card_id,
-            targets,
-            payment_mode,
-        } => GameAction::CastSpell {
-            object_id: map(*object_id),
-            card_id: *card_id,
-            targets: targets.iter().copied().map(map).collect(),
-            payment_mode: *payment_mode,
-        },
-        // An action naming no object, or one whose objects the period does not mint.
-        other => other.clone(),
-    }
+        ObjectRefMut::Id(id) => {
+            if !std::mem::take(&mut keep_next) {
+                *id = map(*id);
+            }
+        }
+    });
+    renamed
 }
 
 /// CR 603.2c: one occurrence of a triggered ability, by its source and text.
@@ -1179,10 +1276,13 @@ impl Occurrence {
 }
 
 /// What a replayed cycle ends on: the trigger occurrence on top, or the kind of entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TopOfStack {
     Trigger(Occurrence),
-    Other(std::mem::Discriminant<StackEntryKind>),
+    Spell,
+    Activated,
+    KeywordAction,
+    CombatDamage,
 }
 
 /// A stack entry's identity: the trigger occurrence it is, or its kind of entry.
@@ -1193,8 +1293,71 @@ pub(crate) fn entry_identity(entry: &StackEntry) -> TopOfStack {
             description,
             ..
         } => TopOfStack::Trigger(Occurrence::of(source_name, description.as_ref())),
-        other => TopOfStack::Other(std::mem::discriminant(other)),
+        StackEntryKind::Spell { .. } => TopOfStack::Spell,
+        StackEntryKind::ActivatedAbility { .. } => TopOfStack::Activated,
+        StackEntryKind::KeywordAction { .. } => TopOfStack::KeywordAction,
+        StackEntryKind::CombatDamage { .. } => TopOfStack::CombatDamage,
     }
+}
+
+/// Each entry a replayed cycle resolved, by its identity and CR 603.3b placement.
+type CycleLog = Vec<(TopOfStack, Option<play_trace::Placement>)>;
+
+thread_local! {
+    static CYCLE_RESOLUTIONS: std::cell::RefCell<Option<CycleLog>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While held, the replay's resolutions are logged; the enclosing cycle's log is restored on drop.
+#[must_use]
+struct CycleResolutions(Option<CycleLog>);
+
+impl CycleResolutions {
+    fn enter() -> Self {
+        CycleResolutions(CYCLE_RESOLUTIONS.with(|log| log.replace(Some(Vec::new()))))
+    }
+}
+
+impl Drop for CycleResolutions {
+    fn drop(&mut self) {
+        CYCLE_RESOLUTIONS.with(|log| log.replace(self.0.take()));
+    }
+}
+
+/// Whether a replayed cycle is logging its resolutions.
+pub(crate) fn cycle_resolutions_held() -> bool {
+    CYCLE_RESOLUTIONS.with(|log| log.borrow().is_some())
+}
+
+/// Logs one resolution of the replayed cycle, while its log is held.
+pub(crate) fn note_cycle_resolution(identity: TopOfStack, placed: Option<play_trace::Placement>) {
+    CYCLE_RESOLUTIONS.with(|log| {
+        if let Some(log) = log.borrow_mut().as_mut() {
+            log.push((identity, placed));
+        }
+    });
+}
+
+/// CR 603.3b: whether `state`'s top went onto the stack with the cycle's last resolution of its
+/// trigger, so that batch is still resolving.
+fn top_is_batched_sibling(state: &GameState) -> bool {
+    let Some(top) = top_of_stack(state) else {
+        return false;
+    };
+    let placed = state
+        .stack
+        .back()
+        .and_then(|entry| state.trigger_placements.of(entry.id));
+    CYCLE_RESOLUTIONS.with(|log| {
+        log.borrow().as_ref().is_some_and(|log| {
+            let preceding = log
+                .iter()
+                .rev()
+                .find(|(identity, _)| *identity == top)
+                .and_then(|(_, logged)| *logged);
+            play_trace::batched_sibling(placed, preceding)
+        })
+    })
 }
 
 fn top_of_stack(state: &GameState) -> Option<TopOfStack> {
@@ -1582,6 +1745,8 @@ struct FrameEnd {
     entries: Vec<(ObjectId, [PlayerId; 2])>,
     holder: PlayerId,
     top: Option<TopOfStack>,
+    /// The period's least stack height ([`period_standing`]), counted as `depth_at` counts.
+    standing_depth: usize,
     /// CR 104.4b + CR 732.2a: the frame as `play_trace::period_start` bounds its period.
     base: play_trace::FrameBase,
     /// CR 800.4a: the seats in the game where the run of repetitions began.
@@ -1606,6 +1771,18 @@ struct FrameEnd {
     /// CR 401.2 + CR 732.2a: on a take's re-performed repetition, what it does about the cards
     /// hidden from its holder at its start.
     reveal: std::cell::RefCell<Option<Reveal>>,
+    /// The first item the run's last repetition had not made when it refused.
+    stop: std::cell::Cell<Option<usize>>,
+    answers: UnaskedAnswers,
+}
+
+/// CR 732.2a: what a run does with a recorded answer whose prompt never comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnaskedAnswers {
+    /// It stays pending: the run holds a repetition to its recorded game choices.
+    Pending,
+    /// It lapses: the run asks only whether the plays can be made.
+    Lapse,
 }
 
 /// CR 401.2 + CR 732.2a: what a take's re-performed repetition does about the cards hidden from
@@ -1776,7 +1953,7 @@ fn stopped(
 }
 
 impl FrameEnd {
-    fn of(frame: &GameState, holder: PlayerId, reach: PeriodReach) -> Self {
+    fn of(frame: &GameState, holder: PlayerId, reach: PeriodReach, standing_depth: usize) -> Self {
         Self {
             reach,
             // Absolute: CR 800.4a can shrink the stack beneath it.
@@ -1794,6 +1971,7 @@ impl FrameEnd {
                 .collect(),
             holder,
             top: top_of_stack(frame),
+            standing_depth,
             base: play_trace::FrameBase::of(&frame.stack),
             seats: seats(frame),
             related: Default::default(),
@@ -1805,7 +1983,14 @@ impl FrameEnd {
             reanswered: None,
             judging: Default::default(),
             reveal: Default::default(),
+            stop: Default::default(),
+            answers: UnaskedAnswers::Pending,
         }
+    }
+
+    /// The first item the run's last repetition had not made when it refused.
+    fn stopped_at(&self) -> Option<usize> {
+        self.stop.get()
     }
 
     /// CR 732.2a: what the run's statement states for the repetition at 0-based `index`.
@@ -1841,12 +2026,13 @@ impl FrameEnd {
         frame: &GameState,
         holder: PlayerId,
         reach: PeriodReach,
+        standing_depth: usize,
         cleanup: CleanupBound,
     ) -> Self {
         Self {
             cleanup,
             selects_below: Some(frame.next_object_id),
-            ..Self::of(frame, holder, reach)
+            ..Self::of(frame, holder, reach, standing_depth)
         }
     }
 
@@ -1906,9 +2092,22 @@ impl FrameEnd {
         }
     }
 
+    /// The entry on top of `state`'s stack when it lies above the standing depth, which a
+    /// repetition started at `state` must resolve before it comes round.
+    fn own_top(&self, state: &GameState) -> Option<StackKey> {
+        (self.depth_at(state) > self.standing_depth)
+            .then(|| state.stack.back().map(|entry| stack_key(state, entry)))
+            .flatten()
+    }
+
     /// Whether the cycle begun at window `start` has come round at `state`; a carried cycle only
-    /// at a later window of its start's step.
-    fn reached(&self, start: play_trace::WindowKey, state: &GameState) -> bool {
+    /// at a later window of its start's step, and one begun under `own_top` only once it left.
+    fn reached(
+        &self,
+        start: play_trace::WindowKey,
+        state: &GameState,
+        own_top: Option<&StackKey>,
+    ) -> bool {
         let now = play_trace::WindowKey::of(state);
         let window = match self.reach {
             PeriodReach::InStep => true,
@@ -1920,6 +2119,12 @@ impl FrameEnd {
             && matches!(state.waiting_for, WaitingFor::Priority { player } if player == self.holder)
             && self.depth_at(state) >= self.depth
             && top_of_stack(state) == self.top
+            && !top_is_batched_sibling(state)
+            // CR 405.5 + CR 400.7: a repetition comes round only once the entry it started under,
+            // above the standing depth, has resolved; a spell cast again is a new object.
+            && own_top.is_none_or(|own| {
+                !(state.stack.iter()).any(|entry| stack_key(state, entry) == *own)
+            })
     }
 
     /// At a frame end `state` the replay `reached`, the period's drawing steps are counted afresh
@@ -2430,9 +2635,9 @@ fn keyed_triggers<'a>(after: &'a GameState, events: &[GameEvent]) -> KeyedTrigge
     keyed
 }
 
-/// CR 706.1a + CR 705.2: the events the coin flips and numbered die rolls in `events` could have
-/// emitted: each die at every face from 1 to its sides, unmodified, and each flip both won and
-/// lost; a planar roll has no numerical face (CR 706.7).
+/// CR 706.1a + CR 705.2 + CR 705.3: Possible events for the draws: each numbered die face,
+/// either result of a called flip, or either face of an uncalled flip. An uncalled flip with
+/// an indicated result only has that outcome. A planar roll has no numerical face (CR 706.7).
 fn possible_outcomes(events: &[GameEvent]) -> Vec<GameEvent> {
     events
         .iter()
@@ -2451,12 +2656,30 @@ fn possible_outcomes(events: &[GameEvent]) -> Vec<GameEvent> {
                 })
                 .collect(),
             GameEvent::DieRolled { result: None, .. } => vec![event.clone()],
-            GameEvent::CoinFlipped { player_id, .. } => [true, false]
-                .map(|won| GameEvent::CoinFlipped {
-                    player_id: *player_id,
-                    won,
-                })
-                .to_vec(),
+            GameEvent::CoinFlipped {
+                reading:
+                    Some(CoinFlipReading::FaceOnly {
+                        result: Some(_), ..
+                    }),
+                ..
+            } => vec![event.clone()],
+            GameEvent::CoinFlipped {
+                player_id, reading, ..
+            } => {
+                let call = match reading {
+                    Some(CoinFlipReading::Called { .. }) => Some(CoinFlipCall::Called),
+                    Some(CoinFlipReading::FaceOnly { .. }) => Some(CoinFlipCall::FaceOnly),
+                    None => None,
+                };
+                [true, false]
+                    .into_iter()
+                    .map(|won| GameEvent::CoinFlipped {
+                        player_id: *player_id,
+                        won,
+                        reading: call.map(|call| CoinFlipReading::from_outcome(call, won, None)),
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         })
         .collect()
@@ -3181,14 +3404,15 @@ fn proof_forced_answer(replay: &GameState) -> Option<GameAction> {
             } => Some(GameAction::SelectDieRolls {
                 ignore_indices: ignorable_indices[..*ignore_count].to_vec(),
             }),
-            // CR 614.1a + CR 705.1: when every coin shows one result, keeping any keeps it.
-            WaitingFor::CoinFlipKeepChoice {
-                results,
-                keep_count,
-                ..
-            } if results.iter().all(|won| *won == results[0]) => {
+            // CR 614.1a + CR 705.1: when every coin of a set shows one result, keeping any
+            // keeps it.
+            WaitingFor::CoinFlipKeepChoice { sets, .. }
+                if sets
+                    .iter()
+                    .all(|coins| coins.iter().all(|coin| *coin == coins[0])) =>
+            {
                 Some(GameAction::SelectCoinFlips {
-                    keep_indices: (0..*keep_count).collect(),
+                    keep_indices: vec![0; sets.len()],
                 })
             }
             _ => None,
@@ -3330,8 +3554,13 @@ fn replay_cycle_ordered(
 ) -> Result<Vec<String>, OfferRefusal> {
     let mut judge = Judge::of(replay, end);
     let started = seats(replay);
+    let mut done = vec![false; items.len()];
     let out = replay_cycle_judged(
-        replay, items, end, choices, frames, events, stop, declared, &mut judge,
+        replay, items, end, choices, frames, events, stop, declared, &mut judge, &mut done,
+    );
+    end.stop.set(
+        out.is_err()
+            .then(|| done.iter().position(|made| !made).unwrap_or(items.len())),
     );
     match (out, judge) {
         (Err(refusal), Some(judge)) if refusal != OfferRefusal::RepetitionDiverged => {
@@ -3359,8 +3588,11 @@ fn replay_cycle_judged(
     mut stop: Option<&mut PointStop<'_>>,
     declared: Declared<'_>,
     judge: &mut Option<Judge>,
+    done: &mut [bool],
 ) -> Result<Vec<String>, OfferRefusal> {
-    let mut done = vec![false; items.len()];
+    let _resolutions = CycleResolutions::enter();
+    let own_top = end.own_top(replay);
+    let lapse = end.answers == UnaskedAnswers::Lapse;
     let mut performed = Vec::new();
     let mut last_priority: Option<GameState> = None;
     let start = play_trace::WindowKey::of(replay);
@@ -3426,8 +3658,8 @@ fn replay_cycle_judged(
         // A trigger's targets are set once it is on the stack, so they are read at priority.
         match replay.waiting_for {
             WaitingFor::Priority { .. } => {
-                if let Some(candidates) = pending_answers(items, &done) {
-                    announced_declared(replay, end, &seen, items, &mut done, candidates, declared)?;
+                if let Some(candidates) = pending_answers(items, done) {
+                    announced_declared(replay, end, &seen, items, done, candidates, declared)?;
                 }
                 seen = replay.stack.iter().map(|entry| entry.id).collect();
             }
@@ -3435,7 +3667,7 @@ fn replay_cycle_judged(
             WaitingFor::TriggerTargetSelection { .. } => seen.extend(replay.pending_trigger_entry),
             _ => {}
         }
-        let pending = pending_answers(items, &done);
+        let pending = pending_answers(items, done);
         let next = pending.as_ref().map(|candidates| candidates.start);
         if let WaitingFor::Priority { player } = replay.waiting_for {
             if let Some(frames) = frames.as_deref_mut() {
@@ -3443,14 +3675,15 @@ fn replay_cycle_judged(
             }
             if stop.is_some() {
                 last_priority = Some(replay.clone());
-            } else if beat > 0 && end.reached(start, replay) {
+            } else if beat > 0 && end.reached(start, replay, own_top.as_ref()) {
                 OUTCOMES.with(|record| {
                     if let Some(record) = record.borrow_mut().as_mut() {
                         end.came_round(replay, record);
                     }
                 });
-                if cycle_complete(items, &done)
-                    || (end.departed(replay) && only_answers_unmade(items, &done))
+                // CR 732.2a: a lapsing run comes round once its plays are made.
+                if cycle_complete(items, done)
+                    || ((lapse || end.departed(replay)) && only_answers_unmade(items, done))
                 {
                     if let Some(judge) = judge.take() {
                         judge.finish(replay, end, None)?;
@@ -3462,6 +3695,17 @@ fn replay_cycle_judged(
             // CR 117.4: passing on an empty stack ends the step, so only a period inside one step
             // goes past it.
             let next = match &pending {
+                // CR 732.2a: a lapsing run's answers whose prompt has not come by the holder's
+                // priority at the frame's depth lapse, and the next play is due.
+                Some(range)
+                    if lapse
+                        && end.reach == PeriodReach::InStep
+                        && end.depth_at(replay) <= end.depth
+                        && range.end < items.len() =>
+                {
+                    done[range.clone()].fill(true);
+                    Some(range.end)
+                }
                 Some(range)
                     if end.reach == PeriodReach::InStep
                         && replay.stack.is_empty()
@@ -3479,9 +3723,7 @@ fn replay_cycle_judged(
                 continue;
             };
             let item = &items[at];
-            if item.seat == player
-                && item.play == Some((end.depth_at(replay), PromptClass::Priority))
-            {
+            if item.due(replay, end) {
                 let action = rebound(item, replay);
                 step(
                     replay,
@@ -3525,7 +3767,7 @@ fn replay_cycle_judged(
                     replay,
                     end,
                     items,
-                    &mut done,
+                    done,
                     candidates.clone(),
                     declared,
                     events,
@@ -3545,7 +3787,7 @@ fn replay_cycle_judged(
                     done[at] = true;
                     continue;
                 }
-                answer(replay, end, items, &mut done, candidates, choices, events)?
+                answer(replay, end, items, done, candidates, choices, events)?
             }
         };
         if !answered {
@@ -3571,7 +3813,7 @@ fn replay_cycle_judged(
             }
             // CR 514.1 + CR 732.2a: a cleanup discard the record does not answer.
             if let Some(action) =
-                declared_cleanup_discard(replay, end, items, &mut done, choices, declared)?
+                declared_cleanup_discard(replay, end, items, done, choices, declared)?
             {
                 step(
                     replay,
@@ -3584,7 +3826,7 @@ fn replay_cycle_judged(
             }
             // CR 603.3b + CR 732.2a: an order the record made answers the triggers it names.
             if let Some((order, seat)) =
-                related_order(replay, end, items, &mut done).zip(replay.waiting_for.acting_player())
+                related_order(replay, end, items, done).zip(replay.waiting_for.acting_player())
             {
                 step(
                     replay,
@@ -4301,22 +4543,12 @@ fn answer(
     choices: &mut Vec<PinnedDecision>,
     events: &mut Vec<GameEvent>,
 ) -> Result<bool, OfferRefusal> {
-    let prompt_trigger = match &replay.waiting_for {
-        WaitingFor::TriggerTargetSelection { source_id, .. } => *source_id,
-        _ => None,
-    };
     for at in candidates.clone() {
         if done[at] {
             continue;
         }
         let item = &items[at];
-        // CR 603.3d + CR 601.2c: a target answer belongs to the trigger it was announced for, or
-        // to the cast or activation (CR 602.2b) when it was announced for none.
-        if matches!(
-            item.action,
-            GameAction::ChooseTarget { .. } | GameAction::SelectTargets { .. }
-        ) && item.rebound_trigger_source(replay) != prompt_trigger
-        {
+        if !item.answers_prompt(replay) {
             continue;
         }
         if matches!(item.action, GameAction::TapForConvoke { .. }) {
@@ -4352,6 +4584,26 @@ fn answer(
         let action = keyed.unwrap_or_else(|| {
             rebind_cost_selection(&item.action, rebound(item, replay), chosen, replay)
         });
+        // CR 400.7 + CR 601.2h: in a run that asks only whether the plays can be made, a recorded
+        // payment of objects the period minted, or the repetition minted and the replay lost, that
+        // names one the prompt does not offer is made with the prompt's one payment, since the
+        // frame may mint them in another order.
+        let forced = match (&item.action, &action, &replay.waiting_for) {
+            (
+                GameAction::SelectCards { cards: recorded },
+                GameAction::SelectCards { cards: named },
+                WaitingFor::PayCost { choices, count, .. },
+            ) if end.answers == UnaskedAnswers::Lapse
+                && item.cost_move.is_some()
+                && recorded.len() == *count
+                && recorded.iter().all(|id| item.minted_before(*id, replay))
+                && named.iter().any(|id| !choices.contains(id)) =>
+            {
+                replay.waiting_for.forced_cost_payment()
+            }
+            _ => None,
+        };
+        let action = forced.unwrap_or(action);
         let action = if end.departed(replay) {
             reaimed_attack(action, replay)
         } else {
@@ -4656,19 +4908,23 @@ fn without_standing_passes(mut state: GameState) -> GameState {
 /// CR 405.5 + CR 608.1 + CR 400.7: the bottom of `frame`'s stack that `next` keeps unchanged,
 /// where an entry is its id and the incarnation of the object at it.
 fn stack_floor(frame: &GameState, next: &GameState) -> usize {
-    let key = |state: &GameState, entry: &crate::types::game_state::StackEntry| {
-        let incarnation = state
-            .objects
-            .get(&entry.id)
-            .map(|object| object.incarnation);
-        (entry.id, incarnation)
-    };
     frame
         .stack
         .iter()
         .zip(next.stack.iter())
-        .take_while(|(a, b)| key(frame, a) == key(next, b))
+        .take_while(|(a, b)| stack_key(frame, a) == stack_key(next, b))
         .count()
+}
+
+/// A stack entry's id and the incarnation of the object at it (CR 400.7).
+type StackKey = (ObjectId, Option<u64>);
+
+fn stack_key(state: &GameState, entry: &StackEntry) -> StackKey {
+    let incarnation = state
+        .objects
+        .get(&entry.id)
+        .map(|object| object.incarnation);
+    (entry.id, incarnation)
 }
 
 /// CR 405.5 + CR 608.1: floors are measured on the frames the cover compares, and a refused cycle
@@ -4750,15 +5006,17 @@ fn replay_period(
         return Err(refusal);
     }
     let items = period_items(entries, span, frame);
+    let standing_depth = period_standing(entries, span, frame);
     let performance = Some(PeriodPerformance::of(&body));
     let library_cost = library_cost_play(&body, frame);
     #[cfg(feature = "test-support")]
     crate::game::perf_counters::record_play_trace(|counters| counters.confirm_drives += 1);
+    crate::game::perf_counters::record_period_confirm_replay();
     let probe = SimulationProbeGuard::enter();
     let mut s_n = replay_base(frame, holder);
     let end = match confirming {
-        Some(cleanup) => FrameEnd::confirming(&s_n, holder, span.reach, cleanup),
-        None => FrameEnd::of(&s_n, holder, span.reach),
+        Some(cleanup) => FrameEnd::confirming(&s_n, holder, span.reach, standing_depth, cleanup),
+        None => FrameEnd::of(&s_n, holder, span.reach, standing_depth),
     };
     let mut replay = s_n.clone();
     let mut choices = Vec::new();
@@ -5004,13 +5262,13 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
     // CR 104.2a + CR 732.2a: the holder won in the first repetition, so that one repetition is the
     // count the offer states.
     if let Some(points) = ended_points {
-        let mut count = Count::default();
+        let mut count = Count::new(0, None);
         count.note(seats(&s_n), &s_n1, &second, 0);
         let ending = counted_ending(holder, &s_n, &events[..second_from], &second)
             .map(|kind| (kind, holder));
         let stated = stated_as(None);
         let pair = Box::new([s_n, s_n1]);
-        let (suggested, repetitions) = (count.survived(holder), count.repetitions);
+        let (suggested, repetitions) = (count.survived(holder), count.repetitions());
         let parts = counted_offer(
             [&pair[0], &pair[1]],
             points,
@@ -5024,7 +5282,9 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
             choices,
             performance,
             reach: span.reach,
+            standing_depth: end.standing_depth,
             departures: count.departures,
+            libraries: count.libraries,
             pair,
             records: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
@@ -5245,14 +5505,14 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
         )?;
         let pair = Box::new([prior.clone(), current.clone()]);
         // CR 401.2: the hidden cards each repetition moves are charged to the holder.
-        let mut count = Count {
-            charge: Some(Charge {
+        let mut count = Count::new(
+            0,
+            Some(Charge {
                 seat: holder,
                 charged: 0,
                 rate: (0, 0),
             }),
-            ..Count::default()
-        };
+        );
         let charge = |before: &GameState, after: &GameState| {
             departure_charge(&library_ids(before), after, holder)
         };
@@ -5277,16 +5537,18 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
                 starts: crate::game::period_batch::Starts::Dropped,
             };
             let mut on = replay.clone();
-            let counted = crate::game::period_batch::perform(
+            let mut counted = crate::game::period_batch::perform(
                 &mut on,
                 &repetition,
-                count.repetitions,
-                crate::game::period_batch::Until::Count(limit.saturating_sub(count.repetitions)),
+                count.repetitions(),
+                crate::game::period_batch::Until::Count(limit.saturating_sub(count.repetitions())),
                 None,
             );
-            count.repetitions += counted.repetitions;
-            count.departures.extend(counted.departures);
-            (last, last_events) = (counted.last, counted.last_events);
+            (last, last_events) = (
+                counted.last.clone(),
+                std::mem::take(&mut counted.last_events),
+            );
+            count.extend(counted);
             performed_on = Some(on);
             // CR 603.3d + CR 732.2a: the counting run's own selections are points too.
             let confirmed = end.announced.borrow().len();
@@ -5307,13 +5569,20 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
                 performed_on.as_ref().unwrap_or(&replay),
                 None,
                 &last,
-                count.repetitions,
+                count.repetitions(),
             ),
             others: Vec::new(),
             winner: matches!(last, CycleEnd::HolderWon(_)).then_some(holder),
             offer: None,
         };
-        let mut performances = Performances::new(&s_n, &items, span.reach, holder, Some(holder));
+        let mut performances = Performances::new(
+            &s_n,
+            &items,
+            span.reach,
+            end.standing_depth,
+            holder,
+            Some(holder),
+        );
         let kept = defender_runs(recorded_run, &mut |declared: Vec<PinnedDecision>| {
             let points = pinned_decisions_to_points(&declared, frame, holder)?;
             let template = crate::game::engine::pin_observed_declaration(
@@ -5323,7 +5592,7 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
                 &[],
                 &declared,
             )?;
-            let (record, stop, repetitions) = performances.perform(
+            let (record, stop, repetitions, libraries) = performances.perform(
                 Some(&template),
                 crate::game::period_batch::Until::Count(limit),
             );
@@ -5350,10 +5619,10 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
                 stop,
                 others: Vec::new(),
                 winner: record.ending.map(|(_, winner)| winner),
-                offer: Some((parts, record)),
+                offer: Some((parts, record, libraries)),
             })
         });
-        if let Some((parts, record)) = kept.offer {
+        if let Some((parts, record, libraries)) = kept.offer {
             let walked_until =
                 performances.walked_until(frame, &kept.declared, &choices, record.reach);
             return Ok(Counted {
@@ -5362,7 +5631,9 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
                 choices: kept.declared,
                 performance,
                 reach: span.reach,
+                standing_depth: end.standing_depth,
                 departures: record.departures.clone(),
+                libraries,
                 pair,
                 records: vec![record],
                 #[cfg(any(test, feature = "test-support"))]
@@ -5375,7 +5646,7 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
             [&s_n, &s_n1],
             points,
             count.survived(holder),
-            count.repetitions,
+            count.repetitions(),
             counted_ending(holder, &s_n, &last_events, &last).map(|kind| (kind, holder)),
             holder,
         );
@@ -5384,7 +5655,9 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
             choices: choices.to_vec(),
             performance,
             reach: span.reach,
+            standing_depth: end.standing_depth,
             departures: count.departures,
+            libraries: count.libraries,
             pair,
             records: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
@@ -5511,7 +5784,8 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
                     Default::default()
                 }
             };
-            let mut performances = Performances::new(&s_n, &items, span.reach, holder, None);
+            let mut performances =
+                Performances::new(&s_n, &items, span.reach, end.standing_depth, holder, None);
             let mut best: Option<DefenderRun<Offer>> = None;
             for (run, (declared, takes)) in runs.into_iter().enumerate() {
                 let offered = match replay_bounded_offer(
@@ -5685,6 +5959,7 @@ fn confirm_replay(frame: &GameState, span: NamedSpan) -> Result<Confirmation, Of
         period: ConfirmedPeriod {
             items,
             reach: span.reach,
+            standing_depth: end.standing_depth,
             choices,
             counted_by,
             performance,
@@ -5773,7 +6048,9 @@ struct Counted {
     choices: Vec<PinnedDecision>,
     performance: Option<PeriodPerformance>,
     reach: PeriodReach,
+    standing_depth: usize,
     departures: Vec<PredictedDeparture>,
+    libraries: Vec<u32>,
     pair: Box<[GameState; 2]>,
     records: Vec<PerformedReach>,
     #[cfg(any(test, feature = "test-support"))]
@@ -5793,7 +6070,9 @@ impl Counted {
             choices,
             performance,
             reach,
+            standing_depth,
             departures,
+            libraries,
             pair,
             records,
             #[cfg(any(test, feature = "test-support"))]
@@ -5807,7 +6086,11 @@ impl Counted {
                 items,
                 reach,
                 choices,
-                counted_by: CountedBy::Replay { departures },
+                standing_depth,
+                counted_by: CountedBy::Replay(Box::new(Replayed {
+                    departures,
+                    libraries,
+                })),
                 performance,
                 performed: records,
                 recorded: None,
@@ -5846,9 +6129,12 @@ fn in_class_reads<'a>(
         let stacked = frame.stack.iter().flat_map(|entry| {
             crate::analysis::repetition_delta::stack_entry_comparators(entry, frame)
         });
-        for record in crate::analysis::resource::functioning_comparators(frame)
-            .into_iter()
-            .chain(stacked)
+        for record in crate::analysis::resource::functioning_comparators(
+            frame,
+            crate::game::ability_scan::DefinitionPart::Whole,
+        )
+        .into_iter()
+        .chain(stacked)
         {
             let in_class = matches!(
                 &record.read,
@@ -5908,6 +6194,7 @@ fn in_class(qty: &crate::types::ability::QuantityRef) -> bool {
         | Q::ZoneCardCount { .. }
         | Q::TargetZoneCardCount { .. }
         | Q::CardsExiledBySource { .. }
+        | Q::CrewHistoryCount { .. }
         | Q::DeployedBossCount
         | Q::Devotion { .. }
         | Q::UnspentMana { .. }
@@ -5995,6 +6282,7 @@ fn in_class(qty: &crate::types::ability::QuantityRef) -> bool {
         | Q::ColorsInCommandersColorIdentity
         | Q::CommanderManaValue { .. }
         | Q::DieResultCount { .. }
+        | Q::CoinFlipCount { .. }
         | Q::VoteCount { .. } => false,
         Q::ObjectCountDistinct { .. }
         | Q::ObjectCountBySharedQuality { .. }
@@ -6025,8 +6313,9 @@ fn first_pair_certifies(verdict: &ObjectGrowthVerdict) -> bool {
 /// action: no loss axis (CR 704.5c), no driving resource falling on a carried permanent and no
 /// marked damage growing (CR 704.5g, CR 704.5i, CR 704.5q), and no -1/-1 counter growth
 /// (CR 704.5f). A player counter nothing in the loop reads is no way to stop it (CR 122.1), so
-/// no unmeasured axis bars the period. A period that holds is returned as its take performs it
-/// (CR 732.2a), keeping the outcomes its replay kept.
+/// no unmeasured axis bars the period. A condition still to switch does not fail it either: that
+/// is [`MandatoryReading::awaited_crossings`]' to say. A period that holds is returned as its take
+/// performs it (CR 732.2a), keeping the outcomes its replay kept.
 pub(crate) fn mandatory_period_holds(
     frame: &GameState,
     span: NamedSpan,
@@ -6047,6 +6336,7 @@ pub(crate) fn mandatory_period_holds(
     let ReplayedPeriod {
         items,
         performance,
+        end,
         choices,
         holder,
         s_n,
@@ -6089,6 +6379,7 @@ pub(crate) fn mandatory_period_holds(
     holds.then(|| ConfirmedPeriod {
         items,
         reach: span.reach,
+        standing_depth: end.standing_depth,
         choices,
         counted_by: CountedBy::Threshold,
         performance,
@@ -6102,6 +6393,93 @@ pub(crate) fn mandatory_period_holds(
         stated_until: None,
         seats: seats(frame),
     })
+}
+
+/// CR 104.4b + CR 603.4 + CR 603.8 + CR 611.3a + CR 614.1a: a condition whose margin, between two
+/// replayed cycles, passes the point where its answer changes or moves toward it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AwaitedCrossing {
+    condition: FunctioningComparator,
+    /// What the condition answers past the crossing.
+    answer: bool,
+    /// The smallest and the largest distance to the crossing over the first cycle's frames.
+    pub(crate) nearest: i64,
+    pub(crate) farthest: i64,
+}
+
+impl AwaitedCrossing {
+    /// The crossing `condition` awaits when its left side exceeds its right by `first` at a frame
+    /// of one cycle and by `second` at the same frame of the next.
+    pub(crate) fn between(
+        condition: &FunctioningComparator,
+        first: i64,
+        second: i64,
+    ) -> Option<Self> {
+        let crate::game::ability_scan::ComparatorRead::Stated(read) = &condition.read else {
+            return None;
+        };
+        let answer = awaited_answer(read.comparator, first, second)?;
+        let distance = distance(read.comparator, answer, first);
+        Some(Self {
+            condition: condition.clone(),
+            answer,
+            nearest: distance,
+            farthest: distance,
+        })
+    }
+
+    /// Whether both await the same answer of the same condition. The source is left out, so a
+    /// token a loop makes afresh each cycle is no new condition.
+    pub(crate) fn same_crossing(&self, other: &Self) -> bool {
+        self.answer == other.answer && self.condition.same_condition(&other.condition)
+    }
+}
+
+/// What `comparator` answers at `margin`, its left side less its right.
+fn answers(comparator: Comparator, margin: i64) -> bool {
+    comparator.evaluate(margin.signum() as i32, 0)
+}
+
+/// The answer a comparison is on its way to when its margin moves from `first` to `second`: the
+/// one it changed to, or the other one where it lies ahead. Every comparator's answer changes only
+/// next to zero, so the margins -1, 0 and 1 show each answer there is.
+fn awaited_answer(comparator: Comparator, first: i64, second: i64) -> Option<bool> {
+    if first == second {
+        return None;
+    }
+    let answer = answers(comparator, second);
+    if answers(comparator, first) != answer {
+        return Some(answer);
+    }
+    let ahead = |margin: i64| {
+        if second > first {
+            margin > second
+        } else {
+            margin < second
+        }
+    };
+    (-1..=1)
+        .any(|margin| ahead(margin) && answers(comparator, margin) != answer)
+        .then_some(!answer)
+}
+
+/// How far `margin` is from the nearest margin at which `comparator` answers `answer`.
+#[expect(clippy::disallowed_methods, reason = "loop distance")]
+fn distance(comparator: Comparator, answer: bool, margin: i64) -> i64 {
+    (-1..=1)
+        .filter(|&at| answers(comparator, at) == answer)
+        .map(|at| (margin - at).abs())
+        .min()
+        .expect("each comparator gives both answers next to zero")
+}
+
+/// Whether a condition the loop consults is still on its way to a crossing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Approach {
+    /// It got nearer within the last cycle.
+    Nearing,
+    /// None is awaited, or none got nearer for a whole cycle.
+    Stalled,
 }
 
 /// What a mandatory span's authoritative replay shows: its decision profile, the resources and
@@ -6120,9 +6498,56 @@ pub(crate) struct MandatoryReading {
     pub(crate) offered: OfferedCount,
     /// How the second cycle ended.
     second: CycleEnd,
+    /// The priority frames of the two cycles.
+    frames: [Vec<GameState>; 2],
+    /// How many triggered abilities the first cycle resolved.
+    pub(crate) resolved: usize,
 }
 
 impl MandatoryReading {
+    /// CR 104.4b + CR 603.4 + CR 603.8 + CR 611.3a + CR 614.1a: the crossings the conditions this
+    /// loop consults are on their way to: each comparison read at the same frame of both cycles,
+    /// on the same source or, where that is gone, on another with the same condition. Where the
+    /// cycles differ in length only their first frames are known to match. A condition of a hidden
+    /// card is left out, since a ruling it changed would show the card (CR 401.2, CR 402.3,
+    /// CR 708.2).
+    pub(crate) fn awaited_crossings(&self) -> Vec<AwaitedCrossing> {
+        let _probe = SimulationProbeGuard::enter();
+        let [first, second] = &self.frames;
+        let aligned = if first.len() == second.len() {
+            first.len()
+        } else {
+            1
+        };
+        let mut awaited: Vec<AwaitedCrossing> = Vec::new();
+        for (before, after) in first.iter().zip(second).take(aligned) {
+            let earlier = consulted_comparators(before);
+            let later = consulted_comparators(after);
+            for (read, other) in same_conditions(&earlier, &later) {
+                let margin = |read: &FunctioningComparator, frame: &GameState| {
+                    (read.sides(frame)).map(|(lhs, rhs)| i64::from(lhs) - i64::from(rhs))
+                };
+                let Some(crossing) = margin(read, before)
+                    .zip(margin(other, after))
+                    .and_then(|(from, to)| AwaitedCrossing::between(read, from, to))
+                else {
+                    continue;
+                };
+                match awaited
+                    .iter_mut()
+                    .find(|seen| seen.same_crossing(&crossing))
+                {
+                    Some(seen) => {
+                        seen.nearest = seen.nearest.min(crossing.nearest);
+                        seen.farthest = seen.farthest.max(crossing.farthest);
+                    }
+                    None => awaited.push(crossing),
+                }
+            }
+        }
+        awaited
+    }
+
     /// CR 732.2a + CR 401.2: what an offer of this reading of `span` at `frame` publishes — one
     /// repetition's signature and objects, read on a replay of its holder's view with no random
     /// outcome admitted (CR 705.1, CR 706.1), and the first repetition the signature does not
@@ -6141,10 +6566,16 @@ impl MandatoryReading {
             let WaitingFor::Priority { player: holder } = frame.waiting_for else {
                 return None;
             };
-            let items = period_items(play_trace::span_entries(frame, span)?, span, frame);
+            let entries = play_trace::span_entries(frame, span)?;
+            let items = period_items(entries, span, frame);
             let _probe = SimulationProbeGuard::enter();
             let s0 = replay_base(frame, holder);
-            let end = FrameEnd::of(&s0, holder, span.reach);
+            let end = FrameEnd::of(
+                &s0,
+                holder,
+                span.reach,
+                period_standing(entries, span, frame),
+            );
             let mut replay = s0.clone();
             let (mut frames, mut events) = (Vec::new(), Vec::new());
             replay_cycle(
@@ -6205,6 +6636,56 @@ impl MandatoryReading {
     }
 }
 
+/// Each read of `earlier` with the first read of `later` that has its condition on the same source
+/// or, where there is none, on any source; a read with neither is left out. The search past a
+/// read's own source visits each distinct condition of `later` once, so a board of copies costs one
+/// comparison for each copy.
+fn same_conditions<'a>(
+    earlier: &'a [FunctioningComparator],
+    later: &'a [FunctioningComparator],
+) -> impl Iterator<Item = (&'a FunctioningComparator, &'a FunctioningComparator)> {
+    let mut by_source: HashMap<ObjectId, Vec<&FunctioningComparator>> = HashMap::new();
+    for read in later {
+        by_source.entry(read.source).or_default().push(read);
+    }
+    let distinct = LazyCell::new(move || {
+        let mut distinct: Vec<&FunctioningComparator> = Vec::new();
+        for read in later {
+            if !distinct.iter().any(|seen| seen.same_condition(read)) {
+                distinct.push(read);
+            }
+        }
+        distinct
+    });
+    earlier.iter().filter_map(move |read| {
+        by_source
+            .get(&read.source)
+            .and_then(|own| own.iter().find(|other| read.same_condition(other)))
+            .or_else(|| distinct.iter().find(|other| read.same_condition(other)))
+            .map(|other| (read, *other))
+    })
+}
+
+/// CR 603.2b + CR 608.1 + CR 608.2c: the comparisons a loop inside one step consults at `frame`,
+/// on sources every player may look at: each functioning one, and those of the ability on top of
+/// the stack, the only one that resolves next.
+fn consulted_comparators(frame: &GameState) -> Vec<FunctioningComparator> {
+    use crate::types::zones::Zone;
+    let top =
+        frame.stack.back().into_iter().flat_map(|entry| {
+            crate::analysis::repetition_delta::stack_entry_comparators(entry, frame)
+        });
+    crate::analysis::resource::in_step_comparators(frame)
+        .into_iter()
+        .chain(top)
+        .filter(|read| {
+            !frame.objects.get(&read.source).is_some_and(|source| {
+                source.face_down || matches!(source.zone, Zone::Hand | Zone::Library)
+            })
+        })
+        .collect()
+}
+
 /// The outcomes a mandatory reading kept that open a named choice, and whether the replay showed
 /// what no one forced outcome reproduces.
 pub(crate) struct OfferedCount {
@@ -6216,8 +6697,9 @@ pub(crate) struct OfferedCount {
 }
 
 impl OfferedCount {
-    /// CR 104.4b + CR 608.2d: `WithoutEnd`, a draw, unless an outcome may open a choice that stops
-    /// the loop; an optional action's prompt is never a proof point.
+    /// CR 104.4b + CR 608.2d: `WithoutEnd`, a draw, unless a condition is still on its way to a
+    /// crossing that may end the loop, as `approach` says, or an outcome may open a choice that
+    /// stops it; an optional action's prompt is never a proof point.
     ///
     /// The only site that can choose `WithoutEnd`: `offer_draw`, which it feeds, is the only
     /// caller of `build_shortcut_schema` or `build_shortcut_schema_within` whose count is not a
@@ -6227,10 +6709,12 @@ impl OfferedCount {
         frame: &GameState,
         span: NamedSpan,
         delta: &ResourceVector,
+        approach: Approach,
     ) -> crate::analysis::decision_template::IterationCount {
         // CR 732.2a: a repetition that shows its holder a card it could not look at (CR 401.2,
         // CR 402.3, CR 406.3, CR 708.5) has no predictable result past that card.
         if self.reveals
+            || approach == Approach::Nearing
             || an_outcome_may_stop(&self.choices, self.unforceable, |drawn| {
                 forced_outcome_proof(frame, span, drawn)
             })
@@ -6273,7 +6757,9 @@ pub(crate) fn mandatory_reading(
     let WaitingFor::Priority { player: holder } = frame.waiting_for else {
         return None;
     };
-    let items = period_items(play_trace::span_entries(frame, span)?, span, frame);
+    let entries = play_trace::span_entries(frame, span)?;
+    let items = period_items(entries, span, frame);
+    let standing_depth = period_standing(entries, span, frame);
     let viewers: Vec<PlayerId> = match on {
         ReadOn::Game => seats(frame).into_iter().collect(),
         ReadOn::Holder => vec![holder],
@@ -6296,16 +6782,17 @@ pub(crate) fn mandatory_reading(
     let out = PriorityOut::at(&replay);
     #[cfg(feature = "test-support")]
     crate::game::perf_counters::record_play_trace(|counters| counters.confirm_drives += 1);
+    crate::game::perf_counters::record_period_confirm_replay();
     let _probe = SimulationProbeGuard::enter();
     let outcomes = OutcomesAdmitted::enter();
     outcomes.follow_writes();
-    let end = FrameEnd::of(&replay, holder, span.reach);
+    let end = FrameEnd::of(&replay, holder, span.reach, standing_depth);
     let hidden: Vec<BTreeSet<ObjectId>> = viewers
         .iter()
         .map(|viewer| &crate::game::visibility::hidden_from(&replay, *viewer) & &blanked)
         .collect();
     let mut lead = Vec::new();
-    replay_cycle(
+    let resolved = replay_cycle(
         &mut replay,
         &items,
         &end,
@@ -6313,7 +6800,8 @@ pub(crate) fn mandatory_reading(
         Some(&mut lead),
         &mut Vec::new(),
     )
-    .ok()?;
+    .ok()?
+    .len();
     let s1 = replay.clone();
     let mut frames = Vec::new();
     let mut events = Vec::new();
@@ -6410,6 +6898,8 @@ pub(crate) fn mandatory_reading(
             reveals,
         },
         second,
+        frames: [lead, frames],
+        resolved,
     })
 }
 
@@ -6733,13 +7223,19 @@ pub(crate) fn decision_points(
     let _probe = SimulationProbeGuard::enter();
     let _bypass = crate::game::triggers::SavedOrdersBypass::enter();
     let s0 = replay_base(frame, holder);
-    let end = FrameEnd::of(&s0, holder, span.reach);
+    let end = FrameEnd::of(
+        &s0,
+        holder,
+        span.reach,
+        period_standing(entries, span, frame),
+    );
     let living = seats(frame);
     // The replay from `from` to the decision prompt it stops at: the frame before the prompt, the
     // state at it, the answers given on the way, and what its outcomes wrote.
     let replay_from = |from: &GameState, answering: Answering| {
         #[cfg(feature = "test-support")]
         crate::game::perf_counters::record_play_trace(|counters| counters.confirm_drives += 1);
+        crate::game::perf_counters::record_period_confirm_replay();
         let own = OutcomesAdmitted::nested();
         let mut replay = from.clone();
         let mut stop = PointStop {
@@ -6920,11 +7416,22 @@ pub(crate) fn seats(state: &GameState) -> BTreeSet<PlayerId> {
 }
 
 /// CR 732.2a: the repetitions the reducer performed, with the seats that left the game in each.
-#[derive(Default)]
 pub(crate) struct Count {
-    pub(crate) repetitions: u32,
+    repetitions: u32,
+    start: u32,
     pub(crate) departures: Vec<PredictedDeparture>,
     pub(crate) charge: Option<Charge>,
+    /// The charged seat's library after each repetition from `start + 1`, while the
+    /// count states every one.
+    libraries: Vec<u32>,
+}
+
+/// What the charged seat's library holds after the repetitions a count advances by.
+pub(crate) enum Library<'a> {
+    /// The one repetition performed to this frame.
+    After(&'a GameState),
+    /// Repetitions applied or counted in closed form by this certified law.
+    Law(&'a crate::analysis::repetition_delta::CertifiedDelta),
 }
 
 /// CR 401.2: the life the counted repetitions' hidden firings are assumed to cost `seat`:
@@ -6977,6 +7484,70 @@ pub(crate) fn departure_charge(library: &[ObjectId], after: &GameState, seat: Pl
 }
 
 impl Count {
+    pub(crate) fn new(start: u32, charge: Option<Charge>) -> Self {
+        Self {
+            repetitions: start,
+            start,
+            departures: Vec::new(),
+            charge,
+            libraries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn repetitions(&self) -> u32 {
+        self.repetitions
+    }
+
+    /// The seats that left in each counted repetition, and the library record.
+    pub(crate) fn into_record(self) -> (Vec<PredictedDeparture>, Vec<u32>) {
+        (self.departures, self.libraries)
+    }
+
+    /// Whether the record holds one entry per repetition counted since `start`; only then does it
+    /// take more, so `libraries[i]` is always repetition `start + 1 + i`.
+    fn records_every_repetition(&self) -> bool {
+        self.libraries.len() == (self.repetitions - self.start) as usize
+    }
+
+    /// CR 732.2a: counts `k` more repetitions, recording the charged seat's library after each.
+    pub(crate) fn advance(&mut self, k: u32, after: Library<'_>) {
+        let recorded = self
+            .charge
+            .filter(|_| self.records_every_repetition())
+            .map(|charge| charge.seat);
+        self.repetitions += k;
+        let Some(seat) = recorded else { return };
+        match after {
+            Library::After(state) => self
+                .libraries
+                .push(u32::try_from(state.library_of(seat).len()).unwrap_or(u32::MAX)),
+            // A law that states no library rate ends the record.
+            Library::Law(law) => {
+                let (Some((first, rise)), Some(&before)) =
+                    (law.library_rate(seat), self.libraries.last())
+                else {
+                    return;
+                };
+                let mut cards = i64::from(before);
+                for j in 0..i64::from(k) {
+                    cards += first + j * rise;
+                    self.libraries
+                        .push(u32::try_from(cards.max(0)).unwrap_or(u32::MAX));
+                }
+            }
+        }
+    }
+
+    /// Counts `performance`, performed from this count's repetitions, with the entries its own
+    /// count recorded.
+    pub(crate) fn extend(&mut self, performance: crate::game::period_batch::Performance) {
+        if self.records_every_repetition() {
+            self.libraries.extend(performance.libraries);
+        }
+        self.repetitions += performance.repetitions;
+        self.departures.extend(performance.departures);
+    }
+
     /// Notes one replayed repetition from a frame holding `before` to `after` that ended as
     /// `ended`, its hidden firings charging `charge`: counted when it was performed; whether
     /// another may follow.
@@ -6990,7 +7561,7 @@ impl Count {
         if !ended.performed() {
             return false;
         }
-        self.repetitions += 1;
+        self.advance(1, Library::After(after));
         let mut left: BTreeSet<PlayerId> = before.difference(&seats(after)).copied().collect();
         // CR 704.5a + CR 732.2a: the seat whose life the assumed firings take to 0 leaves here.
         let charged_out = self.charge.as_mut().is_some_and(|counted| {
@@ -7225,7 +7796,7 @@ impl TakeRun {
             reanswered: statement
                 .and(declared.zip(period.recorded_answers()))
                 .map(|(declared, measured)| Reanswered::against(declared, measured)),
-            ..FrameEnd::of(state, holder, period.reach)
+            ..FrameEnd::of(state, holder, period.reach, period.standing_depth)
         });
         run.0.announced.borrow_mut().extend(
             (period.choices.iter())
@@ -7273,6 +7844,446 @@ impl TakeRun {
     }
 }
 
+/// CR 732.2b: whether a proposed sequence, or a shortened one, can still be performed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeriodVerdict {
+    Performs,
+    /// No rotation of the period comes round from the frame, and no filler makes one come round.
+    Cannot,
+    Unproven,
+}
+
+/// The performability authority's reading of a frame.
+#[derive(Debug, Clone)]
+pub struct Performability {
+    pub verdict: PeriodVerdict,
+    /// The holder's-view replay state where each rotation that did not perform stopped; at such a
+    /// stop the answer may have lost its target (CR 608.2b).
+    pub stops: Vec<GameState>,
+}
+
+/// How many trials, each one run over every rotation, a defuse search may spend.
+#[derive(Debug, Clone)]
+pub struct DefuseBudget {
+    trials: usize,
+    spent: usize,
+}
+
+impl DefuseBudget {
+    pub fn new(trials: usize) -> Self {
+        Self { trials, spent: 0 }
+    }
+
+    pub fn spent(&self) -> usize {
+        self.spent
+    }
+
+    pub(crate) fn spend(&mut self) -> bool {
+        let left = self.spent < self.trials;
+        self.spent += usize::from(left);
+        left
+    }
+}
+
+/// What a refused stop names: the play that could not be made, or the cost answer whose recorded
+/// objects the prompt no longer offers.
+#[derive(Debug, Clone)]
+enum Role {
+    Play {
+        source: ObjectId,
+        index: Option<usize>,
+    },
+    Cost {
+        chosen: Vec<ObjectId>,
+        offered: Vec<ObjectId>,
+    },
+}
+
+impl Role {
+    fn named(&self) -> &[ObjectId] {
+        match self {
+            Role::Play { source, .. } => std::slice::from_ref(source),
+            Role::Cost { chosen, .. } => chosen,
+        }
+    }
+}
+
+/// One object of the period's record replaced by a filler, with its ability indexes mapped.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Substitution {
+    from: ObjectId,
+    to: ObjectId,
+    indices: std::collections::BTreeMap<usize, usize>,
+}
+
+impl Substitution {
+    fn apply(&self, items: &[PeriodItem], frame: &GameState) -> Vec<PeriodItem> {
+        let map = |id: ObjectId| if id == self.from { self.to } else { id };
+        (items.iter())
+            .map(|item| {
+                let mut item = item.clone();
+                let moved = play_source(&item.action) == Some(self.from);
+                item.action = match renamed(&item.action, map, frame) {
+                    GameAction::ActivateAbility {
+                        source_id,
+                        ability_index,
+                        payment_mode,
+                    } if moved => GameAction::ActivateAbility {
+                        source_id,
+                        ability_index: *self.indices.get(&ability_index).unwrap_or(&ability_index),
+                        payment_mode,
+                    },
+                    // A renamed cast casts the filler's own card.
+                    GameAction::CastSpell {
+                        object_id,
+                        card_id,
+                        targets,
+                        payment_mode,
+                    } if moved => GameAction::CastSpell {
+                        object_id,
+                        card_id: frame.objects.get(&object_id).map_or(card_id, |o| o.card_id),
+                        targets,
+                        payment_mode,
+                    },
+                    action => action,
+                };
+                item.trigger_source = item.trigger_source.map(map);
+                item
+            })
+            .collect()
+    }
+}
+
+/// The object a recorded play is made by: an activated ability's source or a cast card.
+fn play_source(action: &GameAction) -> Option<ObjectId> {
+    match action {
+        GameAction::ActivateAbility { source_id, .. } => Some(*source_id),
+        GameAction::CastSpell { object_id, .. } => Some(*object_id),
+        _ => None,
+    }
+}
+
+/// One trial's reading over every rotation.
+struct Trial {
+    verdict: PeriodVerdict,
+    roles: Vec<Role>,
+}
+
+/// The defuse search's fixed inputs: the window the roles are read at and the frame it judges.
+struct DefuseSearch<'a> {
+    window: &'a GameState,
+    frame: &'a GameState,
+    period: &'a ConfirmedPeriod,
+    holder: PlayerId,
+}
+
+/// CR 732.2a + CR 732.2b: whether `holder` can still perform `period` from `frame`, a priority
+/// it holds after a responder shortened the sequence at `window`: each rotation of the period
+/// replayed twice on the holder's view, with the plays a refusal lost filled by Engine B's fillers.
+pub(crate) fn performability(
+    window: &GameState,
+    frame: &GameState,
+    period: &ConfirmedPeriod,
+    holder: PlayerId,
+    budget: &mut DefuseBudget,
+) -> Performability {
+    // CR 117.3c + CR 117.3d: the frames are the holder's priorities; no other frame is read.
+    if !matches!(frame.waiting_for, WaitingFor::Priority { player } if player == holder) {
+        return Performability {
+            verdict: PeriodVerdict::Unproven,
+            stops: Vec::new(),
+        };
+    }
+    let search = DefuseSearch {
+        window,
+        frame,
+        period,
+        holder,
+    };
+    let mut stops = Vec::new();
+    // A query leaves the extremum reads of the game it judges as it found them.
+    let verdict = crate::game::extremum::without_extremum_reads(|| {
+        search.verdict(&period.items, &BTreeSet::new(), budget, Some(&mut stops))
+    });
+    Performability { verdict, stops }
+}
+
+impl DefuseSearch<'_> {
+    /// The branch's verdict: its trial's, and where that is Cannot, its fillers'.
+    fn verdict(
+        &self,
+        items: &[PeriodItem],
+        stand_ins: &BTreeSet<ObjectId>,
+        budget: &mut DefuseBudget,
+        stops: Option<&mut Vec<GameState>>,
+    ) -> PeriodVerdict {
+        if !budget.spend() {
+            return PeriodVerdict::Unproven;
+        }
+        let trial = self.perform_rotations(items, stops);
+        if trial.verdict != PeriodVerdict::Cannot {
+            return trial.verdict;
+        }
+        let roles: Vec<&Role> = (trial.roles.iter())
+            .filter(|role| !role.named().iter().any(|id| stand_ins.contains(id)))
+            .collect();
+        // Where a lost play's role is empty, Engine B cannot name what would fill it, so its stop
+        // is no defuse.
+        if roles.iter().any(|role| self.blind_role(items, role)) {
+            return PeriodVerdict::Unproven;
+        }
+        let mut tried = BTreeSet::new();
+        let mut unproven = false;
+        for role in roles {
+            for sub in self.fillers(items, role, stand_ins) {
+                if !tried.insert(sub.clone()) {
+                    continue;
+                }
+                let mut next = stand_ins.clone();
+                next.insert(sub.to);
+                match self.verdict(&sub.apply(items, self.frame), &next, budget, None) {
+                    PeriodVerdict::Performs => return PeriodVerdict::Performs,
+                    PeriodVerdict::Cannot => {}
+                    PeriodVerdict::Unproven => unproven = true,
+                }
+            }
+        }
+        if unproven {
+            PeriodVerdict::Unproven
+        } else {
+            PeriodVerdict::Cannot
+        }
+    }
+
+    /// One trial: each rotation of `items` starting at a play, replayed twice from the frame.
+    fn perform_rotations(
+        &self,
+        items: &[PeriodItem],
+        mut stops: Option<&mut Vec<GameState>>,
+    ) -> Trial {
+        let sources: BTreeSet<ObjectId> = (items.iter())
+            .filter(|item| item.play.is_some())
+            .filter_map(|item| play_source(&item.action))
+            .collect();
+        let mut verdicts = Vec::new();
+        let mut roles = Vec::new();
+        for start in (0..items.len()).filter(|&at| items[at].play.is_some()) {
+            let mut rotated = items.to_vec();
+            rotated.rotate_left(start);
+            // CR 405.5: the plays are made above what stands on the frame's stack, which does not
+            // resolve first.
+            let floor = floor_of(&rotated);
+            for item in &mut rotated {
+                if let Some((depth, prompt)) = item.play {
+                    item.play = Some((depth - floor + self.frame.stack.len(), prompt));
+                }
+            }
+            let mut start_state = self.frame.clone();
+            crate::game::priority::clear_pass_automation_for_probe(&mut start_state);
+            let _probe = SimulationProbeGuard::enter();
+            let mut replay =
+                crate::game::visibility::proposer_hidden_view(&start_state, self.holder);
+            let mut run = TakeRun::of(&replay, self.period, self.holder, None, None);
+            run.0.answers = UnaskedAnswers::Lapse;
+            run.0.standing_depth =
+                (run.0.standing_depth + self.frame.stack.len()).saturating_sub(floor);
+            let repetition = Repetition {
+                run: &run,
+                items: &rotated,
+                outcomes: self.period.outcomes,
+                declared: None,
+                frame: Frame::HolderView,
+                charge: None,
+                starts: crate::game::period_batch::Starts::Dropped,
+            };
+            let ends = with_outcomes_set_aside(|| {
+                crate::game::period_batch::with_tally_set_aside(|| {
+                    let first = repetition.perform_one(&mut replay, 0, &mut Vec::new());
+                    let second = (first == CycleEnd::CameRound)
+                        .then(|| repetition.perform_one(&mut replay, 1, &mut Vec::new()));
+                    (first, second)
+                })
+            });
+            // CR 704.5a: a repetition that ends the game is performed.
+            let performed = match &ends {
+                (CycleEnd::CameRound, Some(second)) => second.performed(),
+                (first, _) => first.performed() && *first != CycleEnd::CameRound,
+            };
+            let verdict = if performed {
+                PeriodVerdict::Performs
+            } else {
+                let role = (run.0.stopped_at())
+                    .and_then(|k| rotated.get(k))
+                    .and_then(|item| self.refused_role(&run, &replay, item, &sources));
+                if let Some(stops) = stops.as_deref_mut() {
+                    stops.push(replay);
+                }
+                match role {
+                    Some(role) => {
+                        roles.push(role);
+                        PeriodVerdict::Cannot
+                    }
+                    None => PeriodVerdict::Unproven,
+                }
+            };
+            verdicts.push(verdict);
+        }
+        let verdict = if verdicts.contains(&PeriodVerdict::Performs) {
+            PeriodVerdict::Performs
+        } else if !verdicts.is_empty() && verdicts.iter().all(|v| *v == PeriodVerdict::Cannot) {
+            PeriodVerdict::Cannot
+        } else {
+            PeriodVerdict::Unproven
+        };
+        Trial { verdict, roles }
+    }
+
+    /// The role a stop at `item` names when the stop is a refusal: a play due there that the
+    /// reducer refuses, or a cost answer whose recorded play sources the prompt no longer offers;
+    /// `None` for every other stop. An object `minted_before` reports minted is never named.
+    fn refused_role(
+        &self,
+        run: &TakeRun,
+        replay: &GameState,
+        item: &PeriodItem,
+        sources: &BTreeSet<ObjectId>,
+    ) -> Option<Role> {
+        if item.play.is_some() {
+            let source = play_source(&item.action).filter(|id| !item.minted_before(*id, replay))?;
+            let due = item.due(replay, &run.0);
+            let refused = apply_for_seat_with_mode(
+                &mut replay.clone(),
+                item.seat,
+                rebound(item, replay),
+                PublicFinalizeMode::RulesOnly,
+            )
+            .is_err();
+            let index = match &item.action {
+                GameAction::ActivateAbility { ability_index, .. } => Some(*ability_index),
+                _ => None,
+            };
+            return (due && refused).then_some(Role::Play { source, index });
+        }
+        item.cost_move.as_ref()?;
+        let WaitingFor::PayCost {
+            player, choices, ..
+        } = &replay.waiting_for
+        else {
+            return None;
+        };
+        let GameAction::SelectCards { cards } = &item.action else {
+            return None;
+        };
+        let gone = !cards.is_empty()
+            && cards.iter().all(|id| {
+                sources.contains(id) && !item.minted_before(*id, replay) && !choices.contains(id)
+            });
+        (*player == item.seat && gone).then(|| Role::Cost {
+            chosen: cards.clone(),
+            offered: choices.clone(),
+        })
+    }
+
+    /// The ability indexes `source` plays at in `items`.
+    fn play_indices(items: &[PeriodItem], source: ObjectId) -> BTreeSet<usize> {
+        (items.iter())
+            .filter(|item| item.play.is_some())
+            .filter_map(|item| match &item.action {
+                GameAction::ActivateAbility {
+                    source_id,
+                    ability_index,
+                    ..
+                } if *source_id == source => Some(*ability_index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn role_of(
+        &self,
+        play: (ObjectId, usize),
+    ) -> BTreeSet<crate::analysis::ability_graph::AxisKey> {
+        crate::analysis::ability_graph::filler_role(self.window, self.holder, play)
+    }
+
+    /// Whether the search is blind at `role`: a lost play Engine B puts in no cycle, a cast (no
+    /// Engine B node), or a cost answer whose chosen object plays at an index in no cycle.
+    fn blind_role(&self, items: &[PeriodItem], role: &Role) -> bool {
+        match role {
+            Role::Play {
+                source,
+                index: Some(index),
+            } => self.role_of((*source, *index)).is_empty(),
+            Role::Play { index: None, .. } => true,
+            Role::Cost { chosen, .. } => chosen.iter().any(|x| {
+                (Self::play_indices(items, *x).into_iter())
+                    .any(|index| self.role_of((*x, index)).is_empty())
+            }),
+        }
+    }
+
+    /// The holder's objects that could fill `role` at the frame, read only in public zones
+    /// (CR 400.2), stand-ins excluded.
+    fn fillers(
+        &self,
+        items: &[PeriodItem],
+        role: &Role,
+        stand_ins: &BTreeSet<ObjectId>,
+    ) -> Vec<Substitution> {
+        let candidates = |source: ObjectId, index: usize| {
+            let role = self.role_of((source, index));
+            crate::analysis::ability_graph::filler_candidates(self.frame, self.holder, &role)
+                .into_iter()
+                .filter(move |(id, _)| *id != source && !stand_ins.contains(id))
+        };
+        match role {
+            Role::Play { index: None, .. } => Vec::new(),
+            Role::Play {
+                source,
+                index: Some(index),
+            } => {
+                let name = self.window.objects.get(source).map(|o| &o.name);
+                let mut fillers: Vec<(ObjectId, usize)> = candidates(*source, *index).collect();
+                // A twin of the lost play's source at the same ability is tried first.
+                fillers.sort_by_key(|(id, j)| {
+                    !(j == index && self.frame.objects.get(id).map(|o| &o.name) == name)
+                });
+                (fillers.into_iter())
+                    .map(|(to, j)| Substitution {
+                        from: *source,
+                        to,
+                        indices: [(*index, j)].into(),
+                    })
+                    .collect()
+            }
+            Role::Cost { chosen, offered } => {
+                let mut fillers = Vec::new();
+                for x in chosen {
+                    let indices = Self::play_indices(items, *x);
+                    for y in offered.iter().filter(|y| *y != x && !stand_ins.contains(y)) {
+                        let mapped: Option<std::collections::BTreeMap<usize, usize>> = (indices
+                            .iter())
+                        .map(|i| {
+                            candidates(*x, *i)
+                                .find(|(id, _)| id == y)
+                                .map(|(_, j)| (*i, j))
+                        })
+                        .collect();
+                        if let Some(indices) = mapped {
+                            fillers.push(Substitution {
+                                from: *x,
+                                to: *y,
+                                indices,
+                            });
+                        }
+                    }
+                }
+                fillers
+            }
+        }
+    }
+}
+
 /// CR 732.2a: performs `declared` (the recorded answers when `None`) forward from `start`, a frame
 /// where `holder` has priority, to `until` with its hidden firings charged to `charge` (CR 401.2),
 /// and states how far it reached, returning beside that record the replay it ended on, how its
@@ -7287,6 +8298,7 @@ fn perform_declared_to(
     from: Option<&ResumePoint>,
     items: &[PeriodItem],
     reach: PeriodReach,
+    standing_depth: usize,
     holder: PlayerId,
     declared: Option<&DecisionTemplate>,
     until: crate::game::period_batch::Until,
@@ -7299,19 +8311,20 @@ fn perform_declared_to(
         reanswered: measured
             .zip(declared)
             .map(|(measured, declared)| Reanswered::against(declared, measured)),
-        ..FrameEnd::of(start, holder, reach)
+        ..FrameEnd::of(start, holder, reach, standing_depth)
     });
-    let (mut replay, at, mut departures, charged) = match from {
+    let (mut replay, at, mut departures, mut libraries, charged) = match from {
         Some(from) => {
             *run.0.related.borrow_mut() = from.related.clone();
             (
                 from.start.state.clone(),
                 from.start.index,
                 from.departures.clone(),
+                from.libraries.clone(),
                 from.start.charged.unwrap_or(0),
             )
         }
-        None => (start.clone(), 0, Vec::new(), 0),
+        None => (start.clone(), 0, Vec::new(), Vec::new(), 0),
     };
     let prior = departures.len();
     let repetition = Repetition {
@@ -7325,6 +8338,9 @@ fn perform_declared_to(
     };
     let performed = crate::game::period_batch::perform(&mut replay, &repetition, at, until, None);
     departures.extend(performed.departures);
+    if libraries.len() == at as usize {
+        libraries.extend(performed.libraries);
+    }
     let repetitions = at + performed.repetitions;
     let ending = matches!(performed.last, CycleEnd::HolderWon(_)).then(|| {
         (
@@ -7335,6 +8351,7 @@ fn perform_declared_to(
     let from = performed.started.map(|s| ResumePoint {
         related: run.related_prefix(s.orders),
         departures: departures[..prior + s.departed].to_vec(),
+        libraries: libraries.iter().take(s.index as usize).copied().collect(),
         start: s,
     });
     let record = PerformedReach {
@@ -7350,6 +8367,7 @@ fn perform_declared_to(
         last: performed.last,
         repetitions,
         from,
+        libraries,
     }
 }
 
@@ -7412,6 +8430,7 @@ pub(crate) fn perform_declared_on(
         None,
         &period.items,
         period.reach,
+        period.standing_depth,
         holder,
         Some(declared),
         crate::game::period_batch::Until::PastDepartures(n),
@@ -7628,6 +8647,8 @@ struct ResumePoint {
     related: Vec<Vec<OrderKey>>,
     /// CR 800.4a: the departures counted before that repetition.
     departures: Vec<PredictedDeparture>,
+    /// The charged seat's library after each repetition before that one.
+    libraries: Vec<u32>,
 }
 
 /// A declared performance: its record, the replay it ended on, how its last repetition ended, the
@@ -7640,6 +8661,7 @@ struct DeclaredRun {
     last: CycleEnd,
     repetitions: u32,
     from: Option<ResumePoint>,
+    libraries: Vec<u32>,
 }
 
 /// The slot and schedule `declared` pins at `point` for the prompt `prompted` names at `frame`.
@@ -7931,6 +8953,7 @@ struct Performed {
     stop: Option<DefenderStop>,
     repetitions: u32,
     from: Option<ResumePoint>,
+    libraries: Vec<u32>,
 }
 
 /// The declarations performed from one offer frame, each kept with its record and defender stop:
@@ -7940,6 +8963,7 @@ struct Performances<'a> {
     start: &'a GameState,
     items: &'a [PeriodItem],
     reach: PeriodReach,
+    standing_depth: usize,
     holder: PlayerId,
     charge: Option<PlayerId>,
     performed: Vec<Performed>,
@@ -7950,6 +8974,7 @@ impl<'a> Performances<'a> {
         start: &'a GameState,
         items: &'a [PeriodItem],
         reach: PeriodReach,
+        standing_depth: usize,
         holder: PlayerId,
         charge: Option<PlayerId>,
     ) -> Self {
@@ -7957,6 +8982,7 @@ impl<'a> Performances<'a> {
             start,
             items,
             reach,
+            standing_depth,
             holder,
             charge,
             performed: Vec::new(),
@@ -7989,6 +9015,7 @@ impl<'a> Performances<'a> {
             None,
             self.items,
             self.reach,
+            self.standing_depth,
             self.holder,
             Some(&template),
             crate::game::period_batch::Until::Count(count),
@@ -8004,7 +9031,7 @@ impl<'a> Performances<'a> {
         &mut self,
         declared: Option<&DecisionTemplate>,
         until: crate::game::period_batch::Until,
-    ) -> (PerformedReach, Option<DefenderStop>, u32) {
+    ) -> (PerformedReach, Option<DefenderStop>, u32, Vec<u32>) {
         #[cfg(feature = "test-support")]
         crate::game::perf_counters::record_declared_performance_request();
         let pins = declared.map(|template| &template.decisions);
@@ -8013,7 +9040,12 @@ impl<'a> Performances<'a> {
             .iter()
             .find(|done| done.pins.as_ref() == pins && done.until == until)
         {
-            return (done.record.clone(), done.stop.clone(), done.repetitions);
+            return (
+                done.record.clone(),
+                done.stop.clone(),
+                done.repetitions,
+                done.libraries.clone(),
+            );
         }
         // CR 732.2a: a declaration answering an earlier one alike up to that one's last start
         // performs the same repetitions there, so it performs only what follows.
@@ -8043,6 +9075,7 @@ impl<'a> Performances<'a> {
                     Some(from),
                     self.items,
                     self.reach,
+                    self.standing_depth,
                     self.holder,
                     declared,
                     bound,
@@ -8057,6 +9090,7 @@ impl<'a> Performances<'a> {
                         None,
                         self.items,
                         self.reach,
+                        self.standing_depth,
                         self.holder,
                         declared,
                         until,
@@ -8075,6 +9109,7 @@ impl<'a> Performances<'a> {
                     None,
                     self.items,
                     self.reach,
+                    self.standing_depth,
                     self.holder,
                     declared,
                     until,
@@ -8092,30 +9127,38 @@ impl<'a> Performances<'a> {
             stop: stop.clone(),
             repetitions: run.repetitions,
             from: run.from,
+            libraries: run.libraries.clone(),
         });
-        (run.record, stop, run.repetitions)
+        (run.record, stop, run.repetitions, run.libraries)
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static RESUMED_CHECKS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The resumed performances checked, and those of them whose library record holds entries.
+    static RESUMED_CHECKS: std::cell::Cell<Option<(u32, u32)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// While held, every declared performance resumed from an earlier one's start on this thread is
 /// performed again from the frame and must reach the same record, ending, repetitions and position.
 #[cfg(any(test, feature = "test-support"))]
-pub struct ResumedRunsChecked(Option<u32>);
+pub struct ResumedRunsChecked(Option<(u32, u32)>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl ResumedRunsChecked {
     pub fn enter() -> Self {
-        Self(RESUMED_CHECKS.with(|checks| checks.replace(Some(0))))
+        Self(RESUMED_CHECKS.with(|checks| checks.replace(Some((0, 0)))))
     }
 
     /// The resumed performances checked since `enter`.
     pub fn checked(&self) -> u32 {
-        RESUMED_CHECKS.with(|checks| checks.get().unwrap_or(0))
+        RESUMED_CHECKS.with(|checks| checks.get().map_or(0, |(checked, _)| checked))
+    }
+
+    /// The checked ones whose library record holds entries.
+    pub fn recorded(&self) -> u32 {
+        RESUMED_CHECKS.with(|checks| checks.get().map_or(0, |(_, recorded)| recorded))
     }
 }
 
@@ -8135,7 +9178,8 @@ fn check_resumed(resumed: &DeclaredRun, whole: impl FnOnce() -> DeclaredRun) {
     assert!(
         resumed.record == whole.record
             && resumed.last == whole.last
-            && resumed.repetitions == whole.repetitions,
+            && resumed.repetitions == whole.repetitions
+            && resumed.libraries == whole.libraries,
         "a resumed performance reaches what its run from the frame reaches"
     );
     assert_eq!(resumed.frame.waiting_for, whole.frame.waiting_for);
@@ -8145,7 +9189,14 @@ fn check_resumed(resumed: &DeclaredRun, whole: impl FnOnce() -> DeclaredRun) {
         crate::analysis::repetition_delta::repetition_states_equal(&resumed.frame, &whole.frame),
         "a resumed performance ends at the position its run from the frame ends at"
     );
-    RESUMED_CHECKS.with(|checks| checks.set(checks.get().map(|n| n + 1)));
+    let recorded = u32::from(!resumed.libraries.is_empty());
+    RESUMED_CHECKS.with(|checks| {
+        checks.set(
+            checks
+                .get()
+                .map(|(checked, records)| (checked + 1, records + recorded)),
+        )
+    });
 }
 
 /// CR 732.2a: performs the offer's own declaration and its suggestion — of two witnesses, the one
@@ -8169,7 +9220,7 @@ fn perform_published(
     };
     let mut all = Vec::new();
     let mut perform = |declared: Option<&DecisionTemplate>| {
-        let (record, stop, _) = performances.perform(
+        let (record, stop, _, _) = performances.perform(
             declared,
             crate::game::period_batch::Until::PastDepartures(n),
         );
@@ -8280,14 +9331,18 @@ pub fn mandatory_reading_for_tests(
         .map(|reading| (reading.certificate.is_some(), reading.profile))
 }
 
-/// The count an offer of the mandatory span `span` at `state` names.
+/// The count an offer of the mandatory span `span` at `state` names when no condition is on its way
+/// to a crossing.
 #[cfg(any(test, feature = "test-support"))]
 pub fn mandatory_offered_count_for_tests(
     state: &GameState,
     span: NamedSpan,
 ) -> Option<crate::analysis::decision_template::IterationCount> {
-    mandatory_reading(state, span, ReadOn::Holder)
-        .map(|reading| reading.offered.count(state, span, &reading.delta))
+    mandatory_reading(state, span, ReadOn::Holder).map(|reading| {
+        reading
+            .offered
+            .count(state, span, &reading.delta, Approach::Stalled)
+    })
 }
 
 /// CR 608.1: one cycle of the span `state`'s trace last offered, replayed from `state` as its
@@ -8297,13 +9352,15 @@ pub fn mandatory_offered_count_for_tests(
 pub fn performed_for_tests(state: &GameState) -> Option<Result<Vec<String>, OfferRefusal>> {
     let span = play_trace::play_trace_view(state)?.offered?;
     let holder = state.waiting_for.acting_player()?;
-    let items = period_items(play_trace::span_entries(state, span)?, span, state);
+    let entries = play_trace::span_entries(state, span)?;
+    let items = period_items(entries, span, state);
+    let standing_depth = period_standing(entries, span, state);
     let mut frame = state.clone();
     frame.waiting_for = WaitingFor::Priority { player: holder };
     crate::game::priority::clear_pass_automation_for_probe(&mut frame);
     let _probe = SimulationProbeGuard::enter();
     let frame = crate::game::visibility::proposer_hidden_view(&frame, holder);
-    let end = FrameEnd::of(&frame, holder, span.reach);
+    let end = FrameEnd::of(&frame, holder, span.reach, standing_depth);
     let mut replay = frame.clone();
     Some(replay_cycle(
         &mut replay,
@@ -8318,7 +9375,9 @@ pub fn performed_for_tests(state: &GameState) -> Option<Result<Vec<String>, Offe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::ability_scan::{ComparatorRead, ConditionComparator, ReadScope};
     use crate::game::engine::apply;
+    use crate::types::ability::QuantityExpr;
     use crate::types::actions::DebugAction;
     use crate::types::game_state::{
         AutoPassMode, StackResolutionAutoPassOverlay, StackResolutionBudget, StackResolutionPolicy,
@@ -8395,6 +9454,49 @@ mod tests {
             SourceScan::of(&frames[1..3], &events[1..2], 0..0, 0..0).all()
         );
         assert_eq!(scan.all(), sources(&[501, 502, 503, 601, 602, 603]));
+    }
+
+    /// CR 104.4b: over every comparator and every pair of nearby margins, the awaited answer and its
+    /// distance are what stepping along the margins finds: the answer changed between the pair, or
+    /// the first other answer past the second in the direction of travel. The last rows reach as
+    /// far as two `i32` sides can lie apart.
+    #[test]
+    fn an_awaited_crossing_is_the_next_change_of_answer_along_the_margins() {
+        use Comparator::{EQ, GE, GT, LE, LT, NE};
+        for comparator in [GT, LT, GE, LE, EQ, NE] {
+            let holds = |margin: i64| comparator.evaluate(margin as i32, 0);
+            for first in -6..=6i64 {
+                for second in -6..=6i64 {
+                    let step = (second - first).signum();
+                    let expected = if step == 0 {
+                        None
+                    } else if holds(first) != holds(second) {
+                        Some(holds(second))
+                    } else {
+                        (1..20)
+                            .map(|steps| holds(second + step * steps))
+                            .find(|&answer| answer != holds(second))
+                    };
+                    let row = format!("{comparator:?} {first} -> {second}");
+                    assert_eq!(awaited_answer(comparator, first, second), expected, "{row}");
+                    let Some(answer) = expected else { continue };
+                    let nearest = (0..20)
+                        .find(|&away| {
+                            holds(first + away) == answer || holds(first - away) == answer
+                        })
+                        .expect("the answer lies nearby");
+                    assert_eq!(distance(comparator, answer, first), nearest, "{row}");
+                    assert!(nearest >= 1, "{row}");
+                }
+            }
+        }
+        let far = i64::from(i32::MAX) - i64::from(i32::MIN);
+        assert_eq!(awaited_answer(GE, -far, 1 - far), Some(true));
+        assert_eq!(distance(GE, true, -far), far);
+        assert_eq!(awaited_answer(GE, 1 - far, -far), None);
+        assert_eq!(awaited_answer(EQ, -far, far), None);
+        assert_eq!(awaited_answer(LT, far, far - 1), Some(true));
+        assert_eq!(distance(LT, true, far), far + 1);
     }
 
     /// CR 603.3b + CR 732.2a: a prompt past the record with no departure takes the first recorded
@@ -8999,7 +10101,10 @@ mod tests {
     fn a_refused_replay_ends_the_loop_only_when_it_settled_or_the_game_ended() {
         let empty = GameState::new_two_player(7);
         let mut ended = with_stack(&[1]);
-        ended.game_end = Some(crate::types::game_state::GameEnd { winner: None });
+        ended.game_end = Some(crate::types::game_state::GameEnd {
+            winner: None,
+            cause: crate::types::game_state::GameEndCause::Rules,
+        });
         assert_eq!(
             (
                 halt(&empty, &OfferRefusal::NoRecurrence),
@@ -9096,16 +10201,18 @@ mod tests {
             mandatory_answer: true,
             next_object_id: 0,
             minted_since: 0,
+            repetition_since: 0,
             cost_move: None,
             point: None,
             ordered: None,
             trigger_source: None,
+            top: None,
         };
         let items = [answer.clone(), answer];
         let mut done = [false; 2];
         announced_declared(
             &state,
-            &FrameEnd::of(&state, PlayerId(0), PeriodReach::InStep),
+            &FrameEnd::of(&state, PlayerId(0), PeriodReach::InStep, state.stack.len()),
             &[ObjectId(21)],
             &items,
             &mut done,
@@ -9200,10 +10307,12 @@ mod tests {
             mandatory_answer,
             next_object_id: 0,
             minted_since: 0,
+            repetition_since: 0,
             cost_move: None,
             point: None,
             ordered: None,
             trigger_source: None,
+            top: None,
         };
         let alternating = [item(false, true), item(false, true)];
         assert!(!cycle_complete(&alternating, &[true, false]));
@@ -9509,6 +10618,7 @@ mod tests {
             prompt: PromptClass::Other,
             next_object_id: 0,
             pile_disclosure: None,
+            top: None,
         };
         let remembered = |seat| entry(seat, EntryKind::Remembered { asked_by: None });
         let (p0, p1) = (PlayerId(0), PlayerId(1));
@@ -9896,18 +11006,20 @@ mod tests {
         let six = frame("The Necrobloom", NECROBLOOM, 2, 7, &names[..6]);
         let seven = frame("The Necrobloom", NECROBLOOM, 2, 7, &names);
         let answers = |state: &GameState| -> Vec<Option<bool>> {
-            crate::analysis::resource::functioning_comparators(state)
-                .iter()
-                .map(|record| {
-                    let crate::game::ability_scan::ComparatorRead::Stated(read) = &record.read
-                    else {
-                        return None;
-                    };
-                    record
-                        .sides(state)
-                        .map(|(lhs, rhs)| read.comparator.evaluate(lhs, rhs))
-                })
-                .collect()
+            crate::analysis::resource::functioning_comparators(
+                state,
+                crate::game::ability_scan::DefinitionPart::Whole,
+            )
+            .iter()
+            .map(|record| {
+                let crate::game::ability_scan::ComparatorRead::Stated(read) = &record.read else {
+                    return None;
+                };
+                record
+                    .sides(state)
+                    .map(|(lhs, rhs)| read.comparator.evaluate(lhs, rhs))
+            })
+            .collect()
         };
         assert_eq!(
             (answers(&six), answers(&seven)),
@@ -9919,6 +11031,86 @@ mod tests {
         let five = frame("Scute Swarm", SCUTE, 1, 1, &names[..5]);
         let six = frame("Scute Swarm", SCUTE, 1, 1, &names[..6]);
         assert!(crossing_explains(&[five], &[six]));
+    }
+
+    /// A read is paired with its own source's read of the same condition wherever that sits, else
+    /// with the first read of that condition on another source, and with nothing where the
+    /// condition, its controller or its scoped player differs.
+    #[test]
+    fn same_conditions_prefers_the_same_source_then_the_first_other() {
+        let read = |source: u64, threshold: i32| FunctioningComparator {
+            source: ObjectId(source),
+            controller: PlayerId(0),
+            scoped: None,
+            read: ComparatorRead::Stated(ConditionComparator {
+                lhs: QuantityExpr::Fixed { value: 0 },
+                comparator: Comparator::GE,
+                rhs: QuantityExpr::Fixed { value: threshold },
+                scope: ReadScope::Source,
+            }),
+        };
+        let of = |controller: u8, scoped: Option<u8>, read: FunctioningComparator| {
+            FunctioningComparator {
+                controller: PlayerId(controller),
+                scoped: scoped.map(PlayerId),
+                ..read
+            }
+        };
+        let later = [
+            read(1, 6),
+            read(2, 7),
+            read(2, 6),
+            read(2, 6),
+            read(3, 7),
+            of(1, None, read(4, 8)),
+            of(0, Some(1), read(5, 6)),
+        ];
+        // (earlier read, index of the `later` read it pairs with)
+        let rows = [
+            (read(1, 6), Some(0)),
+            // Its own source's read, behind another source's, and the first of two there.
+            (read(2, 6), Some(2)),
+            (read(2, 6), Some(2)),
+            (read(3, 7), Some(4)),
+            // Its source is gone, or stays without the condition: the first on another source.
+            (read(9, 6), Some(0)),
+            (read(9, 7), Some(1)),
+            (read(3, 6), Some(0)),
+            (of(0, Some(1), read(9, 6)), Some(6)),
+            // No read of `later` has the condition for the same players.
+            (read(1, 9), None),
+            (read(4, 8), None),
+            (of(0, Some(0), read(5, 6)), None),
+        ];
+        let earlier: Vec<FunctioningComparator> =
+            rows.iter().map(|(read, _)| read.clone()).collect();
+        let paired: Vec<(usize, usize)> = same_conditions(&earlier, &later)
+            .map(|(read, other)| {
+                let at = |reads: &[FunctioningComparator], read| {
+                    reads
+                        .iter()
+                        .position(|held| std::ptr::eq(held, read))
+                        .expect("a pair borrows from the slices")
+                };
+                (at(&earlier, read), at(&later, other))
+            })
+            .collect();
+        let expected: Vec<(usize, usize)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (_, other))| other.map(|other| (at, other)))
+            .collect();
+        assert_eq!(paired, expected);
+    }
+
+    /// CR 702.122c: crew payments record crewed-by pairs in this turn's crew ledger, so its count changes within a turn.
+    #[test]
+    fn in_class_reads_crew_history_count_on_both_sides() {
+        use crate::types::ability::{CrewRelation, QuantityRef};
+
+        for relation in [CrewRelation::CrewedSource, CrewRelation::CrewedBySource] {
+            assert!(in_class(&QuantityRef::CrewHistoryCount { relation }));
+        }
     }
 
     /// CR 500.1 + CR 514.2 + CR 603.4: `DamageDealtThisTurn` is in-class only for
@@ -9940,8 +11132,10 @@ mod tests {
             .from_oracle_text(COMMAND_THE_STAGE);
         let command_state = command_scenario.build().state().clone();
 
-        let command_comparators =
-            crate::analysis::resource::functioning_comparators(&command_state);
+        let command_comparators = crate::analysis::resource::functioning_comparators(
+            &command_state,
+            crate::game::ability_scan::DefinitionPart::Whole,
+        );
         let last_turn_qty = command_comparators
             .iter()
             .find_map(|record| match &record.read {
@@ -9971,7 +11165,10 @@ mod tests {
         wall_scenario.add_creature_from_oracle(P0, "Wall of Resistance", 0, 3, WALL_OF_RESISTANCE);
         let wall_state = wall_scenario.build().state().clone();
 
-        let wall_comparators = crate::analysis::resource::functioning_comparators(&wall_state);
+        let wall_comparators = crate::analysis::resource::functioning_comparators(
+            &wall_state,
+            crate::game::ability_scan::DefinitionPart::Whole,
+        );
         let this_turn_qty = wall_comparators
             .iter()
             .find_map(|record| match &record.read {
@@ -10043,7 +11240,11 @@ mod tests {
         };
         let (two, three) = (frame(2), frame(3));
         assert_eq!(three.stack.len(), 1, "reach: Dispatch waits on the stack");
-        assert!(crate::analysis::resource::functioning_comparators(&three).is_empty());
+        assert!(crate::analysis::resource::functioning_comparators(
+            &three,
+            crate::game::ability_scan::DefinitionPart::Whole
+        )
+        .is_empty());
         assert!(crossing_explains(&[two], &[three]));
     }
 
@@ -10128,7 +11329,12 @@ mod tests {
             ((ObjectId(id), Box::new(ability)), 0)
         };
         let orders = vec![vec![key(1)], vec![key(2)], vec![key(3)]];
-        let run = TakeRun(FrameEnd::of(&state, PlayerId(0), PeriodReach::InStep));
+        let run = TakeRun(FrameEnd::of(
+            &state,
+            PlayerId(0),
+            PeriodReach::InStep,
+            state.stack.len(),
+        ));
         *run.0.related.borrow_mut() = orders.clone();
         assert_eq!(run.related_prefix(1), orders[..1].to_vec());
         assert_eq!(run.related_prefix(3), orders);
@@ -10368,6 +11574,26 @@ mod tests {
         assert!(an_outcome_may_stop(&[opened], false, |_| OptionProof::Ends));
     }
 
+    #[test]
+    fn face_only_coin_alternatives_preserve_neither_and_do_not_reverse_a_fixed_win() {
+        use crate::types::ability::{CoinFace, CoinFlipResult};
+
+        let coin = |won, face, result| GameEvent::CoinFlipped {
+            player_id: PlayerId(0),
+            won,
+            reading: Some(CoinFlipReading::FaceOnly { face, result }),
+        };
+        // CR 705.2 + CR 705.3: Either ordinary face is possible without a result;
+        // an indicated heads-and-won is not reversible to an apparent loss.
+        let heads = coin(true, CoinFace::Heads, None);
+        let tails = coin(false, CoinFace::Tails, None);
+        let fixed = coin(true, CoinFace::Heads, Some(CoinFlipResult::Won));
+        assert_eq!(
+            possible_outcomes(&[tails.clone(), fixed.clone()]),
+            [heads, tails, fixed]
+        );
+    }
+
     /// CR 104.4b: a second drawing step before the period's frame comes round keeps the count.
     #[test]
     fn a_period_drawing_in_two_steps_keeps_the_count() {
@@ -10381,6 +11607,7 @@ mod tests {
         let coin = GameEvent::CoinFlipped {
             player_id: PlayerId(0),
             won: true,
+            reading: None,
         };
         let opened = DrawnResult::Die {
             sides: 20,
@@ -10432,7 +11659,7 @@ mod tests {
             state
         };
         let frame = stack(&["Animate Dead", TOP]);
-        let end = FrameEnd::of(&frame, PlayerId(0), PeriodReach::InStep);
+        let end = FrameEnd::of(&frame, PlayerId(0), PeriodReach::InStep, frame.stack.len());
         let start = play_trace::WindowKey::of(&frame);
         let d20 = GameEvent::DieRolled {
             player_id: PlayerId(0),
@@ -10442,7 +11669,7 @@ mod tests {
         };
         let drawn_across = |point: GameState| {
             assert!(
-                end.reached(start, &point),
+                end.reached(start, &point, None),
                 "reach: the point is a frame end"
             );
             let mut record = OutcomeRecord::default();
@@ -10570,6 +11797,7 @@ mod tests {
                 enters_modified_if: None,
                 duration: None,
                 privacy_zones: None,
+                entry_withheld: None,
             };
             state
         };
@@ -10583,12 +11811,13 @@ mod tests {
             };
             state
         };
-        let coin_keep = |results: Vec<bool>| {
+        use crate::types::ability::CoinFlipResult;
+        let coin_keep = |sets: &[&[CoinFlipResult]]| {
             let mut state = GameState::new_two_player(7);
             state.waiting_for = WaitingFor::CoinFlipKeepChoice {
                 player: PlayerId(0),
-                results,
-                keep_count: 1,
+                sets: sets.iter().map(|coins| coins.to_vec()).collect(),
+                call: None,
             };
             state
         };
@@ -10607,14 +11836,22 @@ mod tests {
             zone(vec![a, b], 1, false, false),
             zone(vec![a, b], 2, false, false),
             die_keep(),
-            coin_keep(vec![false, false]),
+            coin_keep(&[&[CoinFlipResult::Lost, CoinFlipResult::Lost]]),
+            coin_keep(&[
+                &[CoinFlipResult::Lost, CoinFlipResult::Lost],
+                &[CoinFlipResult::Won, CoinFlipResult::Won],
+            ]),
         ];
         let refused = [
             named(&["1", "2"], Some(FreeEntry::Number { min: 0, max: 9 })),
             zone(vec![a, b], 1, true, false),
             zone(vec![a, b], 1, false, true),
             zone(vec![a, b], 2, false, true),
-            coin_keep(vec![true, false]),
+            coin_keep(&[&[CoinFlipResult::Won, CoinFlipResult::Lost]]),
+            coin_keep(&[
+                &[CoinFlipResult::Lost, CoinFlipResult::Lost],
+                &[CoinFlipResult::Won, CoinFlipResult::Lost],
+            ]),
         ];
         let live_reads = [
             (Some(ChoicePoint::ResolutionSet), None),
@@ -10647,6 +11884,12 @@ mod tests {
                         keep_indices: vec![0]
                     })
                 ),
+                (
+                    None,
+                    Some(GameAction::SelectCoinFlips {
+                        keep_indices: vec![0, 0]
+                    })
+                ),
             ]
         );
         for prompt in &refused {
@@ -10659,6 +11902,293 @@ mod tests {
         assert_eq!(
             choice_options(&admitted[2], ORDER_EDGES),
             Some(vec![select(vec![a]), select(vec![b])])
+        );
+    }
+
+    /// CR 400.7 + CR 508.1a + CR 509.1a: a replayed attack or block declaration names, through the
+    /// minted-object mapping, each attacker, attacked permanent, band member and blocker; an
+    /// object the period did not mint keeps its id. No card text is exercised.
+    #[test]
+    fn a_replayed_combat_declaration_names_the_replays_objects() {
+        use crate::game::combat::AttackTarget;
+        let state = GameState::new_two_player(7);
+        let map = |id: ObjectId| if id.0 >= 10 { ObjectId(id.0 + 100) } else { id };
+        let attacks = GameAction::DeclareAttackers {
+            attacks: vec![
+                (ObjectId(10), AttackTarget::Player(PlayerId(1))),
+                (ObjectId(11), AttackTarget::Planeswalker(ObjectId(12))),
+                (ObjectId(3), AttackTarget::Battle(ObjectId(13))),
+            ],
+            bands: vec![vec![ObjectId(10), ObjectId(3)]],
+        };
+        assert_eq!(
+            renamed(&attacks, map, &state),
+            GameAction::DeclareAttackers {
+                attacks: vec![
+                    (ObjectId(110), AttackTarget::Player(PlayerId(1))),
+                    (ObjectId(111), AttackTarget::Planeswalker(ObjectId(112))),
+                    (ObjectId(3), AttackTarget::Battle(ObjectId(113))),
+                ],
+                bands: vec![vec![ObjectId(110), ObjectId(3)]],
+            }
+        );
+        let blocks = GameAction::DeclareBlockers {
+            assignments: vec![(ObjectId(4), ObjectId(10)), (ObjectId(14), ObjectId(5))],
+        };
+        assert_eq!(
+            renamed(&blocks, map, &state),
+            GameAction::DeclareBlockers {
+                assignments: vec![(ObjectId(4), ObjectId(110)), (ObjectId(114), ObjectId(5))],
+            }
+        );
+    }
+
+    fn object_at(state: &mut GameState, id: u64, name: &str) -> ObjectId {
+        state.next_object_id = id;
+        crate::game::zones::create_object(
+            state,
+            crate::types::identifiers::CardId(0),
+            PlayerId(0),
+            name.to_string(),
+            crate::types::zones::Zone::Battlefield,
+        )
+    }
+
+    /// CR 400.7 + CR 111.7: an id the repetition minted before a recorded answer is rebound only
+    /// when the replay no longer holds it (a consumed Food); one the replay still holds (a Shrieking
+    /// Drake that stays) names the object recorded; one the period minted before the answer is
+    /// rebound either way, and one below both floors never is.
+    #[test]
+    fn an_id_below_the_record_floor_is_rebound_only_when_the_replay_lost_it() {
+        let mut replay = GameState::new_two_player(7);
+        let drake = object_at(&mut replay, 40, "Shrieking Drake");
+        replay.next_object_id = 60;
+        let item = PeriodItem {
+            seat: PlayerId(0),
+            action: GameAction::PassPriority,
+            play: None,
+            mandatory_answer: false,
+            next_object_id: 50,
+            minted_since: 45,
+            repetition_since: 40,
+            cost_move: None,
+            point: None,
+            ordered: None,
+            trigger_source: None,
+            top: None,
+        };
+        assert_eq!(drake, ObjectId(40));
+        assert_eq!(item.rebound_id(drake, &replay), drake, "held");
+        assert_eq!(item.rebound_id(ObjectId(41), &replay), ObjectId(51), "lost");
+        assert_eq!(
+            item.rebound_id(ObjectId(46), &replay),
+            ObjectId(56),
+            "period"
+        );
+        assert_eq!(
+            item.rebound_id(ObjectId(39), &replay),
+            ObjectId(39),
+            "older"
+        );
+    }
+
+    /// CR 400.7: an id is minted exactly when `rebound_id` rebinds it, the repetition's ids the
+    /// replay lost included.
+    /// The Food of Chatterfang, Squirrel General + Warren Soultrader + Academy Manufactor is one
+    /// such id at `refused_role`'s play source.
+    #[test]
+    fn minted_before_agrees_with_rebound_id() {
+        let mut replay = GameState::new_two_player(7);
+        let drake = object_at(&mut replay, 40, "Shrieking Drake");
+        replay.next_object_id = 60;
+        let item = PeriodItem {
+            seat: PlayerId(0),
+            action: GameAction::PassPriority,
+            play: None,
+            mandatory_answer: false,
+            next_object_id: 50,
+            minted_since: 45,
+            repetition_since: 40,
+            cost_move: None,
+            point: None,
+            ordered: None,
+            trigger_source: None,
+            top: None,
+        };
+        for (id, minted) in [(drake, false), (ObjectId(41), true), (ObjectId(46), true)] {
+            assert_eq!(item.minted_before(id, &replay), minted, "{id:?}");
+            assert_eq!(item.rebound_id(id, &replay) != id, minted, "{id:?}");
+        }
+    }
+
+    /// CR 400.7: every object-naming action names, through the minted-object mapping, the replay's
+    /// object, an incarnation pin naming it as the replay holds it; a pin whose replacement the
+    /// replay does not hold keeps the object recorded.
+    #[test]
+    fn every_object_naming_action_names_the_replays_objects() {
+        use crate::types::game_state::{CounterCostChoice, CounterRemovalResponse};
+        use crate::types::identifiers::ObjectIncarnationRef;
+        use crate::types::mana::{
+            ManaSourceOutput, ManaSourcePenalty, ManaSourceSelection, ManaType,
+        };
+        let mut state = GameState::new_two_player(7);
+        let made = object_at(&mut state, 110, "Food");
+        state.objects.get_mut(&made).expect("made").incarnation = 3;
+        let map = |id: ObjectId| if id.0 >= 10 { ObjectId(id.0 + 100) } else { id };
+        let counters = |id: u64| GameAction::ChooseCountersToRemove {
+            response: CounterRemovalResponse::Remove(vec![CounterCostChoice {
+                object_id: ObjectId(id),
+                counter_type: crate::types::counter::CounterType::Plus1Plus1,
+                count: 1,
+            }]),
+        };
+        assert_eq!(renamed(&counters(10), map, &state), counters(110));
+        for (recorded, replayed) in [
+            (
+                GameAction::ChooseRingBearer {
+                    target: ObjectId(11),
+                },
+                GameAction::ChooseRingBearer {
+                    target: ObjectId(111),
+                },
+            ),
+            (
+                GameAction::ChooseLegend { keep: ObjectId(12) },
+                GameAction::ChooseLegend {
+                    keep: ObjectId(112),
+                },
+            ),
+            (
+                GameAction::Equip {
+                    equipment_id: ObjectId(3),
+                    target_id: ObjectId(13),
+                },
+                GameAction::Equip {
+                    equipment_id: ObjectId(3),
+                    target_id: ObjectId(113),
+                },
+            ),
+            (
+                GameAction::SelectCards {
+                    cards: vec![ObjectId(14), ObjectId(4)],
+                },
+                GameAction::SelectCards {
+                    cards: vec![ObjectId(114), ObjectId(4)],
+                },
+            ),
+        ] {
+            assert_eq!(renamed(&recorded, map, &state), replayed);
+        }
+        let tap = |source: ObjectIncarnationRef| GameAction::TapLandForMana {
+            selection: ManaSourceSelection {
+                source,
+                ability_index: None,
+                mana_type: ManaType::Black,
+                output: ManaSourceOutput::Concrete(ManaType::Black),
+                atomic_combination: None,
+                restrictions: Vec::new(),
+                penalty: ManaSourcePenalty::None,
+                taps_for_mana: Vec::new(),
+            },
+            payment_mode: crate::types::game_state::CastPaymentMode::Auto,
+        };
+        assert_eq!(
+            renamed(&tap(ObjectIncarnationRef::of(ObjectId(10), 0)), map, &state),
+            tap(ObjectIncarnationRef::of(made, 3)),
+            "held: named as the replay holds it"
+        );
+        assert_eq!(
+            renamed(&tap(ObjectIncarnationRef::of(ObjectId(15), 0)), map, &state),
+            tap(ObjectIncarnationRef::of(ObjectId(15), 0)),
+            "not held: the object recorded"
+        );
+        assert_eq!(
+            renamed(&GameAction::PassPriority, map, &state),
+            GameAction::PassPriority
+        );
+    }
+
+    /// CR 732.2a + CR 117.3c + CR 405.5: a play is due only at its seat's priority and its depth,
+    /// and above the standing depth only with the entry it was made over on top.
+    #[test]
+    fn a_play_is_due_at_its_seat_and_depth_over_its_own_entry() {
+        use crate::types::game_state::StackEntryKind;
+        let (p0, p1) = (PlayerId(0), PlayerId(1));
+        let at = |names: &[&str], priority: PlayerId| {
+            let ids: Vec<u64> = (1..=names.len() as u64).collect();
+            let mut state = with_stack(&ids);
+            for (entry, name) in state.stack.iter_mut().zip(names) {
+                if let StackEntryKind::TriggeredAbility { source_name, .. } = &mut entry.kind {
+                    *source_name = (*name).to_owned();
+                }
+            }
+            state.waiting_for = WaitingFor::Priority { player: priority };
+            state
+        };
+        let play = |depth: usize, over: &GameState| PeriodItem {
+            seat: p0,
+            action: GameAction::PassPriority,
+            play: Some((depth, PromptClass::Priority)),
+            mandatory_answer: false,
+            next_object_id: 0,
+            minted_since: 0,
+            repetition_since: 0,
+            cost_move: None,
+            point: None,
+            ordered: None,
+            trigger_source: None,
+            top: top_of_stack(over),
+        };
+        let end = |standing_depth| {
+            FrameEnd::of(
+                &GameState::new_two_player(7),
+                p0,
+                PeriodReach::InStep,
+                standing_depth,
+            )
+        };
+        let (under_x, under_y) = (at(&["X"], p0), at(&["Y"], p0));
+        let over_x = play(1, &under_x);
+        assert!(over_x.due(&under_x, &end(0)), "its own entry on top");
+        assert!(!over_x.due(&under_y, &end(0)), "another entry at its depth");
+        assert!(
+            !over_x.due(&at(&["X"], p1), &end(0)),
+            "another seat's priority"
+        );
+        assert!(over_x.due(&under_y, &end(1)), "at the standing depth");
+        let empty = at(&[], p0);
+        assert!(play(0, &empty).due(&empty, &end(0)), "an empty stack");
+    }
+
+    /// CR 603.3b: the replay's top is a batched sibling only when it went onto the stack with the
+    /// cycle's last resolution of its trigger. The log and the top entry are the seam, so a
+    /// hand-built triggered entry stands in for a card.
+    #[test]
+    fn a_top_is_a_batched_sibling_only_by_its_recorded_placement() {
+        use crate::types::game_state::StackEntryKind;
+        let sibling = |top_name: &str, one_batch: bool| {
+            let mut state = with_stack(&[1]);
+            if let StackEntryKind::TriggeredAbility { source_name, .. } = &mut state.stack[0].kind {
+                *source_name = top_name.to_owned();
+            }
+            state.trigger_placements.place(ObjectId(1));
+            let logged = state.trigger_placements.of(ObjectId(1));
+            if !one_batch {
+                state.trigger_placements.priority_received();
+                state.trigger_placements.place(ObjectId(1));
+            }
+            let _log = CycleResolutions::enter();
+            note_cycle_resolution(
+                TopOfStack::Trigger(Occurrence::of("Soul's Attendant", None)),
+                logged,
+            );
+            top_is_batched_sibling(&state)
+        };
+        assert!(sibling("Soul's Attendant", true), "one batch");
+        assert!(!sibling("Soul's Attendant", false), "separate batches");
+        assert!(
+            !sibling("Soul Warden", true),
+            "no logged resolution of the top's trigger"
         );
     }
 }

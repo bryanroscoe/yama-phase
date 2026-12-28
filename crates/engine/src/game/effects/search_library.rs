@@ -221,7 +221,7 @@ pub fn selection_satisfies_constraint(
     }
 }
 
-fn selection_matches_each_filter(
+pub(crate) fn selection_matches_each_filter(
     state: &GameState,
     chosen: &[crate::types::identifiers::ObjectId],
     filters: &[TargetFilter],
@@ -230,6 +230,8 @@ fn selection_matches_each_filter(
     // A short (or empty) selection is legal as long as every chosen card can
     // claim a distinct, matching, unused filter slot — leftover slots stay
     // unfilled. Over-selection (more cards than slots) is still illegal.
+    // For a non-search "and/or" choice the short set is legal because of the
+    // printed "and/or" (CR 608.2d), not CR 701.23b.
     if chosen.len() > filters.len() {
         return false;
     }
@@ -681,10 +683,7 @@ fn search_participants(
         Some(filter) if searcher_is_library_owner(filter) => searched_zone_owner,
         _ => ability.controller,
     };
-    let cause_controller = ability
-        .context
-        .resolving_controller
-        .unwrap_or(ability.controller);
+    let cause_controller = ability.cause_controller();
     let library_prohibited = source_zones.contains(&Zone::Library)
         && is_library_search_prohibited(state, searcher, searched_zone_owner, cause_controller);
     Some((searcher, searched_zone_owner, library_prohibited))
@@ -871,6 +870,7 @@ pub fn resolve(
     {
         return Err(EffectError::SearchAlreadyActive);
     }
+    state.last_searched_zone_owner = None;
     let Some(prepared) = prepare_effective_search(state, ability)? else {
         // CR 101.2 + CR 608.2b + CR 608.2c: a search that can't happen supplies no card either.
         state.last_parent_target_missing_reason = Some(ParentTargetMissingReason::SearchLibrary);
@@ -881,6 +881,10 @@ pub fn resolve(
         });
         return Ok(());
     };
+    // CR 701.23a + CR 608.2c: hand the prepared searched-zone owner to a
+    // synchronously completed search's tail; a SearchChoice's tail reads the
+    // same value from the decision control inserted below.
+    state.last_searched_zone_owner = Some(prepared.decision.searched_zone_owner);
     if prepared.effective_library_owner.is_some() {
         events.push(GameEvent::PlayerPerformedAction {
             player_id: prepared.searcher,
@@ -1301,6 +1305,7 @@ mod tests {
         )
         .sub_ability(top);
         guarded.unless_pay = Some(UnlessPayModifier {
+            kind: Default::default(),
             cost: AbilityCost::Mana {
                 cost: ManaCost::generic(1),
             },

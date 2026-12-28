@@ -6,7 +6,7 @@ use crate::game::static_abilities::{
 use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{
     ChosenGroupId, ControllerRef, FilterProp, ResolvedAbility, TargetChoiceTiming, TargetFilter,
-    TargetRef, TypeFilter, TypedFilter,
+    TargetRef, TriggerCondition, TypeFilter, TypedFilter,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
@@ -158,14 +158,30 @@ fn ability_target_filter_context_with_trigger_context<'a>(
 /// the same authority used when a zone-change trigger pins its parent target,
 /// and is required by target-relative "another" checks as well.
 pub(crate) fn zone_change_parent_target_pin(event: &GameEvent) -> Option<ObjectIncarnationRef> {
-    let GameEvent::ZoneChanged {
-        object_id,
-        from,
-        to,
-        record,
-    } = event
-    else {
-        return None;
+    let (object_id, from, to, record) = match event {
+        GameEvent::ZoneChanged {
+            object_id,
+            from,
+            to,
+            record,
+        } => (object_id, from, to, record),
+        // CR 603.10a + CR 400.7e: a destroy or sacrifice trigger is a zone-change
+        // trigger, so it finds the object the departed incarnation became.
+        GameEvent::CreatureDestroyed {
+            object_id,
+            incarnation: Some(departed),
+            ..
+        }
+        | GameEvent::PermanentSacrificed {
+            object_id,
+            incarnation: Some(departed),
+            ..
+        } => {
+            return departed
+                .checked_add(1)
+                .map(|arrived| ObjectIncarnationRef::of(*object_id, arrived));
+        }
+        _ => return None,
     };
     if record.object_id != *object_id || record.from_zone != *from || record.to_zone != *to {
         return None;
@@ -1363,6 +1379,18 @@ pub(crate) fn event_context_incarnation(
                 incarnation: Some(incarnation),
                 ..
             } if *object_id == id => Some(ObjectIncarnationRef::of(id, *incarnation)),
+            // CR 400.7 + CR 608.2h: the incarnation that left the battlefield when it
+            // was destroyed or sacrificed (Ashling, the Limitless).
+            GameEvent::CreatureDestroyed {
+                object_id,
+                incarnation: Some(incarnation),
+                ..
+            }
+            | GameEvent::PermanentSacrificed {
+                object_id,
+                incarnation: Some(incarnation),
+                ..
+            } if *object_id == id => Some(ObjectIncarnationRef::of(id, *incarnation)),
             // CR 400.7 + CR 608.2h: a turn-face-up trigger stamps the permanent's
             // battlefield incarnation so departed/blinked LKI resolves its turned-up
             // characteristics (Pyrotechnic Performer).
@@ -1371,6 +1399,13 @@ pub(crate) fn event_context_incarnation(
                 incarnation: Some(incarnation),
                 ..
             } if *object_id == id => Some(ObjectIncarnationRef::of(id, *incarnation)),
+            // CR 400.7 + CR 701.3d: the former host as it was when the attachment came off it,
+            // so a blinked host is not "that permanent" (Captain's Hook, Grafted Wargear).
+            GameEvent::Unattached {
+                old_target: TargetRef::Object(host),
+                old_target_incarnation: Some(incarnation),
+                ..
+            } if *host == id => Some(ObjectIncarnationRef::of(id, *incarnation)),
             // CR 400.7 + CR 608.2h: a cast-spell trigger stamps the spell's stack incarnation so
             // countered-spell LKI resolves its stack characteristics (Sorcerer Class Level 3).
             GameEvent::SpellCast {
@@ -1534,6 +1569,51 @@ pub(crate) fn event_recorded_pin(event: &GameEvent, id: ObjectId) -> Option<Obje
     }
 }
 
+/// CR 603.2c + CR 400.7: every object one event of a batched trigger names, in
+/// event order, each with the incarnation the event recorded (`None` when it
+/// records none). `subject` is the creature a block trigger is about.
+pub(crate) fn event_batch_members(
+    event: &GameEvent,
+    subject: ObjectId,
+) -> Vec<(ObjectId, Option<ObjectIncarnationRef>)> {
+    match event {
+        GameEvent::ZoneChanged { object_id, .. } => {
+            vec![(*object_id, zone_change_parent_target_pin(event))]
+        }
+        GameEvent::Discarded { object_id, .. } => vec![(*object_id, None)],
+        GameEvent::CombatDamageDealtToPlayer {
+            source_amounts,
+            source_incarnations,
+            ..
+        } => source_amounts
+            .iter()
+            .map(|(id, _)| {
+                let pin = source_incarnations.iter().find(|pin| pin.object_id == *id);
+                (*id, pin.copied())
+            })
+            .collect(),
+        // CR 509.3a + CR 509.3c: only the creatures `subject` blocks or is
+        // blocked by, never the rest of the declaration.
+        GameEvent::BlockersDeclared {
+            assignments,
+            blocker_incarnations,
+        } => assignments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (blocker, attacker))| {
+                if *attacker == subject {
+                    let recorded = blocker_incarnations.get(index).copied().flatten();
+                    let pin = recorded.map(|at| ObjectIncarnationRef::of(*blocker, at));
+                    Some((*blocker, pin))
+                } else {
+                    (*blocker == subject).then_some((*attacker, None))
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// CR 400.7 + CR 400.7e + CR 400.7j + CR 701.50b + CR 702.26b + CR 110.1: whether object
 /// `id`, named by the trigger `event` through `filter`, is still the object the
 /// ability may affect.
@@ -1622,7 +1702,16 @@ pub(crate) fn resolve_event_referent(
     ability: &ResolvedAbility,
     filter: &TargetFilter,
 ) -> EventReferentBinding {
-    let Some(event) = state.current_trigger_event.as_ref() else {
+    resolve_event_referent_for(state, ability, filter, state.current_trigger_event.as_ref())
+}
+
+fn resolve_event_referent_for(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    filter: &TargetFilter,
+    event: Option<&GameEvent>,
+) -> EventReferentBinding {
+    let Some(event) = event else {
         return EventReferentBinding::NotNamed;
     };
     if !matches!(
@@ -1667,7 +1756,16 @@ pub(crate) fn bound_event_referent(
     ability: &ResolvedAbility,
     filter: &TargetFilter,
 ) -> Option<Vec<ObjectId>> {
-    match resolve_event_referent(state, ability, filter) {
+    bound_event_referent_for(state, ability, filter, state.current_trigger_event.as_ref())
+}
+
+fn bound_event_referent_for(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    filter: &TargetFilter,
+    event: Option<&GameEvent>,
+) -> Option<Vec<ObjectId>> {
+    match resolve_event_referent_for(state, ability, filter, event) {
         EventReferentBinding::Found(id) => Some(vec![id]),
         EventReferentBinding::Unfindable => Some(Vec::new()),
         EventReferentBinding::NotNamed => None,
@@ -3465,18 +3563,19 @@ pub(crate) fn resolve_event_context_target_for_event_or_state(
         TargetFilter::EventTargetController => {
             let event = event?;
             let target_obj_id = extract_target_object_from_event(event)?;
-            // CR 608.2h + CR 109.4: prefer the LKI snapshot once the recipient
-            // has LEFT the battlefield, rather than reading live first.
-            // `reset_for_battlefield_exit` reverts `controller` to the OWNER on
-            // exit, and the object row survives in the graveyard, so a
-            // live-first read silently returns the owner for exactly the case
-            // this variant must handle — lethal combat damage, where CR 704.5g
-            // has already moved the recipient before the trigger resolves.
-            // When owner and controller coincide that substitution is
-            // invisible, which is why the regressions deliberately diverge
-            // them. Same authority as `ParentTargetController`.
-            let controller =
-                crate::game::ability_utils::last_known_permanent_controller(state, target_obj_id)?;
+            // CR 400.7 + CR 608.2h: the incarnation the damage event names, not a
+            // new object at the same id; after it left, its last known controller.
+            let controller = match event_target_incarnation_for_state(state, event, target_obj_id) {
+                Some(pin) => crate::game::ability_utils::incarnation_controller(
+                    state,
+                    pin.object_id,
+                    pin.incarnation,
+                )?,
+                None => crate::game::ability_utils::last_known_permanent_controller(
+                    state,
+                    target_obj_id,
+                )?,
+            };
             Some(TargetRef::Player(controller))
         }
         TargetFilter::ParentTarget => {
@@ -3734,10 +3833,20 @@ pub(crate) fn resolve_event_context_target_for_event_or_state(
 pub(crate) fn parent_target_refs_from_attack_trigger_context(
     state: &GameState,
 ) -> Option<Vec<TargetRef>> {
-    let events: Vec<&GameEvent> = if state.current_trigger_events.is_empty() {
-        state.current_trigger_event.iter().collect()
+    attack_batch_target_refs(
+        state.current_trigger_event.as_ref(),
+        &state.current_trigger_events,
+    )
+}
+
+fn attack_batch_target_refs(
+    event: Option<&GameEvent>,
+    batch: &[GameEvent],
+) -> Option<Vec<TargetRef>> {
+    let events: Vec<&GameEvent> = if batch.is_empty() {
+        event.into_iter().collect()
     } else {
-        state.current_trigger_events.iter().collect()
+        batch.iter().collect()
     };
     let mut seen = HashSet::new();
     let targets: Vec<TargetRef> = events
@@ -3753,20 +3862,42 @@ pub(crate) fn parent_target_refs_from_attack_trigger_context(
     (!targets.is_empty()).then_some(targets)
 }
 
-/// CR 603.2c + CR 608.2c: "one of those permanents" on a spell-cast trigger
-/// (Orvar, the All-Form) inherits the triggering spell's committed object
-/// targets while the `SpellCast` event is still in scope.
-fn parent_target_refs_from_spell_cast_event(state: &GameState) -> Option<Vec<TargetRef>> {
-    let spell_id = match state.current_trigger_event.as_ref()? {
+/// CR 608.2c: "one of those permanents" on a spell-cast trigger (Orvar, the
+/// All-Form) inherits the triggering spell's committed object targets while the
+/// `SpellCast` event is still in scope. After "if it targets [filter]", "those"
+/// are only the targets that fit the filter.
+fn parent_target_refs_from_spell_cast_event(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    event: Option<&GameEvent>,
+) -> Option<Vec<TargetRef>> {
+    let spell_id = match event? {
         GameEvent::SpellCast { object_id, .. } => *object_id,
         _ => return None,
     };
-    let targets = super::restrictions::triggering_spell_targets(state, spell_id)?;
-    let object_targets: Vec<TargetRef> = targets
-        .into_iter()
-        .filter(|target| matches!(target, TargetRef::Object(_)))
-        .collect();
-    (!object_targets.is_empty()).then_some(object_targets)
+    let mut targets = super::restrictions::triggering_spell_targets(state, spell_id)?;
+    targets.retain(|target| matches!(target, TargetRef::Object(_)));
+    if let Some(StackEntryKind::TriggeredAbility {
+        ability: root,
+        condition: Some(TriggerCondition::TriggeringSpellTargetsFilter { filter }),
+        ..
+    }) = state
+        .resolving_stack_entry
+        .as_ref()
+        .filter(|entry| entry.source_id == ability.source_id)
+        .map(|entry| &entry.kind)
+    {
+        let context = root.trigger_source.as_ref().map_or_else(
+            || super::filter::FilterContext::from_source(state, spell_id),
+            super::filter::FilterContext::from_trigger_source,
+        );
+        targets.retain(|target| {
+            super::restrictions::target_ref_matches_spell_targets_filter(
+                state, target, filter, &context,
+            )
+        });
+    }
+    (!targets.is_empty()).then_some(targets)
 }
 
 /// CR 608.2c: the referents an untargeted `ParentTarget` / `None` anaphor with
@@ -3780,26 +3911,48 @@ fn inferred_anaphor_referents(
     filter: &TargetFilter,
     read: ReferentRead,
 ) -> Option<Vec<TargetRef>> {
+    inferred_anaphor_referents_for(
+        state,
+        ability,
+        filter,
+        read,
+        state.current_trigger_event.as_ref(),
+        &state.current_trigger_events,
+    )
+}
+
+/// [`inferred_anaphor_referents`] under the trigger `event` and `batch` the
+/// ability resolves with, rather than the ones currently installed.
+fn inferred_anaphor_referents_for(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    filter: &TargetFilter,
+    read: ReferentRead,
+    event: Option<&GameEvent>,
+    batch: &[GameEvent],
+) -> Option<Vec<TargetRef>> {
     if !matches!(filter, TargetFilter::ParentTarget | TargetFilter::None)
         || !ability.targets.is_empty()
     {
         return None;
     }
     if matches!(filter, TargetFilter::ParentTarget) {
-        if let Some(targets) = parent_target_refs_from_attack_trigger_context(state) {
+        if let Some(targets) = attack_batch_target_refs(event, batch) {
             return Some(targets);
         }
-        if let Some(targets) = parent_target_refs_from_spell_cast_event(state) {
+        if let Some(targets) = parent_target_refs_from_spell_cast_event(state, ability, event) {
             return Some(targets);
         }
         // CR 400.7 + CR 608.2k: an affected event referent that became a new
         // object names nothing; it never falls back to the source tier.
         if read == ReferentRead::Affect {
-            if let Some(ids) = bound_event_referent(state, ability, filter) {
+            if let Some(ids) = bound_event_referent_for(state, ability, filter, event) {
                 return Some(ids.into_iter().map(TargetRef::Object).collect());
             }
         }
-        if let Some(target) = resolve_event_context_target(state, filter, ability.source_id) {
+        if let Some(target) =
+            resolve_event_context_target_for_event_or_state(state, filter, ability.source_id, event)
+        {
             return Some(vec![target]);
         }
     }
@@ -3823,15 +3976,18 @@ pub(crate) fn admit_inferred_source_referents(
     refs
 }
 
-/// CR 608.2h + CR 707.2: whether the untargeted anaphor `filter` infers exactly
-/// the ability's own source, so an information reader (a copy) can read the
-/// source's last known information instead of losing the referent.
+/// CR 608.2h + CR 707.2: whether the untargeted anaphor `filter`, resolving
+/// under trigger `event` and `batch`, infers exactly the ability's own source,
+/// so an information reader (a copy) can read the source's last known
+/// information instead of losing the referent.
 pub(crate) fn infers_own_source(
     state: &GameState,
     ability: &ResolvedAbility,
     filter: &TargetFilter,
+    event: Option<&GameEvent>,
+    batch: &[GameEvent],
 ) -> bool {
-    inferred_anaphor_referents(state, ability, filter, ReferentRead::Inform)
+    inferred_anaphor_referents_for(state, ability, filter, ReferentRead::Inform, event, batch)
         .is_some_and(|refs| refs == [TargetRef::Object(ability.source_id)])
 }
 
@@ -3890,6 +4046,16 @@ pub(crate) fn blocked_attacker_from_event(
     let mut attackers = assignments.iter().map(|(_, attacker)| *attacker);
     let first = attackers.next()?;
     attackers.all(|attacker| attacker == first).then_some(first)
+}
+
+/// CR 608.2d + CR 601.2c: the player who makes this ability's object choices:
+/// the printed chooser when there is one, otherwise the controller.
+pub(crate) fn target_choosing_player(state: &GameState, ability: &ResolvedAbility) -> PlayerId {
+    ability
+        .target_chooser
+        .as_ref()
+        .and_then(|chooser| resolve_effect_player_ref(state, ability, chooser))
+        .unwrap_or(ability.controller)
 }
 
 /// Resolve a player reference carried in an effect target slot.
@@ -4319,6 +4485,7 @@ pub(crate) fn extract_target_object_from_event(
         | GameEvent::ShortcutRepetition { .. }
         | GameEvent::DamagePrevented { .. }
         | GameEvent::SpellCountered { .. }
+        | GameEvent::EmblemCreated { .. }
         // CR 733.1: the undone cast names no trigger-event subject object.
         | GameEvent::SpellCastCancelled { .. }
         | GameEvent::CounterAdded { .. }
@@ -4546,6 +4713,34 @@ pub fn extract_player_from_event(
         // counter-placement trigger is the player who put the counters.
         GameEvent::CounterAdded { actor, .. } => Some(*actor),
         _ => None,
+    }
+}
+
+/// CR 603.2c: the distinct players named by `events`, in first-seen order.
+pub(crate) fn distinct_event_players<'a>(
+    state: &GameState,
+    events: impl IntoIterator<Item = &'a GameEvent>,
+) -> Vec<PlayerId> {
+    let mut seen = HashSet::new();
+    events
+        .into_iter()
+        .filter_map(|event| extract_player_from_event(event, state))
+        .filter(|player| seen.insert(*player))
+        .collect()
+}
+
+/// CR 603.2c + CR 608.2c: every player the triggering event names. A "one or
+/// more" trigger's event carries several occurrences, so "those players" are all
+/// of them. A `representative` that is not a member of `batch` was rebound on its
+/// own, so it alone answers; without one there is no triggering event.
+pub(crate) fn triggering_event_players(
+    state: &GameState,
+    representative: Option<&GameEvent>,
+    batch: &[GameEvent],
+) -> Vec<PlayerId> {
+    match representative {
+        Some(event) if batch.contains(event) => distinct_event_players(state, batch),
+        representative => distinct_event_players(state, representative),
     }
 }
 
@@ -4877,6 +5072,10 @@ fn add_zone_targets(
     targets: &mut Vec<TargetRef>,
 ) {
     for obj_id in object_ids {
+        // CR 601.2a + CR 601.2c: a spell being cast is on the stack, not in this zone, while its targets are chosen.
+        if crate::game::casting::is_spell_being_cast(state, obj_id) {
+            continue;
+        }
         if super::filter::matches_target_filter_for_zone(state, obj_id, zone, filter, target_ctx) {
             let obj = match state.objects.get(&obj_id) {
                 Some(o) => o,
@@ -5803,6 +6002,52 @@ pub(crate) fn resolve_tracked_set_sentinel(
 #[cfg(test)]
 mod tests {
 
+    /// CR 603.2c: a bound stack entry answers "those players" from its own event
+    /// batch, not from the resolving trigger's. An entry is bound while an effect
+    /// chooses new targets for it (CR 115.7d). No printed card reaches this with
+    /// several players; Breeches, Brazen Plunderer is the nearest.
+    #[test]
+    fn triggering_player_scope_reads_the_bound_stack_entrys_batch() {
+        let occurrence = |player: u8| GameEvent::CombatDamageDealtToPlayer {
+            player_id: PlayerId(player),
+            source_amounts: vec![(ObjectId(900), 2)],
+            total_damage: 2,
+            source_incarnations: vec![],
+        };
+        let mut state = GameState::new(crate::types::format::FormatConfig::commander(), 4, 42);
+        state.current_trigger_event = Some(occurrence(3));
+        state.current_trigger_events = vec![occurrence(3)];
+        let entry_events = [occurrence(1), occurrence(2)];
+        let named = |context: Option<StackTriggerContext<'_>>| -> Vec<u8> {
+            (0..4)
+                .filter(|&seat| {
+                    crate::game::effects::matches_player_scope_in_trigger_context(
+                        &state,
+                        PlayerId(seat),
+                        &crate::types::ability::PlayerFilter::TriggeringPlayer,
+                        PlayerId(0),
+                        ObjectId(1),
+                        context,
+                    )
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            named(Some(StackTriggerContext {
+                entry_id: ObjectId(1),
+                event: entry_events.first(),
+                events: &entry_events,
+            })),
+            [1, 2]
+        );
+        assert_eq!(
+            named(None),
+            [3],
+            "with no bound entry, the resolving trigger"
+        );
+    }
+
     fn counter_threshold_uses_entry_provenance(departure: bool) {
         use crate::game::scenario::{GameScenario, P0};
         use crate::types::ability::{Effect, ObjectScope, QuantityRef};
@@ -5833,8 +6078,10 @@ mod tests {
             } else {
                 GameEvent::PermanentTapped {
                     object_id: id,
+                    player: None,
                     caused_by: None,
                     incarnation: Some(state.objects[&id].incarnation),
+                    origin: None,
                 }
             }
         });
@@ -5968,13 +6215,25 @@ mod tests {
             },
             GameEvent::PermanentTapped {
                 object_id: named,
+                player: None,
                 caused_by: None,
                 incarnation: Some(3),
+                origin: None,
             },
             GameEvent::TurnedFaceUp {
                 object_id: named,
                 incarnation: Some(3),
                 zone: Some(Zone::Battlefield),
+            },
+            GameEvent::CreatureDestroyed {
+                object_id: named,
+                source_id: None,
+                incarnation: Some(3),
+            },
+            GameEvent::PermanentSacrificed {
+                object_id: named,
+                player_id: PlayerId(0),
+                incarnation: Some(3),
             },
             GameEvent::SpellCast {
                 card_id: CardId(7),
@@ -5986,6 +6245,7 @@ mod tests {
                 linked_exile: Vec::new(),
             },
             GameEvent::DamageDealt {
+                damage_batch_id: Default::default(),
                 source_id: named,
                 target: TargetRef::Player(PlayerId(1)),
                 amount: 1,
@@ -6278,8 +6538,10 @@ mod tests {
         // An event none of these functions has an object/amount arm for.
         let tapped = GameEvent::PermanentTapped {
             object_id: ObjectId(9),
+            player: None,
             caused_by: None,
             incarnation: None,
+            origin: None,
         };
 
         assert_eq!(extract_source_from_event(&milled), Some(ObjectId(7)));
@@ -6339,8 +6601,10 @@ mod tests {
         assert_eq!(
             resolve(&GameEvent::PermanentTapped {
                 object_id: ObjectId(9),
+                player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             }),
             None
         );
@@ -6719,6 +6983,7 @@ mod tests {
                 enclosing_discard_receipt: None,
                 parked_entrants: Vec::new(),
                 ability_source: None,
+                interrupted_draw: None,
             },
             ResidentDrainPolicy::Replace,
         );
@@ -6771,6 +7036,7 @@ mod tests {
                 enclosing_discard_receipt: None,
                 parked_entrants: Vec::new(),
                 ability_source: None,
+                interrupted_draw: None,
             },
             ResidentDrainPolicy::Replace,
         );
@@ -9125,6 +9391,7 @@ mod tests {
         // CR 603.7c: "that player" for DamageDone triggers refers to the damaged player.
         let state = GameState::new_two_player(42);
         let event = crate::types::events::GameEvent::DamageDealt {
+            damage_batch_id: Default::default(),
             source_id: ObjectId(10),
             target: TargetRef::Player(PlayerId(1)),
             amount: 3,
@@ -9150,6 +9417,7 @@ mod tests {
             crate::types::zones::Zone::Battlefield,
         );
         let event = crate::types::events::GameEvent::DamageDealt {
+            damage_batch_id: Default::default(),
             source_id: ObjectId(10),
             target: TargetRef::Object(creature_id),
             amount: 2,
@@ -12374,6 +12642,8 @@ mod counter_event_amount_tests {
             counter_type: CounterType::Generic("charge".to_string()),
             count,
             instruction_lead: None,
+            zone: None,
+            battlefield_incarnation: Default::default(),
         }
     }
 
@@ -12384,6 +12654,8 @@ mod counter_event_amount_tests {
             count,
             actor: PlayerId(0),
             instruction_lead: None,
+            zone: None,
+            battlefield_incarnation: Default::default(),
         }
     }
 
@@ -12399,6 +12671,7 @@ mod counter_event_amount_tests {
 
     fn damage_dealt(amount: u32) -> GameEvent {
         GameEvent::DamageDealt {
+            damage_batch_id: Default::default(),
             source_id: ObjectId(10),
             target: TargetRef::Player(PlayerId(1)),
             amount,
@@ -12417,9 +12690,12 @@ mod counter_event_amount_tests {
         let wide = [
             damage_dealt(W),
             GameEvent::DamagePrevented {
+                damage_batch_id: Default::default(),
                 source_id: ObjectId(10),
                 target: TargetRef::Player(PlayerId(1)),
                 amount: W,
+                hits: Default::default(),
+                is_combat: Default::default(),
             },
             added(W),
             removed(W),
@@ -12454,6 +12730,7 @@ mod counter_event_amount_tests {
 
         // CR 119.3: the amount of a life change is its magnitude.
         let life_changed = GameEvent::LifeChanged {
+            position: Default::default(),
             player_id: PlayerId(0),
             amount: i32::MIN,
             new_total: Default::default(),

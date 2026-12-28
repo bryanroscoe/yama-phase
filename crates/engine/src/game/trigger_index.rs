@@ -646,8 +646,8 @@ pub(crate) fn keys_from_event(event: &GameEvent, state: &GameState) -> Keys {
         }
         GameEvent::DamagePrevented { .. } => push(TriggerEventKey::DamagePrevented),
         GameEvent::SpellCountered { .. } => {}
-        // CR 733.1: no abilities trigger from an undone cast.
-        GameEvent::SpellCastCancelled { .. } => {}
+        // The emblem announcement has no trigger key. CR 733.1: no abilities trigger from an undone cast.
+        GameEvent::SpellCastCancelled { .. } | GameEvent::EmblemCreated { .. } => {}
         GameEvent::CounterAdded { .. } => push(TriggerEventKey::CounterAdded),
         // CR 714.2e: consumed only by
         // `FinalSagaChapterAbility { lifecycle: Resolved }` triggers, which live
@@ -1436,14 +1436,18 @@ mod tests {
             ),
             (
                 TriggerCause::EntersBattlefield {
-                    core_types: vec![],
+                    entrant_filter: crate::types::ability::TargetFilter::Typed(
+                        crate::types::ability::TypedFilter::permanent(),
+                    ),
                     entrant: crate::types::statics::CausingObject::Any,
                 },
                 CausedAbilitySource::CausingObject,
             ),
             (
                 TriggerCause::EntersBattlefield {
-                    core_types: vec![],
+                    entrant_filter: crate::types::ability::TargetFilter::Typed(
+                        crate::types::ability::TypedFilter::permanent(),
+                    ),
                     entrant: crate::types::statics::CausingObject::Any,
                 },
                 CausedAbilitySource::Any,
@@ -1505,9 +1509,12 @@ mod tests {
         let state = GameState::new_two_player(42);
         let event_keys = keys_from_event(
             &GameEvent::DamagePrevented {
+                damage_batch_id: Default::default(),
                 source_id: ObjectId(1),
                 target: crate::types::ability::TargetRef::Player(PlayerId(0)),
                 amount: 4,
+                hits: Default::default(),
+                is_combat: Default::default(),
             },
             &state,
         );

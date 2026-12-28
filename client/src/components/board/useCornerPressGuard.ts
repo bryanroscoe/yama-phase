@@ -11,9 +11,13 @@ const hidesWords = (animation: Animation) => {
 };
 
 /** True while the crossfade still shows the button's old words over it (or nothing yet, for a new button). */
-const wordsHidden = (button: HTMLElement) =>
+export const wordsHidden = (button: HTMLElement) =>
   [button, ...button.querySelectorAll<HTMLElement>("[data-corner-label]")]
     .some((el) => el.getAnimations?.().some(hidesWords) ?? false);
+
+/** A picture in the second half of its fade: the words under it are showing. */
+const pastHalf = (picture: HTMLElement) =>
+  picture.getAnimations?.().some((animation) => (animation.effect?.getComputedTiming().progress ?? 0) >= 0.5) ?? false;
 
 /** Whether a picture of an old label is still showing where the pointer went down: the press would land on words not yet shown. */
 const coveredByFading = (event: PointerEvent, button: HTMLElement | null) => {
@@ -27,7 +31,7 @@ const coveredByFading = (event: PointerEvent, button: HTMLElement | null) => {
     // A picture inside the offers list shows only where the list does.
     const host = picture.parentElement?.parentElement;
     // A picture of the very button under the pointer (only its look changes, as when an online game answers) hides no words.
-    return !sameAsButton(picture) && Number(getComputedStyle(picture).opacity) > 0 && within(picture.getBoundingClientRect())
+    return !sameAsButton(picture) && Number(getComputedStyle(picture).opacity) > 0 && !pastHalf(picture) && within(picture.getBoundingClientRect())
       && (!host || host === panel || within(host.getBoundingClientRect()));
   });
 };
@@ -37,16 +41,20 @@ const coveredByFading = (event: PointerEvent, button: HTMLElement | null) => {
  * pointer as the game moves on, so a click is dropped when:
  * - the button offered another action when the pointer went down than it does on release;
  * - the pointer went down in the first half of a crossfade on that button, while its old words still showed, or over a
- *   picture of an old button that is still fading out (the offer that slid into its place shows its own words already);
+ *   picture of an old button in the first half of its fade (the offer that slid into its place shows its own words already);
  * - it is the fast second click of a double click, and the first one landed on another action (End turn turns into
  *   Stop passing in the same place, and Attack with None into its confirmation: the second click would act on words
- *   the player had not read).
+ *   the player had not read). On a combat confirmation (`data-corner-confirmation`) only one click is spent this way: the
+ *   next one confirms, however fast, once the words show. Elsewhere the whole run of fast clicks is dropped, so clicking
+ *   End turn three times does not stop the passing.
  * Any other press acts at once: during the rest of the movement, and whenever no crossfade runs (the panel's first
  * buttons, a change of screen size, no animations). Actions are told apart by `data-corner-press`.
  */
 export function useCornerPressGuard() {
   const down = useRef<{ press: string | null; early: boolean } | null>(null);
   const clicked = useRef<string | null>(null);
+  /** Whether a confirmation has dropped a click since the last pointer click that acted. */
+  const spent = useRef(false);
 
   return {
     onPointerDownCapture: (event: PointerEvent) => {
@@ -55,8 +63,8 @@ export function useCornerPressGuard() {
     },
     onClickCapture: (event: MouseEvent) => {
       const button = buttonOf(event.target);
-      // A keyboard or scripted click has no pointer press behind it: only the combat confirmations opt in,
-      // and only while their words are still hidden.
+      // A keyboard or scripted click has no pointer press behind it: only the combat confirmations and
+      // End turn / Pass All opt in, and only while their words are still hidden.
       if (event.detail === 0) {
         if (!button?.hasAttribute("data-corner-guard-keys") || !wordsHidden(button)) return;
         event.preventDefault();
@@ -66,12 +74,15 @@ export function useCornerPressGuard() {
       const press = button?.dataset.cornerPress ?? null;
       const began = down.current, previous = clicked.current;
       down.current = null;
+      const confirmation = button?.hasAttribute("data-corner-confirmation") ?? false;
       const dropped = (began !== null && (began.early || began.press !== press))
-        || (event.detail > 1 && previous !== null && previous !== press);
+        || (event.detail > 1 && previous !== null && previous !== press && !(confirmation && spent.current));
       if (!dropped) {
         clicked.current = press;
+        spent.current = false;
         return;
       }
+      if (confirmation) spent.current = true;
       event.preventDefault();
       event.stopPropagation();
     },

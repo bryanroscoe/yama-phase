@@ -57,6 +57,55 @@ pub(crate) fn looked_at_controller_library_cards(
         .collect()
 }
 
+/// CR 400.7j + CR 608.2g: "the discarded card" names the public arrival
+/// of this discard. Both the offer and the cast must use that exact card.
+/// An empty binding bars fallback to another card from the chain.
+pub(super) fn bind_discarded_cast(
+    state: &GameState,
+    ability: &ResolvedAbility,
+) -> Option<Box<ResolvedAbility>> {
+    use crate::game::game_object::ObjectIncarnationRefExt;
+    use crate::types::identifiers::{ObjectIncarnationRef, TrackedSetId};
+
+    let Effect::CastFromZone {
+        target:
+            TargetFilter::TrackedSetFiltered {
+                id: TrackedSetId(0),
+                filter,
+                caused_by: Some(ThisWayCause::Discarded),
+            },
+        driver,
+        ..
+    } = &ability.effect
+    else {
+        return None;
+    };
+    if !driver.is_during_resolution()
+        || !is_free_immediate_cast(&ability.effect)
+        || **filter != TargetFilter::Any
+    {
+        return None;
+    }
+
+    // CR 400.2 + CR 400.7: even a revealed library is hidden. Check the
+    // successor of the hand departure so a later move invalidates the cast.
+    let card = super::settled_discard_departure(state).and_then(|record| {
+        let arrival = record.recorded_zone_change_successor()?;
+        let object = state.objects.get(&arrival.object_id)?;
+        (object.zone == record.to_zone
+            && !object.face_down
+            && ObjectIncarnationRef::from_object(object) == arrival)
+            .then_some(TargetRef::Object(arrival.object_id))
+    });
+    Some(super::rebound_ability(ability, |bound| {
+        *bound
+            .effect
+            .target_filter_mut()
+            .expect("CastFromZone filter") = TargetFilter::ParentTarget;
+        bound.set_unpinned_targets(card.into_iter().collect());
+    }))
+}
+
 /// CR 608.2c + CR 115.1: Bind a tracked-set cast anaphor ("you may cast the
 /// exiled cards this turn") from the published set ITSELF, not from
 /// `ability.targets`.
@@ -639,6 +688,7 @@ fn open_private_zone_cast_selection(
         enters_modified_if: None,
         duration: None,
         privacy_zones: None,
+        entry_withheld: None,
     });
     Ok(())
 }
@@ -693,8 +743,9 @@ fn private_zone_pick_stash(
 /// isolated clone of the projection's flushed baseline. Shared by every
 /// resolution-time pick so a card the caster could not cast is never offered.
 /// A required additional cost with no payable non-mana part cannot be paid, so
-/// the cast is impossible and the card is not offered; mana affordability is
-/// left to payment.
+/// the cast is impossible and the card is not offered; nor is one cast for an
+/// alternative cost, or for free, whose total mana can't be paid at the lowest X it
+/// allows (`spell_face_legality`). A printed mana cost is left to payment.
 fn resolution_cast_is_possible(
     projection: &crate::game::casting::ResolutionCastProjection,
     ability: &ResolvedAbility,
@@ -718,7 +769,8 @@ fn resolution_cast_is_possible(
 /// cast `card` right now, with the instruction's cap frozen as the cast will
 /// read it. Covers both free and paid (`FullCost`/`Alternative`) immediate
 /// casts; used by optional-effect feasibility probes and the paid single-card
-/// offer so an impossible cast is never offered.
+/// offer so an impossible cast is never offered. A free cast [`resolve`] makes now
+/// whatever the driver ([`free_cast_resolves_now`]) is judged as one made now.
 pub(crate) fn immediate_resolution_cast_is_possible(
     state: &GameState,
     ability: &ResolvedAbility,
@@ -726,8 +778,76 @@ pub(crate) fn immediate_resolution_cast_is_possible(
 ) -> bool {
     let mut stash = ability.clone();
     snapshot_cast_from_zone_constraint_into_effect(state, ability, &mut stash);
+    if free_cast_resolves_now(ability, state.objects.get(&card)) {
+        if let Effect::CastFromZone { driver, .. } = &mut stash.effect {
+            *driver = crate::types::ability::CastFromZoneDriver::DuringResolution;
+        }
+    }
     let projection = crate::game::casting::ResolutionCastProjection::new(state);
     resolution_cast_is_possible(&projection, &stash, card)
+}
+
+/// CR 608.2g: whether a free instruction bound to the single card `object` casts it (or,
+/// for a Play instruction, plays it) as the ability resolves: the `DuringResolution`
+/// driver, and any instruction with no duration for a card in a graveyard. The one
+/// routing authority of [`resolve`] and the optional-effect feasibility probe.
+fn free_cast_resolves_now(
+    ability: &ResolvedAbility,
+    object: Option<&crate::game::game_object::GameObject>,
+) -> bool {
+    let Effect::CastFromZone {
+        without_paying_mana_cost: true,
+        alt_ability_cost: None,
+        driver,
+        duration,
+        mode,
+        ..
+    } = &ability.effect
+    else {
+        return false;
+    };
+    let driver_free_cast = driver.is_during_resolution()
+        && !(mode.is_play()
+            && object.map(resolution_play_route)
+                == Some(ResolutionPlayRoute::LingeringFaceElection));
+    let immediate_graveyard_free_cast =
+        duration.is_none() && object.is_some_and(|object| object.zone == Zone::Graveyard);
+    driver_free_cast || immediate_graveyard_free_cast
+}
+
+/// CR 608.2d + CR 118.9d: whether `ability` would have its single bound `card` cast for
+/// free now, and that cast can't be made: no legal target, a prohibition, or a total cost
+/// (Sphere of Resistance) the player can't pay. The free casts [`resolve`] makes another
+/// way answer `false`: a window or a private pick filters its own cards, and a copy
+/// already on the stack isn't cast through a permission.
+pub(crate) fn single_free_cast_is_impossible(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    card: ObjectId,
+) -> bool {
+    let (Effect::CastFromZone { target, driver, .. }, Some(object)) =
+        (&ability.effect, state.objects.get(&card))
+    else {
+        return false;
+    };
+    let looked_at_pick = object.zone == Zone::Library && target.references_exiled_by_source();
+    free_cast_resolves_now(ability, Some(object))
+        && driver.window_bounds().is_none()
+        && cast_slot_group(ability).is_empty()
+        && !looked_at_pick
+        && !is_stack_spell_copy(state, card)
+        && !immediate_resolution_cast_is_possible(state, ability, card)
+}
+
+/// CR 310.12b + CR 608.2c: the card a self-referential instruction ("you may cast it")
+/// binds when it has no object target: the ability's source (Suspend, a defeated Siege).
+pub(crate) fn self_ref_card(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    target: &TargetFilter,
+) -> Option<ObjectId> {
+    (matches!(target, TargetFilter::SelfRef) && ability.self_ref_is_current(state))
+        .then_some(ability.source_id)
 }
 
 /// CR 607.2a + CR 608.2g: Offer one card of the source's linked exile for a
@@ -801,6 +921,7 @@ fn open_linked_exile_cast_selection(
         enters_modified_if: None,
         duration: None,
         privacy_zones: None,
+        entry_withheld: None,
     });
     Ok(())
 }
@@ -821,6 +942,8 @@ pub fn resolve(
     ability: &ResolvedAbility,
     events: &mut Vec<GameEvent>,
 ) -> Result<(), EffectError> {
+    let discarded = bind_discarded_cast(state, ability);
+    let ability = discarded.as_deref().unwrap_or(ability);
     let (
         target_filter,
         without_paying,
@@ -920,7 +1043,9 @@ pub fn resolve(
     // Mirrors the existing "No targets resolved — nothing to cast" exit below,
     // including its `EffectKind::CastFromZone` literal, so both no-op paths emit
     // the same event.
-    if ability.pinned_object_targets_all_stale(state) {
+    if (discarded.is_some() && target_ids.is_empty())
+        || ability.pinned_object_targets_all_stale(state)
+    {
         events.push(GameEvent::EffectResolved {
             kind: EffectKind::CastFromZone,
             source_id: ability.source_id,
@@ -1188,11 +1313,8 @@ pub fn resolve(
     // Siege defeat and Suspend self-cast triggers), fall back to the source
     // directly so the card can be cast during resolution rather than silently
     // staying in exile.
-    if target_ids.is_empty()
-        && matches!(target_filter, TargetFilter::SelfRef)
-        && ability.self_ref_is_current(state)
-    {
-        target_ids = vec![ability.source_id];
+    if target_ids.is_empty() {
+        target_ids.extend(self_ref_card(state, ability, target_filter));
     }
 
     if target_ids.is_empty() {
@@ -1321,11 +1443,6 @@ pub fn resolve(
         .filter(|_| mode.is_play())
         .and_then(|id| state.objects.get(&id))
         .map(resolution_play_route);
-    let driver_free_cast = driver.is_during_resolution()
-        && without_paying
-        && alt_ability_cost.is_none()
-        && single_card.is_some()
-        && play_route != Some(ResolutionPlayRoute::LingeringFaceElection);
 
     // CR 608.2g: A targeted immediate free-cast of a card in a graveyard must
     // be driven DURING resolution — the controller chooses whether to cast as
@@ -1345,15 +1462,10 @@ pub fn resolve(
     //
     // `play_route` is never `LingeringFaceElection` here: this gate requires the
     // Graveyard, which `resolution_play_route` excludes from that route by
-    // construction.
-    let immediate_graveyard_free_cast = without_paying
-        && alt_ability_cost.is_none()
-        && duration.is_none()
-        && target_ids.len() == 1
-        && state
-            .objects
-            .get(&target_ids[0])
-            .is_some_and(|obj| obj.zone == Zone::Graveyard);
+    // construction. Both gates (`driver_free_cast` and `immediate_graveyard_free_cast`)
+    // live in `free_cast_resolves_now`.
+    let free_cast_now =
+        single_card.is_some_and(|id| free_cast_resolves_now(ability, state.objects.get(&id)));
 
     // CR 608.2g + CR 609.4b: paid during-resolution cast of a CHOSEN target. The
     // caster pays the real printed cost as the granting ability resolves; the mana
@@ -1577,7 +1689,7 @@ pub fn resolve(
         );
     }
 
-    if driver_free_cast || immediate_graveyard_free_cast {
+    if free_cast_now {
         // CR 608.2g: both gates require `alt_ability_cost.is_none()`, so the
         // pre-targeted free-cast path never carries a borrowed keyword cost —
         // The Face of Boe (alt=Some) reaches the hand-pick path instead.
@@ -2306,7 +2418,7 @@ fn private_resolution_cast_request(
     let constraint = constraint.or_else(|| effective_cast_from_zone_constraint(ability));
     // A private pick stays a spell-only election (CR 601.2): the land face of a
     // picked spell//land card is out of this route's scope.
-    Some(resolution_cast_request_for_single_target(
+    let mut request = resolution_cast_request_for_single_target(
         state,
         ability,
         card,
@@ -2314,7 +2426,15 @@ fn private_resolution_cast_request(
         cast_transformed,
         cost,
         crate::types::ability::CardPlayMode::Cast,
-    ))
+    );
+    // CR 733.1 + CR 608.2c: a library pick whose cast is undone is part of "the
+    // rest", even when it was the only card looked at or revealed. A direct
+    // "cast that card" isn't a pick, and its card stays where it was.
+    if state.objects.get(&card)?.zone == Zone::Library {
+        request.cleanup.reject_action =
+            crate::types::ability::ResolutionMvRejectAction::BottomWithMisses;
+    }
+    Some(request)
 }
 
 /// CR 608.2h: Freeze the effective mana-value gate of a hand-pick `CastFromZone`
@@ -2616,19 +2736,62 @@ fn effective_cast_from_zone_constraint(
     })
 }
 
-/// CR 707.10 + CR 608.2g: A `CopySpell` that put a spell copy onto the stack
-/// (Isochron Scepter / Spellbinder) is not yet cast. A chained `CastFromZone {
-/// ParentTarget, DuringResolution }` completes that cast without moving zones.
+/// CR 707.12 + CR 608.2g: whether the card to cast is an uncast copy that already
+/// is on the stack. The copy of an exiled card (Isochron Scepter, Spellbinder) is
+/// created in exile and cast from there. Earlier versions put it onto the stack
+/// first, and a game saved between that copy and its cast finishes the cast here.
+/// So does a copy whose source the parser doesn't bind to an exiled card (Reversal
+/// of Fortune, Arcane Savant, Niv-Mizzet's Diary).
 fn is_stack_spell_copy(state: &GameState, object_id: ObjectId) -> bool {
     state.objects.get(&object_id).is_some_and(|obj| {
         obj.zone == Zone::Stack && state.stack.iter().any(|entry| entry.id == object_id)
     })
 }
 
-/// CR 707.10 + CR 118.9: Finish casting a spell copy that `CopySpell` already
-/// placed on the stack — emit `SpellCast`, open CR 707.10c retarget selection
-/// when needed, and do not route through `initiate_cast_during_resolution`
-/// (Stack is not a castable origin zone).
+/// CR 707.12 + CR 704.5e: an earlier version put the copy of an exiled card onto the stack
+/// before asking whether to cast it. In a game saved at that question, a declined copy was
+/// never cast, and ceases to exist. The question names the copy (Isochron Scepter), or was
+/// asked for "any number of the copies" without naming one (Arcane Bombardment, saved with
+/// `target: Any`); those copies are the ones of the cards exiled with the source. A copy of a spell (CR 707.10) comes from the stack, not from exile, and stays.
+pub(super) fn cease_declined_stack_copy(state: &mut GameState, ability: &ResolvedAbility) {
+    let Effect::CastFromZone {
+        target: target @ (TargetFilter::ParentTarget | TargetFilter::Any),
+        ..
+    } = &ability.effect
+    else {
+        return;
+    };
+    let linked: Vec<&str> =
+        crate::game::players::linked_exile_cards_for_source(state, ability.source_id)
+            .iter()
+            .filter_map(|link| state.objects.get(&link.exiled_id))
+            .map(|card| card.name.as_str())
+            .collect();
+    let copies_a_linked_card = |id: &ObjectId| {
+        matches!(target, TargetFilter::Any) && linked.contains(&state.objects[id].name.as_str())
+    };
+    let uncast = state.stack.iter().map(|entry| entry.id).filter(|id| {
+        state.objects.get(id).is_some_and(|object| {
+            object.zone == Zone::Stack
+                && object.controller == ability.controller
+                && object.cast_occurrence.is_none()
+                && object
+                    .copied_from_zone
+                    .is_some_and(|origin| origin.zone == Zone::Exile)
+        })
+    });
+    let declined: Vec<ObjectId> = uncast
+        .filter(|id| copies_a_linked_card(id) || ability.targets.contains(&TargetRef::Object(*id)))
+        .collect();
+    for copy in declined {
+        crate::game::effects::prepare::cleanup_failed_prepared_copy_cast(state, copy);
+    }
+}
+
+/// CR 707.12 + CR 118.9: Finish casting a copy that an earlier version already
+/// placed on the stack (see `is_stack_spell_copy`) — emit `SpellCast`, open the
+/// target selection when needed, and do not route through
+/// `initiate_cast_during_resolution` (Stack is not a castable origin zone).
 fn cast_stack_spell_copy_during_resolution(
     state: &mut GameState,
     ability: &ResolvedAbility,
@@ -2685,15 +2848,20 @@ fn cast_stack_spell_copy_during_resolution(
     // synthesis (notably multiple Ripple grants) after the event is recorded.
     crate::game::casting::snapshot_cast_spell_keywords(state, ability.controller, copy_id);
 
-    if crate::game::effects::prepare::open_copy_target_selection(
+    match crate::game::effects::prepare::open_copy_target_selection(
         state,
         copy_id,
         ability.controller,
         None,
-    )
-    .map_err(EffectError::InvalidParam)?
-    {
-        return Ok(());
+    ) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        // CR 601.2c + CR 704.5e: a copy whose targets can't be announced isn't cast, and
+        // ceases to exist.
+        Err(_) => {
+            crate::game::effects::prepare::cleanup_failed_prepared_copy_cast(state, copy_id);
+            return Ok(());
+        }
     }
     // CR 707.12 + CR 601.2i: with no target to announce, the copy is cast now;
     // otherwise it becomes cast when its announcement walk completes.
@@ -2806,8 +2974,9 @@ fn resolution_cast_request_for_single_target(
     play_mode: crate::types::ability::CardPlayMode,
 ) -> crate::game::casting::ResolutionCastRequest {
     // CR 702.62a's "if you don't, it remains exiled" disposition is `RemainExiled`
-    // for targeted single-card free casts. A library-peek pick instead bottoms
-    // its declined hit with all unchosen looked-at cards (CR 401.4).
+    // for targeted single-card free casts. A card with other looked-at cards
+    // instead goes to the bottom with them, and so does every library pick
+    // (`private_resolution_cast_request`).
     let exiled_misses = if state
         .objects
         .get(&card)
@@ -4877,7 +5046,7 @@ mod tests {
             obj.base_card_types = obj.card_types.clone();
             obj.mana_cost = MC::generic(7);
             obj.keywords.push(Keyword::Suspend {
-                count: 0,
+                count: crate::types::keywords::SuspendCount::Fixed(0),
                 cost: MC::zero(),
             });
             obj.base_keywords = obj.keywords.clone();
@@ -4929,45 +5098,31 @@ mod tests {
         );
     }
 
-    /// CR 707.10 + CR 608.2g (issue #4792): Isochron Scepter copies an imprinted
-    /// instant onto the stack, then a chained `CastFromZone { ParentTarget,
-    /// DuringResolution }` completes the free cast. The copy must not be routed
-    /// through `initiate_cast_during_resolution` — Stack is not a castable zone.
-    #[test]
-    fn stack_spell_copy_parent_target_casts_without_zone_move() {
+    /// The state of `state` in such a save: a card with "deals 2 damage to `target`" in exile, its
+    /// uncast copy on the stack, and the instruction that casts the copy.
+    fn exiled_card_with_a_copy_on_the_stack(
+        state: &mut GameState,
+        target: TargetFilter,
+    ) -> (ObjectId, ObjectId, ResolvedAbility) {
         use std::sync::Arc;
 
         use crate::game::effects::copy_spell;
         use crate::types::ability::{
             AbilityDefinition, AbilityKind, CopyRetargetPermission, QuantityExpr,
         };
-        use crate::types::game_state::{StackEntry, StackEntryKind};
 
-        let mut state = make_test_state();
         let scepter_id = ObjectId(5);
-        let target_creature = create_object(
-            &mut state,
-            CardId(99),
-            PlayerId(1),
-            "Grizzly Bears".to_string(),
-            Zone::Battlefield,
-        );
-        {
-            let obj = state.objects.get_mut(&target_creature).unwrap();
-            obj.card_types.core_types.push(CoreType::Creature);
-        }
-
         let imprint_spell = AbilityDefinition::new(
             AbilityKind::Spell,
             Effect::DealDamage {
                 amount: QuantityExpr::Fixed { value: 2 },
-                target: TargetFilter::Any,
+                target,
                 damage_source: None,
                 excess: None,
             },
         );
         let imprint_id = create_object(
-            &mut state,
+            state,
             CardId(1),
             PlayerId(0),
             "Shock".to_string(),
@@ -4992,8 +5147,7 @@ mod tests {
             scepter_id,
             PlayerId(0),
         );
-        let mut events = Vec::new();
-        copy_spell::resolve(&mut state, &copy_ability, &mut events).unwrap();
+        copy_spell::resolve(state, &copy_ability, &mut Vec::new()).unwrap();
         let copy_id = state.stack.back().expect("copy on stack").id;
         assert_eq!(state.objects[&copy_id].cast_occurrence, None);
         assert!(state.spells_cast_this_turn_by_player.is_empty());
@@ -5016,6 +5170,33 @@ mod tests {
             scepter_id,
             PlayerId(0),
         );
+        (imprint_id, copy_id, cast_ability)
+    }
+
+    /// CR 608.2g + CR 707.12 (issue #4792): a saved game from before Isochron Scepter made its
+    /// copy in exile can hold the copy on the stack, with its `CastFromZone { ParentTarget,
+    /// DuringResolution }` still to come. The cast completes there. The copy must not be routed
+    /// through `initiate_cast_during_resolution` — Stack is not a castable zone.
+    #[test]
+    fn stack_spell_copy_parent_target_casts_without_zone_move() {
+        use crate::types::game_state::{StackEntry, StackEntryKind};
+
+        let mut state = make_test_state();
+        let target_creature = create_object(
+            &mut state,
+            CardId(99),
+            PlayerId(1),
+            "Grizzly Bears".to_string(),
+            Zone::Battlefield,
+        );
+        {
+            let obj = state.objects.get_mut(&target_creature).unwrap();
+            obj.card_types.core_types.push(CoreType::Creature);
+        }
+
+        let (imprint_id, copy_id, cast_ability) =
+            exiled_card_with_a_copy_on_the_stack(&mut state, TargetFilter::Any);
+        let mut events = Vec::new();
         resolve(&mut state, &cast_ability, &mut events).unwrap();
 
         assert_eq!(
@@ -5090,6 +5271,84 @@ mod tests {
                 )
             }),
             "copy spell must remain on the stack after targeting"
+        );
+    }
+
+    /// CR 704.5e: in a game saved at "you may cast the copy", with the copy already on the stack,
+    /// a declined copy is not left there to resolve uncast. An older Arcane Bombardment asked with
+    /// `target: Any` and the default driver, and named no copy.
+    #[test]
+    fn declined_stack_spell_copy_ceases_to_exist() {
+        // The copy is named, or it is the copy of a card exiled with the source. A copy that
+        // another source made is neither, and stays.
+        for (names_the_copy, linked) in [(true, false), (false, true), (false, false)] {
+            let mut state = make_test_state();
+            let (imprint_id, copy_id, mut cast_ability) =
+                exiled_card_with_a_copy_on_the_stack(&mut state, TargetFilter::Any);
+            cast_ability.optional = true;
+            if !names_the_copy {
+                cast_ability.effect = serde_json::from_str(
+                    r#"{"type":"CastFromZone","target":{"type":"Any"},"without_paying_mana_cost":true,"mode":"Cast"}"#,
+                )
+                .expect("the older card data");
+                cast_ability.clear_targets();
+            }
+            if linked {
+                state.exile_links.push(crate::types::game_state::ExileLink {
+                    exiled_id: imprint_id,
+                    source_id: cast_ability.source_id,
+                    kind: crate::types::game_state::ExileLinkKind::TrackedBySource,
+                    supplier: None,
+                });
+            }
+            let mut events = Vec::new();
+            crate::game::effects::resolve_ability_chain(&mut state, &cast_ability, &mut events, 0)
+                .unwrap();
+            assert!(
+                matches!(state.waiting_for, WaitingFor::OptionalEffectChoice { .. }),
+                "{:?}",
+                state.waiting_for
+            );
+            assert_eq!(state.stack.back().map(|entry| entry.id), Some(copy_id));
+
+            apply_as_current(
+                &mut state,
+                GameAction::DecideOptionalEffect { accept: false },
+            )
+            .expect("decline to cast the copy");
+            let removed = names_the_copy || linked;
+            assert_eq!(state.stack.is_empty(), removed, "{:?}", state.stack);
+            assert_eq!(state.objects.contains_key(&copy_id), !removed);
+            assert_eq!(state.objects[&imprint_id].zone, Zone::Exile);
+        }
+    }
+
+    /// CR 601.2c + CR 608.2d + CR 704.5e: such a copy without a legal target can't be cast, so an
+    /// optional cast is not offered. A cast that was already offered in the saved game takes the
+    /// copy off the stack instead of leaving it to resolve uncast.
+    #[test]
+    fn stack_spell_copy_without_a_legal_target_ceases_to_exist() {
+        let mut state = make_test_state();
+        let (imprint_id, copy_id, cast_ability) = exiled_card_with_a_copy_on_the_stack(
+            &mut state,
+            TargetFilter::Typed(TypedFilter::creature()),
+        );
+        assert!(crate::game::effects::optional_instruction_is_infeasible(
+            &state,
+            &cast_ability,
+            None
+        ));
+        let mut events = Vec::new();
+        resolve(&mut state, &cast_ability, &mut events).unwrap();
+
+        assert!(state.stack.is_empty(), "{:?}", state.stack);
+        assert!(!state.objects.contains_key(&copy_id));
+        assert_eq!(state.objects[&imprint_id].zone, Zone::Exile);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, GameEvent::SpellCast { .. })),
+            "{events:?}"
         );
     }
 
@@ -5755,7 +6014,7 @@ mod tests {
             obj.base_card_types = obj.card_types.clone();
             obj.mana_cost = MC::generic(5);
             obj.keywords.push(Keyword::Suspend {
-                count: 4,
+                count: crate::types::keywords::SuspendCount::Fixed(4),
                 cost: suspend_cost.clone(),
             });
             obj.base_keywords = obj.keywords.clone();
@@ -5783,7 +6042,7 @@ mod tests {
                         .properties(vec![
                             FilterProp::WithKeyword {
                                 value: Keyword::Suspend {
-                                    count: 0,
+                                    count: crate::types::keywords::SuspendCount::Fixed(0),
                                     cost: MC::zero(),
                                 },
                             },

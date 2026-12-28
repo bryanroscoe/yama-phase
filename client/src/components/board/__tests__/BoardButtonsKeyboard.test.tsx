@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { forgetPassPresses } from "../../../game/passPressState.ts";
 import type { GameAction, GameObject } from "../../../adapter/types.ts";
 import { useKeyboardShortcuts } from "../../../hooks/useKeyboardShortcuts.ts";
 import { useGameStore } from "../../../stores/gameStore.ts";
@@ -22,7 +23,6 @@ import { getGroupRenderMode } from "../groupRenderMode.ts";
 import { GroupedPermanentDisplay } from "../GroupedPermanent.tsx";
 
 const dispatchActionMock = vi.hoisted(() => vi.fn<(action: GameAction) => Promise<void>>());
-const legacyDispatchMock = vi.hoisted(() => vi.fn());
 vi.mock("../../../game/dispatch.ts", () => ({ dispatchAction: dispatchActionMock }));
 vi.mock("../../../adapter/wasm-adapter", () => ({
   getSharedAdapter: () => ({ query: () => new Promise(() => {}) }),
@@ -119,7 +119,6 @@ function seedPriorityState(objects: GameObject[]) {
       gameState,
       waitingFor,
       gameMode: "ai",
-      dispatch: legacyDispatchMock,
       legalActions: [],
       stateHistory: [],
     });
@@ -233,11 +232,11 @@ describe("real board buttons own Enter and Space reached with the keyboard", () 
       removeListener: vi.fn(),
       dispatchEvent: vi.fn(),
     })) as unknown as typeof window.matchMedia;
-    legacyDispatchMock.mockReset().mockResolvedValue([]);
     dispatchActionMock.mockReset().mockResolvedValue(undefined);
   });
 
   afterEach(() => {
+    forgetPassPresses();
     cleanup();
     restoreEnvironment();
     vi.restoreAllMocks();
@@ -258,7 +257,6 @@ describe("real board buttons own Enter and Space reached with the keyboard", () 
 
       expect(await screen.findByRole("dialog", { name: /lands/i })).toBeInTheDocument();
       expect(dispatchActionMock).not.toHaveBeenCalled();
-      expect(legacyDispatchMock).not.toHaveBeenCalled();
     },
   );
 
@@ -277,7 +275,6 @@ describe("real board buttons own Enter and Space reached with the keyboard", () 
       expect(screen.getByRole("button", { name: "Collapse Saproling group" })).toBeInTheDocument();
       expect(container.querySelectorAll("[data-object-id]")).toHaveLength(5);
       expect(dispatchActionMock).not.toHaveBeenCalled();
-      expect(legacyDispatchMock).not.toHaveBeenCalled();
     },
   );
 
@@ -299,7 +296,6 @@ describe("real board buttons own Enter and Space reached with the keyboard", () 
 
       expect(screen.queryByRole("dialog", { name: /lands/i })).not.toBeInTheDocument();
       expect(dispatchActionMock).not.toHaveBeenCalled();
-      expect(legacyDispatchMock).not.toHaveBeenCalled();
     },
   );
 
@@ -318,7 +314,6 @@ describe("real board buttons own Enter and Space reached with the keyboard", () 
 
     expect(repeatAllowed).toBe(false);
     expect(dispatchActionMock).not.toHaveBeenCalled();
-    expect(legacyDispatchMock).not.toHaveBeenCalled();
   });
 
   it("passes priority on Space after a mouse click opens and closes the real drawer", async () => {
@@ -343,7 +338,6 @@ describe("real board buttons own Enter and Space reached with the keyboard", () 
     await user.keyboard(" ");
 
     expect(dispatchActionMock).toHaveBeenCalledWith({ type: "PassPriority" });
-    expect(legacyDispatchMock).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog", { name: /lands/i })).not.toBeInTheDocument();
   });
 
@@ -370,7 +364,6 @@ describe("real board buttons own Enter and Space reached with the keyboard", () 
     await user.keyboard(" ");
 
     expect(dispatchActionMock).toHaveBeenCalledWith({ type: "PassPriority" });
-    expect(legacyDispatchMock).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Collapse Saproling group" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Expand Saproling group" })).toBeInTheDocument();
   });

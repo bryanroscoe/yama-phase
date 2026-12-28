@@ -478,6 +478,15 @@
       "coreVisuals": "Retro della carta e simboli di mana",
       "nativeEngine": "Motore nativo"
     },
+    "nativeEngineFailures": {
+      "download": "Il download non è terminato. Controlla la connessione e ripeti la preparazione.",
+      "manifest": "Nessun server trovato per questa versione, oppure non è stato possibile leggerne le informazioni.",
+      "verification": "Non è stato possibile verificare i file del server, che non sono stati usati.",
+      "storage": "Impossibile salvare i file. Controlla lo spazio libero e i permessi.",
+      "spawn": "Impossibile avviare il server locale.",
+      "health": "Il server locale non ha risposto oppure è ancora in esecuzione un'altra versione. Riavvia l'app e ripeti la preparazione.",
+      "other": "Impossibile preparare il motore nativo."
+    },
     "capabilityStates": {
       "ready": "Pronto",
       "not-ready": "Non pronto",
@@ -520,6 +529,12 @@
     "modelId": "ID del modello",
     "customModel": "Personalizzato…",
     "modelPlaceholder": "ID del modello (es. gpt-5, claude-sonnet-5)",
+    "maxOutputTokens": {
+      "label": "Numero massimo di token in uscita",
+      "defaultHint": "Lascia il campo vuoto per usare il valore predefinito ({{limit}}).",
+      "hint": "Il ragionamento consuma token. Se il limite è troppo basso, il modello può esaurirli prima di rispondere e subentra l’IA interna. Un limite più alto aiuta i modelli che ragionano a lungo, ma le risposte possono richiedere più tempo, costare di più e superare il tempo massimo di attesa. Prova con 8192. Ti consigliamo di non superare 16000.",
+      "invalid": "Inserisci un numero intero da 1 a {{max}} o lascia il campo vuoto."
+    },
     "endpoint": "Endpoint",
     "endpointPlaceholder": "https://il-tuo-server/v1",
     "jevEndpointPlaceholder": "Per impostazione predefinita, il tuo server multigiocatore",

@@ -797,10 +797,8 @@ where
         // objects the resolver finds by printed identity — they need no registry
         // seeding, and neither field is a nested ability/effect carrier.
         Effect::Meld { .. } => {}
-        // A spellbook draft conjures the chosen card, but the list lives on the
-        // card face (`metadata.spellbook`), not in the effect — the registry
-        // seed collects it directly from the face (see
-        // `collect_conjure_names_from_face`), so nothing to gather here.
+        // A spellbook draft conjures the chosen card; its list holds card names,
+        // not a nested ability or effect.
         Effect::DraftFromSpellbook { .. } => {}
         Effect::TurnFaceUp { .. } => {}
         Effect::TurnFaceDown { .. } => {}
@@ -953,7 +951,7 @@ where
         }
         // BOUNDARY CARRIER (CR 114.1): an emblem is a distinct object in the
         // command zone; its abilities are the emblem's, not this ability's.
-        Effect::CreateEmblem { statics, triggers } => {
+        Effect::CreateEmblem { statics, triggers, .. } => {
             if scope.resolution == ResolutionScope::IncludeRegisteredLater {
                 for static_def in statics {
                     visit_static_scoped(static_def, scope, visit)?;
@@ -1705,6 +1703,7 @@ pub(crate) fn static_condition(condition: &$($mut_)? StaticCondition, v: &mut im
         | StaticCondition::SourceIsEnchanted
         | StaticCondition::SourceIsMonstrous
         | StaticCondition::SourceIsHarnessed
+        | StaticCondition::SourceIsSolved
         | StaticCondition::SourceAttachedToCreature
         | StaticCondition::RecipientAttackingOwnerTarget { .. }
         | StaticCondition::SourceIsPaired
@@ -2392,6 +2391,7 @@ mod tests {
 
     fn unless_pay(color: ManaColor) -> UnlessPayModifier {
         UnlessPayModifier {
+            kind: Default::default(),
             cost: mana_cost(color),
             payer: TargetFilter::Controller,
         }

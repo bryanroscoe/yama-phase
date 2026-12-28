@@ -2,6 +2,8 @@ import { useCallback, useLayoutEffect, useState, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 
+import { useGameDispatch } from "../../hooks/useGameDispatch.ts";
+import { useOwnSeat } from "../../hooks/useOwnSeat.ts";
 import { useCanActForWaitingState, usePerspectivePlayerId } from "../../hooks/usePlayerId.ts";
 import { usePlayerDesignations } from "../../hooks/usePlayerDesignations.ts";
 import { useSeatColor } from "../../hooks/useSeatColor.ts";
@@ -114,6 +116,7 @@ function useMovableNode(target: HTMLElement | null | undefined) {
 export function PlayerHud({ ref, sideControlsHost, railMaxScale = Infinity }: PlayerHudProps) {
   const { t } = useTranslation("game");
   const playerId = usePerspectivePlayerId();
+  const ownSeat = useOwnSeat();
   // CR 805.4a: the engine's turn owner, resolved by the one display model, so a
   // teammate's shared turn marks this plate and an ownerless turn marks none.
   const stateDisplay = useStateDisplay();
@@ -135,7 +138,7 @@ export function PlayerHud({ ref, sideControlsHost, railMaxScale = Infinity }: Pl
   const showMatchScore = useGameStore((s) => s.gameState?.match_config?.match_type === "Bo3");
   const stormCount = useGameStore((s) => s.gameState?.derived?.storm_count ?? 0);
   const waitingFor = useGameStore((s) => s.waitingFor);
-  const dispatch = useGameStore((s) => s.dispatch);
+  const dispatch = useGameDispatch();
   const isMobile = useIsMobile();
   // The query the stacked row's CSS reads (`lg:flex`), so its tick shows only where the row does.
   const stackedRowShown = useMediaQuery("(width >= 64rem)");
@@ -180,7 +183,11 @@ export function PlayerHud({ ref, sideControlsHost, railMaxScale = Infinity }: Pl
   );
   const savedRailScale = usePreferencesStore((s) => s.flexLayout.scales?.actionRail ?? 1);
   const railScale = Math.min(savedRailScale, railMaxScale);
-  const label = getPlayerDisplayName(playerId, playerId);
+  // A watcher names the seat they are looking at; a seated viewer's plate is always
+  // "You", even while they pilot another seat's turn.
+  const label = ownSeat === undefined
+    ? getPlayerDisplayName(playerId, undefined, "seat")
+    : getPlayerDisplayName(playerId, playerId);
   const targetClick = isValidTarget ? handleTargetClick : undefined;
   // The turn-owner line is the only part of the bar that can be empty before a
   // game state exists; the bar itself never mounts then (PlayerArea gates it).

@@ -466,6 +466,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
         | QuantityRef::TargetZoneCardCount { .. }
         | QuantityRef::Devotion { .. }
         | QuantityRef::CardsExiledBySource { .. }
+        | QuantityRef::CrewHistoryCount { .. }
         | QuantityRef::DeployedBossCount
         | QuantityRef::ExiledCardPower { .. }
         | QuantityRef::BasicLandTypeCount { .. }
@@ -493,6 +494,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
         | QuantityRef::CommanderCastFromCommandZoneCount
         | QuantityRef::CommanderManaValue { .. }
         | QuantityRef::DieResultCount { .. }
+        | QuantityRef::CoinFlipCount { .. }
         | QuantityRef::VoteCount { .. } => false,
     }
 }
@@ -762,9 +764,11 @@ pub fn resolve(
                     // exception: the three lapse prunes (control swap, source
                     // leave-play, host leave-play) remove this def on every
                     // CR 611.2b lapse, so base never accumulates a stale runtime
-                    // rider. printed_cards.rs is the only intrinsic base-write
-                    // precedent, and this is the only additive-runtime base push in
-                    // the tree, so the exception is documented here.
+                    // rider. This is the only place that installs a runtime entry in
+                    // base; the load refresh
+                    // (`printed_cards::restore_runtime_base_replacements`) puts the
+                    // same entries back after it rewrites base. The exception is
+                    // documented here.
                     //
                     // Everything that is NOT one of these base-resident classes goes
                     // through `GameObject::install_resolution_replacement` instead
@@ -782,8 +786,9 @@ pub fn resolve(
                     // `UntilHostLeavesPlay`) is the same class: it must survive
                     // every CR 613.1 reseed so the redirect still fires after the
                     // returned permanent gains/loses characteristics, and its
-                    // base+live copies are pruned together the instant the host
-                    // leaves the battlefield (`prune_controller_controls_source_on_leave`,
+                    // base+live copies, and one in the stored face, are pruned together
+                    // the instant the host leaves the battlefield
+                    // (`prune_controller_controls_source_on_leave`,
                     // CR 400.7) so it never revives on a same-ObjectId re-entry.
                     //
                     // Acknowledged out-of-scope edges (NOT fixed here): (1) Cleave
@@ -794,14 +799,9 @@ pub fn resolve(
                     // base+live replacement defs, CR 708.2a) would end the lock
                     // early — an under-prune, strictly safer than a revival; rare
                     // corner, out of scope.
-                    let host_lifetime =
-                        crate::game::printed_cards::is_runtime_host_lifetime_replacement(
+                    let install_to_base =
+                        crate::game::printed_cards::is_runtime_base_resident_replacement(
                             &replacement,
-                        );
-                    let install_to_base = host_lifetime
-                        || matches!(
-                            replacement.condition,
-                            Some(ReplacementCondition::ControllerControlsSource { .. })
                         );
                     if let Some(obj) = state.objects.get_mut(&obj_id) {
                         if install_to_base {
@@ -810,6 +810,9 @@ pub fn resolve(
                             // live by every CR 613.1 pass. They must NOT be stamped
                             // `Resolution`: that would place them in base AND in the
                             // carried set, and apply them twice.
+                            // CR 400.7: the effect belongs to this object, not to a later
+                            // one under the same id; a load reads this.
+                            replacement.target_recipient_incarnation = Some(obj.incarnation);
                             std::sync::Arc::make_mut(&mut obj.base_replacement_definitions)
                                 .push(replacement.clone());
                             obj.replacement_definitions.push(replacement);
@@ -1736,6 +1739,7 @@ mod tests {
     fn legacy_damage_replacement_binds_to_triggering_player() {
         let mut state = GameState::new_two_player(42);
         state.current_trigger_event = Some(GameEvent::DamageDealt {
+            damage_batch_id: Default::default(),
             source_id: ObjectId(7),
             target: TargetRef::Player(PlayerId(1)),
             amount: 3,
@@ -1807,6 +1811,7 @@ mod tests {
         let mut state = GameState::new_two_player(42);
         state.active_player = PlayerId(0);
         state.current_trigger_event = Some(GameEvent::DamageDealt {
+            damage_batch_id: Default::default(),
             source_id: ObjectId(7),
             target: TargetRef::Player(PlayerId(1)),
             amount: 3,
@@ -2081,6 +2086,7 @@ mod tests {
             source_id: ObjectId(50),
             controller: PlayerId(1),
             attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
+            copied_face: None,
         };
         let proposed = ProposedEvent::CreateToken {
             redirected_to: None,
@@ -2182,6 +2188,7 @@ mod tests {
             source_id: ObjectId(70),
             controller: PlayerId(1),
             attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
+            copied_face: None,
         };
         let proposed = ProposedEvent::CreateToken {
             redirected_to: None,
@@ -2278,6 +2285,7 @@ mod tests {
             source_id: ObjectId(60),
             controller: PlayerId(0),
             attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
+            copied_face: None,
         };
         let proposed = ProposedEvent::CreateToken {
             redirected_to: None,
@@ -2576,5 +2584,20 @@ mod tests {
             entry_counters(&mut state, entering),
             vec![(CounterType::Plus1Plus1, 3)]
         );
+    }
+
+    /// CR 608.2h: a source's crew ledger is fixed at install, unlike the entering spell's payment facts.
+    #[test]
+    fn crew_history_count_is_fixed_at_install_not_deferred_to_entry() {
+        use crate::types::ability::CrewRelation;
+
+        assert!(entry_counter_reference_is_deferred(
+            &QuantityRef::KickerCount
+        ));
+        assert!(!entry_counter_reference_is_deferred(
+            &QuantityRef::CrewHistoryCount {
+                relation: CrewRelation::CrewedSource,
+            }
+        ));
     }
 }

@@ -5,18 +5,20 @@ use serde::ser::{Impossible, SerializeMap, SerializeStruct};
 use serde::{Serialize, Serializer};
 
 use crate::types::ability::{
-    AbilityCost, AdditionalCost, BeholdCostAction, TapCreaturesSelectionMode, TargetFilter,
+    AbilityCost, AbilityUseTally, ActivationRestriction, AdditionalCost, BeholdCostAction,
+    TapCreaturesSelectionMode, TargetFilter,
 };
 use crate::types::actions::GameAction;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
-    ActivationReversal, CastTimingRoute, CollectEvidenceResume, GameState, PendingCast,
-    PendingCastStage, PendingManaAbility, PersistedRestoreError, PlayerDeckPool, SpellCastReversal,
-    SpellCastUndo, WaitingFor,
+    ActivationReversal, CastOfferKind, CastTimingRoute, CastingVariant, CollectEvidenceResume,
+    GameState, PendingCast, PendingCastStage, PendingManaAbility, PersistedRestoreError,
+    PlayerDeckPool, SpellCastReversal, SpellCastUndo, WaitingFor,
 };
 use crate::types::identifiers::ObjectId;
 use crate::types::mana::ManaCost;
 use crate::types::player::PlayerId;
+use crate::types::resolved_commands::{ResolvedPromptTransition, ResolvedRulesCommand};
 use crate::types::zones::{ExileCostSourceZone, Zone};
 
 use super::engine::EngineError;
@@ -167,6 +169,7 @@ impl CastUndoAction {
             | GameAction::SetMayTriggerAutoChoice { .. }
             | GameAction::UnAction { .. }
             | GameAction::SetTriggerOrderTemplate { .. }
+            | GameAction::SetLoopRecordingKey { .. }
             | GameAction::AssignCombatDamage { .. }
             | GameAction::AssignBlockerDamage { .. }
             | GameAction::DistributeAmong { .. }
@@ -550,6 +553,12 @@ pub(super) fn restore_sparse_cast_fields(
     // Otherwise the refresh would take a fresh snapshot for an effect that
     // started long before the canceled cast.
     crate::game::effects::attach::migrate_legacy_protection_start_snapshots(&mut restored);
+    restored.settle_marks_of_an_older_save();
+    // A cancelled cast can restore parked work. Keep the live allocator so
+    // already published damage reports cannot acquire a second meaning.
+    restored
+        .resolution_stack
+        .restore_last_damage_batch_id(state.resolution_stack.last_damage_batch_id());
     state.restore_cast_fields(restored, &changed);
     // Restored members are decoded content, whose first derivation records no settle point.
     state.layers_dirty.mark_restored();
@@ -1152,6 +1161,14 @@ fn storage_shared_members(before: &GameState, after: &GameState) -> BTreeSet<&'s
                 .resolved_rules_journal
                 .shares_storage_with(&after.resolved_rules_journal),
         ),
+        (
+            "damage_tally",
+            match (before.damage_tally.get(), after.damage_tally.get()) {
+                (Some(before), Some(after)) => std::sync::Arc::ptr_eq(before, after),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            },
+        ),
     ])
     .filter_map(|(key, shared)| shared.then_some(key))
     .collect()
@@ -1653,6 +1670,126 @@ fn invalid_cast_undo_rules(error: serde_json::Error) -> EngineError {
     EngineError::InvalidAction(format!("Invalid cast undo object rules: {error}"))
 }
 
+/// CR 733.1: whether `after` is the game `before` was, apart from what a cancelled
+/// activation leaves behind (the allocators and the journal), the identity of floating mana
+/// (a land untapped and tapped again adds the same mana) and the activation counts nothing
+/// reads, the order of a hand, and each
+/// seat's settings for passing priority. No cost or mana ability depends on those. A board
+/// that can't be compared counts as changed.
+pub(super) fn boards_differ_only_in_records(before: &GameState, after: &GameState) -> bool {
+    let mut members = CastUndoMembers::changed(before, after, &[]);
+    members.shared.insert(JOURNAL_KEY);
+    if activation_counts_read_alike(before, after) {
+        members.shared.extend([
+            "activated_abilities_this_turn",
+            "activated_abilities_this_game",
+        ]);
+    }
+    cast_undo_edits(before, after, &[], |side| {
+        cast_undo_projected_value(side, &members, CastUndoForm::Exact)
+    })
+    .is_ok_and(|edits| edits.iter().all(is_record_edit))
+}
+
+/// CR 602.5b: whether the two boards count activations alike, except of abilities whose
+/// count nothing reads. Taking back a land's tap for mana leaves its count in place.
+fn activation_counts_read_alike(before: &GameState, after: &GameState) -> bool {
+    [
+        (
+            &before.activated_abilities_this_turn,
+            &after.activated_abilities_this_turn,
+        ),
+        (
+            &before.activated_abilities_this_game,
+            &after.activated_abilities_this_game,
+        ),
+    ]
+    .into_iter()
+    .all(|(before, after_counts)| {
+        before
+            .keys()
+            .chain(after_counts.keys())
+            .filter(|key| before.get(key) != after_counts.get(key))
+            .all(|key| activation_count_is_unread(after, key))
+    })
+}
+
+/// CR 602.5b: whether `key` counts a mana ability that neither limits how often it can be
+/// activated nor reads how often it was.
+fn activation_count_is_unread(
+    state: &GameState,
+    key: &crate::types::game_state::AbilityUsageKey,
+) -> bool {
+    let Some(source) = state.objects.get(&key.source) else {
+        return false;
+    };
+    (0..source.abilities.len())
+        .filter_map(|index| casting::activation_ability_definition(state, key.source, index))
+        .find(|ability| restrictions::ability_usage_key_for_definition(key.source, ability) == *key)
+        .is_some_and(|ability| {
+            mana_abilities::is_mana_ability(&ability)
+                && !ability.reads_ability_use_count(AbilityUseTally::Activated)
+                && !ability
+                    .activation_restrictions
+                    .iter()
+                    .any(limits_activation_count)
+        })
+}
+
+/// CR 602.5b: whether `restriction` compares a number of activations.
+fn limits_activation_count(restriction: &ActivationRestriction) -> bool {
+    match restriction {
+        ActivationRestriction::OnlyOnceEachTurn
+        | ActivationRestriction::OnlyOnce
+        | ActivationRestriction::MaxTimesEachTurn { .. } => true,
+        ActivationRestriction::AsSorcery
+        | ActivationRestriction::AsInstant
+        | ActivationRestriction::DuringYourTurn
+        | ActivationRestriction::DuringYourUpkeep
+        | ActivationRestriction::DuringCombat
+        | ActivationRestriction::BeforeAttackersDeclared
+        | ActivationRestriction::BeforeCombatDamage
+        | ActivationRestriction::RequiresCondition { .. }
+        | ActivationRestriction::IsSolved
+        | ActivationRestriction::SourceIsHarnessed
+        | ActivationRestriction::ClassLevelIs { .. }
+        | ActivationRestriction::LevelCounterRange { .. }
+        | ActivationRestriction::CounterThreshold { .. }
+        | ActivationRestriction::MatchesCardCastTiming => false,
+    }
+}
+
+fn is_record_edit(edit: &SpellCastUndo) -> bool {
+    match edit {
+        SpellCastUndo::Hand { removed, added, .. } => removed.is_empty() && added.is_empty(),
+        SpellCastUndo::Value { path, .. } | SpellCastUndo::Splice { path, .. } => {
+            is_mana_identity(path)
+                || path.first().is_some_and(|member| {
+                    [
+                        "cancelled_casts",
+                        "active_interaction_slots",
+                        "auto_pass",
+                        "phase_stops",
+                        "priority_passing_modes",
+                        "priority_passing_returns",
+                        "priority_passing_interrupted",
+                    ]
+                    .contains(&member.as_str())
+                })
+        }
+    }
+}
+
+/// Whether `path` names the id of one unit in a player's mana pool. Two units that differ
+/// only in it are equal (`ManaUnit`).
+fn is_mana_identity(path: &[String]) -> bool {
+    matches!(
+        path,
+        [players, _, pool, mana, _, id]
+            if players == "players" && pool == "mana_pool" && mana == "mana" && id == "pip_id"
+    )
+}
+
 fn cast_undo_preserves(field: &str) -> bool {
     [
         "state_revision",
@@ -1924,10 +2061,10 @@ pub(super) fn cancel_pending_cast(
     // note covers only that incomplete-casting rollback fact.
     //
     // Capture and consume the exact resolution-owned grant before generic
-    // rollback removes the placeholder stack entry.  A normal pending cast
-    // has no such cleanup and retains the historical Priority result; a
-    // resolution cast must instead dispose of its offered card/misses and
-    // resume the parked parent exactly once.
+    // rollback removes the placeholder stack entry.  A resolution cast must
+    // dispose of its offered card/misses and resume the parked parent exactly
+    // once.  No other cast has such a cleanup: a madness or miracle cast
+    // returns to its offer, and the rest return to Priority.
     // CR 733.1: return the announcement carrier from action-local custody
     // before replaying its inverse. No events of the undone input are staged.
     super::announcement_triggers::end_action(state, &[]);
@@ -1944,6 +2081,8 @@ pub(super) fn cancel_pending_cast(
     let parent = resolution_cleanup
         .as_ref()
         .and_then(|_| state.resolving_stack_entry.as_ref().map(|entry| entry.id));
+    // Read before the restore, which can rewind the journal.
+    let offer = originating_cast_offer(state, pending_cast);
     restore_spell_cast_before_cancel(state, player, pending_cast, parent)?;
     // CR 733.1: retain the pending owner's shape until inverse edits have
     // restored it, then retire that owner together with the announcement.
@@ -1963,7 +2102,45 @@ pub(super) fn cancel_pending_cast(
             events,
         );
     }
-    Ok(WaitingFor::Priority { player })
+    Ok(offer.unwrap_or(WaitingFor::Priority { player }))
+}
+
+/// CR 733.1 + CR 733.2: the "may cast" offer a madness or miracle cast was made from
+/// (CR 702.35a, CR 702.94a). Reversing the cast returns its caster there, to redo it in a legal
+/// way or decline. The journal holds the offer as it was shown, latched cost included, and keeps
+/// it while the cast is live (`GameState::retire_repetition_journal`).
+///
+/// `None` for every other cast. The variant tells them apart: an offer declined earlier this turn
+/// is still in the journal when its card is cast another way.
+fn originating_cast_offer(state: &GameState, pending: &PendingCast) -> Option<WaitingFor> {
+    if !matches!(
+        pending.casting_variant,
+        CastingVariant::Madness | CastingVariant::Miracle
+    ) {
+        return None;
+    }
+    state
+        .resolved_rules_journal
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|entry| {
+            let Some(ResolvedRulesCommand::PromptTransition(command)) = &entry.command else {
+                return None;
+            };
+            let ResolvedPromptTransition::Prompt { expected_old, .. } = &command.transition else {
+                return None;
+            };
+            matches!(
+                expected_old,
+                WaitingFor::CastOffer {
+                    kind: CastOfferKind::Madness { object_id, .. }
+                        | CastOfferKind::Miracle { object_id, .. },
+                    ..
+                } if *object_id == pending.object_id
+            )
+            .then(|| expected_old.clone())
+        })
 }
 
 /// CR 601.2a–d + CR 601.6: gives a pending cast that an old save recorded only as cast "as
@@ -2518,7 +2695,7 @@ pub(super) fn handle_exile_for_cost(
     count: usize,
     legal_cards: &[ObjectId],
     chosen: &[ObjectId],
-    paid_cost: Option<&AbilityCost>,
+    paid_cost: Option<casting_costs::SpellCostPayment<'_>>,
     events: &mut Vec<GameEvent>,
 ) -> Result<WaitingFor, EngineError> {
     casting_costs::handle_exile_for_cost(
@@ -2530,6 +2707,31 @@ pub(super) fn handle_exile_for_cost(
         legal_cards,
         chosen,
         paid_cost,
+        events,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_put_into_library_for_cost(
+    state: &mut GameState,
+    player: PlayerId,
+    zone: ExileCostSourceZone,
+    position: crate::types::ability::LibraryPosition,
+    pending_cast: PendingCast,
+    count: usize,
+    legal_cards: &[ObjectId],
+    chosen: &[ObjectId],
+    events: &mut Vec<GameEvent>,
+) -> Result<WaitingFor, EngineError> {
+    casting_costs::handle_put_into_library_for_cost(
+        state,
+        player,
+        zone,
+        position,
+        pending_cast,
+        count,
+        legal_cards,
+        chosen,
         events,
     )
 }
@@ -2683,7 +2885,7 @@ pub(super) fn handle_harmonize_tap_choice(
 
         // CR 701.26a + CR 508.1f: route the Harmonize tap through the single
         // authority so a "can't become tapped" creature is refused.
-        crate::game::restrictions::tap_permanent_for_cost(state, creature_id, events)?;
+        crate::game::restrictions::tap_permanent_for_cost(state, player, creature_id, events)?;
 
         if let ManaCost::Cost {
             ref mut generic, ..
@@ -3067,6 +3269,46 @@ mod tests {
             &with_records(&base, &[&r2]),
         );
         assert_ne!(rules_twin.comparison, removal.comparison);
+    }
+
+    /// CR 602.5b: one more activation of a plain mana ability is no difference between two
+    /// boards; of an ability limited to a number of activations, it is.
+    #[test]
+    fn boards_differ_by_an_activation_count_only_where_it_limits() {
+        let limited = |name: &str, oracle: &str, printed: &[ActivationRestriction]| {
+            let mut scenario = crate::game::scenario::GameScenario::new();
+            let source = scenario
+                .add_creature_from_oracle(PlayerId(0), name, 1, 1, oracle)
+                .id();
+            let before = scenario.build().state().clone();
+            let ability = &before.objects[&source].abilities[0];
+            assert!(mana_abilities::is_mana_ability(ability), "{name}");
+            assert_eq!(ability.activation_restrictions, printed, "{name}");
+            let key = restrictions::ability_usage_key(&before, source, 0).expect("its key");
+            let mut after = before.clone();
+            after.activated_abilities_this_turn.insert(key.clone(), 1);
+            after.activated_abilities_this_game.insert(key, 1);
+            !boards_differ_only_in_records(&before, &after)
+        };
+        assert!(!limited("Llanowar Elves", "{T}: Add {G}.", &[]));
+        assert!(limited(
+            "Wall of Roots",
+            "Defender\nPut a -0/-1 counter on this creature: Add {G}. Activate only once each turn.",
+            &[ActivationRestriction::OnlyOnceEachTurn],
+        ));
+        assert!(limited(
+            "Loot, the Pathfinder",
+            "Double strike, vigilance, haste\n\
+             Exhaust — {G}, {T}: Add three mana of any one color. (Activate each exhaust ability only once.)\n\
+             Exhaust — {U}, {T}: Draw three cards.\n\
+             Exhaust — {R}, {T}: Loot deals 3 damage to any target.",
+            &[ActivationRestriction::OnlyOnce],
+        ));
+        assert!(limited(
+            "Manaforge Cinder",
+            "{1}: Add {B} or {R}. Activate no more than three times each turn.",
+            &[ActivationRestriction::MaxTimesEachTurn { count: 3 }],
+        ));
     }
 
     /// An inverse edit restoring `id`'s untapped status.

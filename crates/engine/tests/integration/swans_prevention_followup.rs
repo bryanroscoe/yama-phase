@@ -82,6 +82,7 @@ fn swans_followup_draws_for_damage_sources_controller() {
             enclosing_discard_receipt: None,
             parked_entrants: Vec::new(),
             ability_source: None,
+            interrupted_draw: None,
         },
         ResidentDrainPolicy::Replace,
     );

@@ -25,6 +25,7 @@ pub fn finalize_rules_state(state: &mut GameState) {
     sync_priority_player_from_waiting_for(state);
     flush_layers(state);
     super::engine::refresh_equip_target_offer(state);
+    super::engine::withdraw_prohibited_tap_payment_offer(state);
 }
 
 /// Finalize display-only cached state before exposing state to consumers.
@@ -281,6 +282,9 @@ pub fn mark_public_state_from_events(state: &mut GameState, events: &[GameEvent]
     // these events can have stale display fields.
     for event in events {
         match event {
+            GameEvent::EmblemCreated { object_id, .. } => {
+                mark_public_state_object_dirty(state, *object_id);
+            }
             GameEvent::ZoneChanged {
                 object_id, to, from, ..
             } => {
@@ -703,6 +707,9 @@ mod tests {
             step_bound_phase(&WaitingFor::DeclareAttackers {
                 player: PlayerId(0),
                 valid_attacker_ids: Vec::new(),
+                declarer_valid_attacker_ids: vec![],
+                valid_attacker_ids_by_owner: Default::default(),
+                reopened_reason: None,
                 valid_attack_targets: Vec::new(),
                 valid_attack_targets_by_attacker: None,
                 attacker_constraints: Default::default(),
@@ -950,6 +957,7 @@ mod tests {
             is_cost_payment: false,
             duration: None,
             privacy_zones: None,
+            entry_withheld: None,
         };
 
         finalize_rules_state(&mut state);
@@ -1312,6 +1320,8 @@ mod tests {
                 counter_type: CounterType::Generic("depletion".to_string()),
                 count: 1,
                 instruction_lead: None,
+                zone: None,
+                battlefield_incarnation: Default::default(),
             }],
         );
         // Direct observable of the fix: the marking layer raised the mana gate.

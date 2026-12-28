@@ -1,9 +1,15 @@
 import type { ParseKeys } from "i18next";
 import type { AttachTarget, CardType, GameObject, Keyword, ManaColor, ObjectId } from "../adapter/types";
+import type { GameMode } from "../stores/gameStore";
 import { isChangeling } from "./keywordProps";
 
 const ROMAN = ["", "I", "II", "III", "IV", "V"] as const;
 export const FACE_DOWN_CARD_NAME = "Face-down card";
+
+/** A hand card its watcher may not see shows a back, as every other player's does. A seated player's own hand never does. */
+export function isWatchedCardBack(obj: Pick<GameObject, "display_visible_to_viewer">, gameMode: GameMode | null): boolean {
+  return gameMode === "spectate" && obj.display_visible_to_viewer !== true;
+}
 
 /**
  * Whether the engine's viewer-scoped projection requires rendering this card
@@ -12,6 +18,10 @@ export const FACE_DOWN_CARD_NAME = "Face-down card";
  */
 export function shouldRenderCardBack(obj: Pick<GameObject, "face_down" | "display_visible_to_viewer"> | undefined): boolean {
   return obj?.face_down === true && obj.display_visible_to_viewer !== true;
+}
+/** Whether an object shows the card called `name` in the open: a name from the past must not lead to a card that is hidden now. */
+export function isOpenlyNamed(obj: Pick<GameObject, "face_down" | "name" | "back_face">, name: string): boolean {
+  return !obj.face_down && (obj.name === name || obj.back_face?.name === name);
 }
 /** Convert a small integer (1–5) to a Roman numeral string. Values outside the
  *  table fall back to the arabic numeral for a positive integer, or "" for a
@@ -256,6 +266,27 @@ export function hasOtherPrintedFace(
     obj.back_face != null &&
     obj.back_face.layout_kind !== "Flip"
   );
+}
+
+/**
+ * The other face of a double-faced `obj` (CR 712) when `faceName` names it, else
+ * null: the face now up is the one to show. A surface that names a card passes the
+ * name it shows, because the object can turn over while that name stays on screen.
+ * Adventure and split halves share one image, and a meld back has no image under
+ * its front card's oracle id, so naming one changes nothing.
+ */
+export function namedOtherFace(
+  obj: Pick<GameObject, "name" | "back_face" | "face_down">,
+  faceName: string | null | undefined,
+): NonNullable<GameObject["back_face"]> | null {
+  const other = obj.back_face;
+  return other != null
+    && (other.layout_kind === "Transform" || other.layout_kind === "Modal")
+    && obj.face_down !== true
+    && faceName === other.name
+    && faceName !== obj.name
+    ? other
+    : null;
 }
 
 export function computePTDisplay(obj: GameObject): PTDisplay | null {

@@ -2992,6 +2992,47 @@ fn untap_each_during_each_other_untap_step_prop_room_and_ivorytusk() {
     }
 }
 
+/// The "untap all" subject may be a union of types (Prophet of Kruphix) or of
+/// colors (Murkfiend Liege). The static's subject is then that union, with every
+/// member controlled by "you".
+#[test]
+fn untap_union_subject_during_each_other_untap_step_prophet_and_murkfiend() {
+    let yours = |filter: TypedFilter| TargetFilter::Typed(filter.controller(ControllerRef::You));
+    let colored =
+        |color| yours(TypedFilter::creature().properties(vec![FilterProp::HasColor { color }]));
+    for (printed, filters) in [
+        (
+            "Untap all creatures and lands you control during each other player's untap step.",
+            vec![yours(TypedFilter::creature()), yours(TypedFilter::land())],
+        ),
+        (
+            "Untap all green and/or blue creatures you control during each other player's untap step.",
+            vec![colored(ManaColor::Green), colored(ManaColor::Blue)],
+        ),
+    ] {
+        let affected = Some(TargetFilter::Or { filters });
+        for line in [printed.to_string(), printed.replace('\'', "\u{2019}")] {
+            let def = parse_static_line(&line).unwrap_or_else(|| panic!("static def for {line:?}"));
+            assert_eq!(
+                def.mode,
+                StaticMode::UntapsDuringEachOtherPlayersUntapStep,
+                "{line}"
+            );
+            assert_eq!(def.affected, affected, "{line}");
+            assert_eq!(def.condition, None, "{line}");
+        }
+    }
+
+    // No printed card has this line (nearest: Horizon Boughs, "All permanents
+    // untap during each player's untap step."). The same union, not yours.
+    let theirs = "Untap all creatures and lands your opponents control during each other player's untap step.";
+    assert!(
+        parse_static_line(theirs)
+            .is_none_or(|def| def.mode != StaticMode::UntapsDuringEachOtherPlayersUntapStep),
+        "{theirs}"
+    );
+}
+
 /// CR 502.3 + CR 611.3a: Quest for Renewal — the inverted "As long as
 /// <condition>, untap all creatures you control during each other player's
 /// untap step" static. The comma-split rewrite formerly fell through to an
@@ -3054,6 +3095,8 @@ fn untap_step_owner_scope_is_typed_per_possessive() {
         "Untap all permanents you control during each opponent's untap step.",
         "Untap all permanents you control during each opponent\u{2019}s untap step.",
         "Untap each creature you control during each opponent's untap step.",
+        // No printed card pairs a union with this owner (nearest: I Know All, I See All).
+        "Untap all creatures and lands you control during each opponent's untap step.",
         "Untap this artifact during each opponent's untap step.",
     ] {
         let def = parse_static_line(line).unwrap_or_else(|| panic!("static def for {line:?}"));
@@ -11235,9 +11278,71 @@ fn static_enchanted_creature_doesnt_untap_if_sleep_counter() {
     )
     .unwrap();
     assert_eq!(def.mode, StaticMode::CantUntap);
-    assert!(
-        def.condition.is_some(),
-        "if-clause must become a static condition"
+    // CR 502.3 + CR 611.3a: "it" is the enchanted creature (Venarian Gold).
+    assert_eq!(
+        def.condition,
+        Some(StaticCondition::RecipientHasCounters {
+            counters: CounterMatch::OfType(CounterType::Generic("sleep".to_string())),
+            minimum: 1,
+            maximum: None,
+        }),
+        "{def:?}"
+    );
+}
+
+/// CR 700.7 + CR 611.3a: "this Equipment" / "this Aura" (`~`) holds the counters
+/// itself, on the grant route (Gavel of the Righteous) and the untap route
+/// (Merseine, Cocoon).
+#[test]
+fn attached_static_counter_condition_on_self_reference_stays_on_source() {
+    for (line, kind, minimum) in [
+        (
+            "As long as ~ has four or more counters on it, equipped creature has double strike.",
+            CounterMatch::Any,
+            4,
+        ),
+        (
+            "Enchanted creature doesn't untap during its controller's untap step if ~ has a net counter on it.",
+            CounterMatch::OfType(CounterType::Generic("net".to_string())),
+            1,
+        ),
+        (
+            "Enchanted creature doesn't untap during your untap step if ~ has a pupa counter on it.",
+            CounterMatch::OfType(CounterType::Generic("pupa".to_string())),
+            1,
+        ),
+    ] {
+        let def = parse_static_line(line).expect(line);
+        assert_eq!(
+            def.condition,
+            Some(StaticCondition::HasCounters {
+                counters: kind,
+                minimum,
+                maximum: None,
+            }),
+            "{line}: {def:?}"
+        );
+    }
+}
+
+/// CR 700.7: the holder decision also reaches the `unless` split, under `Not`.
+/// Synthetic: no printed card has an attached "unless ~ has ... counter" rider;
+/// Gavel of the Righteous is the nearest.
+#[test]
+fn attached_unless_counter_condition_on_self_reference_stays_on_source() {
+    let def =
+        parse_static_line("Equipped creature gets +1/+1 unless ~ has a charge counter on it.")
+            .expect("unless form");
+    assert_eq!(
+        def.condition,
+        Some(StaticCondition::Not {
+            condition: Box::new(StaticCondition::HasCounters {
+                counters: CounterMatch::OfType(CounterType::Generic("charge".to_string())),
+                minimum: 1,
+                maximum: None,
+            }),
+        }),
+        "{def:?}"
     );
 }
 
@@ -17028,6 +17133,20 @@ fn split_keyword_list_non_protection_and() {
         kw_list("flying and first strike"),
         vec!["flying", "first strike"]
     );
+}
+
+/// CR 113.2c + CR 702.6a: a quoted grant followed by a bare keyword ("have
+/// "Equipped creature gets +2/+0" and equip {2}") reaches the list with the
+/// quote blanked and its trailing "and" leading the list (Arterial Alchemy,
+/// Armed with Proof). The list splitter peels that one connector.
+#[test]
+fn split_keyword_list_peels_connector_left_by_stripped_quote() {
+    assert_eq!(kw_list("and equip {2}"), vec!["equip {2}"]);
+    // Building block: a later "and" is still a list separator.
+    assert_eq!(kw_list("and haste and trample"), vec!["haste", "trample"]);
+    // Positive control and the "and/or" hostile: unchanged.
+    assert_eq!(kw_list("equip {2}"), vec!["equip {2}"]);
+    assert_eq!(kw_list("flying, and/or haste"), vec!["flying", "haste"]);
 }
 
 #[test]
@@ -23504,6 +23623,334 @@ fn additive_type_clause_composes_trailing_bare_keyword() {
     );
 }
 
+/// The granted equip abilities (CR 702.6a) in `modifications`.
+fn granted_equips(
+    modifications: &[ContinuousModification],
+) -> Vec<&crate::types::ability::AbilityDefinition> {
+    use crate::types::ability::AbilityTag;
+    modifications
+        .iter()
+        .filter_map(|modification| match modification {
+            ContinuousModification::GrantAbility { definition }
+                if definition.ability_tag == Some(AbilityTag::Equip) =>
+            {
+                Some(definition.as_ref())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The generic mana cost of a granted ability, `None` for any other cost.
+fn generic_mana_cost(definition: &crate::types::ability::AbilityDefinition) -> Option<u32> {
+    use crate::types::ability::AbilityCost;
+    match &definition.cost {
+        Some(AbilityCost::Mana {
+            cost: ManaCost::Cost { generic, shards },
+        }) if shards.is_empty() => Some(*generic),
+        _ => None,
+    }
+}
+
+/// CR 205.1b + CR 613.1d + CR 613.1f + CR 702.6a: the primary class ("<subject>
+/// are Equipment in addition to their other types and have "<static>" and
+/// equip {N}") makes the subject Equipment and grants the quoted static and
+/// the equip, each exactly once (Arterial Alchemy, Armed with Proof, Dan
+/// Lewis — verbatim Oracle lines).
+#[test]
+fn additive_equipment_type_grant_keeps_quoted_static_and_equip() {
+    for (line, pump, equip_cost) in [
+        (
+            "Blood tokens you control are Equipment in addition to their other types and have \"Equipped creature gets +2/+0\" and equip {2}.",
+            2,
+            2,
+        ),
+        (
+            "Clues you control are Equipment in addition to their other types and have \"Equipped creature gets +2/+0\" and equip {2}.",
+            2,
+            2,
+        ),
+        (
+            "Noncreature, non-Equipment artifacts you control are Equipment in addition to their other types and have \"Equipped creature gets +1/+0\" and equip {1}.",
+            1,
+            1,
+        ),
+    ] {
+        let def = parse_static_line(line).expect("the additive Equipment line parses");
+        // Reach guard: a typed continuous static.
+        assert_eq!(def.mode, StaticMode::Continuous, "{line}");
+        assert!(
+            matches!(def.affected, Some(TargetFilter::Typed(_))),
+            "{line}: {:?}",
+            def.affected
+        );
+        let equipment = def
+            .modifications
+            .iter()
+            .filter(|m| {
+                matches!(m, ContinuousModification::AddSubtype { subtype } if subtype == "Equipment")
+            })
+            .count();
+        assert_eq!(equipment, 1, "{line}: {:?}", def.modifications);
+        let pumps: Vec<_> = def
+            .modifications
+            .iter()
+            .filter_map(|m| match m {
+                ContinuousModification::GrantStaticAbility { definition } => Some(definition),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pumps.len(), 1, "{line}: {:?}", def.modifications);
+        // CR 613.4c: the granted "Equipped creature gets +N/+0".
+        assert!(
+            pumps[0]
+                .modifications
+                .contains(&ContinuousModification::AddPower { value: pump }),
+            "{line}: {:?}",
+            pumps[0]
+        );
+        let equips = granted_equips(&def.modifications);
+        assert_eq!(equips.len(), 1, "{line}: {:?}", def.modifications);
+        assert!(matches!(*equips[0].effect, Effect::Attach { .. }), "{line}");
+        assert_eq!(generic_mana_cost(equips[0]), Some(equip_cost), "{line}");
+        // CR 702.6a + CR 602.5d: equip is activated only as a sorcery.
+        assert!(
+            equips[0]
+                .activation_restrictions
+                .contains(&ActivationRestriction::AsSorcery),
+            "{line}: {:?}",
+            equips[0].activation_restrictions
+        );
+    }
+}
+
+/// CR 702.6c + CR 702.6d: Gemcutter Buccaneer's comma list grants its two
+/// equip abilities once each — equip Pirate {1} (only a Pirate you control)
+/// and equip {3} (any creature you control).
+#[test]
+fn additive_equipment_type_grant_with_two_equip_qualities() {
+    let def = parse_static_line(
+        "Treasures you control are Equipment in addition to their other types and have \"Equipped creature gets +2/+0,\" equip Pirate {1}, and equip {3}.",
+    )
+    .expect("the Treasure line parses");
+    let count = |pred: fn(&ContinuousModification) -> bool| {
+        def.modifications.iter().filter(|m| pred(m)).count()
+    };
+    assert_eq!(
+        count(
+            |m| matches!(m, ContinuousModification::AddSubtype { subtype } if subtype == "Equipment")
+        ),
+        1
+    );
+    assert_eq!(
+        count(|m| matches!(m, ContinuousModification::GrantStaticAbility { .. })),
+        1
+    );
+    assert_eq!(
+        count(|m| matches!(m, ContinuousModification::GrantAbility { .. })),
+        2,
+        "one GrantAbility per printed equip: {:?}",
+        def.modifications
+    );
+    let mut equips: Vec<(Option<u32>, TargetFilter)> = granted_equips(&def.modifications)
+        .into_iter()
+        .map(|definition| {
+            let Effect::Attach { target, .. } = definition.effect.as_ref() else {
+                panic!("equip attaches: {definition:?}");
+            };
+            (generic_mana_cost(definition), target.clone())
+        })
+        .collect();
+    equips.sort_by_key(|(cost, _)| *cost);
+    let [(pirate_cost, pirate_target), (generic_cost, generic_target)] = equips.as_slice() else {
+        panic!("expected two equips: {equips:?}");
+    };
+    assert_eq!(*pirate_cost, Some(1));
+    let TargetFilter::Typed(pirate_filter) = pirate_target else {
+        panic!("typed Pirate filter: {pirate_target:?}");
+    };
+    assert!(pirate_filter.type_filters.contains(&TypeFilter::Creature));
+    assert!(pirate_filter
+        .type_filters
+        .contains(&TypeFilter::Subtype("Pirate".to_string())));
+    assert_eq!(pirate_filter.controller, Some(ControllerRef::You));
+    assert_eq!(*generic_cost, Some(3));
+    let TargetFilter::Typed(generic_filter) = generic_target else {
+        panic!("typed creature filter: {generic_target:?}");
+    };
+    assert!(generic_filter.type_filters.contains(&TypeFilter::Creature));
+    assert!(!generic_filter
+        .type_filters
+        .contains(&TypeFilter::Subtype("Pirate".to_string())));
+    assert_eq!(generic_filter.controller, Some(ControllerRef::You));
+}
+
+/// CR 205.1b + CR 613.1d: the additive-type reader returns the type words and
+/// the unread tail; the composite keeps reading the tail (CR 613.1f).
+/// Aurification's predicate, verbatim.
+#[test]
+fn additive_type_clause_reader_returns_types_and_tail() {
+    let text = "is a Wall in addition to its other creature types and has defender";
+    let (types, tail) = parse_additive_type_clause(text).expect("additive clause");
+    assert_eq!(
+        types,
+        vec![ContinuousModification::AddSubtype {
+            subtype: "Wall".to_string()
+        }]
+    );
+    assert_eq!(tail.trim(), "and has defender");
+    assert_eq!(
+        parse_additive_type_clause_modifications(text).expect("composite"),
+        vec![
+            ContinuousModification::AddSubtype {
+                subtype: "Wall".to_string()
+            },
+            ContinuousModification::AddKeyword {
+                keyword: Keyword::Defender
+            },
+        ]
+    );
+}
+
+/// CR 613.1f: a bare-keyword tail after an additive-type clause is read once
+/// when the whole predicate goes through `parse_continuous_modifications`
+/// (building block; Aurification's predicate, verbatim).
+#[test]
+fn continuous_modifications_read_additive_keyword_tail_once() {
+    let mods = parse_continuous_modifications(
+        "is a Wall in addition to its other creature types and has defender",
+    );
+    // Reach guard: the additive clause was read.
+    assert_eq!(
+        mods.iter()
+            .filter(
+                |m| matches!(m, ContinuousModification::AddSubtype { subtype } if subtype == "Wall")
+            )
+            .count(),
+        1,
+        "{mods:?}"
+    );
+    assert_eq!(
+        mods.iter()
+            .filter(|m| matches!(
+                m,
+                ContinuousModification::AddKeyword {
+                    keyword: Keyword::Defender
+                }
+            ))
+            .count(),
+        1,
+        "defender is granted once: {mods:?}"
+    );
+}
+
+/// Hostile neighbour: a non-keyword conjunct after a quoted grant adds no
+/// keyword (Black Mage's Rod, verbatim). CR 613.4c pump, CR 113.3c granted
+/// trigger, CR 205.1b added Wizard subtype.
+#[test]
+fn quoted_grant_then_type_conjunct_adds_no_keyword() {
+    let def = parse_static_line(
+        "Equipped creature gets +1/+0, has \"Whenever you cast a noncreature spell, this creature deals 1 damage to each opponent,\" and is a Wizard in addition to its other types.",
+    )
+    .expect("Black Mage's Rod line parses");
+    let kinds: Vec<&str> = def
+        .modifications
+        .iter()
+        .map(|m| match m {
+            ContinuousModification::AddPower { value: 1 } => "AddPower",
+            ContinuousModification::AddToughness { value: 0 } => "AddToughness",
+            ContinuousModification::GrantTrigger { .. } => "GrantTrigger",
+            ContinuousModification::AddSubtype { subtype } if subtype == "Wizard" => "Wizard",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["AddPower", "AddToughness", "GrantTrigger", "Wizard"],
+        "{:?}",
+        def.modifications
+    );
+}
+
+/// Hostile neighbour: "and lose all other abilities" after a quoted grant
+/// (Toxicrene, verbatim) keeps the removal before the grant (CR 613.1f, CR
+/// 613.7a: one static, one timestamp).
+#[test]
+fn quoted_grant_then_lose_conjunct_unchanged() {
+    use crate::types::ability::AbilityCost;
+    let def = parse_static_line(
+        "All lands have \"{T}: Add one mana of any color\" and lose all other abilities.",
+    )
+    .expect("Toxicrene line parses");
+    let [ContinuousModification::RemoveAllAbilities, ContinuousModification::GrantAbility { definition }] =
+        def.modifications.as_slice()
+    else {
+        panic!(
+            "expected [RemoveAllAbilities, GrantAbility]: {:?}",
+            def.modifications
+        );
+    };
+    assert!(
+        matches!(definition.cost, Some(AbilityCost::Tap)),
+        "{definition:?}"
+    );
+}
+
+/// CR 702.6a: The Covert Blue Mage's token gains the equip that follows its
+/// quoted grant ("It has "Equipped creature can't be blocked" and equip
+/// {2}{W/U}."), alongside the granted can't-be-blocked static.
+#[test]
+fn covert_sunglasses_token_static_grants_equip() {
+    use crate::parser::oracle::parse_oracle_text;
+    let parsed = parse_oracle_text(
+        "If The Covert Blue Mage is your commander, your starting deck can contain any number of cards beyond the maximum deck size. (For example, your deck can be 120 cards.)\nWhen The Covert Blue Mage enters, create a colorless Equipment artifact token named Covert Sunglasses. It has \"Equipped creature can't be blocked\" and equip {2}{W/U}.",
+        "The Covert Blue Mage",
+        &[],
+        &["Creature".to_string()],
+        &["Human".to_string(), "Rogue".to_string()],
+    );
+    let token_statics = parsed
+        .triggers
+        .iter()
+        .filter_map(|trigger| trigger.execute.as_deref())
+        .find_map(|execute| match execute.effect.as_ref() {
+            Effect::Token {
+                name,
+                static_abilities,
+                ..
+            } if name == "Covert Sunglasses" => Some(static_abilities.clone()),
+            _ => None,
+        })
+        .expect("the enters trigger creates Covert Sunglasses");
+    let modifications: Vec<ContinuousModification> = token_statics
+        .iter()
+        .flat_map(|definition| definition.modifications.clone())
+        .collect();
+    // Reach guard: the quoted static is still granted.
+    assert!(
+        modifications.iter().any(|m| matches!(
+            m,
+            ContinuousModification::GrantStaticAbility { definition }
+                if definition.mode == StaticMode::CantBeBlocked
+        )),
+        "{modifications:?}"
+    );
+    let equips = granted_equips(&modifications);
+    assert_eq!(equips.len(), 1, "{modifications:?}");
+    assert!(matches!(*equips[0].effect, Effect::Attach { .. }));
+    // {2}{W/U}: two generic plus one white/blue hybrid shard.
+    assert!(
+        matches!(
+            &equips[0].cost,
+            Some(crate::types::ability::AbilityCost::Mana {
+                cost: ManaCost::Cost { generic: 2, shards },
+            }) if shards.len() == 1
+        ),
+        "{:?}",
+        equips[0].cost
+    );
+}
+
 // The trailing clause is parsed exactly once by `parse_continuous_modifications`.
 // This regression protects the mana-value dynamic P/T form that the previous
 // quoted-only path delegated to `push_base_pt_mana_value_dynamic_modifications`.
@@ -25467,6 +25914,44 @@ fn creatures_you_control_that_are_enchanted() {
 }
 
 #[test]
+fn creatures_you_control_that_are_zombies_and_or_tokens() {
+    // CR 111.1 + CR 205.3m: On Wings of Gold restricts the anthem to creatures
+    // that are Zombies, tokens, or both.
+    let def = parse_static_line(
+        "Creatures you control that are Zombies and/or tokens get +1/+1 and have flying.",
+    )
+    .unwrap();
+    assert_eq!(def.mode, StaticMode::Continuous);
+    assert_eq!(
+        def.affected,
+        Some(TargetFilter::Or {
+            filters: vec![
+                TargetFilter::Typed(
+                    TypedFilter::creature()
+                        .subtype("Zombie".to_string())
+                        .controller(ControllerRef::You),
+                ),
+                TargetFilter::Typed(
+                    TypedFilter::creature()
+                        .controller(ControllerRef::You)
+                        .properties(vec![FilterProp::Token]),
+                ),
+            ],
+        })
+    );
+    assert_eq!(
+        def.modifications,
+        vec![
+            ContinuousModification::AddPower { value: 1 },
+            ContinuousModification::AddToughness { value: 1 },
+            ContinuousModification::AddKeyword {
+                keyword: Keyword::Flying,
+            },
+        ]
+    );
+}
+
+#[test]
 fn creatures_you_control_that_are_enchanted_or_equipped_have_keyword() {
     let def = parse_static_line(
         "Creatures you control that are enchanted or equipped have double strike.",
@@ -26087,13 +26572,113 @@ fn cant_cast_noncreature_spells() {
     );
 }
 
-// --- "don't lose the game" ---
+// --- "don't lose the game for <reason>" ---
+
+fn loss_exemption(action: RuleModExemptionAction) -> StaticMode {
+    StaticMode::RuleModExemption { action }
+}
+
+fn you_filter() -> TargetFilter {
+    TargetFilter::Typed(TypedFilter::default().controller(ControllerRef::You))
+}
 
 #[test]
 fn dont_lose_the_game() {
-    // CR 104.3b: Phyrexian Unlife — "You don't lose the game for having 0 or less life."
-    let def = parse_static_line("You don't lose the game for having 0 or less life.").unwrap();
-    assert_eq!(def.mode, StaticMode::CantLoseTheGame);
+    // CR 704.5a: Phyrexian Unlife — "You don't lose the game for having 0 or less life."
+    for text in [
+        "You don't lose the game for having 0 or less life.",
+        "You don\u{2019}t lose the game for having 0 or less life.",
+    ] {
+        let def = parse_static_line(text).unwrap();
+        assert_eq!(def.mode, loss_exemption(RuleModExemptionAction::ZeroLife));
+        assert_eq!(def.affected, Some(you_filter()));
+        assert_eq!(def.condition, None);
+        assert_eq!(def.description.as_deref(), Some(text));
+        assert_eq!(parse_static_line_multi(text), vec![def]);
+    }
+}
+
+/// CR 704.5a + CR 704.5b + CR 402.2: Marina Vendrell's Grimoire and Mine, Mine,
+/// Mine! (verbatim lines) each state two rules, so each yields two statics with
+/// the same affected players.
+#[test]
+fn no_maximum_hand_size_and_loss_exemption_emits_both_statics() {
+    for (text, affected, action) in [
+        (
+            "You have no maximum hand size and don't lose the game for having 0 or less life.",
+            you_filter(),
+            RuleModExemptionAction::ZeroLife,
+        ),
+        (
+            "Players have no maximum hand size and don't lose the game for drawing from an empty library.",
+            TargetFilter::Player,
+            RuleModExemptionAction::EmptyLibraryDraw,
+        ),
+    ] {
+        let defs = parse_static_line_multi(text);
+        let modes: Vec<_> = defs.iter().map(|def| def.mode.clone()).collect();
+        assert_eq!(
+            modes,
+            vec![StaticMode::NoMaximumHandSize, loss_exemption(action)],
+            "{defs:?}"
+        );
+        for def in &defs {
+            assert_eq!(def.affected, Some(affected.clone()));
+            assert_eq!(def.condition, None);
+            assert_eq!(def.description.as_deref(), Some(text));
+        }
+    }
+}
+
+/// CR 611.3a + CR 704.5a: Pact Weapon (verbatim line, self-reference normalized
+/// as in the full pipeline) protects only while it is attached to a creature.
+#[test]
+fn conditional_loss_exemption_keeps_its_condition() {
+    let text = crate::parser::oracle_util::normalize_card_name_refs(
+        "As long as this Equipment is attached to a creature, you don't lose the game for having 0 or less life.",
+        "Pact Weapon",
+    );
+    let defs = parse_static_line_multi(&text);
+    assert_eq!(defs.len(), 1, "{defs:?}");
+    assert_eq!(
+        defs[0].mode,
+        loss_exemption(RuleModExemptionAction::ZeroLife)
+    );
+    assert_eq!(defs[0].affected, Some(you_filter()));
+    assert_eq!(
+        defs[0].condition,
+        Some(StaticCondition::SourceAttachedToCreature)
+    );
+    assert_eq!(
+        defs[0].description.as_deref(),
+        Some("As long as ~ is attached to a creature, you don't lose the game for having 0 or less life.")
+    );
+}
+
+/// CR 704.5a + CR 101.2: a line this parser does not know in full yields neither
+/// the exemption nor the broader "can't lose the game" protection. The rejected
+/// lines are invented variations of printed lines, not printed Oracle text.
+#[test]
+fn unknown_loss_exemption_lines_grant_no_protection() {
+    for text in [
+        "You don't lose the game for having ten or more poison counters.",
+        "Your opponents don't lose the game for having 0 or less life.",
+        "You don't lose the game for having 0 or less life this turn.",
+        "As long as the froopiness is maximal, you don't lose the game for having 0 or less life.",
+    ] {
+        let defs = parse_static_line_multi(text);
+        assert!(
+            defs.iter().all(|def| !matches!(
+                def.mode,
+                StaticMode::CantLoseTheGame | StaticMode::RuleModExemption { .. }
+            )),
+            "{text:?} must grant no loss protection: {defs:?}"
+        );
+    }
+
+    // Reach guard: Platinum Angel's half-line keeps the broad mode.
+    let broad = parse_static_line("You can't lose the game.").unwrap();
+    assert_eq!(broad.mode, StaticMode::CantLoseTheGame);
 }
 
 // --- PerTurnDrawLimit tests ---
@@ -26929,17 +27514,76 @@ fn cant_cast_during_your_turn_opponents() {
 
 #[test]
 fn cant_cast_opponents_same_name() {
-    // CR 101.2: "can't cast spells with the same name as" — approximate prohibition
-    let def = parse_static_line(
-            "Your opponents can't cast spells with the same name as a card exiled with Dragonlord Dromoka.",
-        )
-        .unwrap();
-    assert_eq!(
-        def.mode,
-        StaticMode::CantBeCast {
-            who: ProhibitionScope::Opponents,
-        }
+    // CR 101.2 + CR 607.2a: only spells sharing a name with a linked exiled card.
+    let expected = Some(TargetFilter::Typed(
+        TypedFilter::default().properties(vec![FilterProp::SameNameAsExiledBySource]),
+    ));
+    for (text, who) in [
+        (
+            "Your opponents can't cast spells with the same name as the exiled card.",
+            ProhibitionScope::Opponents,
+        ),
+        (
+            "Players can't cast spells with the same name as the exiled card.",
+            ProhibitionScope::AllPlayers,
+        ),
+        (
+            "Your opponents can't cast spells with the same name as a card exiled with ~.",
+            ProhibitionScope::Opponents,
+        ),
+    ] {
+        let def = parse_static_line(text).unwrap();
+        assert_eq!(def.mode, StaticMode::CantBeCast { who }, "{text}");
+        assert_eq!(def.affected, expected, "{text}");
+    }
+    // A referent that is not the linked exile is declined, never widened.
+    let declined =
+        parse_static_line("Players can't cast spells with the same name as a nontoken permanent.");
+    assert!(
+        !matches!(
+            declined,
+            Some(StaticDefinition {
+                mode: StaticMode::CantBeCast { .. },
+                ..
+            })
+        ),
+        "{declined:?}"
     );
+}
+
+/// CR 201.2: "for each land on the battlefield with the same name as the exiled
+/// card" counts the lands; it does not fall back to a fixed bonus.
+#[test]
+fn equipped_anthem_counts_lands_sharing_the_exiled_cards_name() {
+    let def = parse_static_line(
+        "Equipped creature gets +1/+1 for each land on the battlefield with the same name as the exiled card.",
+    )
+    .unwrap();
+    let dynamic: Vec<_> = def
+        .modifications
+        .iter()
+        .filter_map(|modification| match modification {
+            ContinuousModification::AddDynamicPower { value }
+            | ContinuousModification::AddDynamicToughness { value } => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dynamic.len(), 2, "{:?}", def.modifications);
+    for value in dynamic {
+        let QuantityExpr::Ref {
+            qty: QuantityRef::ObjectCount { filter },
+        } = value
+        else {
+            panic!("expected an object count, got {value:?}");
+        };
+        let TargetFilter::Typed(typed) = filter else {
+            panic!("expected a typed land filter, got {filter:?}");
+        };
+        assert_eq!(typed.type_filters, vec![TypeFilter::Land]);
+        assert!(typed
+            .properties
+            .contains(&FilterProp::SameNameAsExiledBySource));
+    }
 }
 
 #[test]
@@ -29423,7 +30067,7 @@ fn static_players_may_spend_mana_as_any_color() {
 
 #[test]
 fn static_you_may_spend_mana_as_any_color_still_parses() {
-    // Regression: the controller "You may" form still parses to the same shape.
+    // Regression: the controller "You may" form still parses to the same mode.
     let def = parse_static_line("You may spend mana as though it were mana of any color.").unwrap();
     assert_eq!(
         def.mode,
@@ -29434,6 +30078,8 @@ fn static_you_may_spend_mana_as_any_color_still_parses() {
             concession: crate::types::ability::ManaSpendPermission::AnyColor,
         }
     );
+    // CR 109.5: "you" is the source's controller, not every player.
+    assert_eq!(def.affected, Some(TargetFilter::Controller));
 }
 
 // --- Group B: Generic activated ability cost reduction ---
@@ -30952,7 +31598,7 @@ fn static_each_instant_and_sorcery_spell_you_cast_has_casualty() {
 
 #[test]
 fn static_creature_cards_not_on_battlefield_have_flash() {
-    // Leyline of Anticipation variant: "Creature cards you own that aren't on the battlefield have flash."
+    // Teferi, Mage of Zhalfir and Teferi, Druid of Argoth.
     let def =
         parse_static_line("Creature cards you own that aren't on the battlefield have flash.")
             .unwrap();
@@ -30973,80 +31619,126 @@ fn static_creature_cards_not_on_battlefield_have_flash() {
     }
 }
 
-// CR 611.3 + CR 205.1b + CR 109.4/CR 109.5: Dune Chanter — the compound-subject
-// off-battlefield-owned land-type static. "Lands you control" (battlefield,
-// controller-scoped) and "land cards you own that aren't on the battlefield"
-// (off-battlefield, owner-scoped) are independently resolvable subject
-// conjuncts, but the PREDICATE here (CR 613.1d Layer 4 `AddSubtype`) applies
-// through the Layer system, which only iterates battlefield objects.
-// `game/off_zone_characteristics.rs` is the sole off-battlefield continuous-
-// effect path and its allowlist is keyword-only (`AddKeyword` and siblings) —
-// it has no notion of `AddSubtype`. Folding the off-battlefield conjunct into
-// `affected` here would make the static CLAIM a scope the engine cannot
-// realize, silently under-delivering while looking fully parsed — worse than
-// not claiming it at all. So this line must decline entirely rather than
-// produce a partial or over-scoped static (mirrors the established precedent
-// on Arcane Adaptation/Maskwood Nexus/Rukarumel, whose off-battlefield "same
-// is true for..." tail is left as an `Unimplemented` residual for the same
-// engine-capability reason).
-#[test]
-fn dune_chanter_compound_off_battlefield_type_change_declines_rather_than_misrepresent() {
-    let result = parse_static_line(
-        "Lands you control and land cards you own that aren't on the battlefield are Deserts in addition to their other types.",
+const DUNE_CHANTER_DESERT_LINE: &str = "Lands you control and land cards you own that aren't on the battlefield are Deserts in addition to their other types.";
+
+/// Asserts the Dune Chanter line's one static: `Or` of the battlefield lands you
+/// control and the land cards you own in every other zone, adding Desert.
+fn assert_dune_chanter_desert_static(def: &StaticDefinition) {
+    use crate::types::zones::Zone;
+
+    assert_eq!(def.mode, StaticMode::Continuous);
+    assert_eq!(
+        def.modifications,
+        vec![ContinuousModification::AddSubtype {
+            subtype: "Desert".to_string(),
+        }]
     );
-    assert!(
-        result.is_none(),
-        "must decline rather than silently under-scope or over-claim the off-battlefield conjunct: {result:?}"
+    assert_eq!(
+        def.affected,
+        Some(TargetFilter::Or {
+            filters: vec![
+                TargetFilter::Typed(
+                    TypedFilter::new(TypeFilter::Land)
+                        .controller(ControllerRef::You)
+                        .properties(vec![FilterProp::InZone {
+                            zone: Zone::Battlefield,
+                        }])
+                ),
+                TargetFilter::Typed(TypedFilter::new(TypeFilter::Land).properties(vec![
+                    FilterProp::Owned {
+                        controller: ControllerRef::You,
+                    },
+                    FilterProp::RepresentedByCard,
+                    FilterProp::InAnyZone {
+                        zones: vec![
+                            Zone::Library,
+                            Zone::Hand,
+                            Zone::Graveyard,
+                            Zone::Stack,
+                            Zone::Exile,
+                            Zone::Command,
+                        ],
+                    },
+                ])),
+            ],
+        })
     );
 }
 
-// Dune Chanter's full printed oracle text: the off-battlefield type-change line
-// must NOT produce any static claiming to cover it (see the test above), but
-// its sibling single-subject static ("Lands you control have '{T}: Add one
-// mana of any color.'") must still parse unchanged, and the activated mill
-// ability must still parse — proving the guard fixes in this PR are additive
-// (removing a silently-wrong parse) rather than a regression on the rest of
-// the card.
+// CR 611.3a + CR 613.1d + CR 205.1b + CR 109.5: Dune Chanter's compound subject
+// is one static with a battlefield arm scoped by controller and a card arm scoped
+// by owner. Runtime coverage: `tests/integration/dune_chanter_deserts.rs`.
 #[test]
-fn parse_dune_chanter_full_oracle_gaps_off_battlefield_line_preserves_siblings() {
+fn dune_chanter_compound_land_type_change_covers_battlefield_and_owned_cards() {
+    let def = parse_static_line(DUNE_CHANTER_DESERT_LINE)
+        .expect("the compound land-type static must parse");
+    assert_dune_chanter_desert_static(&def);
+}
+
+// Dune Chanter's full printed Oracle text: every line is supported. The Desert
+// line routes to the static parser rather than the spell-effect catch-all.
+#[test]
+fn parse_dune_chanter_full_oracle_text_is_fully_supported() {
     let oracle = "Reach\nLands you control and land cards you own that aren't on the battlefield are Deserts in addition to their other types.\nLands you control have \"{T}: Add one mana of any color.\"\n{T}: Mill two cards. You gain 1 life for each land card milled this way.";
     let result = crate::parser::oracle::parse_oracle_text(
         oracle,
         "Dune Chanter",
-        &[],
+        &["reach".to_string()],
         &["Creature".to_string()],
-        &[],
+        &["Plant".to_string(), "Druid".to_string()],
     );
-    let has_wrong_desert_static = result.statics.iter().any(|def| {
-        def.modifications.iter().any(
-            |m| matches!(m, ContinuousModification::AddSubtype { subtype } if subtype == "Desert"),
-        )
-    });
+    let debug = format!("{result:#?}");
     assert!(
-        !has_wrong_desert_static,
-        "must not claim the Desert grant at all until off-battlefield type-changing effects are realizable: {:?}",
-        result.statics
+        !debug.contains("Unimplemented"),
+        "no line may be left unsupported:\n{debug}"
     );
 
-    let has_mana_grant = result.statics.iter().any(|def| {
-        matches!(def.affected, Some(TargetFilter::Typed(ref tf))
-            if tf.type_filters.contains(&TypeFilter::Land) && tf.controller == Some(ControllerRef::You))
-            && def
-                .modifications
-                .iter()
-                .any(|m| matches!(m, ContinuousModification::GrantAbility { .. }))
-    });
+    assert_eq!(result.statics.len(), 2, "{:#?}", result.statics);
+    assert_dune_chanter_desert_static(&result.statics[0]);
+    let mana_grant = &result.statics[1];
     assert!(
-        has_mana_grant,
-        "the sibling 'Lands you control have mana ability' static must still parse unchanged: {:?}",
-        result.statics
+        matches!(&mana_grant.affected, Some(TargetFilter::Typed(tf))
+            if tf.type_filters == vec![TypeFilter::Land]
+                && tf.controller == Some(ControllerRef::You)),
+        "the mana grant covers lands you control: {mana_grant:#?}"
+    );
+    assert!(
+        matches!(
+            mana_grant.modifications.as_slice(),
+            [ContinuousModification::GrantAbility { .. }]
+        ),
+        "{mana_grant:#?}"
     );
 
-    assert!(
-        !result.abilities.is_empty(),
-        "the mill activated ability must still parse: {:?}",
-        result.abilities
+    assert_eq!(result.abilities.len(), 1, "{:#?}", result.abilities);
+    assert_eq!(result.abilities[0].kind, AbilityKind::Activated);
+}
+
+// The compound grammar is all-consuming and takes only a subtype addition. The
+// verbatim line is the positive control; the altered lines are synthetic.
+#[test]
+fn compound_owned_card_type_static_declines_other_predicates_and_subjects() {
+    assert_dune_chanter_desert_static(
+        &parse_static_line(DUNE_CHANTER_DESERT_LINE).expect("the printed line must parse"),
     );
+
+    // A trailing keyword grant is outside this grammar, so the whole line must
+    // be declined, not half accepted.
+    let with_keyword = "Lands you control and land cards you own that aren't on the battlefield are Deserts in addition to their other types and have flying.";
+    assert_eq!(parse_static_line(with_keyword), None);
+
+    // Without "that aren't on the battlefield" the second subject is not this
+    // grammar's card subject.
+    let without_zone_clause =
+        "Lands you control and land cards you own are Deserts in addition to their other types.";
+    assert_eq!(parse_static_line(without_zone_clause), None);
+
+    // Synthetic, nearest printed card Dune Chanter: a card type addition and an
+    // ability grant are not subtype additions.
+    let card_type = "Lands you control and land cards you own that aren't on the battlefield are artifacts in addition to their other types.";
+    assert_eq!(parse_static_line(card_type), None);
+    let ability = "Lands you control and land cards you own that aren't on the battlefield have \"{T}: Add {G}.\"";
+    assert_eq!(parse_static_line(ability), None);
 }
 
 // No-regression: a single-subject additive land-type line (no " and ") has
@@ -31069,36 +31761,39 @@ fn single_subject_additive_land_type_static_not_hijacked_by_compound_conjunct_br
     );
 }
 
-// No-regression: `parse_owned_off_battlefield_subject_filter` was extracted
-// from `parse_spells_have_keyword`'s Pattern 2 (Leyline of Anticipation class)
-// as a behavior-preserving refactor — the filter's controller and off-
-// battlefield zone scoping must be byte-for-byte the same after extraction,
-// not just the coarse `type_filters.contains(Creature)` the older test checks.
+// SHAPE. CR 108.2 + CR 108.3 + CR 400.1: Teferi, Mage of Zhalfir's grant covers cards its
+// controller owns in every zone but the battlefield, whoever casts them.
 #[test]
-fn spells_have_keyword_pattern2_owned_off_battlefield_filter_shape_preserved() {
-    use crate::types::zones::Zone;
-
+fn owned_off_battlefield_flash_grant_covers_every_zone_but_the_battlefield() {
     let def =
         parse_static_line("Creature cards you own that aren't on the battlefield have flash.")
-            .expect("Leyline of Anticipation-style flash grant must still parse");
-    match &def.affected {
-        Some(TargetFilter::Typed(tf)) => {
-            assert!(tf.type_filters.contains(&TypeFilter::Creature));
-            assert_eq!(tf.controller, Some(ControllerRef::You));
-            assert!(
-                tf.properties
-                    .iter()
-                    .any(|p| matches!(p, FilterProp::InAnyZone { zones }
-                    if zones.contains(&Zone::Hand)
-                        && zones.contains(&Zone::Graveyard)
-                        && zones.contains(&Zone::Exile)
-                        && zones.contains(&Zone::Command))),
-                "must carry the off-battlefield zone scope: {:?}",
-                tf.properties
-            );
-        }
-        other => panic!("Expected Some(Typed filter), got {other:?}"),
-    }
+            .expect("Teferi's flash grant parses");
+    let Some(TargetFilter::Typed(tf)) = &def.affected else {
+        panic!("expected a typed filter, got {:?}", def.affected)
+    };
+    assert_eq!(tf.type_filters, vec![TypeFilter::Creature]);
+    assert_eq!(tf.controller, None);
+    assert_eq!(
+        tf.properties,
+        vec![
+            FilterProp::Owned {
+                controller: ControllerRef::You,
+            },
+            FilterProp::RepresentedByCard,
+            FilterProp::InAnyZone {
+                zones: vec![
+                    Zone::Library,
+                    Zone::Hand,
+                    Zone::Graveyard,
+                    Zone::Stack,
+                    Zone::Exile,
+                    Zone::Command,
+                ],
+            },
+        ]
+    );
+    // CR 113.6: the static functions while Teferi is on the battlefield.
+    assert_eq!(def.active_zones, vec![Zone::Battlefield]);
 }
 
 // `parse_owned_off_battlefield_subject_filter` must be all-consuming: it is
@@ -31121,6 +31816,14 @@ fn owned_off_battlefield_subject_filter_declines_trailing_garbage() {
         )
         .is_none(),
         "leading noise before the type phrase must not be silently dropped either"
+    );
+    // Synthetic; nearest printed card Teferi, Mage of Zhalfir.
+    assert!(
+        parse_owned_off_battlefield_subject_filter(
+            "Instant and sorcery cards you own that aren't on the battlefield"
+        )
+        .is_none(),
+        "a type phrase that isn't one typed filter must not lose the owner and the zones"
     );
     assert!(
         parse_owned_off_battlefield_subject_filter(
@@ -34970,6 +35673,131 @@ fn top_of_library_cast_permission_locked_hothouse_mixed_disjunctive() {
         "expected creature-or-enchantment spell branch, got {:?}",
         filters[1]
     );
+}
+
+/// SHAPE. CR 604.1 + CR 401.5 + CR 611.3d + CR 601.3: one static sentence that coordinates the
+/// look permission with a top-of-library play permission states two permissions, so
+/// it lowers to two statics — the one the look sentence yields on its own line
+/// (Augur of Autumn, first line) and the one the permission sentence yields on its
+/// own line (Courser of Kruphix, second line). The three printed sentences of the
+/// class: Radha, Heart of Keld (land filter); the Solved line of Case of the Locked
+/// Hothouse (disjunctive filter); the Solved line of Case of the Lost Witness (lands
+/// and spells, no comma). The Case sentences are given as the Solved recognizer hands
+/// them to the static parser, without their label; that recognizer adds the
+/// CR 702.169b gate to every definition returned here
+/// (`solved_look_and_permission_cases_gate_both_statics`).
+#[test]
+fn top_of_library_look_and_permission_sentence_emits_both_statics() {
+    let look_alone = parse_static_line("You may look at the top card of your library any time.")
+        .expect("the look sentence parses on its own");
+    assert!(
+        matches!(
+            look_alone.mode,
+            StaticMode::MayLookAtTopOfLibrary {
+                library: ControllerRef::You
+            }
+        ),
+        "expected MayLookAtTopOfLibrary, got {look_alone:?}"
+    );
+
+    let sentences: [(&str, &str); 3] = [
+        (
+            "You may look at the top card of your library any time, and you may play lands from the top of your library.",
+            "You may play lands from the top of your library.",
+        ),
+        (
+            "You may look at the top card of your library any time, and you may play lands and cast creature and enchantment spells from the top of your library.",
+            "You may play lands and cast creature and enchantment spells from the top of your library.",
+        ),
+        (
+            "You may look at the top card of your library any time and you may play lands and cast spells from the top of your library.",
+            "You may play lands and cast spells from the top of your library.",
+        ),
+    ];
+    for (line, permission_sentence) in sentences {
+        let defs = parse_static_line_multi(line);
+        let [look, permission] = defs.as_slice() else {
+            panic!("{line}: expected the look static and the permission, got {defs:?}");
+        };
+
+        assert_eq!(look.mode, look_alone.mode, "{line}");
+        assert_eq!(look.affected, look_alone.affected, "{line}");
+        assert_eq!(look.condition, None, "{line}");
+
+        let standalone = try_parse_top_of_library_cast_permission(
+            permission_sentence,
+            &permission_sentence.to_lowercase(),
+        )
+        .expect("the permission sentence parses on its own");
+        assert!(
+            matches!(
+                permission.mode,
+                StaticMode::TopOfLibraryCastPermission {
+                    library: ControllerRef::You,
+                    play_mode: CardPlayMode::Play,
+                    frequency: CastFrequency::Unlimited,
+                    alt_cost: None,
+                    ..
+                }
+            ),
+            "{line}: got {permission:?}"
+        );
+        assert_eq!(permission.mode, standalone.mode, "{line}");
+        assert_eq!(permission.affected, standalone.affected, "{line}");
+        assert_eq!(permission.condition, None, "{line}");
+
+        for def in [look, permission] {
+            assert_eq!(def.description.as_deref(), Some(line));
+        }
+    }
+
+    // Radha, Heart of Keld: "lands" is the whole eligibility filter.
+    let radha = parse_static_line_multi(sentences[0].0);
+    assert!(
+        matches!(
+            &radha[1].affected,
+            Some(TargetFilter::Typed(tf))
+                if tf.type_filters.as_slice() == [TypeFilter::Land] && tf.properties.is_empty()
+        ),
+        "expected a land-only filter, got {:?}",
+        radha[1].affected
+    );
+    // Case of the Lost Witness: "lands and ... spells" admits every card.
+    let lost_witness = parse_static_line_multi(sentences[2].0);
+    assert_eq!(lost_witness[1].affected, Some(TargetFilter::Any));
+}
+
+/// The look-and-permission production claims only its own sentence shape. Each row
+/// is a printed sentence it must leave to another authority; the reach-guard is the
+/// Radha, Heart of Keld sentence, which the same function accepts.
+#[test]
+fn top_of_library_look_and_permission_declines_adjacent_sentences() {
+    assert!(
+        parse_top_of_library_look_and_permission_statics(
+            "You may look at the top card of your library any time, and you may play lands from the top of your library."
+        )
+        .is_some(),
+        "reach guard: the Radha, Heart of Keld sentence is claimed"
+    );
+
+    for sentence in [
+        // Augur of Autumn, first line: no coordinated permission.
+        "You may look at the top card of your library any time.",
+        // Lens of Clarity: a second look object, not a play permission.
+        "You may look at the top card of your library and at face-down creatures you don't control any time.",
+        // Colfenor's Plans, second line: another look object and another card pool.
+        "You may look at the cards exiled with this enchantment, and you may play lands and cast spells from among those cards.",
+        // The Belligerent, second sentence of its attack trigger: a one-shot grant
+        // with a duration, parsed by the effect chain.
+        "Until end of turn, you may look at the top card of your library any time, and you may play lands and cast spells from the top of your library.",
+        // Stroopwafel Cafe, first line: every player, each for their own library.
+        "Players may look at the top card of their library at any time and may play cards from the top of their library.",
+    ] {
+        assert!(
+            parse_top_of_library_look_and_permission_statics(sentence).is_none(),
+            "must not be claimed: {sentence}"
+        );
+    }
 }
 
 #[test]
@@ -45861,8 +46689,8 @@ fn hagra_mauling_cost_gate_is_carried() {
     };
 }
 
-/// CR 601.2f: a line that prints two gates (two reductions, or a disjunction)
-/// is two cost modifiers; this static carries one — fail closed.
+/// CR 601.2f: a static carries one gate, so a reduction with a disjunction of
+/// gates, or a second sentence that adds a gated reduction, fails closed.
 #[test]
 fn multi_marker_cost_lines_fail_closed() {
     // Mothrider Cavalry: "if … or if …".
@@ -45894,21 +46722,6 @@ fn multi_marker_cost_lines_fail_closed() {
             .any(|s| s.description.as_deref() == Some("Other creatures you control get +1/+1.")),
         "{:?}",
         mothrider.statics
-    );
-
-    // Assassin's Ink: one sentence, two markers.
-    let ink = parse_card(
-        "This spell costs {1} less to cast if you control an artifact and {1} less to cast if you control an enchantment.\nDestroy target creature or planeswalker.",
-        "Assassin's Ink",
-        &[],
-        &["Instant"],
-        &[],
-    );
-    assert!(modify_cost_statics(&ink).is_empty(), "{:?}", ink.statics);
-    assert!(
-        ink.abilities.iter().any(ability_chain_has_unimplemented),
-        "{:?}",
-        ink.abilities
     );
 
     // Geistlight Snare: two sentences, one marker each (at base one reduction
@@ -45948,22 +46761,181 @@ fn multi_marker_cost_lines_fail_closed() {
     let single = parse_static_line("This spell costs {1} less to cast if you control an artifact.")
         .expect("a single-gate reduction must parse");
     assert!(single.condition.is_some());
+}
 
-    // Dargo, the Shipwrecker: two reductions, zero markers — unchanged (the
-    // guard counts markers, not cost verbs).
-    let dargo = parse_card(
-        "As an additional cost to cast this spell, you may sacrifice any number of artifacts and/or creatures. This spell costs {2} less to cast for each permanent sacrificed this way and {2} less to cast for each other artifact or creature you've sacrificed this turn.\nTrample\nPartner (You can have two commanders if both have partner.)",
+const DARGO: &str = "As an additional cost to cast this spell, you may sacrifice any number of artifacts and/or creatures. This spell costs {2} less to cast for each permanent sacrificed this way and {2} less to cast for each other artifact or creature you've sacrificed this turn.\nTrample\nPartner (You can have two commanders if both have partner.)";
+
+fn parse_dargo(text: &str) -> crate::parser::oracle::ParsedAbilities {
+    parse_card(
+        text,
         "Dargo, the Shipwrecker",
         &["Trample", "Partner"],
         &["Creature"],
         &["Giant", "Pirate"],
-    );
-    let dargo_costs = modify_cost_statics(&dargo);
-    assert_eq!(dargo_costs.len(), 1, "{:?}", dargo.statics);
+    )
+}
+
+fn reduction(def: &StaticDefinition) -> (&ManaCost, Option<&QuantityRef>) {
+    let StaticMode::ModifyCost {
+        mode: CostModifyMode::Reduce,
+        amount,
+        dynamic_count,
+        ..
+    } = &def.mode
+    else {
+        panic!("expected a cost reduction, got {:?}", def.mode);
+    };
+    (amount, dynamic_count.as_ref())
+}
+
+/// SHAPE. CR 601.2f: Dargo, the Shipwrecker prints two reductions. Only the one
+/// that counts "sacrificed this way" needs the additional cost to be paid, and
+/// "other" is not an object-id exclusion.
+#[test]
+fn dargo_parses_both_conjoined_cost_reductions() {
+    let dargo = parse_dargo(DARGO);
+    let costs = modify_cost_statics(&dargo);
+    let [this_way, this_turn] = costs.as_slice() else {
+        panic!("expected two reductions, got {:?}", dargo.statics);
+    };
+    for def in &costs {
+        assert_eq!(def.affected, Some(TargetFilter::SelfRef));
+        assert_eq!(reduction(def).0, &ManaCost::generic(2));
+    }
     assert_eq!(
-        dargo_costs[0].condition,
+        reduction(this_way).1,
+        Some(&QuantityRef::FilteredTrackedSetSize {
+            filter: Box::new(TargetFilter::Typed(TypedFilter::new(TypeFilter::Permanent))),
+            caused_by: Some(crate::types::ability::ThisWayCause::Sacrificed),
+            destination: None,
+        })
+    );
+    assert_eq!(
+        this_way.condition,
         Some(StaticCondition::AdditionalCostPaid)
     );
+    assert_eq!(
+        reduction(this_turn).1,
+        Some(&QuantityRef::SacrificedThisTurn {
+            player: PlayerScope::Controller,
+            filter: TargetFilter::Or {
+                filters: vec![
+                    TargetFilter::Typed(TypedFilter::new(TypeFilter::Artifact)),
+                    TargetFilter::Typed(TypedFilter::new(TypeFilter::Creature)),
+                ],
+            },
+        })
+    );
+    assert_eq!(this_turn.condition, None);
+    assert!(!dargo.abilities.iter().any(ability_chain_has_unimplemented));
+}
+
+/// SHAPE. CR 601.2f: Assassin's Ink prints two gated reductions, and each keeps
+/// its own gate.
+#[test]
+fn assassins_ink_parses_both_gated_cost_reductions() {
+    let ink = parse_card(
+        "This spell costs {1} less to cast if you control an artifact and {1} less to cast if you control an enchantment.\nDestroy target creature or planeswalker.",
+        "Assassin's Ink",
+        &[],
+        &["Instant"],
+        &[],
+    );
+    let costs = modify_cost_statics(&ink);
+    let [artifact, enchantment] = costs.as_slice() else {
+        panic!("expected two reductions, got {:?}", ink.statics);
+    };
+    for def in &costs {
+        assert_eq!(def.affected, Some(TargetFilter::SelfRef));
+        assert_eq!(reduction(def), (&ManaCost::generic(1), None));
+        assert!(def.condition.is_some());
+    }
+    assert_ne!(artifact.condition, enchantment.condition);
+    assert!(!ink.abilities.iter().any(ability_chain_has_unimplemented));
+    assert!(ink
+        .abilities
+        .iter()
+        .any(|a| ability_chain_has(a, &|e| matches!(e, Effect::Destroy { .. }))));
+}
+
+/// SHAPE. The conjoined-reduction splitter leaves single reductions alone: each
+/// of these keeps its one static, gated on the additional cost.
+#[test]
+fn single_additional_cost_reductions_keep_their_gate() {
+    for (name, types, text) in [
+        (
+            "Torgaar, Famine Incarnate",
+            "Creature",
+            "As an additional cost to cast this spell, you may sacrifice any number of creatures. This spell costs {2} less to cast for each creature sacrificed this way.\nWhen Torgaar enters, up to one target player's life total becomes half their starting life total, rounded down.",
+        ),
+        (
+            "Rottenmouth Viper",
+            "Creature",
+            "As an additional cost to cast this spell, you may sacrifice any number of nonland permanents. This spell costs {1} less to cast for each permanent sacrificed this way.\nWhenever this creature enters or attacks, put a blight counter on it. Then for each blight counter on it, each opponent loses 4 life unless that player sacrifices a nonland permanent of their choice or discards a card.",
+        ),
+        (
+            "Gorex, the Tombshell",
+            "Creature",
+            "As an additional cost to cast this spell, you may exile any number of creature cards from your graveyard. This spell costs {2} less to cast for each card exiled this way.\nDeathtouch\nWhenever Gorex attacks or dies, choose a card at random exiled with Gorex and put that card into its owner's hand.",
+        ),
+        (
+            "Explosive Singularity",
+            "Sorcery",
+            "As an additional cost to cast this spell, you may tap any number of untapped creatures you control. This spell costs {1} less to cast for each creature tapped this way.\nExplosive Singularity deals 10 damage to any target.",
+        ),
+        (
+            "Bite Down on Crime",
+            "Sorcery",
+            "As an additional cost to cast this spell, you may collect evidence 6. This spell costs {2} less to cast if evidence was collected. (To collect evidence 6, exile cards with total mana value 6 or greater from your graveyard.)\nTarget creature you control gets +2/+0 until end of turn. It deals damage equal to its power to target creature you don't control.",
+        ),
+    ] {
+        let parsed = parse_card(text, name, &[], &[types], &[]);
+        let costs = modify_cost_statics(&parsed);
+        assert_eq!(costs.len(), 1, "{name}: {:?}", parsed.statics);
+        assert_eq!(
+            costs[0].condition,
+            Some(StaticCondition::AdditionalCostPaid),
+            "{name}"
+        );
+    }
+}
+
+/// A conjoined reduction with a half the parser can't read ships no reduction
+/// and reports the line. The halves here are splitter inputs, not cards; the
+/// nearest printed card is Dargo, the Shipwrecker.
+#[test]
+fn conjoined_cost_reduction_with_an_unread_half_is_unsupported() {
+    const THIS_WAY: &str = "for each permanent sacrificed this way";
+    const THIS_TURN: &str = "for each other artifact or creature you've sacrificed this turn";
+    assert_eq!(modify_cost_statics(&parse_dargo(DARGO)).len(), 2);
+    for text in [
+        DARGO.replace(THIS_TURN, "for each flag you've saluted this turn"),
+        // "Other" has nothing to exclude unless the first half counts this
+        // cast's sacrifices.
+        DARGO.replace(THIS_WAY, "for each creature you control"),
+        DARGO.replace(THIS_TURN, "for each other creature you control"),
+    ] {
+        assert_ne!(text, DARGO);
+        let parsed = parse_dargo(&text);
+        assert!(parsed.additional_cost.is_some(), "{text}");
+        assert!(
+            modify_cost_statics(&parsed).is_empty(),
+            "{:?}",
+            parsed.statics
+        );
+        assert!(
+            parsed.abilities.iter().any(|a| a
+                .effect
+                .unimplemented_description()
+                .is_some_and(|d| d.contains("less to cast"))),
+            "{:?}",
+            parsed.abilities
+        );
+        let (_, reduction) = text.split_once(". ").expect("two sentences");
+        let sentence = reduction.lines().next().expect("the reduction line");
+        assert!(parse_static_line(sentence).is_none());
+        assert!(parse_static_line_multi(sentence).is_empty());
+    }
 }
 
 /// CR 601.2f: the marker count runs over the whole post-verb remainder, so a
@@ -46427,6 +47399,152 @@ fn static_gaeas_liege_full_oracle_dispatch() {
         parsed.parse_warnings.is_empty(),
         "{:?}",
         parsed.parse_warnings
+    );
+}
+
+// SHAPE: CR 303.4m + CR 113.10: all the grants on the enchanted permanent
+// belong to its one continuous effect, separate from the Aura's other text.
+#[test]
+fn enchanted_inline_animation_grants() {
+    use crate::types::card_type::SubtypeSet;
+    use crate::types::replacements::ReplacementEvent;
+    use ContinuousModification as Modification;
+
+    let parse = |name, text| {
+        crate::parser::oracle::parse_oracle_text(
+            text,
+            name,
+            &["Enchant".into()],
+            &["Enchantment".into()],
+            &["Aura".into()],
+        )
+    };
+    enum Rider {
+        None,
+        Dies,
+        Destroy,
+    }
+    for (name, text, (power, toughness), color, subtype, grants, rider) in [
+        (
+            "Awaken the Ancient",
+            "Enchant Mountain\nEnchanted Mountain is a 7/7 red Giant creature with haste. It's still a land.",
+            (7, 7), Some(ManaColor::Red), "Giant", vec![Keyword::Haste], Rider::None,
+        ),
+        (
+            "Crackling Emergence",
+            "Enchant land you control\nEnchanted land is a 3/3 red Spirit creature with haste. It's still a land.\nIf enchanted land would be destroyed, instead sacrifice this Aura and that land gains indestructible until end of turn.",
+            (3, 3), Some(ManaColor::Red), "Spirit", vec![Keyword::Haste], Rider::Destroy,
+        ),
+        (
+            "Crusher Zendikon",
+            "Enchant land\nEnchanted land is a 4/2 red Beast creature with trample. It's still a land.\nWhen enchanted land dies, return that card to its owner's hand.",
+            (4, 2), Some(ManaColor::Red), "Beast", vec![Keyword::Trample], Rider::Dies,
+        ),
+        (
+            "Guardian Zendikon",
+            "Enchant land\nEnchanted land is a 2/6 white Wall creature with defender. It's still a land.\nWhen enchanted land dies, return that card to its owner's hand.",
+            (2, 6), Some(ManaColor::White), "Wall", vec![Keyword::Defender], Rider::Dies,
+        ),
+        (
+            "Harmonious Emergence",
+            "Enchant land you control\nEnchanted land is a 4/5 green Spirit creature with vigilance and haste. It's still a land.\nIf enchanted land would be destroyed, instead sacrifice this Aura and that land gains indestructible until end of turn.",
+            (4, 5), Some(ManaColor::Green), "Spirit", vec![Keyword::Vigilance, Keyword::Haste], Rider::Destroy,
+        ),
+        (
+            "Nissa's Zendikon",
+            "Enchant land\nEnchanted land is a 4/4 Elemental creature with reach and haste. It's still a land.\nWhen enchanted land dies, return that card to its owner's hand.",
+            (4, 4), None, "Elemental", vec![Keyword::Reach, Keyword::Haste], Rider::Dies,
+        ),
+        (
+            "Wind Zendikon",
+            "Enchant land\nEnchanted land is a 2/2 blue Elemental creature with flying. It's still a land.\nWhen enchanted land dies, return that card to its owner's hand.",
+            (2, 2), Some(ManaColor::Blue), "Elemental", vec![Keyword::Flying], Rider::Dies,
+        ),
+        (
+            "Corrupted Zendikon",
+            "Enchant land\nEnchanted land is a 3/3 black Ooze creature. It's still a land.\nWhen enchanted land dies, return that card to its owner's hand.",
+            (3, 3), Some(ManaColor::Black), "Ooze", vec![], Rider::Dies,
+        ),
+    ] {
+        let parsed = parse(name, text);
+        let [animation] = parsed.statics.as_slice() else {
+            panic!("{name}: expected one animation, got {parsed:?}");
+        };
+        // CR 702.5a: only the Enchant restriction carries "you control".
+        let subject = match rider {
+            Rider::None => TypedFilter::new(TypeFilter::Subtype("Mountain".into())),
+            Rider::Dies | Rider::Destroy => TypedFilter::new(TypeFilter::Land),
+        };
+        let enchant = match rider {
+            Rider::Destroy => subject.clone().controller(ControllerRef::You),
+            Rider::None | Rider::Dies => subject.clone(),
+        };
+        assert_eq!(parsed.extracted_keywords, [Keyword::Enchant(TargetFilter::Typed(enchant))], "{name}");
+        assert_eq!(animation.mode, StaticMode::Continuous, "{name}");
+        assert_eq!(animation.affected, Some(TargetFilter::Typed(subject.properties(vec![FilterProp::EnchantedBy]))), "{name}");
+
+        // CR 205.1b: "still a land" retains all types and subtypes.
+        let mut expected = vec![
+            Modification::AddType { core_type: CoreType::Creature },
+            Modification::AddType { core_type: CoreType::Land },
+        ];
+        // CR 105.3 + CR 613.4b: set only stated colors and set both base stats.
+        if let Some(color) = color {
+            expected.push(Modification::SetColor { colors: vec![color] });
+        }
+        expected.push(Modification::SetPower { value: power });
+        expected.push(Modification::SetToughness { value: toughness });
+        expected.extend(grants.into_iter().map(|keyword| Modification::AddKeyword { keyword }));
+        expected.push(Modification::AddSubtype { subtype: subtype.into() });
+        assert_eq!(animation.modifications, expected, "{name}");
+
+        // CR 700.4 + CR 614.1a: death triggers and destruction replacements
+        // must remain separate from the continuous effect.
+        assert_eq!(parsed.triggers.len(), usize::from(matches!(rider, Rider::Dies)), "{name}");
+        assert_eq!(parsed.replacements.len(), usize::from(matches!(rider, Rider::Destroy)), "{name}");
+        match rider {
+            Rider::None => {}
+            Rider::Dies => {
+                let trigger = &parsed.triggers[0];
+                assert_eq!(trigger.mode, TriggerMode::ChangesZone);
+                assert_eq!(trigger.valid_card, Some(TargetFilter::AttachedTo));
+                assert_eq!(trigger.origin, Some(Zone::Battlefield));
+                assert_eq!(trigger.destination, Some(Zone::Graveyard));
+            }
+            Rider::Destroy => {
+                let replacement = &parsed.replacements[0];
+                assert_eq!(replacement.event, ReplacementEvent::Destroy);
+                assert_eq!(replacement.valid_card, Some(TargetFilter::AttachedTo));
+            }
+        }
+    }
+
+    // CR 205.1a + CR 113.10: the trailing base-P/T form can replace
+    // types and abilities, with the new subtype and keyword surviving.
+    let mutation = parse(
+        "Darksteel Mutation",
+        "Enchant creature\nEnchanted creature is an Insect artifact creature with base power and toughness 0/1 and has indestructible, and it loses all other abilities, card types, and creature types.",
+    );
+    assert_eq!(mutation.statics.len(), 1);
+    assert_eq!(
+        mutation.statics[0].modifications,
+        [
+            Modification::SetCardTypes {
+                core_types: vec![CoreType::Artifact, CoreType::Creature]
+            },
+            Modification::SetPower { value: 0 },
+            Modification::SetToughness { value: 1 },
+            Modification::RemoveAllAbilities,
+            Modification::RemoveAllSubtypes {
+                set: SubtypeSet::Creature
+            },
+            Modification::AddKeyword {
+                keyword: Keyword::Indestructible
+            },
+            Modification::AddSubtype {
+                subtype: "Insect".into()
+            },
+        ]
     );
 }
 
@@ -47252,6 +48370,125 @@ fn cost_mod_cast_origin_not_hand_is_the_negation_of_your_hand_origin() {
     }
 }
 
+/// CR 109.5 + CR 400.3: "your graveyard" is the cards you own there.
+fn in_your_graveyard() -> Vec<FilterProp> {
+    vec![
+        FilterProp::Owned {
+            controller: ControllerRef::You,
+        },
+        FilterProp::InZone {
+            zone: Zone::Graveyard,
+        },
+    ]
+}
+
+fn cost_mod_spell_filter(line: &str) -> Option<TargetFilter> {
+    let def = parse_static_line(line).unwrap_or_else(|| panic!("{line} should parse"));
+    let StaticMode::ModifyCost { spell_filter, .. } = def.mode else {
+        panic!("expected ModifyCost for {line}");
+    };
+    spell_filter
+}
+
+fn card_filter(properties: Vec<FilterProp>) -> TargetFilter {
+    TargetFilter::Typed(TypedFilter::card().properties(properties))
+}
+
+/// Printed: Emet-Selch of the Third Seat, Green Goblin ({2}); Gravebreaker
+/// Lamia, Patrician Geist ({1}).
+#[test]
+fn cost_mod_cast_origin_your_graveyard_names_the_owner() {
+    for line in [
+        "Spells you cast from your graveyard cost {1} less to cast.",
+        "Spells you cast from your graveyard cost {2} less to cast.",
+    ] {
+        assert_eq!(
+            cost_mod_spell_filter(line),
+            Some(card_filter(in_your_graveyard())),
+            "{line}"
+        );
+    }
+}
+
+/// Printed: Doc Aurlock, Grizzled Genius. The exile zone is shared, so "your"
+/// covers only the graveyard half.
+///
+/// The typed subject line is parser-shape-only: no printed card types the subject
+/// of this clause. Nearest printed card: Doc Aurlock.
+#[test]
+fn cost_mod_cast_origin_graveyard_or_exile_owns_only_the_graveyard_half() {
+    let origins = TargetFilter::Or {
+        filters: vec![
+            card_filter(in_your_graveyard()),
+            card_filter(vec![FilterProp::InZone { zone: Zone::Exile }]),
+        ],
+    };
+    assert_eq!(
+        cost_mod_spell_filter(
+            "Spells you cast from your graveyard or from exile cost {2} less to cast."
+        ),
+        Some(origins.clone())
+    );
+    assert_eq!(
+        cost_mod_spell_filter(
+            "Creature spells you cast from your graveyard or from exile cost {2} less to cast."
+        ),
+        Some(TargetFilter::And {
+            filters: vec![TargetFilter::Typed(TypedFilter::creature()), origins],
+        })
+    );
+}
+
+/// Origins that name no owner keep their filters.
+#[test]
+fn cost_mod_cast_origin_without_a_possessive_is_unchanged() {
+    assert_eq!(
+        cost_mod_spell_filter(
+            "Spells your opponents cast from graveyards or from exile cost {2} more to cast."
+        ),
+        Some(card_filter(vec![FilterProp::InAnyZone {
+            zones: vec![Zone::Graveyard, Zone::Exile],
+        }]))
+    );
+    assert_eq!(
+        cost_mod_spell_filter("Spells you cast from exile cost {1} less to cast."),
+        Some(card_filter(vec![FilterProp::InZone { zone: Zone::Exile }]))
+    );
+    assert_eq!(
+        cost_mod_spell_filter(
+            "Spells you cast from anywhere other than your hand cost {1} less to cast."
+        ),
+        Some(card_filter(vec![outside_your_hand()]))
+    );
+    // Captain Eberhart: a "from" phrase that names no zone.
+    for line in [
+        "Spells cast from among cards you drew this turn cost {1} less to cast.",
+        "Spells cast from among cards your opponents drew this turn cost {1} more to cast.",
+    ] {
+        assert_eq!(cost_mod_spell_filter(line), None, "{line}");
+    }
+}
+
+/// CR 601.2f: a zone the grammar can't read declines the line instead of
+/// dropping its qualifier.
+///
+/// Declined lines are parser-shape-only: no printed card carries them.
+/// Nearest printed card: Gravebreaker Lamia.
+#[test]
+fn cost_mod_unreadable_cast_origin_declines() {
+    // Positive reach guard: the printed wording of the same sentence parses.
+    assert_eq!(
+        cost_mod_spell_filter("Spells you cast from your graveyard cost {1} less to cast."),
+        Some(card_filter(in_your_graveyard()))
+    );
+    for line in [
+        "Spells you cast from their graveyard cost {1} less to cast.",
+        "Spells you cast from your graveyard or hand cost {1} less to cast.",
+    ] {
+        assert_eq!(parse_static_line(line), None, "{line}");
+    }
+}
+
 /// The exclusion composes with a type restriction instead of replacing it, and
 /// the positive-zone form keeps its own reading (printed: Gravebreaker Lamia,
 /// "Spells you cast from your graveyard cost {1} less to cast.").
@@ -47281,12 +48518,7 @@ fn cost_mod_cast_origin_composes_with_type_and_keeps_positive_zones() {
     let Some(TargetFilter::Typed(tf)) = spell_filter else {
         panic!("expected a Typed filter, got {spell_filter:?}");
     };
-    assert_eq!(
-        tf.properties,
-        vec![FilterProp::InZone {
-            zone: Zone::Graveyard
-        }]
-    );
+    assert_eq!(tf.properties, in_your_graveyard());
 }
 
 /// An origin exclusion other than the "your hand" form is not modelled: the
@@ -47713,4 +48945,192 @@ fn dark_tutor_face_carries_its_cast_zone_rule() {
         !parsed.abilities.is_empty(),
         "the spell ability still parses"
     );
+}
+
+const AKROMA_VISION_ORACLE: &str = "Flying, first strike, vigilance, trample\nAt the beginning of each combat, until end of turn, each other creature you control gets +1/+1 if it has flying, +1/+1 if it has first strike, and so on for double strike, deathtouch, haste, hexproof, indestructible, lifelink, menace, protection, reach, trample, vigilance, and partner.\nPartner";
+
+const AKROMA_LISTED_KINDS: [KeywordKind; 14] = [
+    KeywordKind::Flying,
+    KeywordKind::FirstStrike,
+    KeywordKind::DoubleStrike,
+    KeywordKind::Deathtouch,
+    KeywordKind::Haste,
+    KeywordKind::Hexproof,
+    KeywordKind::Indestructible,
+    KeywordKind::Lifelink,
+    KeywordKind::Menace,
+    KeywordKind::Protection,
+    KeywordKind::Reach,
+    KeywordKind::Trample,
+    KeywordKind::Vigilance,
+    KeywordKind::Partner,
+];
+
+/// Akroma, Vision of Ixidor: the "and so on for" tail repeats the shared P/T grant
+/// once per named keyword.
+#[test]
+fn recipient_qualified_grant_list_expands_and_so_on_tail() {
+    let (rest, grants) = parse_recipient_qualified_grants(
+        "+1/+1 if it has flying, +1/+1 if it has first strike, and so on for double strike, deathtouch, haste, hexproof, indestructible, lifelink, menace, protection, reach, trample, vigilance, and partner",
+    )
+    .expect("Akroma's list parses");
+    assert_eq!(rest, "");
+    assert_eq!(grants.len(), AKROMA_LISTED_KINDS.len());
+    for (grant, value) in grants.iter().zip(AKROMA_LISTED_KINDS) {
+        assert_eq!(
+            grant.modifications,
+            vec![
+                ContinuousModification::AddPower { value: 1 },
+                ContinuousModification::AddToughness { value: 1 },
+            ]
+        );
+        assert_eq!(grant.quality, FilterProp::HasKeywordKind { value });
+    }
+}
+
+/// Synthetic grammar checks: lists the reader must decline or leave partly unread.
+#[test]
+fn recipient_qualified_grant_list_declines_or_leaves_input() {
+    for input in [
+        "vigilance if it's white, and so on for blue",
+        "+1/+1 if it has flying, +2/+2 if it has reach, and so on for haste",
+        "+1/+1 if it has protection from red",
+        "+2/+0, trample if it's red",
+    ] {
+        let fully_read = matches!(parse_recipient_qualified_grants(input), Ok(("", _)));
+        assert!(!fully_read, "{input}");
+    }
+}
+
+#[test]
+fn akroma_vision_trigger_lowers_to_one_definition_per_keyword() {
+    let parsed = crate::parser::oracle::parse_oracle_text(
+        AKROMA_VISION_ORACLE,
+        "Akroma, Vision of Ixidor",
+        &["flying", "first strike", "vigilance", "trample", "partner"].map(String::from),
+        &["Creature".to_string()],
+        &["Angel".to_string()],
+    );
+    assert!(
+        parsed.parse_warnings.is_empty(),
+        "{:?}",
+        parsed.parse_warnings
+    );
+    assert_eq!(parsed.triggers.len(), 1);
+    let trigger = &parsed.triggers[0];
+    assert_eq!(trigger.mode, TriggerMode::Phase);
+    assert_eq!(trigger.phase, Some(Phase::BeginCombat));
+    let execute = trigger.execute.as_ref().expect("trigger body");
+    let Effect::GenericEffect {
+        static_abilities,
+        duration,
+        ..
+    } = &*execute.effect
+    else {
+        panic!("expected GenericEffect, got {:?}", execute.effect);
+    };
+    assert_eq!(*duration, Some(Duration::UntilEndOfTurn));
+    assert_eq!(static_abilities.len(), AKROMA_LISTED_KINDS.len());
+    for (def, value) in static_abilities.iter().zip(AKROMA_LISTED_KINDS) {
+        let Some(TargetFilter::Typed(typed)) = &def.affected else {
+            panic!("expected a typed filter, got {:?}", def.affected);
+        };
+        assert!(typed.properties.contains(&FilterProp::Another));
+        assert!(typed
+            .properties
+            .contains(&FilterProp::HasKeywordKind { value }));
+        assert!(!def
+            .modifications
+            .iter()
+            .any(|m| matches!(m, ContinuousModification::AddKeyword { .. })));
+    }
+}
+
+/// phase-rs/phase#6910: one spell subject yields the discount and the
+/// prohibition, the latter bound to the caster (CR 707.10: copies aren't cast).
+#[test]
+fn spell_cost_and_cant_be_countered_line_yields_both_statics() {
+    for (line, property) in [
+        (
+            "Spells you cast with mana value 5 or greater cost {1} less to cast and can't be countered.",
+            FilterProp::Cmc {
+                comparator: Comparator::GE,
+                value: QuantityExpr::Fixed { value: 5 },
+            },
+        ),
+        (
+            "Spells with flash you cast cost {1} less to cast and can't be countered.",
+            FilterProp::WithKeyword {
+                value: Keyword::Flash,
+            },
+        ),
+    ] {
+        let defs = parse_static_line_multi(line);
+        assert_eq!(defs.len(), 2, "{defs:?}");
+        let StaticMode::ModifyCost {
+            mode: CostModifyMode::Reduce,
+            amount,
+            spell_filter: Some(spell_filter),
+            ..
+        } = &defs[0].mode
+        else {
+            panic!("expected a reducer: {defs:?}");
+        };
+        assert_eq!(amount, &ManaCost::generic(1));
+        assert!(
+            matches!(spell_filter, TargetFilter::Typed(typed) if typed.properties.contains(&property)),
+            "{spell_filter:?}"
+        );
+        assert_eq!(
+            defs[0].affected,
+            Some(TargetFilter::Typed(
+                TypedFilter::card().controller(ControllerRef::You)
+            ))
+        );
+        assert_eq!(defs[1].mode, StaticMode::CantBeCountered);
+        assert_eq!(
+            defs[1].affected,
+            Some(TargetFilter::And {
+                filters: vec![
+                    TargetFilter::StackSpell,
+                    spell_filter.clone(),
+                    TargetFilter::Typed(TypedFilter::card().properties(vec![
+                        FilterProp::CastThisTurn {
+                            caster: ControllerRef::You,
+                        },
+                    ])),
+                ],
+            })
+        );
+    }
+}
+
+/// Lines with only one of the two predicates keep their single static.
+#[test]
+fn single_predicate_cost_and_countering_lines_stay_single() {
+    for line in [
+        "Spells you cast with mana value 5 or greater cost {1} less to cast.",
+        "Green spells you control can't be countered.",
+        "This spell can't be countered.",
+    ] {
+        let defs = parse_static_line_multi(line);
+        assert_eq!(defs.len(), 1, "{line}: {defs:?}");
+    }
+}
+
+/// Fail closed: a gated or named-origin-zone cost half can't be restated as a filter
+/// over stack spells, so neither static is kept. Synthetic: no printed card has
+/// either shape; Radagast of Rhosgobel and Thryx, the Sudden Storm are nearest.
+#[test]
+fn spell_cost_and_cant_be_countered_line_fails_closed_on_untyped_half() {
+    for line in [
+        "The first creature spell you cast each turn costs {1} less to cast and can't be countered.",
+        "Spells you cast from your graveyard cost {1} less to cast and can't be countered.",
+    ] {
+        assert_eq!(
+            parse_static_line_multi(line),
+            Vec::new(),
+            "must fail closed: {line}"
+        );
+    }
 }

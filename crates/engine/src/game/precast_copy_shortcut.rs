@@ -39,9 +39,11 @@ pub(super) fn maybe_offer_after_cast_triggers(
     if !matches!(outgoing, WaitingFor::Priority { .. }) {
         return outgoing;
     }
+    // CR 732.2a + CR 732.2b: a shortcut proposal is no game choice, so a probe's replay never meets one.
     if state.format_config.topology().has_shared_team_turns()
         || state.precast_shortcut_runtime.materializing
         || state.precast_shortcut_runtime.offer.is_some()
+        || super::engine::in_simulation_probe()
     {
         return outgoing;
     }
@@ -225,6 +227,7 @@ pub(super) fn note_meaningful_action(state: &mut GameState, actor: PlayerId, act
                 | GameAction::SetMayTriggerAutoChoice { .. }
                 | GameAction::SetReplacementAutoChoice { .. }
                 | GameAction::SetTriggerOrderTemplate { .. }
+                | GameAction::SetLoopRecordingKey { .. }
                 | GameAction::ReorderHand { .. }
                 | GameAction::PrecastCopyShortcut { .. }
         )
@@ -517,7 +520,7 @@ fn is_unmodified_chain_copy(ability: &ResolvedAbility) -> bool {
         && !ability.forward_result
 }
 
-fn has_fixed_magecraft_observer(state: &GameState, controller: PlayerId) -> bool {
+pub(crate) fn has_fixed_magecraft_observer(state: &GameState, controller: PlayerId) -> bool {
     state.battlefield.iter().any(|id| {
         state.objects.get(id).is_some_and(|object| {
             object.controller == controller

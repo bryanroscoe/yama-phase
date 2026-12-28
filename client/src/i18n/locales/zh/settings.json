@@ -214,6 +214,12 @@
     "model": "模型",
     "modelId": "模型 ID",
     "modelPlaceholder": "模型 ID（例如 gpt-5、claude-sonnet-5）",
+    "maxOutputTokens": {
+      "label": "最大输出 Token 数",
+      "defaultHint": "留空则使用默认值（{{limit}}）。",
+      "hint": "推理也会消耗 Token。如果上限太低，模型可能还没回答就用完了所有 Token，此时内置 AI 会接手。对于推理时消耗较多 Token 的模型，提高上限会有帮助，但回答也可能耗时更长、费用更高，甚至超时。建议先试试 8192，尽量不要超过 16000。",
+      "invalid": "请输入 1 到 {{max}} 之间的整数，或留空。"
+    },
     "name": "名称",
     "namePlaceholder": "为此提供方命名（例如“Claude”）",
     "provider": "提供方",
@@ -245,6 +251,15 @@
       "nativeEngine": "原生引擎",
       "preconCatalog": "生成的预组套牌",
       "scryfallSearch": "卡牌搜索数据"
+    },
+    "nativeEngineFailures": {
+      "download": "下载未完成。请检查网络连接，然后重新准备。",
+      "manifest": "未找到适用于此版本的服务器，或无法读取其信息。",
+      "verification": "无法校验服务器文件，因此未使用这些文件。",
+      "storage": "无法保存文件。请检查可用磁盘空间和权限。",
+      "spawn": "无法启动本地服务器。",
+      "health": "本地服务器没有响应，或其他版本仍在运行。请重启应用，然后重新准备。",
+      "other": "无法准备原生引擎。"
     },
     "capabilityStates": {
       "not-applicable": "不适用",

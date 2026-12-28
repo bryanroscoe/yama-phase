@@ -1383,6 +1383,19 @@ fn tibalt_back_face_cast_creates_one_emblem_owned_by_caster() {
     assert_eq!(emblem.zone, Zone::Command);
     assert_eq!(emblem.owner, P0);
     assert_eq!(emblem.controller, P0);
+    let mut announcements = outcome.events().iter().filter_map(|event| match event {
+        GameEvent::EmblemCreated {
+            player_id,
+            object_id,
+        } => Some((*player_id, *object_id)),
+        _ => None,
+    });
+    assert_eq!(announcements.next(), Some((P0, emblem.id)));
+    assert_eq!(
+        announcements.next(),
+        None,
+        "no duplicate emblem announcement"
+    );
     assert_eq!(emblem.static_definitions.len(), 1);
     let permission = &emblem.static_definitions[0];
     assert_eq!(
@@ -2193,15 +2206,14 @@ fn target_creatures_owner_reveals_their_hand_even_when_stolen() {
 }
 
 /// CR 608.2c + CR 109.4 + CR 701.20a: Denied! (verbatim) targeting an
-/// opponent's spell reveals that spell's controller's hand. The counter clause
-/// is a separate, unsupported gap and is deliberately NOT asserted here.
+/// opponent's spell reveals that spell's controller's hand. The stack
+/// and counter outcomes are covered in reveal_chosen_name.
 #[test]
 fn denied_reveals_target_spells_controllers_hand() {
     let (scenario, denied, _p0_card, p1_card) = possessive_reveal_scenario(DENIED, "Denied!");
     let mut runner = scenario.build();
     // CR 201.4: the chosen name must be a real card name; seed the name pool
-    // (mirrors `anointed_peacekeeper_chosen_opponent`). What the counter
-    // clause does with this name is out of scope here (unsupported gap).
+    // (mirrors `anointed_peacekeeper_chosen_opponent`).
     runner.state_mut().all_card_names = std::sync::Arc::from(["Lightning Bolt".to_string()]);
 
     // An opponent's instant on the stack (mirrors `counter_spell_zone_redirect`).

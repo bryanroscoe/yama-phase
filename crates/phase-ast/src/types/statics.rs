@@ -8,6 +8,7 @@ use strum::EnumCount;
 use super::ability::{
     AbilityCost, AbilityTag, CardPlayMode, CastTimingPermission, CombatDamageScope, ControllerRef,
     CostCategory, ManaSpendPermission, PlayerFilter, QuantityExpr, QuantityRef, TargetFilter,
+    TypeFilter, TypedFilter,
 };
 use super::event_kinds::ActivatedAbilityKind;
 use super::identifiers::ObjectIncarnationRef;
@@ -771,19 +772,20 @@ pub enum PlayerCauseAction {
     DrewCard,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TriggerCauseWire")]
 pub enum TriggerCause {
     /// Unrestricted doubler — matches any trigger cause.
     Any,
     /// CR 603.6a: Trigger was caused by a permanent entering the battlefield
-    /// (Panharmonicon-class). The `core_types` list narrows the entering
-    /// permanent's type — for Panharmonicon this is
-    /// `[Artifact, Creature]`; for a hypothetical creature-only Panharmonicon
-    /// it would be `[Creature]`. `entrant` excludes the doubler's own entering
-    /// for "another permanent entering" (The Fish Brewer).
+    /// (Panharmonicon-class). `entrant_filter` is the printed entrant phrase
+    /// as one type phrase, evaluated against the doubler: "an artifact or
+    /// creature" (Panharmonicon), "a land or Bird you control" (Traveling
+    /// Chocobo, CR 205.3 + CR 109.5), "a permanent" (Yarok, the Desecrated).
+    /// `entrant` excludes the doubler's own entering for "another permanent
+    /// entering" (The Fish Brewer).
     EntersBattlefield {
-        #[serde(default)]
-        core_types: Vec<super::card_type::CoreType>,
+        entrant_filter: TargetFilter,
         #[serde(default, skip_serializing_if = "CausingObject::is_any")]
         entrant: CausingObject,
     },
@@ -847,22 +849,179 @@ fn default_true() -> bool {
     true
 }
 
+/// Deserialize-only mirror of [`TriggerCause`] that also reads the entering
+/// cause's pre-filter `core_types` list, which persisted games and older card
+/// exports still carry. Tripwired by `_LEGACY_ENTERS_CAUSE_CORE_TYPES_2026Q4`;
+/// see docs/LEGACY-COMPAT.md.
+#[derive(Deserialize)]
+#[serde(rename = "TriggerCause")]
+enum TriggerCauseWire {
+    Any,
+    EntersBattlefield {
+        entrant_filter: Option<TargetFilter>,
+        /// LEGACY_ENTERS_CAUSE_CORE_TYPES_2026Q4: the shape before `entrant_filter`.
+        core_types: Option<Vec<super::card_type::CoreType>>,
+        #[serde(default)]
+        entrant: CausingObject,
+    },
+    CreatureAttacking,
+    CreatureDying,
+    ControlledCreature {
+        event: ControlledCreatureEvent,
+    },
+    ControllerCastOrCopiedSpell {
+        #[serde(default)]
+        core_types: Vec<super::card_type::CoreType>,
+    },
+    RoomEntered,
+    PlayerAction {
+        player: super::ability::PlayerRelation,
+        action: PlayerCauseAction,
+    },
+    TurnedFaceUp,
+    BattlefieldTransition {
+        #[serde(default = "default_true")]
+        enter: bool,
+        #[serde(default)]
+        leave: bool,
+        #[serde(default)]
+        qualifiers: Vec<ZoneChangeQualifier>,
+    },
+}
+
+impl TryFrom<TriggerCauseWire> for TriggerCause {
+    type Error = String;
+
+    fn try_from(wire: TriggerCauseWire) -> Result<Self, String> {
+        Ok(match wire {
+            TriggerCauseWire::Any => TriggerCause::Any,
+            TriggerCauseWire::EntersBattlefield {
+                entrant_filter,
+                core_types,
+                entrant,
+            } => {
+                TriggerCause::EntersBattlefield {
+                    entrant_filter: match (entrant_filter, core_types) {
+                        (Some(entrant_filter), None) => entrant_filter,
+                        (None, Some(core_types)) => legacy_entrant_filter(&core_types)?,
+                        _ => return Err(
+                            "EntersBattlefield needs exactly one of entrant_filter and core_types"
+                                .to_string(),
+                        ),
+                    },
+                    entrant,
+                }
+            }
+            TriggerCauseWire::CreatureAttacking => TriggerCause::CreatureAttacking,
+            TriggerCauseWire::CreatureDying => TriggerCause::CreatureDying,
+            TriggerCauseWire::ControlledCreature { event } => {
+                TriggerCause::ControlledCreature { event }
+            }
+            TriggerCauseWire::ControllerCastOrCopiedSpell { core_types } => {
+                TriggerCause::ControllerCastOrCopiedSpell { core_types }
+            }
+            TriggerCauseWire::RoomEntered => TriggerCause::RoomEntered,
+            TriggerCauseWire::PlayerAction { player, action } => {
+                TriggerCause::PlayerAction { player, action }
+            }
+            TriggerCauseWire::TurnedFaceUp => TriggerCause::TurnedFaceUp,
+            TriggerCauseWire::BattlefieldTransition {
+                enter,
+                leave,
+                qualifiers,
+            } => TriggerCause::BattlefieldTransition {
+                enter,
+                leave,
+                qualifiers,
+            },
+        })
+    }
+}
+
+/// LEGACY_ENTERS_CAUSE_CORE_TYPES_2026Q4: the old list matched an entrant
+/// having any listed type, and an empty list matched any permanent. The parser
+/// that wrote it emitted only these five types, so any other is refused.
+fn legacy_entrant_filter(
+    core_types: &[super::card_type::CoreType],
+) -> Result<TargetFilter, String> {
+    use super::card_type::CoreType;
+    let mut types = core_types
+        .iter()
+        .map(|core_type| match core_type {
+            CoreType::Artifact => Ok(TypeFilter::Artifact),
+            CoreType::Creature => Ok(TypeFilter::Creature),
+            CoreType::Enchantment => Ok(TypeFilter::Enchantment),
+            CoreType::Land => Ok(TypeFilter::Land),
+            CoreType::Planeswalker => Ok(TypeFilter::Planeswalker),
+            other => Err(format!(
+                "EntersBattlefield core_types never carried {other:?}"
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let type_filter = match types.len() {
+        0 => TypeFilter::Permanent,
+        1 => types.remove(0),
+        _ => TypeFilter::AnyOf(types),
+    };
+    Ok(TargetFilter::Typed(TypedFilter::new(type_filter)))
+}
+
+/// Tripwire: fails to compile once the workspace ships past 0.162.x, the
+/// removal point for the legacy `EntersBattlefield { core_types }` shape.
+#[allow(dead_code)]
+const _LEGACY_ENTERS_CAUSE_CORE_TYPES_2026Q4: () = {
+    let major = super::ability::parse_version_component(env!("CARGO_PKG_VERSION_MAJOR"));
+    let minor = super::ability::parse_version_component(env!("CARGO_PKG_VERSION_MINOR"));
+    assert!(
+        major == 0 && minor <= 162,
+        "LEGACY_ENTERS_CAUSE_CORE_TYPES_2026Q4: remove the legacy core_types arm of TriggerCauseWire and this tripwire; see docs/LEGACY-COMPAT.md"
+    );
+};
+
+/// `TargetFilter` does not implement `Hash`, so `EntersBattlefield` hashes its
+/// `entrant` alone; causes that compare equal still hash equally.
+impl Hash for TriggerCause {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            TriggerCause::EntersBattlefield { entrant, .. } => entrant.hash(state),
+            TriggerCause::ControlledCreature { event } => event.hash(state),
+            TriggerCause::ControllerCastOrCopiedSpell { core_types } => core_types.hash(state),
+            TriggerCause::PlayerAction { player, action } => {
+                player.hash(state);
+                action.hash(state);
+            }
+            TriggerCause::BattlefieldTransition {
+                enter,
+                leave,
+                qualifiers,
+            } => {
+                enter.hash(state);
+                leave.hash(state);
+                qualifiers.hash(state);
+            }
+            TriggerCause::Any
+            | TriggerCause::CreatureAttacking
+            | TriggerCause::CreatureDying
+            | TriggerCause::RoomEntered
+            | TriggerCause::TurnedFaceUp => {}
+        }
+    }
+}
+
 impl fmt::Display for TriggerCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TriggerCause::Any => write!(f, "Any"),
             TriggerCause::EntersBattlefield {
-                core_types,
+                entrant_filter,
                 entrant,
-            } => {
-                let names: Vec<String> = core_types.iter().map(|ct| format!("{ct:?}")).collect();
-                match entrant {
-                    CausingObject::Any => write!(f, "EntersBattlefield([{}])", names.join(",")),
-                    CausingObject::OtherThanDoubler => {
-                        write!(f, "EntersBattlefield(another,[{}])", names.join(","))
-                    }
+            } => match entrant {
+                CausingObject::Any => write!(f, "EntersBattlefield({entrant_filter:?})"),
+                CausingObject::OtherThanDoubler => {
+                    write!(f, "EntersBattlefield(another,{entrant_filter:?})")
                 }
-            }
+            },
             TriggerCause::CreatureAttacking => write!(f, "CreatureAttacking"),
             TriggerCause::CreatureDying => write!(f, "CreatureDying"),
             TriggerCause::ControlledCreature { event } => {
@@ -1051,12 +1210,21 @@ pub enum CombatAloneAction {
 ///
 /// CR 704.5j: the "legend rule" (same-name legendary permanents).
 /// CR 704.5i: the zero-loyalty state-based action for planeswalkers.
+/// CR 704.5a + CR 704.6a: the zero-life loss for a player or a shared-life team.
+/// CR 704.5b: the loss for drawing from an empty library.
+///
+/// The two loss actions exempt the affected players; the others exempt the
+/// affected permanents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RuleModExemptionAction {
     /// CR 704.5j: "the 'legend rule' doesn't apply" exemption.
     LegendRule,
     /// CR 704.5i: "aren't put into their owners' graveyards for having 0 loyalty" exemption.
     ZeroLoyalty,
+    /// CR 704.5a + CR 704.6a: "don't lose the game for having 0 or less life" exemption.
+    ZeroLife,
+    /// CR 704.5b: "don't lose the game for drawing from an empty library" exemption.
+    EmptyLibraryDraw,
 }
 
 /// The polarity of a `CombatAlone` static.
@@ -1409,16 +1577,15 @@ pub enum StaticMode {
     },
     CastWithFlash,
     /// CR 701.38d: While voting, the controller of this permanent may vote an
-    /// additional time. Each active source grants +1 to the controller's
-    /// `Player::extra_votes_per_session` snapshot taken at vote-session start
-    /// (Tivit, Seller of Secrets — "While voting, you may vote an additional
-    /// time.").
+    /// additional time. Each active source grants +1 to the votes its controller
+    /// still has to cast (Tivit, Seller of Secrets — "While voting, you may vote
+    /// an additional time.").
     ///
     /// The vote-effect resolver scans the battlefield for permanents with this
-    /// static at session start (CR 701.38d: extra votes happen at the same
-    /// time the player would otherwise have voted). It does *not* feed into
-    /// layer 7 — there is no continuous P/T or keyword grant; the static is a
-    /// pure "session-start +1 votes" signal.
+    /// static when the vote opens and again when a player leaves the game during
+    /// it (CR 701.38d: extra votes happen at the same time the player would
+    /// otherwise have voted). It does *not* feed into layer 7 — there is no
+    /// continuous P/T or keyword grant.
     GrantsExtraVote,
     /// CR 701.55c: A replacement effect causes an opponent who would face a
     /// villainous choice to face that choice some number of additional times
@@ -2471,6 +2638,11 @@ pub enum StaticMode {
     /// `check_static_ability` with the candidate as target object; transient
     /// `AddStaticMode` exemptions are matched by exact mode in
     /// `static_abilities::transient_object_rule_effects`.
+    ///
+    /// CR 704.5a / CR 704.5b: `ZeroLife` (Phyrexian Unlife class) and
+    /// `EmptyLibraryDraw` (Mine, Mine, Mine!) exempt the affected players from
+    /// that one loss, and `sba.rs` evaluates them per player. Every other way to
+    /// lose stays open, unlike `CantLoseTheGame`.
     RuleModExemption {
         action: RuleModExemptionAction,
     },
@@ -4102,6 +4274,10 @@ impl fmt::Display for StaticMode {
                 RuleModExemptionAction::ZeroLoyalty => {
                     write!(f, "ZeroLoyaltyGraveyardExemption")
                 }
+                RuleModExemptionAction::ZeroLife => write!(f, "ZeroLifeLossExemption"),
+                RuleModExemptionAction::EmptyLibraryDraw => {
+                    write!(f, "EmptyLibraryDrawLossExemption")
+                }
             },
             StaticMode::SpeedCanIncreaseBeyondFour => write!(f, "SpeedCanIncreaseBeyondFour"),
             StaticMode::DefilerCostReduction { color, .. } => {
@@ -4368,10 +4544,10 @@ impl FromStr for StaticMode {
             // card data. Canonical form is `DoubleTriggers(EntersBattlefield(...))`.
             "Panharmonicon" => StaticMode::DoubleTriggers {
                 cause: TriggerCause::EntersBattlefield {
-                    core_types: vec![
-                        super::card_type::CoreType::Artifact,
-                        super::card_type::CoreType::Creature,
-                    ],
+                    entrant_filter: TargetFilter::Typed(TypedFilter::new(TypeFilter::AnyOf(vec![
+                        TypeFilter::Artifact,
+                        TypeFilter::Creature,
+                    ]))),
                     entrant: CausingObject::Any,
                 },
             },
@@ -4684,6 +4860,12 @@ impl FromStr for StaticMode {
             },
             "ZeroLoyaltyGraveyardExemption" => StaticMode::RuleModExemption {
                 action: RuleModExemptionAction::ZeroLoyalty,
+            },
+            "ZeroLifeLossExemption" => StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::ZeroLife,
+            },
+            "EmptyLibraryDrawLossExemption" => StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::EmptyLibraryDraw,
             },
             "CanAttackWithDefender" => StaticMode::CanAttackWithDefender,
             // CR 509.1b + CR 609.4 + CR 702.14c: bare form = all-landwalk canceller.
@@ -5119,10 +5301,10 @@ where
 }
 
 /// Write-side counterpart to [`deserialize_static_mode_fwd`] for persisted
-/// `mode` fields: emits the legacy bare-string names for the two unified
-/// rule-modification SBA exemption actions so existing saves/fixtures and
-/// readers that predate the parameterization keep the same JSON shape.
-/// All other modes delegate to the derived `StaticMode` serializer.
+/// `mode` fields: emits the legacy bare-string names for the two
+/// rule-modification SBA exemption actions that had one, so existing
+/// saves/fixtures and readers that predate the parameterization keep the same
+/// JSON shape. All other modes delegate to the derived `StaticMode` serializer.
 ///
 /// Usage: `#[serde(serialize_with = "crate::types::statics::serialize_static_mode_compat")]`
 pub fn serialize_static_mode_compat<S>(mode: &StaticMode, serializer: S) -> Result<S::Ok, S::Error>
@@ -5134,6 +5316,9 @@ where
             RuleModExemptionAction::LegendRule => serializer.serialize_str("LegendRuleDoesntApply"),
             RuleModExemptionAction::ZeroLoyalty => {
                 serializer.serialize_str("ZeroLoyaltyGraveyardExemption")
+            }
+            RuleModExemptionAction::ZeroLife | RuleModExemptionAction::EmptyLibraryDraw => {
+                mode.serialize(serializer)
             }
         },
         other => other.serialize(serializer),
@@ -5249,8 +5434,9 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    /// Every current `TriggerCause` shape round-trips through the derived deserializer, and the
-    /// pre-0.131 unit `ControlledCreatureDealtDamage` is refused.
+    /// Every current `TriggerCause` shape round-trips through the deserializer, the pre-0.131
+    /// unit `ControlledCreatureDealtDamage` is refused, and the entering cause's pre-filter
+    /// `core_types` list decodes to the meaning it had when it was saved.
     #[test]
     fn trigger_cause_round_trips_every_shape_and_refuses_the_pre_parameterization_tag() {
         assert_eq!(
@@ -5269,8 +5455,19 @@ mod tests {
         for cause in [
             TriggerCause::Any,
             TriggerCause::EntersBattlefield {
-                core_types: vec![super::super::card_type::CoreType::Land],
+                entrant_filter: TargetFilter::Typed(TypedFilter::land()),
                 entrant: CausingObject::OtherThanDoubler,
+            },
+            // Traveling Chocobo: "a land or Bird you control entering".
+            TriggerCause::EntersBattlefield {
+                entrant_filter: TargetFilter::Typed(
+                    TypedFilter::new(TypeFilter::AnyOf(vec![
+                        TypeFilter::Land,
+                        TypeFilter::Subtype("Bird".to_string()),
+                    ]))
+                    .controller(ControllerRef::You),
+                ),
+                entrant: CausingObject::Any,
             },
             TriggerCause::CreatureAttacking,
             TriggerCause::CreatureDying,
@@ -5305,15 +5502,44 @@ mod tests {
                 "{json}"
             );
         }
-        // An unqualified entering cause keeps its pre-entrant wire shape.
-        assert_eq!(
-            serde_json::to_string(&TriggerCause::EntersBattlefield {
-                core_types: vec![],
-                entrant: CausingObject::Any,
-            })
-            .unwrap(),
-            r#"{"EntersBattlefield":{"core_types":[]}}"#
+        let decode = |json: &str| serde_json::from_str::<TriggerCause>(json);
+        let legacy = |json: &str, type_filter: TypeFilter, entrant: CausingObject| {
+            assert_eq!(
+                decode(json).unwrap(),
+                TriggerCause::EntersBattlefield {
+                    entrant_filter: TargetFilter::Typed(TypedFilter::new(type_filter)),
+                    entrant,
+                },
+                "{json}"
+            );
+        };
+        legacy(
+            r#"{"EntersBattlefield":{"core_types":[]}}"#,
+            TypeFilter::Permanent,
+            CausingObject::Any,
         );
+        legacy(
+            r#"{"EntersBattlefield":{"core_types":[],"entrant":"OtherThanDoubler"}}"#,
+            TypeFilter::Permanent,
+            CausingObject::OtherThanDoubler,
+        );
+        legacy(
+            r#"{"EntersBattlefield":{"core_types":["Land"]}}"#,
+            TypeFilter::Land,
+            CausingObject::Any,
+        );
+        legacy(
+            r#"{"EntersBattlefield":{"core_types":["Artifact","Creature"]}}"#,
+            TypeFilter::AnyOf(vec![TypeFilter::Artifact, TypeFilter::Creature]),
+            CausingObject::Any,
+        );
+        for refused in [
+            r#"{"EntersBattlefield":{}}"#,
+            r#"{"EntersBattlefield":{"core_types":["Instant"]}}"#,
+            r#"{"EntersBattlefield":{"core_types":[],"entrant_filter":{"type":"Any"}}}"#,
+        ] {
+            assert!(decode(refused).is_err(), "{refused}");
+        }
     }
 
     // ===== ROW C — the polarity-typed deferral rule, STRUCTURAL half =====
@@ -5443,12 +5669,18 @@ mod tests {
         );
         // CR 603.2d: Legacy "Panharmonicon" string rehydrates to the canonical
         // typed form with the Panharmonicon cause predicate.
-        use super::super::card_type::CoreType;
         assert_eq!(
             StaticMode::from_str("Panharmonicon").unwrap(),
             StaticMode::DoubleTriggers {
                 cause: TriggerCause::EntersBattlefield {
-                    core_types: vec![CoreType::Artifact, CoreType::Creature],
+                    entrant_filter: crate::types::ability::TargetFilter::Typed(
+                        crate::types::ability::TypedFilter::new(
+                            crate::types::ability::TypeFilter::AnyOf(vec![
+                                crate::types::ability::TypeFilter::Artifact,
+                                crate::types::ability::TypeFilter::Creature
+                            ])
+                        )
+                    ),
                     entrant: CausingObject::Any,
                 },
             }
@@ -5585,6 +5817,12 @@ mod tests {
             },
             StaticMode::RuleModExemption {
                 action: RuleModExemptionAction::ZeroLoyalty,
+            },
+            StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::ZeroLife,
+            },
+            StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::EmptyLibraryDraw,
             },
             StaticMode::CombatAlone {
                 action: CombatAloneAction::Attack,
@@ -5900,6 +6138,12 @@ mod tests {
             StaticMode::RuleModExemption {
                 action: RuleModExemptionAction::ZeroLoyalty,
             },
+            StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::ZeroLife,
+            },
+            StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::EmptyLibraryDraw,
+            },
             // CR 118.9: data-carrying ManaCost — serde must preserve {0} and {WUBRG}.
             StaticMode::CastWithAlternativeCost {
                 cost: AbilityCost::Mana {
@@ -5996,6 +6240,9 @@ mod tests {
     /// legacy bare-string wire names for both actions on all three persisted
     /// `mode` fields, accepts the derived object form, hashes its action, and
     /// preserves the unknown-string `Other` fallback.
+    ///
+    /// CR 704.5a / CR 704.5b: the two loss actions have no legacy name, so they
+    /// are written in the derived object form.
     #[test]
     fn rule_mod_exemption_legacy_wire_names_and_hash() {
         use super::super::ability::{
@@ -6030,6 +6277,19 @@ mod tests {
             static_mode_hash(&zero),
             "RuleModExemption must hash its action so the two actions hash distinctly"
         );
+
+        let zero_life = StaticMode::RuleModExemption {
+            action: RuleModExemptionAction::ZeroLife,
+        };
+        let empty_draw = StaticMode::RuleModExemption {
+            action: RuleModExemptionAction::EmptyLibraryDraw,
+        };
+        set.insert(zero_life.clone());
+        set.insert(empty_draw.clone());
+        set.insert(StaticMode::CantLoseTheGame);
+        assert_eq!(set.len(), 5, "the loss actions stay distinct set members");
+        let hashes: std::collections::HashSet<_> = set.iter().map(static_mode_hash).collect();
+        assert_eq!(hashes.len(), 5, "the loss actions hash distinctly");
 
         #[derive(serde::Deserialize)]
         struct Wrapper {
@@ -6091,6 +6351,43 @@ mod tests {
                 .unwrap();
             assert_eq!(object_grant, grant);
         }
+
+        for (mode, name, action_name) in [
+            (zero_life, "ZeroLifeLossExemption", "ZeroLife"),
+            (
+                empty_draw,
+                "EmptyLibraryDrawLossExemption",
+                "EmptyLibraryDraw",
+            ),
+        ] {
+            assert_eq!(mode.to_string(), name);
+            assert_eq!(StaticMode::from_str(name).unwrap(), mode);
+            assert_eq!(mode.kind(), StaticModeKind::RuleModExemption);
+            let object_form = serde_json::json!({"RuleModExemption": {"action": action_name}});
+
+            let def = StaticDefinition::new(mode.clone());
+            let value = serde_json::to_value(&def).unwrap();
+            assert_eq!(value["mode"], object_form);
+            let back: StaticDefinition = serde_json::from_value(value).unwrap();
+            assert_eq!(back.mode, mode);
+
+            let modification = ContinuousModification::AddStaticMode { mode: mode.clone() };
+            let value = serde_json::to_value(&modification).unwrap();
+            assert_eq!(value["mode"], object_form);
+            let back: ContinuousModification = serde_json::from_value(value).unwrap();
+            assert_eq!(back, modification);
+
+            let grant = PerpetualGrantModification::AddStaticMode { mode };
+            let value = serde_json::to_value(&grant).unwrap();
+            assert_eq!(value["mode"], object_form);
+            let back: PerpetualGrantModification = serde_json::from_value(value).unwrap();
+            assert_eq!(back, grant);
+        }
+
+        // Saves written before the loss actions existed still load.
+        let broad: Wrapper =
+            serde_json::from_value(serde_json::json!({"mode": "CantLoseTheGame"})).unwrap();
+        assert_eq!(broad.mode, StaticMode::CantLoseTheGame);
 
         // Positive control: a non-exemption mode still serializes bare.
         let cant_attack = StaticDefinition::new(StaticMode::CantAttack);

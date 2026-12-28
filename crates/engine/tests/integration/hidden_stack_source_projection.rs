@@ -172,7 +172,9 @@ fn assert_no_stack_link_to(state: &GameState, viewer: PlayerId, hidden: ObjectId
     );
     let projected = filter_state_for_viewer(state, viewer);
     let rows = derive_views(&projected, Some(viewer)).stack_entry_details;
-    let game = serde_json::to_value(&projected).expect("the projection serializes");
+    let game = projected
+        .to_value_with_client_unread_journals()
+        .expect("the projection serializes");
     let carriers = [
         "stack",
         "resolving_stack_entry",
@@ -4379,7 +4381,9 @@ fn a_crew_or_saddle_record_names_no_bounced_card() {
         runner.resolve_top();
         let state = runner.state();
         let ledgers = |projected: &GameState| {
-            let game = serde_json::to_value(projected).expect("the projection serializes");
+            let game = projected
+                .to_value_with_client_unread_journals()
+                .expect("the projection serializes");
             object_id_links(
                 &serde_json::json!([
                     game["crew_activated_this_turn"],
@@ -4730,7 +4734,13 @@ fn departure_payers(events: &[GameEvent], object: ObjectId) -> Vec<ObjectId> {
             } if *object_id == object => record.trigger_source_context.as_ref(),
             _ => None,
         })
-        .flat_map(|context| context.saddled_by.iter().chain(&context.convoked_creatures))
+        .flat_map(|context| {
+            context
+                .saddled_by
+                .iter()
+                .map(|r| &r.object_id)
+                .chain(&context.convoked_creatures)
+        })
         .copied()
         .collect()
 }
@@ -4931,7 +4941,9 @@ fn granted_trigger_names_no_bounced_granter(
         "reach guard: {granter_name} is in its owner's hand with the Bears' trigger on the stack"
     );
     let journal_links = |state: &GameState| {
-        let game = serde_json::to_value(state).expect("the state serializes");
+        let game = state
+            .to_value_with_client_unread_journals()
+            .expect("the state serializes");
         object_id_links(&public_zone_changes(&game, granter), granter)
     };
     if attacker_zone == Zone::Graveyard {
@@ -5088,7 +5100,9 @@ fn assert_carrier_link_hidden(
     carrier: impl Fn(&serde_json::Value) -> serde_json::Value,
 ) {
     let links = |state: &GameState| {
-        let game = serde_json::to_value(state).expect("the state serializes");
+        let game = state
+            .to_value_with_client_unread_journals()
+            .expect("the state serializes");
         object_id_links(&carrier(&game), hidden)
     };
     assert!(

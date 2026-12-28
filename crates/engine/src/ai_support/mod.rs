@@ -1,12 +1,14 @@
 // AI search scores answer no game rule's greatest or least.
 #![allow(clippy::disallowed_methods)]
 
+mod bestow;
 mod candidates;
 mod combat_withdrawal;
 mod context;
 mod copy;
 mod evoke;
 pub mod filter;
+mod land_development;
 mod payment_continuation;
 mod payment_surplus;
 mod prospective_mana;
@@ -48,6 +50,8 @@ use crate::types::zones::Zone;
 /// beside the other copy accessors so AI policies ask that single authority
 /// instead of re-deriving a battlefield scan.
 pub use crate::game::engine_replacement::find_copy_targets;
+pub use crate::game::period_confirm::{DefuseBudget, Performability, PeriodVerdict};
+pub use bestow::{bestow_prompt_facts, BestowPromptFacts};
 pub(crate) use candidates::power_threshold_witness;
 pub(crate) use candidates::retarget_response_exists;
 pub use candidates::{
@@ -74,6 +78,11 @@ pub use evoke::{
 };
 pub use filter::{
     BasicLegalityFilter, CandidateFilter, FilterCost, FilterPipeline, SimulationFilter,
+};
+#[cfg(feature = "test-support")]
+pub use land_development::analyze_land_plays_with_work;
+pub use land_development::{
+    analyze_land_plays, LandAnalysis, LandAnalysisLimits, LandAnalysisWork, LandPlayFacts,
 };
 pub use payment_continuation::{
     classify_payment_continuation, finalizes_in_one_step, witness_payment_continuation,
@@ -680,6 +689,7 @@ fn cheap_reject_candidate(state: &GameState, action: &GameAction) -> bool {
                 choices,
                 count,
                 up_to,
+                constraint,
                 ..
             },
             GameAction::ChooseOutsideGameCards { selections },
@@ -692,6 +702,10 @@ fn cheap_reject_candidate(state: &GameState, action: &GameAction) -> bool {
                 selections.len() == *count
             };
             let mut sideboard_counts: HashMap<usize, usize> = HashMap::new();
+            let mut limited_basic_counts: HashMap<
+                crate::types::ability::BasicLandType,
+                usize,
+            > = HashMap::new();
             let mut exile_seen: HashSet<ObjectId> = HashSet::new();
             let mut exile_dup = false;
             let mut pack_slots_seen: HashSet<usize> = HashSet::new();
@@ -701,6 +715,9 @@ fn cheap_reject_candidate(state: &GameState, action: &GameAction) -> bool {
                 match selection {
                     OutsideGameSelection::Sideboard { sideboard_index } => {
                         *sideboard_counts.entry(*sideboard_index).or_insert(0) += 1;
+                    }
+                    OutsideGameSelection::LimitedBasicLand { land_type } => {
+                        *limited_basic_counts.entry(*land_type).or_insert(0) += 1;
                     }
                     OutsideGameSelection::FaceUpExile { object_id } => {
                         if !exile_seen.insert(*object_id) {
@@ -732,6 +749,18 @@ fn cheap_reject_candidate(state: &GameState, action: &GameAction) -> bool {
                     })
                     .is_none_or(|choice| *count > choice.count as usize)
             });
+            let bad_limited_basic = limited_basic_counts.iter().any(|(land_type, count)| {
+                choices
+                    .iter()
+                    .find(|choice| {
+                        matches!(
+                            &choice.source,
+                            OutsideGameChoiceSource::LimitedBasicLand { land_type: lt, .. }
+                                if lt == land_type
+                        )
+                    })
+                    .is_none_or(|choice| *count > choice.count as usize)
+            });
             let bad_exile =
                 exile_seen.iter().any(|object_id| {
                     !choices.iter().any(|choice| matches!(
@@ -749,9 +778,13 @@ fn cheap_reject_candidate(state: &GameState, action: &GameAction) -> bool {
                 || exile_dup
                 || pack_slot_dup
                 || bad_sideboard
+                || bad_limited_basic
                 || bad_exile
                 || bad_pack_slot
                 || bad_companion
+                || !crate::game::effects::search_outside_game::selection_satisfies_constraint(
+                    state, choices, selections, constraint,
+                )
         }
         (WaitingFor::PairChoice { choices, .. }, GameAction::ChoosePair { partner }) => {
             partner.is_some_and(|partner| !choices.contains(&partner))
@@ -1636,6 +1669,7 @@ fn classify_flat_priority_action(action: &GameAction) -> FlatPriorityActionClass
         | GameAction::SetReplacementAutoChoice { .. }
         | GameAction::UnAction { .. }
         | GameAction::SetTriggerOrderTemplate { .. }
+        | GameAction::SetLoopRecordingKey { .. }
         | GameAction::AssignCombatDamage { .. }
         | GameAction::AssignBlockerDamage { .. }
         | GameAction::DistributeAmong { .. }
@@ -1886,8 +1920,361 @@ pub fn shortened_priority_state(
     })
 }
 
-/// The place an AI responder shortens at: one repetition, so the proposer sees their loop land
-/// before the AI answers it (a play-style choice, not a rule).
+/// CR 732.2a: the count `window`'s proposer is shown, read from the offer's suggestion; for a
+/// period that draws from the proposer's library, the most repetitions that leave it the cards
+/// the turn structure takes (`draw_buffer`) up to and including its next turn's draw step
+/// (CR 504.1 + CR 704.5b). Draws from other abilities, such as Phyrexian Arena's, are not counted.
+/// `None` for a `WithoutEnd` suggestion, or when no repetition leaves those cards.
+pub(crate) fn proposer_count(window: &GameState) -> Option<u32> {
+    use crate::analysis::decision_template::IterationCount;
+    use crate::analysis::resource::SignatureScope;
+
+    let WaitingFor::LoopShortcut {
+        proposer,
+        predicted_winner,
+        schema,
+        certificate,
+        period,
+        ..
+    } = &window.waiting_for
+    else {
+        return None;
+    };
+    let IterationCount::Fixed(suggestion) = schema.iteration_count else {
+        return None;
+    };
+    let proposer = *proposer;
+    // A take the proposer wins needs no library afterwards (CR 104.2a); every scope's `period`
+    // states its first repetition, so one that leaves the library is outside the draw class.
+    let Some(signature) = certificate.per_cycle.as_ref().filter(|signature| {
+        *predicted_winner != Some(proposer)
+            && signature
+                .period
+                .delta
+                .library_delta
+                .get(&proposer)
+                .is_some_and(|moved| *moved < 0)
+    }) else {
+        return Some(suggestion);
+    };
+    let library = i64::try_from(window.library_of(proposer).len()).unwrap_or(i64::MAX);
+    let buffer = i64::try_from(draw_buffer(window, proposer)).unwrap_or(i64::MAX);
+    (1..=suggestion).rev().find(|&n| match signature.scope {
+        SignatureScope::EveryRepetition | SignatureScope::Unbounded => {
+            let moved = signature
+                .period
+                .total_over(n)
+                .library_delta
+                .get(&proposer)
+                .copied()
+                .unwrap_or(0);
+            library.saturating_add(moved) >= buffer
+        }
+        // The counting replay counted this offer from its frame and recorded each repetition's
+        // library; a repetition past the record keeps nothing.
+        SignatureScope::OneRepetition => period
+            .replayed_library(n)
+            .is_some_and(|cards| i64::from(cards) >= buffer),
+    })
+}
+
+/// The cards `proposer`'s library must hold at `window` for the draws the turn structure makes
+/// it take up to and including its next turn's draw step.
+fn draw_buffer(window: &GameState, proposer: PlayerId) -> usize {
+    use crate::game::{functioning_abilities, players, topology, turns};
+
+    let before_draw = window.phase < Phase::Draw;
+    // CR 504.1: the proposer's next turn's draw step.
+    let mut buffer = 1;
+    // CR 504.1 + CR 805.4a: this turn's draw step is still ahead of every turn player.
+    if before_draw && players::is_turn_player(window, proposer) {
+        buffer += 1;
+    }
+    // CR 102.3: a grant's "each opponent's" condition holds in every draw step counted below, so
+    // the statics are read unconditioned rather than against `window`'s turn.
+    let grants = turns::draw_step_grants(
+        functioning_abilities::game_functioning_statics(window),
+        proposer,
+    );
+    if grants > 0 {
+        // CR 805.4: each team takes turns, so the proposer is compared by its team's turn slot.
+        let me = topology::normalize_shared_turn_recipient(window, proposer);
+        let skipped = window
+            .turns_to_skip
+            .get(usize::from(me.0))
+            .copied()
+            .map_or(0, |turns| turns as usize);
+        // CR 614.10 + CR 500.7: each skipped proposer turn lets a round of opponents' turns
+        // precede its next one, and each queued extra turn adds one; the walk stops at the
+        // proposer's first slot, so a wider cap never over-counts.
+        let max_slots = 1
+            + window.seat_order.len() * (1 + skipped)
+            + window.extra_turns.len()
+            + window.scheduled_turn_controls.len();
+        let this_turn = usize::from(before_draw && players::is_opponents_turn(window, proposer));
+        let ahead = turns::projected_turn_order(window, max_slots)
+            .into_iter()
+            .skip(1)
+            .take_while(|&slot| slot != me)
+            .filter(|&slot| players::is_opponent(window, proposer, slot))
+            .count();
+        buffer += grants * (this_turn + ahead);
+    }
+    buffer
+}
+
+/// CR 732.2b: whether the proposer of the sequence `window`'s responder window offers can still
+/// perform it from `frame`, a priority the proposer holds; `None` unless `window` is a
+/// `RespondToShortcut` window.
+pub fn period_performability(
+    window: &GameState,
+    frame: &GameState,
+    budget: &mut DefuseBudget,
+) -> Option<Performability> {
+    let WaitingFor::RespondToShortcut { proposal, .. } = &window.waiting_for else {
+        return None;
+    };
+    Some(crate::game::period_confirm::performability(
+        window,
+        frame,
+        &proposal.period,
+        proposal.proposer,
+        budget,
+    ))
+}
+
+/// CR 732.2b: a responder's zero place: the shorten that names it, the priority frame it reaches,
+/// the seat that answers there, and who performs the proposed sequence after its answer.
+#[derive(Debug, Clone)]
+pub struct ZeroPlace {
+    pub shorten: GameAction,
+    pub place: GameState,
+    pub seat: PlayerId,
+    pub stop: ZeroPlaceStop,
+}
+
+/// One answer at a zero place: its actions from the place frame, the state where its seat next
+/// holds priority, and the stack entries in that state the place frame did not hold.
+#[derive(Debug, Clone)]
+pub struct ZeroPlaceAnswer {
+    pub actions: Vec<GameAction>,
+    pub end: GameState,
+    pub entries: Vec<ObjectId>,
+}
+
+/// Who performs the proposed sequence, and how far the stack settles before it is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroPlaceStop {
+    /// CR 732.2a: a recorded period, its plays made above `floor`.
+    Loop { proposer: PlayerId, floor: usize },
+    /// The pre-cast route, performed by resolving the offer's spell.
+    Precast { caster: PlayerId },
+}
+
+impl ZeroPlaceStop {
+    pub fn holder(self) -> PlayerId {
+        match self {
+            ZeroPlaceStop::Loop { proposer, .. } => proposer,
+            ZeroPlaceStop::Precast { caster } => caster,
+        }
+    }
+
+    /// CR 117.3b + CR 117.3d: a priority the holder holds with none of `entries` on the stack, and
+    /// for a period, the stack no higher than its floor (CR 405.5).
+    pub fn settled(self, state: &GameState, entries: &[ObjectId]) -> bool {
+        let floor_ok = match self {
+            ZeroPlaceStop::Loop { floor, .. } => state.stack.len() <= floor,
+            ZeroPlaceStop::Precast { .. } => true,
+        };
+        state.waiting_for
+            == WaitingFor::Priority {
+                player: self.holder(),
+            }
+            && floor_ok
+            && !state.stack.iter().any(|entry| entries.contains(&entry.id))
+    }
+}
+
+/// How many of the seat's prompts an answer may answer after its first action.
+const ANSWER_PROMPT_LIMIT: usize = 8;
+
+/// CR 732.2b: the shorten that names `seat`'s zero place at `window`: place 0 of a loop proposal,
+/// or the breakpoint the live pre-cast offer issued to `seat` (every pre-cast breakpoint precedes
+/// the route). `None` for any other window.
+pub fn zero_place_shorten(
+    window: &GameState,
+    seat: PlayerId,
+) -> Option<(GameAction, ZeroPlaceStop)> {
+    match &window.waiting_for {
+        WaitingFor::RespondToShortcut {
+            player, proposal, ..
+        } if *player == seat && proposal.shortening_places().contains(&0) => Some((
+            GameAction::RespondToShortcut {
+                response: crate::analysis::loop_check::ShortcutResponse::Shorten {
+                    at_iteration: 0,
+                },
+            },
+            ZeroPlaceStop::Loop {
+                proposer: proposal.proposer,
+                floor: proposal.period.floor(),
+            },
+        )),
+        WaitingFor::RespondToPrecastCopyShortcut { player, epoch, .. } if *player == seat => {
+            let offer = window.precast_shortcut_runtime.offer.as_ref()?;
+            let breakpoint = offer.breakpoints.iter().find(|b| b.owner == seat)?;
+            Some((
+                GameAction::PrecastCopyShortcut {
+                    epoch: *epoch,
+                    response: crate::types::actions::PrecastCopyShortcutResponse::Shorten {
+                        breakpoint_id: breakpoint.id,
+                    },
+                },
+                ZeroPlaceStop::Precast {
+                    caster: offer.caster,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// CR 732.2b: `seat`'s zero place at `window`: the shorten that names it and the priority frame
+/// it reaches; [`ZeroPlace::first_answer`] searches its answers.
+pub fn zero_place(window: &GameState, seat: PlayerId) -> Option<ZeroPlace> {
+    let (shorten, stop) = zero_place_shorten(window, seat)?;
+    let place = shortened_priority_state(window, seat, &shorten)?;
+    Some(ZeroPlace {
+        shorten,
+        place,
+        seat,
+        stop,
+    })
+}
+
+/// Admits the options of a state the zero-place search expands.
+type AnswerAdmit<'a> = dyn FnMut(&GameState, Vec<CandidateAction>) -> Vec<CandidateAction> + 'a;
+/// Accepts an answer the zero-place search reaches, spending from the search's budget.
+type AnswerProof<'a> = dyn FnMut(&ZeroPlaceAnswer, &mut DefuseBudget) -> bool + 'a;
+
+impl ZeroPlace {
+    /// CR 732.2b + CR 732.2c: the first answer at the place, searched depth first, that `proven`
+    /// accepts: a priority action other than the pass and a mana ability, then each option at each
+    /// of the seat's prompts that follow, up to the seat's next priority (CR 117.3c); `admit`
+    /// filters the options of every state expanded, the place included.
+    /// Each state expanded and each option applied spends one trial of `budget`, which `proven`
+    /// shares; once a trial is refused the search ends with `None`.
+    pub fn first_answer(
+        &self,
+        budget: &mut DefuseBudget,
+        mut admit: impl FnMut(&GameState, Vec<CandidateAction>) -> Vec<CandidateAction>,
+        mut proven: impl FnMut(&ZeroPlaceAnswer, &mut DefuseBudget) -> bool,
+    ) -> Option<ZeroPlaceAnswer> {
+        let _probe = crate::game::engine::SimulationProbeGuard::enter();
+        match self.search(
+            self.place.clone(),
+            Vec::new(),
+            budget,
+            &mut admit,
+            &mut proven,
+        ) {
+            std::ops::ControlFlow::Break(found) => found,
+            std::ops::ControlFlow::Continue(()) => None,
+        }
+    }
+
+    /// Searches on from `state`, which the answer `actions` reached; `Break(None)` once the budget
+    /// refuses a trial. A path reaching another seat's decision is no answer.
+    fn search(
+        &self,
+        state: GameState,
+        actions: Vec<GameAction>,
+        budget: &mut DefuseBudget,
+        admit: &mut AnswerAdmit<'_>,
+        proven: &mut AnswerProof<'_>,
+    ) -> std::ops::ControlFlow<Option<ZeroPlaceAnswer>> {
+        use std::ops::ControlFlow::{Break, Continue};
+        let at_place = actions.is_empty();
+        if !at_place {
+            if state.waiting_for == (WaitingFor::Priority { player: self.seat }) {
+                let entries = (state.stack.iter())
+                    .map(|entry| entry.id)
+                    .filter(|id| !self.place.stack.iter().any(|entry| entry.id == *id))
+                    .collect();
+                let answer = ZeroPlaceAnswer {
+                    actions,
+                    end: state,
+                    entries,
+                };
+                return if proven(&answer, budget) {
+                    Break(Some(answer))
+                } else {
+                    Continue(())
+                };
+            }
+            if actions.len() > ANSWER_PROMPT_LIMIT
+                || state.waiting_for.acting_player() != Some(self.seat)
+            {
+                return Continue(());
+            }
+        }
+        if !budget.spend() {
+            return Break(None);
+        }
+        let options: Vec<CandidateAction> = validated_candidate_actions(&state)
+            .into_iter()
+            .filter(|candidate| {
+                if at_place {
+                    candidate.action != GameAction::PassPriority
+                        && !activates_mana_ability(&state, &candidate.action)
+                } else {
+                    candidate.action != GameAction::CancelCast
+                }
+            })
+            .collect();
+        for option in admit(&state, options).into_iter().map(|c| c.action) {
+            if !budget.spend() {
+                return Break(None);
+            }
+            let mut next = state.clone();
+            if crate::game::engine::apply_as_current_for_simulation(&mut next, option.clone())
+                .is_ok()
+            {
+                let mut longer = actions.clone();
+                longer.push(option);
+                self.search(next, longer, budget, admit, proven)?;
+            }
+        }
+        Continue(())
+    }
+}
+
+/// CR 732.2a: the proposer's recorded answer to the prompt `state` holds, when the prompt admits
+/// it; `None` unless `window` is a `RespondToShortcut` window.
+pub fn recorded_answer(window: &GameState, state: &GameState) -> Option<GameAction> {
+    let WaitingFor::RespondToShortcut { proposal, .. } = &window.waiting_for else {
+        return None;
+    };
+    let legal = legal_actions(state);
+    proposal
+        .period
+        .proposer_answers(proposal.proposer, state)
+        .find(|action| legal.contains(action))
+}
+
+/// Whether, at `frame`, the spell `window` offers has left the stack or its caster has lost the
+/// last matching magecraft observer. Without the observer the spell can still be copied, but the
+/// copies no longer drain. `false` without a live offer.
+pub fn precast_defused(window: &GameState, frame: &GameState) -> bool {
+    let Some(offer) = window.precast_shortcut_runtime.offer.as_ref() else {
+        return false;
+    };
+    !frame.stack.iter().any(|entry| entry.id == offer.spell_id)
+        || !crate::game::precast_copy_shortcut::has_fixed_magecraft_observer(frame, offer.caster)
+}
+
+/// The place an AI responder shortens at when it proves no stop at its zero place: one
+/// repetition, so the proposer sees their loop land before the AI answers it (a play-style
+/// choice, not a rule).
 pub const AI_SHORTEN_PLACE: u32 = 1;
 
 fn auto_passes_initial_priority_by_default(state: &GameState) -> bool {
@@ -4410,6 +4797,9 @@ mod tests {
         state.waiting_for = WaitingFor::DeclareAttackers {
             player: PlayerId(1),
             valid_attacker_ids: Vec::new(),
+            declarer_valid_attacker_ids: vec![],
+            valid_attacker_ids_by_owner: Default::default(),
+            reopened_reason: None,
             valid_attack_targets: Vec::new(),
             valid_attack_targets_by_attacker: None,
             attacker_constraints: Default::default(),
@@ -9448,6 +9838,89 @@ mod tests {
         assert!(
             !super::auto_pass_recommended(&state, &actions),
             "G2 on_own_turn: a meaningful action on the OPPONENT's upkeep now HOLDS"
+        );
+    }
+
+    /// VM-9: `cheap_reject_candidate` must reject a duplicate-name outside-game
+    /// selection under `SharesQualities { [Name], DoesNotShare }` and admit a
+    /// distinct-name selection.
+    #[test]
+    fn cheap_reject_candidate_enforces_outside_game_selection_constraint() {
+        use crate::types::ability::{
+            Chooser, SearchSelectionConstraint, SharedQuality, SharedQualityRelation,
+        };
+        use crate::types::actions::OutsideGameSelection;
+        use crate::types::card::CardFace;
+        use crate::types::game_state::{
+            OutsideGameChoiceEntry, OutsideGameChoiceSource, OutsideGameChoiceStage,
+            OutsideGameSelectionMode,
+        };
+
+        let mut state = GameState::new_two_player(42);
+        state.waiting_for = WaitingFor::OutsideGameChoice {
+            player: PlayerId(0),
+            source_id: ObjectId(1),
+            choices: vec![
+                OutsideGameChoiceEntry {
+                    source: OutsideGameChoiceSource::Sideboard {
+                        sideboard_index: 0,
+                        card: CardFace {
+                            name: "Doom Blade".to_string(),
+                            ..Default::default()
+                        },
+                    },
+                    count: 4,
+                    name: "Doom Blade".to_string(),
+                    max_selectable: None,
+                    conflict_keys: Vec::new(),
+                },
+                OutsideGameChoiceEntry {
+                    source: OutsideGameChoiceSource::Sideboard {
+                        sideboard_index: 1,
+                        card: CardFace {
+                            name: "Dark Ritual".to_string(),
+                            ..Default::default()
+                        },
+                    },
+                    count: 1,
+                    name: "Dark Ritual".to_string(),
+                    max_selectable: None,
+                    conflict_keys: Vec::new(),
+                },
+            ],
+            count: 2,
+            reveal: true,
+            up_to: false,
+            destination: Zone::Hand,
+            constraint: SearchSelectionConstraint::SharesQualities {
+                qualities: vec![SharedQuality::Name],
+                relation: SharedQualityRelation::DoesNotShare,
+            },
+            stage: OutsideGameChoiceStage::RevealForSubsetChoice {
+                chooser: Chooser::Opponent,
+                choose_count: 1,
+            },
+            selection_mode: OutsideGameSelectionMode::DifferentNames,
+        };
+        let dup = GameAction::ChooseOutsideGameCards {
+            selections: vec![
+                OutsideGameSelection::Sideboard { sideboard_index: 0 },
+                OutsideGameSelection::Sideboard { sideboard_index: 0 },
+            ],
+        };
+        let distinct = GameAction::ChooseOutsideGameCards {
+            selections: vec![
+                OutsideGameSelection::Sideboard { sideboard_index: 0 },
+                OutsideGameSelection::Sideboard { sideboard_index: 1 },
+            ],
+        };
+        assert!(
+            super::cheap_reject_candidate(&state, &dup),
+            "duplicate-name selection must be rejected by cheap_reject_candidate"
+        );
+        assert!(
+            !super::cheap_reject_candidate(&state, &distinct),
+            "distinct-name selection must be admitted by cheap_reject_candidate"
         );
     }
 }

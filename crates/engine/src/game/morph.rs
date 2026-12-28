@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use super::casting_costs::CostMoveLedger;
 use super::engine::{EngineError, PriorityAnnouncementFacadeAccess, PriorityPrincipal};
-use super::printed_cards::apply_back_face_to_object;
+use super::printed_cards::restore_face_down_stash;
 
 /// CR 702.37a + CR 702.37e: The cost paid to turn a face-down permanent face up.
 /// Can be either a mana cost or a non-mana cost (e.g. Fathom Seer bounce).
@@ -337,8 +337,7 @@ pub fn apply_face_down_creature_characteristics(
     obj.base_keywords = face_down_keywords;
     obj.abilities = Arc::new(Vec::new());
     obj.base_abilities = Arc::new(Vec::new());
-    obj.trigger_definitions = crate::types::definitions::Definitions::default();
-    obj.base_trigger_definitions = Arc::new(Vec::new());
+    obj.clear_trigger_base_definitions();
     obj.base_replacement_definitions = Arc::new(Vec::new());
     obj.replacement_definitions =
         crate::game::game_object::reseed_replacements_carrying_resolution_effects(
@@ -970,6 +969,7 @@ pub(crate) fn handle_turn_face_up_cost_selection(
             );
         }
         crate::types::game_state::PayCostKind::ExileFromZone { .. }
+        | crate::types::game_state::PayCostKind::PutIntoLibrary { .. }
         | crate::types::game_state::PayCostKind::ExilePermanent { .. }
         | crate::types::game_state::PayCostKind::UnattachFrom { .. }
         | crate::types::game_state::PayCostKind::ExileMaterials { .. }
@@ -1330,10 +1330,11 @@ pub fn turn_face_up(
 
     // Restore original characteristics
     let obj = state.objects.get_mut(&object_id).unwrap();
+    obj.clear_face_down_marks_record();
     obj.face_down = false;
-    apply_back_face_to_object(obj, back_face);
+    restore_face_down_stash(obj, back_face);
     obj.back_face = None;
-    // Written after `apply_back_face_to_object` so the back-face application
+    // Written after `restore_face_down_stash` so the back-face application
     // (which does not touch `timestamp`) cannot clobber the new stamp.
     obj.timestamp = ts;
 

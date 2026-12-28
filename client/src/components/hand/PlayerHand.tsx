@@ -1,11 +1,12 @@
 import { memo, useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { AbilityChoiceRing, useAbilityChoiceRing } from "../card/AbilityChoiceRing.tsx";
-import { AnimatePresence, motion, useMotionValue, useSpring, useTransform, useReducedMotion } from "framer-motion";
+import { animate, AnimatePresence, motion, useMotionValue, useMotionValueEvent, useSpring, useTransform, useReducedMotion } from "framer-motion";
 import type { MotionValue, PanInfo } from "framer-motion";
 import { useTranslation } from "react-i18next";
 
 import { CardImage } from "../card/CardImage.tsx";
+import { CardBackFallback } from "../card/CardBackFallback.tsx";
 import { UnimplementedMechanicsBadge } from "../card/UnimplementedMechanicsBadge.tsx";
 import { ManaCostPips } from "../mana/ManaCostPips.tsx";
 import { spellCostDisplay } from "../../viewmodel/costLabel.ts";
@@ -43,19 +44,23 @@ import {
   computeReorderedHand,
   flankingHandIndices,
   isHandPermutation,
-  HAND_REORDER_SELECTOR,
+  cardsInRow,
 } from "./handInsertionSlot.ts";
-import { useCastableZoneObjects } from "../../hooks/useCastableZoneObjects.ts";
+import { useCanActivateCompanion, useHandArea, type HandAreaSection } from "../../hooks/useHandArea.ts";
 import { pendingCastForSeat } from "../../viewmodel/pendingCast.ts";
 import { useFlightVeil, useHandFlightVeil } from "../../hooks/useFlightVeil.ts";
+import { useObjectBack } from "../../hooks/useObjectBack.ts";
 import { useStillPendingCast } from "../../hooks/useStillPendingCast.ts";
-import { useRestingHover } from "../../hooks/useRestingHover.ts";
+import { centreBandWithHand } from "../../hooks/useBandCentring.ts";
+import { afterReorderFlight, useRestingHover } from "../../hooks/useRestingHover.ts";
+import { isWatchedCardBack } from "../../viewmodel/cardProps.ts";
 import { ZONE_THEME, type ZoneTheme } from "../../viewmodel/zoneAffordance.ts";
 import { useCardOrganizer } from "../modal/cardChoice/useCardOrganizer.ts";
 import { CardOrganizerToolbar } from "../modal/cardChoice/CardOrganizerToolbar.tsx";
 import { PopoverMenu } from "../menu/PopoverMenu.tsx";
 import { CompanionFanCard } from "./CompanionFanCard.tsx";
 import { HandFanCardLayer } from "./HandFanCardLayer.tsx";
+import { HAND_GAP_SPRING, moveCardsInPlace } from "./moveCardsInPlace.ts";
 import {
   HAND_CARD_HEIGHT_SCALE,
   handDragCeiling,
@@ -63,10 +68,14 @@ import {
   handFanGeometry,
   handFanVerticalMetrics,
   handHoldPatchGeometry,
+  handOrganization,
   insideHandDropZone,
   playerHandFanSizingStyle,
   slimHandCardRotation,
+  SLIM_HAND_SPRING,
+  slimHandCardExit,
   slimHandCardTransition,
+  useLiftAfterFrame,
   slimHandCardY,
   SLIM_HAND_RAISE_PX,
   slimHandArcRatio,
@@ -106,7 +115,7 @@ const DROP_ARROW_PX = 28;
 const ARROW_TIP_FRAC = 20 / 24;
 
 function readHandRects(container: HTMLElement) {
-  return Array.from(container.querySelectorAll<HTMLElement>(HAND_REORDER_SELECTOR), (el) => {
+  return cardsInRow(container).map((el) => {
     const { left, width, top, height } = el.getBoundingClientRect();
     return { objectId: Number(el.dataset.objectId), left, width, top, height };
   });
@@ -160,12 +169,33 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
   // Drag-end only ever needs the hand, so depend on that slice rather than the
   // whole `player`: an unrelated player change (life, mana, counters) would
   // otherwise rebuild the drag-end callback on every update.
-  const hand = player?.hand;
+  const committedHand = player?.hand;
+  // A drop shows its new order at once: waiting for the engine would send the card
+  // home to its old slot first. The engine's answer ends it either way, and a hand
+  // that changed in the meantime wins at once, for good.
+  const [dropped, setDropped] = useState<ObjectId[] | null>(null);
+  const dropShown = dropped !== null && committedHand !== undefined && isHandPermutation(dropped, committedHand);
+  if (dropped !== null && !dropShown) setDropped(null);
+  const hand = dropShown ? dropped : committedHand;
+  // One order at a time: the queue throws away one that waited behind another's answer.
+  const reorders = useRef<{ sent: ObjectId[] | null; latest: ObjectId[] | null }>({ sent: null, latest: null });
+  const gameSession = useGameStore((s) => s.gameSessionGeneration);
+  // An order the hand no longer shows is not sent any more either.
+  useLayoutEffect(() => {
+    if (dropped === null) reorders.current.latest = null;
+  }, [dropped]);
+  // Another seat or another game starts afresh: an answer still on its way belongs to the old one.
+  useLayoutEffect(() => {
+    const orders: typeof reorders.current = { sent: null, latest: null };
+    reorders.current = orders;
+    setDropped(null);
+    return () => { orders.latest = null; };
+  }, [playerId, gameSession]);
   const prospectiveStormCounts = useGameStore(
     (s) => s.gameState?.derived?.prospective_storm_counts ?? EMPTY_STORM_COUNTS,
   );
   const mobileHandGesture = useUiStore((s) => s.mobileHandGesture);
-  // Use dispatchAction (animation pipeline) instead of store dispatch
+  const heldObject = mobileHandGesture ? objects?.[mobileHandGesture.objectId] : undefined;
   const inspectObject = useUiStore((s) => s.inspectObject);
   const leaveInspect = useUiStore((s) => s.leaveInspect);
   const requestInspect = useUiStore((s) => s.requestInspect);
@@ -200,20 +230,29 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
   // `player.hand` or touches the engine — it only permutes/hides what is shown.
   // While a sort or filter is active the displayed order diverges from
   // `player.hand`, so drag-to-reorder (ReorderHand) is suppressed below.
-  const handSort = usePreferencesStore((s) => s.handSort);
+  const gameMode = useGameStore((s) => s.gameMode);
+  const isSpectating = gameMode === "spectate";
+  const heldCardHidden = heldObject !== undefined && isWatchedCardBack(heldObject, gameMode);
+  const ownSort = usePreferencesStore((s) => s.handSort);
   const setHandSort = usePreferencesStore((s) => s.setHandSort);
-  const handFilter = useUiStore((s) => s.handFilter);
+  const ownFilter = useUiStore((s) => s.handFilter);
+  const { sort: handSort, filter: handFilter } = handOrganization(ownSort, ownFilter, gameMode);
   const setHandFilter = useUiStore((s) => s.setHandFilter);
   // Customize Layout reaches the table seam grips the resting slim-bar hand strip lies over: there the strip takes no
   // presses (its cards still do). A board choice that disables the hand keeps it disabled.
   const flexEditMode = useUiStore((s) => s.flexEditMode);
   const stripTapThrough = slimBar && flexEditMode && !interactionDisabled;
+  const {
+    hand: handAreaIds, exile: exileCards, graveyard: graveyardCards, companion: companionCards,
+  } = useHandArea(playerId);
+  // The hand area decides which cards show; a drop only changes their order.
   const handCardIds = useMemo(
-    () => (player?.hand ?? []).filter((id) => objects?.[id] && id !== stillPendingId),
-    [player?.hand, objects, stillPendingId],
+    () => dropped !== null && dropShown ? dropped.filter((id) => handAreaIds.includes(id)) : handAreaIds,
+    [dropped, dropShown, handAreaIds],
   );
   // A card left out of the fan shifts every slot after it, so a drop would name the wrong place.
-  const reorderLocked = pendingObjectId != null
+  // A watcher moves nobody's cards.
+  const reorderLocked = isSpectating || pendingObjectId != null
     || (stillPendingId != null && (player?.hand.includes(stillPendingId) ?? false));
 
   useEffect(() => {
@@ -235,14 +274,12 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
   const organizeActive = handSort !== "none" || handFilter !== "none";
 
   // Castable graveyard/exile cards, rendered as colored "wings" continuing the
-  // hand fan (engine authority — see useCastableZoneObjects). These are NOT
+  // hand fan (engine authority — see useHandArea). These are NOT
   // hand cards: they carry no `data-hand-card`, so the reorder DOM sweep never
   // sees them and they can never be dragged into the middle of the hand. Their
   // only drag gesture is flick-up-to-cast. They DO carry `data-card-hover` —
   // that attribute means "inspectable", not "reorderable" (see ZoneFanCard).
-  const exileCards = useCastableZoneObjects("exile", playerId);
-  const graveyardCards = useCastableZoneObjects("graveyard", playerId);
-
+  //
   // The perspective player's companion trails the fan as its far-right card
   // (see CompanionFanCard). Like the wings it carries no `data-hand-card`, so it
   // stays out of the reorder DOM sweep. Unlike the wings it also carries no
@@ -251,11 +288,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
   // used: on
   // `CompanionToHand` the engine flips `used` AND creates the real hand
   // GameObject, so a still-shown ghost would duplicate the real card.
-  const companion = player?.companion;
-  const companionCount = companion && !companion.used ? 1 : 0;
-  const canActivateCompanion = useGameStore((s) =>
-    s.legalActions.some((a) => a.type === "CompanionToHand"),
-  );
+  const canActivateCompanion = useCanActivateCompanion();
 
   /** The card's available next step, shared by tap and release. */
   const planPlay = useCallback(
@@ -373,6 +406,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
   const {
     handlers: handScrubHandlers,
     consumeClick: consumeHandScrubClick,
+    invalidateScrub,
   } = useHandScrubPreview(handContainerRef, isMobile, {
     isPlayable: isMobileHandCardPlayable,
     canReleaseToCast: canReleaseMobileHandCardToCast,
@@ -381,6 +415,10 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
     onReleaseToCast: commitHandPlay,
     onPreviewRelease: resumeHover,
   });
+
+  useLayoutEffect(() => {
+    if (heldCardHidden) invalidateScrub();
+  }, [heldCardHidden, invalidateScrub]);
 
   const previewManaPayment = useCallback((objectId: number) => {
     const requestId = ++manaPaymentPreviewRequestId.current;
@@ -477,7 +515,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
       if (slot != null) {
         const { left, right } = flankingHandIndices(slot, fromIdx, rects.length);
         const fan = handFanGeometry(
-          exileCards.length + rects.length + graveyardCards.length + companionCount,
+          exileCards.length + rects.length + graveyardCards.length + companionCards.length,
           "--hand-card-w", 1, 1, slimBar,
         );
         const rotations = [left, right]
@@ -540,7 +578,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
         draggingIndexMV.set(-1);
       }
     },
-    [isMobile, slimBar, fanRaise, peekMetrics.peek, reorderLocked, organizeActive, arrowXRaw, arrowYRaw, arrowRotateRaw, arrowOpacity, insertionSlotMV, draggingIndexMV, cardHeightMV, exileCards.length, graveyardCards.length, companionCount],
+    [isMobile, slimBar, fanRaise, peekMetrics.peek, reorderLocked, organizeActive, arrowXRaw, arrowYRaw, arrowRotateRaw, arrowOpacity, insertionSlotMV, draggingIndexMV, cardHeightMV, exileCards.length, graveyardCards.length, companionCards.length],
   );
 
   // The hand's release rule. The pointer decides (never the trailing card):
@@ -572,9 +610,9 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
   );
 
   const commitHandReorder = useCallback(
-    (objectId: number, point: { x: number; y: number }) => {
+    (objectId: number, point: { x: number; y: number }): boolean => {
       const container = handContainerRef.current;
-      if (!hand || !container) return;
+      if (!hand || !container) return false;
       const targetSlot = computeHandInsertionSlot(readHandRects(container), point.x, objectId);
       // Reorder is suppressed while a cast is in progress (`pendingObjectId`)
       // OR while the hand is sorted/filtered (`organizeActive`): in both cases
@@ -604,10 +642,30 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
       // player and the engine validates against the wrong hand.
       const currentHand = useGameStore.getState().gameState?.players[playerId]?.hand;
       if (nextOrder && currentHand && isHandPermutation(nextOrder, currentHand)) {
-        dispatchAction({ type: "ReorderHand", data: { order: nextOrder } }, playerId);
+        const show = () => setDropped(nextOrder);
+        if (motionEnabled) moveCardsInPlace(container, objectId, show, () => insertionSlotMV.get() < 0);
+        else show();
+        const orders = reorders.current;
+        orders.latest = nextOrder;
+        const send = (order: ObjectId[]) => {
+          orders.sent = order;
+          const answered = () => {
+            if (reorders.current !== orders) return;
+            orders.sent = null;
+            const { latest } = orders;
+            const now = useGameStore.getState().gameState?.players[playerId]?.hand;
+            // A newer drop shows its own order: only that one's answer ends it.
+            if (latest !== null && latest !== order && now && isHandPermutation(latest, now)) send(latest);
+            else setDropped(null);
+          };
+          void dispatchAction({ type: "ReorderHand", data: { order } }, playerId).then(answered, answered);
+        };
+        if (orders.sent === null) send(nextOrder);
+        return true;
       }
+      return false;
     },
-    [hand, playerId, reorderLocked, organizeActive],
+    [hand, playerId, reorderLocked, organizeActive, motionEnabled, insertionSlotMV],
   );
 
   const handleCardClick = useCallback(
@@ -721,7 +779,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
       // Same selector as the handleDrag sweep: the measurement assumes cards[0]
       // carries margin-left 0 and cards[1] the fan overlap, which only holds for
       // the hand's own cards, not the wings.
-      const cards = container?.querySelectorAll<HTMLElement>(HAND_REORDER_SELECTOR);
+      const cards = container ? cardsInRow(container) : undefined;
       if (cards && cards.length >= 2) {
         const cs0 = getComputedStyle(cards[0]);
         const cardWidthPx = parseFloat(cs0.width);
@@ -767,6 +825,19 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
     resumeHover(id);
   }, [resumeHover]);
 
+  // Which cards, in any order: a reorder leaves the hand's centre alone. Side by side, because a discarded card can
+  // go straight to the graveyard's.
+  const fanCards = [organizer.ordered, exileCards.map(({ id }) => id), graveyardCards.map(({ id }) => id)]
+    .map((ids) => [...ids].sort((a, b) => a - b).join()).join("|");
+  const centredFor = useRef("");
+  useLayoutEffect(() => {
+    const cards = `${fanCards}|${companionCards.length}`;
+    if (centredFor.current === cards) return;
+    centredFor.current = cards;
+    // Without motion no card would carry the step: the row then glides along with the bar.
+    if (motionEnabled) centreBandWithHand();
+  }, [fanCards, companionCards.length, motionEnabled]);
+
   if (!player || !objects) return null;
 
   // Displayed hand = the organizer's sorted/filtered order (already excludes the
@@ -787,10 +858,15 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
   // reserving a whole card per run cannot fit a wing + hand + companion.
   const handSize = handObjects.length;
   const exileCount = exileCards.length;
-  const totalFanCards = exileCount + handSize + graveyardCards.length + companionCount;
+  const fanCounts: Record<HandAreaSection, number> = {
+    exile: exileCount,
+    hand: handSize,
+    graveyard: graveyardCards.length,
+    companion: companionCards.length,
+  };
+  const totalFanCards = Object.values(fanCounts).reduce((sum, count) => sum + count, 0);
   const verticalMetrics = handFanVerticalMetrics(isCompactHeight);
-  const fanSections = [exileCount, handSize, graveyardCards.length, companionCount]
-    .filter((count) => count > 0).length;
+  const fanSections = Object.values(fanCounts).filter((count) => count > 0).length;
   const fan = handFanGeometry(totalFanCards, "--hand-card-w", verticalMetrics.arcScale, fanSections, slimBar);
   const maxArc = fan.arc(0);
   const arcRatio = slimBar ? slimHandArcRatio(maxArc, peekMetrics.width) : 1;
@@ -798,7 +874,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
     ? slimHandRestingPose(fan, index, peekMetrics).restingY
     : verticalMetrics.restingY;
 
-  const organizerVisible = !isMobile && handCardIds.length > 0;
+  const organizerVisible = !isMobile && !isSpectating && handCardIds.length > 0;
 
   if (!player || !objects) return null;
 
@@ -852,7 +928,9 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
       {slimBar && (
         <span
           ref={peekSizeRef}
-          data-hand-peek-probe={totalFanCards > 0 ? "" : undefined}
+          // A player out of the game draws no more cards: only their hand gives its room to the table.
+          // A spectator only watches this seat, so its player leaving moves nothing for them.
+          data-hand-peek-probe={totalFanCards > 0 || !player.is_eliminated || isSpectating ? "" : undefined}
           aria-hidden
           className="pointer-events-none invisible absolute h-[var(--hand-card-peek)] w-[var(--hand-card-w)]"
         />
@@ -970,6 +1048,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
             <HandCard
               key={obj.id}
               objectId={obj.id}
+              showsBack={isWatchedCardBack(obj, gameMode)}
               cardName={obj.name}
               oracleId={obj.printed_ref?.oracle_id}
               faceName={obj.printed_ref?.face_name}
@@ -1057,7 +1136,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
               after the graveyard wing. Not a zone object — activates the global
               CompanionToHand special action, not an object cast. Hidden once
               used (the real hand card then exists). Synthetic key: no obj.id. */}
-          {companion && !companion.used && (
+          {companionCards.map((companion) => (
             <CompanionFanCard
               key="companion"
               companion={companion}
@@ -1073,7 +1152,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
               zIndex={totalFanCards - 1}
               expanded={expanded}
             />
-          )}
+          ))}
         </AnimatePresence>
       </motion.div>
       {/* Drop-position arrow: a single glowing arrow that bounces over the slot
@@ -1105,6 +1184,8 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
           }}
         >
           <motion.div
+            // It bounces all the time, seen or not, and moves nothing on the board.
+            data-ambient-motion=""
             animate={motionEnabled ? { y: [0, 9, 0] } : undefined}
             transition={motionEnabled ? { duration: 0.85, repeat: Infinity, ease: "easeInOut" } : undefined}
           >
@@ -1127,11 +1208,7 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
       </div>
       <MobileHeldHandCard
         gesture={mobileHandGesture}
-        object={
-          mobileHandGesture && objects[mobileHandGesture.objectId]
-            ? objects[mobileHandGesture.objectId]
-            : null
-        }
+        object={heldCardHidden ? null : heldObject ?? null}
         stormCopyCount={
           mobileHandGesture
             ? prospectiveStormCounts[String(mobileHandGesture.objectId)]
@@ -1145,6 +1222,8 @@ export function PlayerHand({ interactionDisabled = false, slimBar = false }: Pla
 
 interface HandCardProps {
   objectId: number;
+  /** A watched player's hidden card: a card back that takes no pointer. */
+  showsBack: boolean;
   cardName: string;
   oracleId?: string;
   faceName?: string;
@@ -1186,8 +1265,8 @@ interface HandCardProps {
   ) => CardRelease;
   /** The card's play submission, with its settlement (null = choice modal). */
   commitPlay: (objectId: number) => Promise<DispatchOutcome | null>;
-  /** The hand reorder commit (no settlement: the gesture ends at once). */
-  commitReorder: (objectId: number, point: { x: number; y: number }) => void;
+  /** The hand reorder commit (no settlement: the gesture ends at once). Whether it changed the order. */
+  commitReorder: (objectId: number, point: { x: number; y: number }) => boolean;
   /** A board choice overlay owns the board. */
   disabled: boolean;
   onDrag: (objectId: number, info: PanInfo) => void;
@@ -1198,8 +1277,20 @@ interface HandCardProps {
   onMouseLeave: (id: number, relatedTarget: EventTarget | null) => void;
 }
 
+/** The same back as in the other players' hands. */
+function HandCardBack({ objectId, className }: { objectId: number; className: string }) {
+  return (
+    <CardBackFallback
+      sleeve={useObjectBack(objectId)}
+      className={`${className} border border-gray-600 shadow-md`}
+      style={{ width: "var(--hand-card-w)", height: "var(--hand-card-h)" }}
+    />
+  );
+}
+
 const HandCard = memo(function HandCard({
   objectId,
+  showsBack,
   cardName,
   oracleId,
   faceName,
@@ -1256,7 +1347,7 @@ const HandCard = memo(function HandCard({
   );
   const isMobileDragged = useUiStore(
     (s) =>
-      s.mobileHandGesture?.objectId === objectId && s.mobileHandGesture.phase !== "preview",
+      !showsBack && s.mobileHandGesture?.objectId === objectId && s.mobileHandGesture.phase !== "preview",
   );
   const veil = useHandFlightVeil(objectId);
   const flightHidden = veil.hidden;
@@ -1278,7 +1369,9 @@ const HandCard = memo(function HandCard({
     ([slot, draggingIndex, gapPx]: number[]) =>
       computeFlankDisplacement(index, slot, draggingIndex, gapPx),
   );
-  const displaceSpring = useSpring(displaceTarget, { stiffness: 550, damping: 70 });
+  const displaceSpring = useMotionValue(0);
+  const displaceY = useMotionValue(0);
+  useMotionValueEvent(displaceTarget, "change", (gap) => { animate(displaceSpring, gap, HAND_GAP_SPRING); });
 
   // Inner-edge highlights: when this card flanks the active slot, light up the
   // edge facing the gap. The card to the LEFT of the gap lights its RIGHT edge;
@@ -1368,7 +1461,8 @@ const HandCard = memo(function HandCard({
     setHoldPatch(handHoldPatchGeometry(element, point, gesture.scope.current) ?? null);
     onMouseEnter(objectId, () => element.isConnected && hover.pointing.current && !hover.holding.current);
   }, slimBar ? { release: (target) => { setHoldPatch(null); onMouseLeave(objectId, target); }, back: () => onMouseEnter(objectId) } : undefined);
-  const lifted = slimBar && hover.resting;
+  const resting = slimBar && hover.resting;
+  const lifted = useLiftAfterFrame(resting);
   // One Y for the resting pose, the selection's rise and the hover lift: the
   // resting animation and the gesture's spring home both read it, so a refused
   // or returned card lands exactly where it lifted.
@@ -1389,10 +1483,8 @@ const HandCard = memo(function HandCard({
   const nudgeRef = useRef<HTMLDivElement>(null);
   const refanDelay = drawing || (slimBar && hover.visited.current) ? 0 : index * 0.03;
   const restTilt = useHeldTilt(slimHandCardRotation(rotation, slimBar && (lifted || isSelected)), isDragging);
-  const tiltDuration = slimBar && hover.visited.current
-    ? slimHandCardTransition(restTilt === 0, true, false).duration
-    : CARD_CARRY_REFAN_DURATION_S;
-  const carry = useCardCarry(restTilt, refanDelay, flightHidden ? 0 : tiltDuration);
+  const tiltMotion = slimBar && hover.visited.current ? SLIM_HAND_SPRING : CARD_CARRY_REFAN_DURATION_S;
+  const carry = useCardCarry(restTilt, refanDelay, flightHidden ? 0 : tiltMotion);
   const displaceX = carry.enabled ? displaceSpring : displaceTarget;
   useEffect(() => {
     if (!isDragging || !carry.enabled) {
@@ -1456,15 +1548,18 @@ const HandCard = memo(function HandCard({
   const instantHover = !isMobile && !slimBar;
   const click = useClickPointerType(gesture.surface.onPointerDownCapture, veil.interrupt);
   const layer = useFanCardLayer(gesture, {
-    position: fanIndex, slimBar, expanded, active: isSelected || lifted, instantHover,
+    position: fanIndex, slimBar, expanded, active: isSelected || resting, instantHover,
   });
   const zIndex = layer.zIndex;
   // Preserve the captured card node, but retire hover work belonging
   // to the old surface before the new layout can paint.
   const animationY = useFanAnimationY(cardY, gesture);
   const cancelRest = hover.cancelRest;
+  // Calls off an enter that waits for a reordered card to land.
+  const waitingEnter = useRef<(() => void) | null>(null);
   useLayoutEffect(() => () => {
     cancelRest();
+    waitingEnter.current?.();
     setHoldPatch(null);
     // A pending hover belongs to the old surface. An inspection already
     // open can stay visible as the desktop switches to its compact view.
@@ -1513,7 +1608,7 @@ const HandCard = memo(function HandCard({
   return (
     <HandFanCardLayer
       slimBar={slimBar}
-      active={lifted || isSelected || isDragging}
+      active={resting || isSelected || isDragging}
       zIndex={zIndex}
       surfaceHandlers={slimBar ? {
         ...hover.handlers,
@@ -1536,6 +1631,7 @@ const HandCard = memo(function HandCard({
       data-carry-slot={carry.enabled || undefined}
       data-hand-rotation={rotation}
       data-object-id={objectId}
+      data-card-back={showsBack || undefined}
       layout={carry.enabled}
       initial={carry.enabled && !flightHidden ? { opacity: 0, y: restingY + 10 } : false}
       animate={{
@@ -1544,7 +1640,7 @@ const HandCard = memo(function HandCard({
         scale: lifted ? 1.08 : 1,
         rotate: carry.enabled ? 0 : slimHandCardRotation(rotation, upright),
       }}
-      exit={{ opacity: 0, scale: 0.8 }}
+      exit={slimHandCardExit(carry.enabled, carry.speed)}
       whileHover={instantHover ? { y: hoverY + arcOffset, scale: 1.08 } : undefined}
       whileDrag={{ scale: 1 }}
       {...layer.hoverHandlers}
@@ -1564,7 +1660,12 @@ const HandCard = memo(function HandCard({
       }}
       onMouseEnter={isMobile || slimBar ? undefined : (event) => {
         const card = event.currentTarget;
-        if (!hover.touched.current) onMouseEnter(objectId, () => card.isConnected);
+        const enter = () => {
+          if (!hover.touched.current) onMouseEnter(objectId, () => card.isConnected);
+        };
+        waitingEnter.current?.();
+        waitingEnter.current = afterReorderFlight(() => { if (card.matches(":hover")) enter(); });
+        if (!waitingEnter.current) enter();
       }}
       onMouseLeave={isMobile || slimBar ? undefined : (event) => onMouseLeave(objectId, event.relatedTarget)}
       data-hand-held-source={isMobileDragged || undefined}
@@ -1580,6 +1681,9 @@ const HandCard = memo(function HandCard({
         marginLeft: isMobileDragged ? 0 : marginLeft,
         zIndex: slimBar ? undefined : zIndex,
         visibility: veil.invisible ? "hidden" : undefined,
+        // On a phone a tap still passes through the card to open the drawer.
+        // The variable is for the face inside: index.css gives it the pointer back while cards carry.
+        ...(showsBack && !isMobile ? { pointerEvents: "none" as const, "--tap-through-events": "none" } : {}),
       }}
       {...(isMobile ? {
         // A tablet hold can outlive the layout switch. Only its own click
@@ -1644,10 +1748,11 @@ const HandCard = memo(function HandCard({
         // click on an unplayable card both shakes it (rose) and selects it.
         data-draw-hand-card={objectId}
         className={`relative ${radiusClass} ${glowClass} ${!slimBar && isSelected && !choosing && !gesture.refusing ? "ring-2 ring-cyan-400" : ""} ${roseEdge ? UNPLAYABLE_ROSE_EDGE : ""}`}
-        style={{ x: displaceX, boxShadow: roseEdge ? (gesture.refusing ? gesture.roseShadow : roseShadow) : "" }}
+        style={{ x: displaceX, y: displaceY, boxShadow: roseEdge ? (gesture.refusing ? gesture.roseShadow : roseShadow) : "" }}
       >
         <AbilityChoiceRing objectId={objectId} radiusClass={radiusClass} />
         <div data-hand-card-face className={isZoomSource ? "opacity-0" : undefined}>
+        {showsBack ? <HandCardBack objectId={objectId} className={radiusClass} /> : <>
         <CardImage
           cardName={cardName}
           size="normal"
@@ -1667,11 +1772,12 @@ const HandCard = memo(function HandCard({
         <div className="pointer-events-none absolute inset-0 @container">
           <ManaCostPips cost={displayCost} isReduced={isReduced} backFace={backFace} size="fluid" />
         </div>
+        </>}
         </div>
         {/* Outside the face: the warning stays when the face is handed to the zoom. */}
-        <UnimplementedMechanicsBadge mechanics={unimplementedMechanics} variant="overlay" />
+        {!showsBack && <UnimplementedMechanicsBadge mechanics={unimplementedMechanics} variant="overlay" />}
         {/* The storm count stays visible: the zoom does not draw it. */}
-        {stormCopyCount !== undefined && (
+        {!showsBack && stormCopyCount !== undefined && (
           <StormCopyBadge count={stormCopyCount} variant="fan" />
         )}
         {/* Inner-edge drop highlights. Always rendered, normally invisible; their
@@ -1824,7 +1930,8 @@ const ZoneFanCard = memo(function ZoneFanCard({
     setHoldPatch(handHoldPatchGeometry(element, point, gesture.scope.current) ?? null);
     onMouseEnter(objectId, () => element.isConnected && hover.pointing.current && !hover.holding.current);
   }, slimBar ? { release: (target) => { setHoldPatch(null); onMouseLeave(objectId, target); }, back: () => onMouseEnter(objectId) } : undefined);
-  const lifted = slimBar && hover.resting;
+  const resting = slimBar && hover.resting;
+  const lifted = useLiftAfterFrame(resting);
   // One Y for the resting pose, the selection's rise and the hover lift: the
   // resting animation and the gesture's spring home both read it, so a refused
   // or returned wing card lands exactly where it lifted.
@@ -1834,7 +1941,7 @@ const ZoneFanCard = memo(function ZoneFanCard({
     arcOffset,
     lifted ? "lifted" : isSelected && slimBar ? "selected" : "resting",
   );
-  const active = lifted || isSelected || dragging;
+  const active = resting || isSelected || dragging;
   const upright = slimBar && active;
 
   // No reorder branch: a wing card can only be flung up to cast, and a short or
@@ -1843,7 +1950,7 @@ const ZoneFanCard = memo(function ZoneFanCard({
   const nudgeRef = useRef<HTMLDivElement>(null);
   const restTilt = useHeldTilt(slimHandCardRotation(rotation, slimBar && (lifted || isSelected)), dragging);
   const carry = useCardCarry(
-    restTilt, 0, slimBar && hover.visited.current ? slimHandCardTransition(restTilt === 0, true, false).duration : undefined,
+    restTilt, 0, slimBar && hover.visited.current ? SLIM_HAND_SPRING : undefined,
   );
   const cardTransition = slimBar
     ? slimHandCardTransition(upright, hover.visited.current, reduceMotion, carry.speed)
@@ -1894,8 +2001,11 @@ const ZoneFanCard = memo(function ZoneFanCard({
   // to the old surface before the new layout can paint.
   const animationY = useFanAnimationY(cardY, gesture);
   const cancelRest = hover.cancelRest;
+  // Calls off an enter that waits for a reordered card to land.
+  const waitingEnter = useRef<(() => void) | null>(null);
   useLayoutEffect(() => () => {
     cancelRest();
+    waitingEnter.current?.();
     setHoldPatch(null);
     // A pending hover belongs to the old surface. An inspection already
     // open can stay visible as the desktop switches to its compact view.
@@ -1910,7 +2020,7 @@ const ZoneFanCard = memo(function ZoneFanCard({
   }, [slimBar, gesture.scope]);
   const click = useClickPointerType(gesture.surface.onPointerDownCapture);
   const layer = useFanCardLayer(gesture, {
-    position: zIndex, slimBar, expanded, active: isSelected || lifted, instantHover: !slimBar,
+    position: zIndex, slimBar, expanded, active: isSelected || resting, instantHover: !slimBar,
   });
 
   return (
@@ -1951,7 +2061,7 @@ const ZoneFanCard = memo(function ZoneFanCard({
         scale: lifted ? 1.08 : 1,
         rotate: carry.enabled ? 0 : slimHandCardRotation(rotation, upright),
       }}
-      exit={{ opacity: 0, scale: 0.8 }}
+      exit={slimHandCardExit(carry.enabled, carry.speed)}
       whileHover={slimBar ? undefined : { y: hoverY + arcOffset, scale: 1.08 }}
       whileDrag={{ scale: 1 }}
       {...layer.hoverHandlers}
@@ -1972,7 +2082,12 @@ const ZoneFanCard = memo(function ZoneFanCard({
       }}
       onMouseEnter={slimBar ? undefined : (event) => {
         const card = event.currentTarget;
-        if (!hover.touched.current) onMouseEnter(objectId, () => card.isConnected);
+        const enter = () => {
+          if (!hover.touched.current) onMouseEnter(objectId, () => card.isConnected);
+        };
+        waitingEnter.current?.();
+        waitingEnter.current = afterReorderFlight(() => { if (card.matches(":hover")) enter(); });
+        if (!waitingEnter.current) enter();
       }}
       onMouseLeave={slimBar ? undefined : (event) => onMouseLeave(objectId, event.relatedTarget)}
       // The class keeps the veil: a layout projection resets an inline

@@ -144,7 +144,8 @@ fn can_activate_loyalty_ability_impl(
     if !obj.card_types.core_types.contains(&CoreType::Planeswalker) {
         return false;
     }
-    if obj.zone != crate::types::zones::Zone::Battlefield {
+    // CR 702.26b: a phased-out planeswalker is treated as though it does not exist.
+    if !obj.is_phased_in_permanent() {
         return false;
     }
     if obj.controller != player {
@@ -442,10 +443,10 @@ pub fn handle_activate_loyalty_with_payment_mode(
 
 /// CR 606.3 + CR 606.1: Record a loyalty-ability activation against both the
 /// per-permanent counter (`loyalty_activations_this_turn` — gates re-activation
-/// of this planeswalker) and the per-player counter
+/// of this planeswalker) and the per-player unfiltered count
 /// (`loyalty_abilities_activated_this_turn` — read by
-/// `QuantityRef::LoyaltyAbilitiesActivatedThisTurn` for The Chain Veil's
-/// intervening-if trigger).
+/// `QuantityRef::LoyaltyAbilitiesActivatedThisTurn` when it has no source
+/// filter).
 ///
 /// CR 606.3 + CR 602.5b: The per-permanent counter persists across same-turn
 /// control changes (it's a property of the permanent, not the activator).

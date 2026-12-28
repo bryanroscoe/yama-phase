@@ -34,9 +34,7 @@
 //! is not inherited by a face-up merged permanent — CR 708.2a + CR 730.2e). Still
 //! deferred: CR 730.2f turn-up of a face-down merged permanent; full CR 702.140e
 //! reveal of a formerly-face-down bottom component's real abilities on a
-//! mutate-over; the split (CR 730.3) of a face-down merge survivor (the survivor's
-//! `base_*` holds the stale 2/2 face-down profile rather than the component's real
-//! card characteristics); and the extreme corner where a sticker placed on a
+//! mutate-over; and the extreme corner where a sticker placed on a
 //! face-down permanent is wiped by the Layer-1b re-seed (rules-correct per CR
 //! 708.2a — a face-down object has only its listed characteristics). Note:
 //! `apply_face_down` does not normalize `base_loyalty`/`base_defense`; that is
@@ -50,13 +48,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::game::game_object::{DisplayIdentity, GameObject, ObjectIncarnationRefExt};
+use crate::game::game_object::{DisplayIdentity, GameObject, LinkedColor, ObjectIncarnationRefExt};
 use crate::game::printed_cards::intrinsic_copiable_values;
 use crate::game::targeting;
 use crate::game::zone_pipeline::{self, BatchMoveResult, ZoneMoveRequest};
 use crate::types::ability::{
-    ContinuousModification, CopiableValues, Duration, Effect, LibraryPosition, LibraryShuffleMode,
-    ResolvedAbility, TargetFilter, ThisWayCause,
+    CharacteristicSetRef, ContinuousModification, CopiableValues, CopyEffectInstanceRef, Duration,
+    Effect, LibraryPosition, LibraryShuffleMode, ResolvedAbility, TargetFilter, ThisWayCause,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::GameState;
@@ -191,6 +189,10 @@ pub fn merge_object_onto(
     // Remove any previous mutate copy effect before deriving the new one, so a
     // re-merge where the survivor remains topmost reads the survivor's intrinsic
     // base values rather than the prior merged form.
+    let previous_merge = state
+        .objects
+        .get(&target_id)
+        .and_then(|survivor| survivor.merge_layer_effect_id);
     remove_merge_layer_effect(state, target_id);
 
     let (values, display) = merged_copiable_values(state, &ordered, topmost_id)
@@ -228,6 +230,7 @@ pub fn merge_object_onto(
     }
 
     install_merge_layer_effect(state, target_id, controller, values, display);
+    move_linked_color_to_merge(state, target_id, previous_merge);
 
     // CR 702.140c-d: the mutation is observable. NO ETB (CR 730.2b/c).
     events.push(GameEvent::Mutated {
@@ -276,6 +279,7 @@ fn merged_copiable_values_from(
     let mut statics = Vec::new();
     let mut replacements = Vec::new();
     let mut keywords: Vec<crate::types::keywords::Keyword> = Vec::new();
+    let mut solve_condition = None;
 
     type BaseSets = (
         Arc<Vec<crate::types::ability::AbilityDefinition>>,
@@ -297,6 +301,14 @@ fn merged_copiable_values_from(
         // face-down components entirely from the copiable-values union.
         if component_id != topmost_id && obj.face_down {
             continue;
+        }
+        // CR 702.140e: read the same face-up components as the ability sets,
+        // in top-to-bottom order.
+        if !obj.face_down && solve_condition.is_none() {
+            solve_condition = obj
+                .case_state
+                .as_ref()
+                .and_then(|case| case.solve_condition.clone());
         }
         let (abil, trig, stat, repl, kws): BaseSets = (
             obj.base_abilities.clone(),
@@ -337,6 +349,7 @@ fn merged_copiable_values_from(
     values.static_definitions = Arc::new(statics);
     values.replacement_definitions = Arc::new(replacements);
     values.keywords = keywords;
+    values.solve_condition = solve_condition;
     Some((values, display))
 }
 
@@ -405,6 +418,34 @@ pub(crate) fn remove_merge_layer_effect(state: &mut GameState, target_id: Object
         obj.merge_layer_effect_id = None;
     }
     crate::game::layers::mark_layers_full(state);
+}
+
+/// CR 702.140e + CR 730.2c: the merged permanent keeps the abilities of its
+/// components and is the same object, so the color it chose stays linked to
+/// them. The merge effect is now the set that supplies those abilities. A record
+/// of any other copy effect is not one of the merged components' choices.
+fn move_linked_color_to_merge(
+    state: &mut GameState,
+    survivor_id: ObjectId,
+    previous_merge: Option<u64>,
+) {
+    let merged_set = |continuous_effect_id| {
+        CharacteristicSetRef::Copied(CopyEffectInstanceRef {
+            continuous_effect_id,
+            modification_index: 0,
+        })
+    };
+    let Some(survivor) = state.objects.get_mut(&survivor_id) else {
+        return;
+    };
+    let Some(current_merge) = survivor.merge_layer_effect_id else {
+        return;
+    };
+    if let LinkedColor::Chosen { set, .. } = &mut survivor.linked_color {
+        if *set == CharacteristicSetRef::Own || previous_merge.map(merged_set) == Some(*set) {
+            *set = merged_set(current_merge);
+        }
+    }
 }
 
 pub(crate) fn install_merge_layer_effect(
@@ -707,9 +748,11 @@ pub(crate) fn restore_pre_merge_tokenness_for_leave(state: &mut GameState, merge
 /// returns only the survivor and strands the other components in exile.
 ///
 /// Given the objects a *continuity* reference (`ParentTarget`,
-/// `TriggeringSource`, `ExiledBySource`) resolved to, append each survivor's
-/// co-departed sibling components that are still co-located in the same zone, in
-/// deterministic id order. The caller (the `ChangeZone` return loop, or
+/// `ExiledBySource`) resolved to, append each survivor's co-departed sibling
+/// components that are still co-located in the same zone, in deterministic id
+/// order. A trigger referent (`TriggeringSource`) instead expands from the
+/// trigger's recorded departure, so it finds the components even after the
+/// survivor has left their zone. The caller (the `ChangeZone` return loop, or
 /// `ChangeZoneAll`'s linked-exile return) then applies its move to the whole
 /// pile; the components return as separate, non-merged objects (CR 730.3 —
 /// merging is not re-established) and their back-links clear on battlefield
@@ -765,22 +808,19 @@ pub(crate) fn expand_returned_merge_components(
     ) {
         return expand_tracked_set_referents(state, ability, resolved, target_filter);
     }
-    if let (TargetFilter::TriggeringSource, Some(watched), Some(event)) = (
-        target_filter,
-        ability.context.delayed_watch_incarnation,
-        state.current_trigger_event.as_ref(),
-    ) {
-        if super::triggers::recorded_battlefield_departure_pin(event) == Some(watched) {
-            // CR 400.7e + CR 730.3c + CR 609.3: the pinned watcher's return
-            // follows each component even if the survivor has since moved.
-            let mut expanded = resolved;
-            for component in departed_identity_components(state, event, watched) {
+    if matches!(target_filter, TargetFilter::TriggeringSource) {
+        // CR 400.7e + CR 730.3c + CR 609.3: the trigger's recorded departure
+        // lists every card the merged permanent became, even after its top card
+        // has moved again.
+        let mut expanded = resolved;
+        if let Some(event) = state.current_trigger_event.as_ref() {
+            for component in departure_event_components(state, event) {
                 if !expanded.contains(&component) {
                     expanded.push(component);
                 }
             }
-            return expanded;
         }
+        return expanded;
     }
     let mut expanded = resolved.clone();
     for &survivor_id in &resolved {
@@ -929,14 +969,12 @@ fn is_terminal_shuffle_move(effect: &Effect) -> bool {
 ///   is exactly one past the incarnation announced for it (`target_pins`: an
 ///   earlier instruction of this resolution moved it). A pin or result for any
 ///   other object is not evidence for this one.
-/// * `TriggeringSource`: the trigger event is this referent's own departure
-///   from the battlefield.
 /// * `ExiledBySource` is formed by an earlier move in the chain and records a
 ///   departure.
 ///
-/// Tracked-set filters never reach this function:
-/// [`expand_tracked_set_referents`] answers them from the set's recorded
-/// departures.
+/// Tracked-set filters and `TriggeringSource` never reach this function:
+/// [`expand_tracked_set_referents`] and [`departure_event_components`] answer
+/// them from recorded departures.
 ///
 /// `SelfRef` is answered separately by [`recorded_departure_components`],
 /// which requires the trigger's own departure event.
@@ -973,14 +1011,6 @@ fn referent_records_departure(
                 })
         }
         TargetFilter::ExiledBySource => true,
-        TargetFilter::TriggeringSource => matches!(
-            state.current_trigger_event.as_ref(),
-            Some(GameEvent::ZoneChanged {
-                object_id,
-                from: Some(Zone::Battlefield),
-                ..
-            }) if *object_id == referent
-        ),
         _ => false,
     }
 }
@@ -1147,7 +1177,7 @@ pub(crate) fn member_departure_successor(
         .tracked_set_member_origins
         .get(&set_id)?
         .get(&member)
-        .filter(|origin| origin.departed_from == Zone::Battlefield)?;
+        .filter(|origin| origin.departed_from == Some(Zone::Battlefield))?;
     Some(departure_successor(member, origin.departure_incarnation))
 }
 

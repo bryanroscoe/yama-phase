@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::ability::{Comparator, ObjectProperty, QuantityExpr, SharedQualityRelation, TargetRef};
+use super::card_type::CoreType;
 use super::identifiers::ObjectId;
 use super::keywords::{Keyword, KeywordKind};
 use super::player::PlayerId;
@@ -55,6 +56,11 @@ pub enum TargetSelectionConstraint {
         comparator: Comparator,
         value: QuantityExpr,
     },
+    /// CR 115.1 + CR 205.2a + CR 300.1 + CR 601.2c: The chosen object targets
+    /// must admit an injective assignment to distinct card types from the
+    /// listed categories (e.g. "up to one target nonland card of each card
+    /// type"). Multi-type cards may satisfy any one of their card types.
+    DistinctCardTypes { categories: Vec<CoreType> },
 }
 
 #[derive(Deserialize)]
@@ -77,6 +83,9 @@ enum TargetSelectionConstraintWire {
     TotalManaValue {
         comparator: Comparator,
         value: QuantityExpr,
+    },
+    DistinctCardTypes {
+        categories: Vec<CoreType>,
     },
 }
 
@@ -102,6 +111,9 @@ impl From<TargetSelectionConstraintWire> for TargetSelectionConstraint {
                 comparator,
                 value,
             },
+            TargetSelectionConstraintWire::DistinctCardTypes { categories } => {
+                Self::DistinctCardTypes { categories }
+            }
         }
     }
 }
@@ -131,12 +143,19 @@ pub enum DistributionUnit {
     Life,
 }
 
-/// CR 115.7: Scope of retargeting — single target, all targets, or forced.
+/// CR 115.7: which targets a retargeting instruction changes. The parser reads
+/// `Single`, `OneOf` and `All` from the card's wording.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum RetargetScope {
+    /// CR 115.7a: "change the target of" changes every target, or none of them.
     Single,
+    /// CR 115.7b: "change a target of" changes only one of the targets. An
+    /// instruction only: `ForcedTo` is the choice it asks for.
+    OneOf,
+    /// CR 115.7d: "choose new targets for" may leave any of the targets unchanged.
     All,
+    /// CR 115.7b: the choice of which target changes to the one the effect names.
     ForcedTo(TargetRef),
 }
 
@@ -753,5 +772,25 @@ mod tests {
             let decoded: TargetSelectionConstraint = serde_json::from_value(json).expect("decodes");
             assert_eq!(decoded, constraint);
         }
+    }
+
+    #[test]
+    fn distinct_card_types_target_constraint_round_trips() {
+        let constraint = TargetSelectionConstraint::DistinctCardTypes {
+            categories: vec![
+                CoreType::Artifact,
+                CoreType::Battle,
+                CoreType::Creature,
+                CoreType::Enchantment,
+                CoreType::Instant,
+                CoreType::Kindred,
+                CoreType::Planeswalker,
+                CoreType::Sorcery,
+            ],
+        };
+        let json = serde_json::to_value(&constraint).expect("encodes");
+        assert_eq!(json["type"], "DistinctCardTypes");
+        let decoded: TargetSelectionConstraint = serde_json::from_value(json).expect("decodes");
+        assert_eq!(decoded, constraint);
     }
 }

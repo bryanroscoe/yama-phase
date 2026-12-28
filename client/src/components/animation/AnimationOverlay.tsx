@@ -17,9 +17,12 @@ import { director } from "../../animation/director.ts";
 import { isDrawEffect } from "../../animation/cardDrawFlights.ts";
 import { cancelPresentationTails, drawCancelled, trackFlight, trackLandedVeil } from "../../animation/presentationTail.ts";
 import { clearCardLandings } from "../../animation/cardLanding.ts";
+import { startArrivalArtWarmup } from "../../animation/arrivalArt.ts";
+import { useEffectiveOffline } from "../../stores/connectivityStore.ts";
 import { clearReleaseOrigins } from "../../animation/releaseOrigin.ts";
 import { boardFlightTimingAtLaunch, stackSlideWaitMs } from "../../animation/boardMotion.ts";
 import { holdFlightVeil } from "../../animation/presenters/flightVeilHold.ts";
+import { usePreventionCues } from "../../animation/preventionCues.ts";
 import { cancelTargetsIllegalHolds, clearTargetsIllegalCues, cutTargetsIllegalAnnouncements, targetsIllegalHoldFor, type TargetsIllegalHold } from "../../animation/targetsIllegalCues.ts";
 import { presentEffect } from "../../animation/choreography/index.ts";
 import { createClassicPresenter, nextDeathCloneId } from "../../animation/presenters/classic.ts";
@@ -63,6 +66,7 @@ import { HandDrawAnimation } from "./HandDrawAnimation.tsx";
 import { MeldForgeAnimation } from "./MeldForgeAnimation.tsx";
 import { MillRevealAnimation } from "./MillRevealAnimation.tsx";
 import { QuietRemovalAnimation } from "./QuietRemovalAnimation.tsx";
+import { RegenerationRingLayer } from "./RegenerationRingLayer.tsx";
 import { RippleRevealAnimation } from "./RippleRevealAnimation.tsx";
 import { ParticleCanvas } from "./ParticleCanvas.tsx";
 import type { ParticleCanvasHandle } from "./ParticleCanvas.tsx";
@@ -154,6 +158,11 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
   const reduceMotion = useReducedMotion();
   const instant = usePreferencesStore((s) => s.animationSpeedMultiplier <= 0);
   const motionEnabled = !reduceMotion && !liveReducedMotion && !instant;
+  const artCropDisplay = usePreferencesStore((s) => s.battlefieldCardDisplay === "art_crop");
+  const offline = useEffectiveOffline();
+  useEffect(() => {
+    if (motionEnabled && artCropDisplay && vfxQuality !== "minimal" && !offline) return startArrivalArtWarmup();
+  }, [motionEnabled, artCropDisplay, vfxQuality, offline]);
   const cardAnimationStyle = usePreferencesStore((s) => s.cardAnimationStyle);
   // Style Classic, tier minimal, reduced motion and no WebGL 2 mount no layer,
   // so every effect takes the Classic path and no three.js is loaded.
@@ -340,7 +349,7 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
             layer.present({
               ...board.flight,
               board: {
-                from: currentBoard.from, aim: currentBoard.aim, mode: arc.mode, timing: launchedTiming,
+                from: currentBoard.from, aim: currentBoard.aim, artAim: currentBoard.artAim, mode: arc.mode, timing: launchedTiming,
                 signal: lifetime.signal, complete,
                 onFirstFrame: () => {
                   flushSync(() => {
@@ -526,6 +535,7 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
       presentationLifetimeRef.current?.abort();
       presentationLifetimeRef.current = null;
       clearTargetsIllegalCues();
+      usePreventionCues.getState().clear();
       cancelCardSlams();
       clearCardLandings();
       clearReleaseOrigins();
@@ -838,6 +848,15 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
           partner={forge.partner}
           result={forge.result}
           durationMs={forge.durationMs}
+          survivorId={forge.survivorId}
+          partnerId={forge.partnerId}
+          snapshotSeq={forge.snapshotSeq}
+          signal={forge.signal}
+          survivorIncarnation={forge.survivorIncarnation}
+          tileFace={forge.tileFace}
+          tileRequest={forge.tileRequest}
+          tileSize={forge.tileSize}
+          cues={forge.cues}
           onComplete={() => handleMeldForgeComplete(forge.id)}
         />
       ))}
@@ -848,6 +867,9 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
         damageAmount={activeVignette?.damageAmount ?? 0}
         speedMultiplier={speedMultiplier}
       />
+
+      {/* Regeneration rings and chips (z-56, above the hit flash) */}
+      <RegenerationRingLayer reduceMotion={reduceMotion || liveReducedMotion} />
 
       {/* Card reveals */}
       <AnimatePresence>
