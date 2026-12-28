@@ -10,7 +10,7 @@ use crate::types::ability::{
     TargetChoiceTiming, TargetFilter, TargetRef,
 };
 use crate::types::events::GameEvent;
-use crate::types::game_state::{BatchCompletion, GameState, WaitingFor};
+use crate::types::game_state::{BatchCompletion, GameState, LibrarySighting, WaitingFor};
 use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
@@ -661,7 +661,16 @@ pub fn resolve(
             .collect(),
         LibraryPosition::Bottom | LibraryPosition::RandomWithinTop { .. } => Vec::new(),
     };
-    let put_in_sight = zone_pipeline::cards_put_in_sight(state, &requests);
+    let mut sightings = zone_pipeline::cards_put_in_sight(state, &requests);
+    if !chosen_from_library.is_empty() {
+        sightings.push(LibrarySighting {
+            viewers: crate::game::turn_control::decision_audience_for_player(
+                state,
+                ability.controller,
+            ),
+            cards: chosen_from_library,
+        });
+    }
     zone_pipeline::move_objects_simultaneously_then(
         state,
         requests,
@@ -669,13 +678,10 @@ pub fn resolve(
             source_id: ability.source_id,
             removed_exile_links,
             looked_at_bottom_selection,
+            sightings,
         }),
         events,
     );
-    let audience =
-        crate::game::turn_control::decision_audience_for_player(state, ability.controller);
-    state.remember_card_identities(audience, &chosen_from_library);
-    zone_pipeline::remember_cards_put_in_sight(state, put_in_sight);
 
     Ok(())
 }

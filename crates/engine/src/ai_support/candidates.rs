@@ -6082,7 +6082,7 @@ fn deck_entries_to_counts(entries: &[DeckEntry]) -> Vec<DeckCardCount> {
 }
 
 /// The numbers, `min` or greater, worth weighing where a choice has no upper
-/// bound (CR 107.1b), lowest first. Never empty.
+/// bound, lowest first. Never empty.
 ///
 /// The sample is small and tied to the game rather than a truncated 0..=N walk:
 /// on Wheel of Misfortune the decisions that matter are "bid nothing", "bid just

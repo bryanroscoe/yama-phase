@@ -3771,7 +3771,7 @@ pub(super) fn handle_resolution_choice(
                 // allow-raw-zone: scry reorder never leaves the library (CR 701.22a).
                 player_state.library.push_back(card_id);
             }
-            state.advance_library_knowledge_after_placement(player, &all_cards);
+            state.advance_library_knowledge_after_look(player, &all_cards);
             // CR 701.22a: the player looked at these cards and chose where each
             // one went, top and bottom, so it knows them there.
             let audience = super::turn_control::decision_audience_for_player(state, player);
@@ -5131,15 +5131,22 @@ pub(super) fn handle_resolution_choice(
             } else {
                 LibraryPosition::Bottom
             };
+            let requests = vec![crate::game::zone_pipeline::ZoneMoveRequest::effect(
+                object_id,
+                Zone::Library,
+                object_id,
+            )
+            .at_library_position(position)];
+            let sightings = crate::game::zone_pipeline::cards_put_in_sight(state, &requests);
             crate::game::zone_pipeline::move_objects_simultaneously_then(
                 state,
-                vec![crate::game::zone_pipeline::ZoneMoveRequest::effect(
-                    object_id,
-                    Zone::Library,
-                    object_id,
-                )
-                .at_library_position(position)],
-                Some(crate::types::game_state::BatchCompletion::TopOrBottomComplete { player }),
+                requests,
+                Some(
+                    crate::types::game_state::BatchCompletion::TopOrBottomComplete {
+                        player,
+                        sightings,
+                    },
+                ),
                 events,
             );
             ResolutionChoiceOutcome::WaitingFor(state.waiting_for.clone())
@@ -6492,9 +6499,7 @@ pub(super) fn handle_resolution_choice(
                 // CR 701.20d: This direct library reorder has the same
                 // information boundary as the shared reorder helper. Advance
                 // product knowledge before any unkept cards leave the library.
-                // Which of the looked-at cards were kept is hidden, so nobody
-                // who knew one of them still knows its place.
-                state.advance_library_knowledge_after_placement(library_owner, &cards);
+                state.advance_library_knowledge_after_look(library_owner, &cards);
                 // CR 701.20e: the looking player knows where each card it looked at
                 // is now, but for a remainder put on the bottom at random.
                 let looker = super::turn_control::decision_audience_for_player(state, player);
@@ -9761,17 +9766,23 @@ pub(super) fn handle_resolution_choice(
                 // CR 401.4 + CR 101.4: for an owner arrangement, `chosen` is the
                 // whole collected multi-owner arrangement, moved here at once.
                 EffectKind::PutAtLibraryPosition => {
-                    // CR 401.4 + CR 101.1: who the instruction had arrange another
-                    // player's cards.
-                    let arranged_for_owner: Vec<_> = owner_arranged_batches
+                    // The move teaches each owner where its cards go, as the player
+                    // who arranges them. Where the instruction had another player do
+                    // it (CR 401.4 + CR 101.1), only that one knows.
+                    let sightings: Vec<_> = owner_arranged_batches
                         .iter()
                         .flatten()
                         .filter(|batch| batch.chooser() != batch.owner)
-                        .map(|batch| {
-                            let members = batch.members.iter();
-                            let cards: Vec<ObjectId> =
-                                members.map(|member| member.identity.object_id).collect();
-                            (batch.chooser(), cards)
+                        .map(|batch| crate::types::game_state::LibrarySighting {
+                            viewers: super::turn_control::decision_audience_for_player(
+                                state,
+                                batch.chooser(),
+                            ),
+                            cards: batch
+                                .members
+                                .iter()
+                                .map(|member| member.identity.object_id)
+                                .collect(),
                         })
                         .collect();
                     // CR 730.3a: every owner batch folds physical cards to one
@@ -9838,6 +9849,7 @@ pub(super) fn handle_resolution_choice(
                             // the non-library moves.
                             library_origin: Vec::new(),
                             library_position,
+                            sightings,
                         };
                     crate::game::zone_pipeline::move_owner_arranged_batch_then(
                         state,
@@ -9847,14 +9859,6 @@ pub(super) fn handle_resolution_choice(
                         Some(completion),
                         events,
                     );
-                    // The move taught each owner where its cards went, as the player
-                    // who arranges them. Here another player did, and only it knows.
-                    for (arranger, cards) in arranged_for_owner {
-                        state.forget_library_cards(&cards);
-                        let audience =
-                            super::turn_control::decision_audience_for_player(state, arranger);
-                        state.remember_card_identities(audience, &cards);
-                    }
                     return Ok(ResolutionChoiceOutcome::WaitingFor(
                         state.waiting_for.clone(),
                     ));
@@ -12092,7 +12096,13 @@ pub(crate) fn abort_resolution_cast(
                     state,
                     &all_to_bottom,
                     source_id,
-                    Some(crate::types::game_state::BatchCompletion::TopOrBottomComplete { player }),
+                    Some(
+                        crate::types::game_state::BatchCompletion::TopOrBottomComplete {
+                            player,
+                            // CR 401.2: nobody sees the random order.
+                            sightings: Vec::new(),
+                        },
+                    ),
                     events,
                 );
                 Ok(state.waiting_for.clone())
@@ -12995,7 +13005,9 @@ pub(crate) fn run_batch_completion(
             source_id,
             removed_exile_links,
             looked_at_bottom_selection,
+            sightings,
         } => {
+            state.settle_library_sightings(sightings);
             if let Some((pile, chosen)) = looked_at_bottom_selection {
                 publish_looked_at_bottom_remainder(state, Some(pile), &chosen);
             }
@@ -13009,7 +13021,8 @@ pub(crate) fn run_batch_completion(
             });
             crate::game::zone_pipeline::BatchMoveResult::Done
         }
-        BatchCompletion::TopOrBottomComplete { player } => {
+        BatchCompletion::TopOrBottomComplete { player, sightings } => {
+            state.settle_library_sightings(sightings);
             finish_with_continuation(state, player, events);
             crate::game::zone_pipeline::BatchMoveResult::Done
         }
@@ -13019,6 +13032,7 @@ pub(crate) fn run_batch_completion(
             chosen,
             library_origin,
             library_position,
+            sightings,
         } => {
             // CR 401.4 + CR 400.3 + CR 608.2c: A completion parked by a build
             // that queued only the non-library moves carries those selected
@@ -13036,6 +13050,7 @@ pub(crate) fn run_batch_completion(
                     &library_position,
                 );
             }
+            state.settle_library_sightings(sightings);
             finish_effect_zone_put_at_library_position(
                 state,
                 player,
@@ -13716,8 +13731,12 @@ pub(crate) fn run_batch_completion(
         BatchCompletion::CounterDelivery {
             victims,
             population,
+            sightings,
             ..
-        } => effects::counter::resume_counter_delivery(state, victims, *population, events),
+        } => {
+            state.settle_library_sightings(sightings);
+            effects::counter::resume_counter_delivery(state, victims, *population, events)
+        }
         BatchCompletion::DestroyPopulationSettled {
             ability,
             settled_destroyed,
@@ -13840,9 +13859,20 @@ fn surveil_keep_on_top(
     player: crate::types::player::PlayerId,
     top_cards: &[ObjectId],
 ) {
+    // CR 701.25a: the player looked at these cards and ordered them itself. The
+    // others it looked at went where everyone sees them, so whoever knew a card
+    // that is the only one kept knows it still.
+    let mut audience = super::turn_control::decision_audience_for_player(state, player);
+    if let [kept] = top_cards {
+        audience.extend(
+            state
+                .players
+                .iter()
+                .map(|player| player.id)
+                .filter(|viewer| state.viewer_knows_card_identity(*viewer, *kept)),
+        );
+    }
     zones::reorder_within_library(state, player, top_cards, Some(0));
-    // CR 701.25a: the player looked at these cards and ordered them itself.
-    let audience = super::turn_control::decision_audience_for_player(state, player);
     state.remember_card_identities(audience, top_cards);
 }
 
@@ -19951,6 +19981,7 @@ mod random_result_resolution_context_tests {
                 chosen: chosen(&cards),
                 library_origin: vec![cards.a, cards.b],
                 library_position,
+                sightings: Vec::new(),
             }),
             replacement_applied: Default::default(),
             requests: Vec::new(),

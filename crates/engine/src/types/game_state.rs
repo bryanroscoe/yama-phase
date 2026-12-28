@@ -9738,6 +9738,7 @@ impl PendingBatchDeliveries {
             group_id,
             victims,
             population,
+            ..
         }) = &self.completion
         else {
             return Ok(());
@@ -11686,6 +11687,16 @@ pub struct DigSecondKeepPrompt {
     pub library_owner: PlayerId,
 }
 
+/// CR 400.2 + CR 401.2: the only players who can say which of `cards` is where in
+/// the library an instruction put them into. A batch's completion carries it, so
+/// that nobody is taken to know a place before the move has settled (a
+/// commander's owner may put it into the command zone instead, CR 903.9b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySighting {
+    pub viewers: Vec<PlayerId>,
+    pub cards: Vec<ObjectId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchCompletion {
     /// CR 701.6a + CR 608.2f: every physical victim was countered before
@@ -11694,6 +11705,8 @@ pub enum BatchCompletion {
         group_id: LogicalZoneChangeGroupId,
         victims: Vec<CounterSpellDelivery>,
         population: Box<CounterPopulation>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sightings: Vec<LibrarySighting>,
     },
     /// CR 608.2c + CR 614.6 + CR 616.1: Publish one instruction's exact
     /// replacement-settled zone-change results, including the empty result.
@@ -11827,10 +11840,16 @@ pub enum BatchCompletion {
         /// The looked-at pile and the cards this bottom step took from it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         looked_at_bottom_selection: Option<(TrackedSetId, Vec<ObjectId>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sightings: Vec<LibrarySighting>,
     },
     /// CR 614.1 + CR 616.1: A PutOnTopOrBottom object's Library delivery has settled, so
     /// its chained resolution tail may run exactly once.
-    TopOrBottomComplete { player: PlayerId },
+    TopOrBottomComplete {
+        player: PlayerId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sightings: Vec<LibrarySighting>,
+    },
     /// CR 401.4 + CR 614.1 + CR 616.1 + CR 608.2c: The selected non-Library
     /// cards have settled through their replaceable Library deliveries. Reorder
     /// the cards that began in their libraries and then run the one resolution
@@ -11858,6 +11877,10 @@ pub enum BatchCompletion {
         library_origin: Vec<ObjectId>,
         /// Normalized placement requested by the original instruction.
         library_position: LibraryPosition,
+        /// CR 401.4 + CR 101.1: the cards another player than their owner
+        /// arranged, whose order only the arranger saw.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sightings: Vec<LibrarySighting>,
     },
     /// CR 701.13a + CR 614.1 + CR 616.1: A per-category exile member has
     /// settled, so its tracked-set extension and next-member prompt can run.
@@ -15510,7 +15533,8 @@ impl GameState {
     /// `placed` at a stated place in `owner`'s library. Where it puts them is
     /// public (CR 400.2 hides the faces, not the count above a card), and the
     /// other cards keep their order, so whoever knew one of those still knows it.
-    /// Who knows a placed card is for the caller to say.
+    /// Who knows a placed card is for the caller to say. What was known of a card
+    /// that has left the library since is dropped (CR 400.7).
     pub(crate) fn advance_library_knowledge_after_placement(
         &mut self,
         owner: PlayerId,
@@ -15525,6 +15549,13 @@ impl GameState {
                 self.zone_storage_seat(Zone::Library, fact.owner) == library
                     && self.is_current_library_fact(fact)
                     && !placed.contains(&fact.identity.object_id)
+                    && self
+                        .objects
+                        .get(&fact.identity.object_id)
+                        .is_some_and(|card| {
+                            card.zone == Zone::Library
+                                && ObjectIncarnationRef::from_object(card) == fact.identity
+                        })
             })
             .cloned()
             .collect();
@@ -15536,11 +15567,33 @@ impl GameState {
         self.product_knowledge_state.facts.append(&mut undisturbed);
     }
 
-    /// Nobody knows where in a library `cards` are any more.
-    pub(crate) fn forget_library_cards(&mut self, cards: &[ObjectId]) {
-        self.product_knowledge_state
-            .facts
-            .retain(|fact| fact.zone != Zone::Library || !cards.contains(&fact.identity.object_id));
+    /// [`Self::advance_library_knowledge_after_placement`] for a player who
+    /// looked at `looked` and chose where each of them goes. How many went where
+    /// is public and which of them is that player's secret, so another player who
+    /// knew one loses it, unless there was only the one to place.
+    pub(crate) fn advance_library_knowledge_after_look(
+        &mut self,
+        owner: PlayerId,
+        looked: &[ObjectId],
+    ) {
+        let mixed_up = if looked.len() > 1 { looked } else { &[] };
+        self.advance_library_knowledge_after_placement(owner, mixed_up);
+    }
+
+    /// Settle who knows the cards an instruction put into libraries. A card that
+    /// went somewhere else instead needs no memory of its place.
+    pub(crate) fn settle_library_sightings(&mut self, sightings: Vec<LibrarySighting>) {
+        for LibrarySighting { viewers, mut cards } in sightings {
+            cards.retain(|id| {
+                self.objects
+                    .get(id)
+                    .is_some_and(|card| card.zone == Zone::Library)
+            });
+            self.product_knowledge_state.facts.retain(|fact| {
+                fact.zone != Zone::Library || !cards.contains(&fact.identity.object_id)
+            });
+            self.remember_card_identities(viewers, &cards);
+        }
     }
 
     pub(crate) fn library_knowledge_epoch(&self, owner: PlayerId) -> u64 {

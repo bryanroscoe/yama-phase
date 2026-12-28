@@ -349,3 +349,171 @@ fn a_spell_countered_onto_a_library_is_known_to_everyone() {
         assert!(state.viewer_knows_card_identity(viewer, bear), "{viewer:?}");
     }
 }
+
+/// P0 casts `spells` (name, text) in turn on `bear`, its own creature, over a
+/// library of three cards, and answers the prompts with `answer`.
+fn after_putting_away(
+    commander: bool,
+    spells: &[(&str, &str)],
+    mut answer: impl FnMut(&WaitingFor) -> GameAction,
+) -> (GameRunner, ObjectId) {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let bear = {
+        let mut card = scenario.add_creature(P0, "Bear", 2, 2);
+        if commander {
+            card.as_legendary().commander();
+        }
+        card.id()
+    };
+    scenario.with_library_top(P0, &["Wastes"; 3]);
+    let spells: Vec<ObjectId> = spells
+        .iter()
+        .map(|(name, text)| {
+            scenario
+                .add_spell_to_hand_from_oracle(P0, name, true, text)
+                .id()
+        })
+        .collect();
+    let mut runner = scenario.build();
+    runner.state_mut().format_config.command_zone = commander;
+    for (index, spell) in spells.into_iter().enumerate() {
+        let cast = runner.cast(spell);
+        if index == 0 {
+            cast.target_object(bear).commit();
+        } else {
+            cast.commit();
+        }
+        for _ in 0..12 {
+            let action = match &runner.state().waiting_for {
+                WaitingFor::Priority { .. } if runner.state().stack.is_empty() => break,
+                WaitingFor::Priority { .. } => GameAction::PassPriority,
+                prompt => answer(prompt),
+            };
+            runner.act(action).expect("the answer is legal");
+        }
+    }
+    (runner, bear)
+}
+
+const GRIPTIDE: (&str, &str) = (
+    "Griptide",
+    "Put target creature on top of its owner's library.",
+);
+
+/// CR 400.2: the owner's choice of top or bottom is made in the open, and so is
+/// the card.
+#[test]
+fn a_permanent_put_on_top_or_bottom_is_known_to_everyone() {
+    for top in [true, false] {
+        let (runner, bear) = after_putting_away(
+            false,
+            &[(
+                "Run Out of Town",
+                "The owner of target nonland permanent puts it on their choice of the top or \
+                 bottom of their library.",
+            )],
+            |prompt| match prompt {
+                WaitingFor::TopOrBottomChoice { .. } => GameAction::ChooseTopOrBottom { top },
+                other => unexpected(other),
+            },
+        );
+        let place = if top { 0 } else { 3 };
+        assert_eq!(runner.state().library_of(P0)[place], bear);
+        for viewer in [P0, P1] {
+            assert_eq!(known(&runner, viewer), named(&[(place, "Bear")]));
+        }
+    }
+}
+
+/// CR 903.9b: the move waits for the owner to say whether its commander goes to
+/// the command zone instead. Only a card that did go into the library is known
+/// there.
+#[test]
+fn a_commander_left_in_the_library_is_known_to_everyone() {
+    for (index, expected) in [(0, named(&[])), (1, named(&[(0, "Bear")]))] {
+        let mut asked = false;
+        let (runner, _) = after_putting_away(true, &[GRIPTIDE], |prompt| match prompt {
+            WaitingFor::ReplacementChoice { .. } => {
+                asked = true;
+                GameAction::ChooseReplacement { index }
+            }
+            other => unexpected(other),
+        });
+        assert!(asked, "reach: the move stopped for the owner's choice");
+        for viewer in [P0, P1] {
+            assert_eq!(known(&runner, viewer), expected, "{viewer:?}");
+        }
+    }
+}
+
+/// CR 708.9: a face-down permanent is revealed to all players as it leaves the
+/// battlefield, so everybody knows which card went on top.
+#[test]
+fn a_face_down_permanent_put_on_top_is_known_to_everyone() {
+    let Some(db) = shared_card_db() else { return };
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    for name in LIBRARY {
+        scenario.add_real_card(P0, name, Zone::Library, db);
+    }
+    let manifest = scenario
+        .add_spell_to_hand_from_oracle(
+            P0,
+            "Manifest",
+            false,
+            "Manifest the top card of your library.",
+        )
+        .id();
+    let griptide = scenario
+        .add_spell_to_hand_from_oracle(P0, GRIPTIDE.0, true, GRIPTIDE.1)
+        .id();
+    let mut runner = scenario.build();
+    let top = runner.state().library_of(P0)[0];
+    let name = runner.state().objects[&top].name.clone();
+    runner.cast(manifest).resolve();
+    assert!(
+        runner.state().objects[&top].face_down,
+        "reach: the card is a face-down creature"
+    );
+    runner.cast(griptide).target_object(top).resolve();
+    for viewer in [P0, P1] {
+        assert_eq!(known(&runner, viewer), named(&[(0, name.as_str())]));
+    }
+}
+
+/// CR 701.22a + CR 701.25a: how many of the cards looked at stay on top is public
+/// and which ones is not. With one card looked at, or one kept and the rest in
+/// the graveyard, there is nothing to tell apart.
+#[test]
+fn a_look_at_several_cards_hides_the_known_one_among_them() {
+    // With the Bear on top, P0 keeps it there each time.
+    for (text, kept, still_known) in [
+        ("Scry 1.", 1, true),
+        ("Scry 2.", 2, false),
+        ("Surveil 1.", 1, true),
+        ("Surveil 2.", 1, true),
+        ("Surveil 2.", 2, false),
+    ] {
+        let mut asked = false;
+        let (runner, bear) =
+            after_putting_away(false, &[GRIPTIDE, ("Look", text)], |prompt| match prompt {
+                WaitingFor::ScryChoice { cards, .. } | WaitingFor::SurveilChoice { cards, .. } => {
+                    asked = true;
+                    GameAction::SelectCards {
+                        cards: cards[..kept].to_vec(),
+                    }
+                }
+                other => unexpected(other),
+            });
+        assert!(asked, "reach: {text}");
+        let state = runner.state();
+        assert_eq!(state.library_of(P0)[0], bear, "{text}");
+        assert!(state.viewer_knows_card_identity(P0, bear), "{text}");
+        assert_eq!(
+            state.viewer_knows_card_identity(P1, bear),
+            still_known,
+            "{text} keeping {kept}"
+        );
+    }
+}

@@ -201,6 +201,53 @@ fn a_card_taken_back_from_face_down_exile_is_named_nowhere() {
     assert!(!places_naming(&imagined_position(state, P0), "Secret Card").is_empty());
 }
 
+/// CR 708.5 + CR 701.40a: the turn's record of a card put onto the battlefield
+/// face down doesn't say to its controller's opponents which card it is, whether
+/// it came from the library or out of a shuffled pile in exile.
+#[test]
+fn the_move_of_a_manifested_card_does_not_name_it() {
+    for text in [
+        "Manifest the top card of your library.",
+        "Exile all creature cards from target player's graveyard in a face-down pile, shuffle \
+         that pile, then manifest those cards.",
+    ] {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let from_library = text.starts_with("Manifest");
+        if from_library {
+            scenario.with_library_top(P0, &["Secret Card"]);
+        } else {
+            scenario.add_creature_to_graveyard(P0, "Secret Card", 3, 3);
+        }
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, "Manifester", false, text)
+            .id();
+        let mut runner = scenario.build();
+        let cast = runner.cast(spell);
+        if from_library {
+            cast.resolve();
+        } else {
+            cast.target_player(P0).resolve();
+        }
+        let state = runner.state();
+        let entries = |state: &GameState| -> Vec<String> {
+            state
+                .zone_changes_this_turn
+                .iter()
+                .filter(|change| change.to_zone == Zone::Battlefield)
+                .map(|change| serde_json::to_string(change).expect("a record serializes"))
+                .collect()
+        };
+        assert_eq!(entries(state).len(), 1, "reach: it was manifested: {text}");
+        assert!(entries(state)[0].contains("Secret Card"), "reach: {text}");
+        for view in [imagined_position(state, P1), known_position(state, P1)] {
+            assert_eq!(entries(&view).len(), 1, "that a card entered is public");
+            assert!(!entries(&view)[0].contains("Secret Card"), "{text}");
+        }
+        assert!(entries(&imagined_position(state, P0))[0].contains("Secret Card"));
+    }
+}
+
 /// Wheel of Misfortune: "Each player secretly chooses a number 0 or greater". The
 /// second player to choose can't tell which number the first one chose.
 #[test]

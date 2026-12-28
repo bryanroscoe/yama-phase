@@ -1320,6 +1320,12 @@ pub(crate) fn blank_unseen_object(
 /// with its record. Nothing is remembered of a card that leaves a library or a
 /// hand.
 pub(crate) fn redact_unseen_moves(view: &mut GameState, unseen: &HashSet<ObjectId>) {
+    let face_down_in: HashMap<ObjectId, Zone> = unseen
+        .iter()
+        .filter_map(|id| view.objects.get(id))
+        .filter(|card| card.face_down)
+        .map(|card| (card.id, card.zone))
+        .collect();
     let out_of_sight = |record: &crate::types::game_state::ZoneChangeRecord| {
         let face_down = record
             .trigger_source_context
@@ -1328,7 +1334,11 @@ pub(crate) fn redact_unseen_moves(view: &mut GameState, unseen: &HashSet<ObjectI
         let into_hiding = matches!(record.to_zone, Zone::Library | Zone::Hand | Zone::Exile);
         match record.from_zone {
             Some(Zone::Library | Zone::Hand) => into_hiding || face_down,
-            Some(Zone::Exile) => into_hiding && face_down,
+            Some(Zone::Exile) => {
+                let arrived_face_down =
+                    face_down_in.get(&record.object_id) == Some(&record.to_zone);
+                (into_hiding && face_down) || arrived_face_down
+            }
             _ => false,
         }
     };
@@ -12745,6 +12755,28 @@ mod tests {
         let viewer = filter_state_for_viewer(&state, PlayerId(0));
         assert_eq!(viewer.objects[&library].name, HIDDEN_CARD_NAME);
         assert_eq!(viewer.objects[&hand].name, "Known Hand Card");
+    }
+
+    /// CR 400.7: a library card somebody knew and drew is another object now, so
+    /// the next placement keeps only what is known of cards still in the library.
+    #[test]
+    fn library_knowledge_of_a_card_that_left_ends_with_the_next_placement() {
+        let mut state = GameState::new_two_player(42);
+        let [drawn, kept, placed] = [904, 905, 906].map(|card| {
+            create_object(
+                &mut state,
+                CardId(card),
+                PlayerId(0),
+                format!("Card {card}"),
+                Zone::Library,
+            )
+        });
+        state.remember_card_identities([PlayerId(0)], &[drawn, kept]);
+        crate::game::zones::move_to_zone(&mut state, drawn, Zone::Hand, &mut Vec::new());
+        crate::game::zones::reorder_within_library(&mut state, PlayerId(0), &[placed], Some(0));
+
+        assert!(state.viewer_knows_card_identity(PlayerId(0), kept));
+        assert_eq!(state.product_knowledge_state.facts.len(), 1);
     }
 
     #[test]

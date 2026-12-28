@@ -12,6 +12,7 @@ use std::hash::{Hash, Hasher};
 use super::candidates::sampled_numbers;
 use crate::game::deck_loading::create_object_from_card_face;
 use crate::game::game_object::GameObject;
+use crate::game::payment_transaction::parked_payment;
 use crate::game::printed_cards::populate_back_face_if_dfc;
 use crate::game::visibility::{
     blank_unseen_object, identity_projection_for_viewer, redact_unseen_moves,
@@ -59,13 +60,15 @@ use crate::types::zones::Zone;
 /// secret vote (Truth or Consequences) is not counted.
 pub fn known_position(state: &GameState, viewer: PlayerId) -> GameState {
     let projections = identity_projection_for_viewer(state, viewer);
-    blank_unseen(
+    let mut view = blank_unseen(
         state,
         viewer,
         projections,
         &HashSet::new(),
         KNOWN_POSITION_SEED,
-    )
+    );
+    see_staged_payment(&mut view, state, |paid| known_position(paid, viewer));
+    view
 }
 
 /// The position `viewer` decides from: [`known_position`], with the cards of its
@@ -137,7 +140,29 @@ pub fn imagined_position(state: &GameState, viewer: PlayerId) -> GameState {
     // Printing a card takes an object id and gives it back. An object the copy
     // goes on to make gets the id the game would give it.
     view.next_object_id = state.next_object_id;
+    see_staged_payment(&mut view, state, |paid| imagined_position(paid, viewer));
     view
+}
+
+/// CR 118.12: a payment made during a resolution and stopped at a choice is a
+/// second position inside the game: what it has paid already (a card drawn, one
+/// discarded) shows only there until it is complete. `view` carries that on from
+/// what `see` makes of it, so an answer practised on `view` pays from the seat's
+/// view too, and with the cards the payment really used so far.
+fn see_staged_payment(
+    view: &mut GameState,
+    state: &GameState,
+    see: impl FnOnce(&GameState) -> GameState,
+) {
+    let Some(transaction) = view.payment_transaction.as_deref_mut() else {
+        return;
+    };
+    transaction.recovered = parked_payment(state).map(|mut parked| {
+        parked.state = Box::new(see(&parked.state));
+        // The game's log is for people to read, and its lines name cards.
+        parked.log_entries.clear();
+        Box::new(parked)
+    });
 }
 
 /// Whether `viewer` must allow that the unseen card `id`, which is not in its
@@ -294,9 +319,10 @@ fn blank_unseen(
 /// prompt offers or, where it offers none, from the sample an AI picks its own
 /// from. In a secret vote only `viewer`'s own ballots are left, and counted.
 ///
-/// A number kept on an object (The Toymaker's Trap) needs no guess here: it is
-/// secret only while an `OpponentGuess` prompt asks for it, which an AI answers
-/// at random.
+/// A choice kept on an object stays as it is. While an `OpponentGuess` prompt asks
+/// for one (The Toymaker's Trap), an AI answers at random. The engine doesn't
+/// record that another one is secret (Ominous Lockbox's number, A Killer Among
+/// Us's creature type), so every seat's view shows it, a person's included.
 fn forget_secret_choices(view: &mut GameState, state: &GameState, viewer: PlayerId) {
     let offered: Vec<u32> = match &state.waiting_for {
         WaitingFor::NamedChoice { options, .. } => options
