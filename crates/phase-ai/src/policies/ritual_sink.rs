@@ -296,8 +296,8 @@ use engine::game::casting::{
     can_pay_ability_mana_cost_after_auto_tap_excluding, can_pay_cost_after_auto_tap,
     cast_payment_mana_spend_permission, display_alternative_spell_casts, display_spell_cost,
     find_eligible_sacrifice_targets, has_potentially_authorizing_object_cast_permission,
-    object_permits_non_controller_activation, spell_objects_available_to_cast,
-    DisplayAlternativeSpellCast, GraveyardPermissionPoolExt,
+    object_permits_non_controller_activation, spell_has_legal_targets,
+    spell_objects_available_to_cast, DisplayAlternativeSpellCast, GraveyardPermissionPoolExt,
 };
 use engine::game::combat::{get_valid_attacker_ids, has_summoning_sickness};
 use engine::game::commander::commander_tax;
@@ -386,7 +386,7 @@ use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, Tacti
 use crate::ability_chain::{
     collect_chain_effects, collect_scoped_effects, collect_scoped_nodes, AbilityScope,
 };
-use crate::cast_facts::is_cast_family_action;
+use crate::cast_facts::{collect_definition_effects, is_cast_family_action};
 use crate::features::mana_ramp::{is_hand_exile_mana_ability, is_ritual_parts};
 use crate::features::spellslinger_prowess::{has_prowess_parts, is_cast_payoff_parts};
 use crate::features::DeckFeatures;
@@ -1539,6 +1539,9 @@ struct RitualCast {
     /// The engine's price for each card's own face now
     /// ([`RitualCast::own_face_cost`]).
     own_faces: RefCell<HashMap<ObjectId, Option<Option<ManaCost>>>>,
+    /// Whether a spell has nothing to target once the ritual and the other
+    /// spells named have resolved ([`RitualCast::are_targetless_after`]).
+    targetless: RefCell<HashMap<(ObjectId, Vec<ObjectId>), bool>>,
     /// What the AI's cast triggers make of the ritual's cast
     /// ([`RitualCast::cast_trigger_payoffs`]), kept only once read in time.
     cast_triggers: OnceCell<CastTriggerPayoffs>,
@@ -1779,6 +1782,7 @@ impl RitualCast {
             action_costs: OnceCell::new(),
             listings: RefCell::new(HashMap::new()),
             own_faces: RefCell::new(HashMap::new()),
+            targetless: RefCell::new(HashMap::new()),
             cast_triggers: OnceCell::new(),
         }
     }
@@ -1818,6 +1822,46 @@ impl RitualCast {
     fn budgeted_spell_cost(&self, ctx: &PolicyContext<'_>, obj: &GameObject) -> Option<ManaCost> {
         self.own_face_cost(ctx, obj)
             .map(|cost| cost.unwrap_or_else(|| obj.mana_cost.clone()))
+    }
+
+    /// CR 601.2c: whether none of `spells` has a legal target once the ritual,
+    /// then `others`, have resolved and lie in the graveyard (CR 608.2n). Each
+    /// spell is asked about once in the assessment beside the same `others`, at
+    /// the expense of its copies, so a later pass gets the same answer. `false`
+    /// for one not asked about, out of time or copies.
+    fn are_targetless_after(
+        &self,
+        ctx: &PolicyContext<'_>,
+        spells: &[ObjectId],
+        others: &[ObjectId],
+    ) -> bool {
+        let mut after_others: Option<GameState> = None;
+        spells.iter().all(|&spell| {
+            let asked = (spell, others.to_vec());
+            if let Some(&known) = self.targetless.borrow().get(&asked) {
+                return known;
+            }
+            let mut ask = || {
+                let after_ritual = self.after_ritual(ctx)?;
+                if after_others.is_none() && !others.is_empty() {
+                    let mut state = self.clones.copy(after_ritual)?;
+                    for other in others {
+                        let other = ctx.state.objects.get(other)?;
+                        record_cast_and_resolution(&mut state, other, ctx.ai_player)?;
+                    }
+                    after_others = Some(state);
+                }
+                let state = after_others.as_ref().unwrap_or(after_ritual);
+                let spell = state.objects.get(&spell)?;
+                (!ctx.deadline_expired() && self.clones.spend_many(state, 1))
+                    .then(|| !spell_has_legal_targets(state, spell, ctx.ai_player))
+            };
+            let Some(targetless) = ask() else {
+                return false;
+            };
+            self.targetless.borrow_mut().insert(asked, targetless);
+            targetless
+        })
     }
 
     /// The engine's alternative casts of `obj` now, read once in the
@@ -3609,7 +3653,9 @@ enum SinkDemand {
 /// ([`crate::combo::plan::PursuitView::holds`]): neither is cast for what the
 /// ritual makes now. An activation is live unless it spends such a held card
 /// from off the battlefield ([`sink_is_live`]). An idle own face with a live
-/// alternative face gives way to that face ([`spell_sink`]).
+/// alternative face gives way to that face ([`spell_sink`]). Nor are spells live
+/// that have nothing to target, when nothing else live could change that
+/// ([`without_targetless_spells`]).
 ///
 /// `Unassessed` when it runs out of time, or a ward scan is cut short
 /// ([`ward_prices`]): the ritual is kept.
@@ -3630,6 +3676,7 @@ fn sink_needing_the_ritual(
         .iter()
         .filter(|sink| sink_is_live(ctx, ritual, sink))
         .collect();
+    let live = without_targetless_spells(ctx, ritual, pass.excluded, live);
     if let Some(storm) = live
         .iter()
         .find(|sink| sink.demand == SinkDemand::CastCount)
@@ -3660,6 +3707,179 @@ fn sink_needing_the_ritual(
     };
     untaps_need_the_ritual(ctx, ritual, pass, &priced)
         .then_some(RitualAssessment::Needed("ritual_sink_untap_repeat"))
+}
+
+/// CR 601.2c: `live` without the spells that have nothing to target once the
+/// ritual, and the `bursts` chained beside it, have resolved, which can't be
+/// cast whatever mana they make ([`RitualCast::are_targetless_after`]). Only
+/// when every sink left can't make them a target either ([`makes_no_target`]),
+/// and nor can paying for the ritual ([`payment_may_make_a_target`]): beside any
+/// other live sink, an activation or a spell that has its targets, all of `live`
+/// stays, and so it does when it can't be told.
+fn without_targetless_spells<'s>(
+    ctx: &PolicyContext<'_>,
+    ritual: &RitualCast,
+    bursts: &[ObjectId],
+    live: Vec<&'s Sink>,
+) -> Vec<&'s Sink> {
+    let (others, aimed): (Vec<&Sink>, Vec<&Sink>) = live
+        .iter()
+        .copied()
+        .partition(|sink| makes_no_target(ctx, sink));
+    if aimed.is_empty()
+        || !aimed
+            .iter()
+            .all(|sink| is_one_aimed_spell(ctx, ritual, sink))
+        || payment_may_make_a_target(ctx, ritual.id)
+    {
+        return live;
+    }
+    let objects = |sinks: &[&Sink], bursts: &[ObjectId]| {
+        let sinks = sinks.iter().map(|sink| sink.object);
+        let mut objects: Vec<ObjectId> = sinks.chain(bursts.iter().copied()).collect();
+        objects.retain(|&id| id != ritual.id);
+        objects.sort_unstable_by_key(|id| id.0);
+        objects.dedup();
+        objects
+    };
+    // CR 608.2n: the bursts are taken to join the graveyard too.
+    if ritual.are_targetless_after(ctx, &objects(&aimed, &[]), &objects(&others, bursts)) {
+        others
+    } else {
+        live
+    }
+}
+
+/// Whether `sink` is a spell cast for its own cost whose text may ask for a
+/// target, with no other face and no other way to cast it: whether it can be
+/// cast rests on that text alone.
+fn is_one_aimed_spell(ctx: &PolicyContext<'_>, ritual: &RitualCast, sink: &Sink) -> bool {
+    let Some(obj) = ctx.state.objects.get(&sink.object) else {
+        return false;
+    };
+    let may_aim = obj
+        .card_types
+        .subtypes
+        .iter()
+        .any(|subtype| subtype == "Aura")
+        || obj
+            .abilities
+            .iter()
+            .any(|ability| ability.kind == AbilityKind::Spell);
+    may_aim
+        && matches!(sink.source, SinkSource::Spell { .. })
+        && obj.back_face.is_none()
+        && ritual
+            .listed_alternatives(ctx, obj)
+            .is_some_and(|alternatives| alternatives.is_empty())
+}
+
+/// Whether paying for the ritual may leave a card for a spell to target
+/// (CR 601.2h): its additional cost, or the cost of a mana ability of the AI's
+/// permanents, takes one from somewhere ([`cost_may_make_a_target`]). A creature
+/// sacrificed to Culling the Weak is a target for Zombify.
+fn payment_may_make_a_target(ctx: &PolicyContext<'_>, ritual: ObjectId) -> bool {
+    let object = |id: &ObjectId| ctx.state.objects.get(id);
+    object(&ritual).is_none_or(additional_cost_may_make_a_target)
+        || ctx
+            .state
+            .battlefield
+            .iter()
+            .filter_map(object)
+            .filter(|source| source.controller == ctx.ai_player)
+            .any(|source| {
+                source
+                    .abilities
+                    .iter()
+                    .filter(|ability| is_mana_ability(ability))
+                    .filter_map(|ability| ability.cost.as_ref())
+                    .any(|cost| cost_may_make_a_target(cost, source.is_token))
+            })
+}
+
+/// [`cost_may_make_a_target`] for any additional cost `spell` may be cast with.
+fn additional_cost_may_make_a_target(spell: &GameObject) -> bool {
+    additional_costs(spell)
+        .iter()
+        .any(|cost| cost_may_make_a_target(cost, false))
+}
+
+/// Whether paying `cost` may move a card or shrink a creature, and so leave a
+/// spell a target it hadn't: a permanent sacrificed, a card discarded, milled or
+/// exiled. A source that is a token (`source_is_token`) and sacrifices itself
+/// leaves no card (CR 111.7).
+fn cost_may_make_a_target(cost: &AbilityCost, source_is_token: bool) -> bool {
+    match cost {
+        AbilityCost::Sacrifice(sacrifice) => {
+            !(source_is_token && matches!(sacrifice.target, TargetFilter::SelfRef))
+        }
+        AbilityCost::Composite { costs } | AbilityCost::OneOf { costs } => costs
+            .iter()
+            .any(|cost| cost_may_make_a_target(cost, source_is_token)),
+        AbilityCost::PerCounter { base, .. } => cost_may_make_a_target(base, source_is_token),
+        AbilityCost::Mana { .. }
+        | AbilityCost::ManaDynamic { .. }
+        | AbilityCost::Tap
+        | AbilityCost::Untap
+        | AbilityCost::Loyalty { .. }
+        | AbilityCost::SayPhrase { .. }
+        | AbilityCost::PayLife { .. }
+        | AbilityCost::TapCreatures { .. }
+        | AbilityCost::RemoveCounter { .. }
+        | AbilityCost::PayEnergy { .. }
+        | AbilityCost::PaySpeed { .. }
+        | AbilityCost::Unattach
+        | AbilityCost::UnattachFrom { .. }
+        | AbilityCost::Exert
+        | AbilityCost::Reveal { .. }
+        | AbilityCost::Behold { .. }
+        | AbilityCost::GetPlayerCounters { .. } => false,
+        AbilityCost::Discard { .. }
+        | AbilityCost::Exile { .. }
+        | AbilityCost::ExileMaterials { .. }
+        | AbilityCost::CollectEvidence { .. }
+        | AbilityCost::ExileWithAggregate { .. }
+        | AbilityCost::ReturnToHand { .. }
+        | AbilityCost::Mill { .. }
+        | AbilityCost::Blight { .. }
+        | AbilityCost::Waterbend { .. }
+        | AbilityCost::NinjutsuFamily { .. }
+        | AbilityCost::EffectCost { .. }
+        | AbilityCost::KeywordCostOfCastSpell { .. }
+        | AbilityCost::Unimplemented { .. } => true,
+    }
+}
+
+/// Whether `sink` leaves nothing behind for a spell to target but its own card
+/// in the graveyard: an instant or sorcery that only draws, scries or changes
+/// life totals, whose additional cost takes no card
+/// ([`additional_cost_may_make_a_target`]). Anything else might: a creature to cast an Aura on, a token, a
+/// card discarded or milled, a creature killed for a spell that returns it.
+fn makes_no_target(ctx: &PolicyContext<'_>, sink: &Sink) -> bool {
+    matches!(sink.source, SinkSource::Spell { .. })
+        && ctx.state.objects.get(&sink.object).is_some_and(|obj| {
+            obj.back_face.is_none()
+                && !obj.abilities.is_empty()
+                && !additional_cost_may_make_a_target(obj)
+                && obj
+                    .card_types
+                    .core_types
+                    .iter()
+                    .all(|kind| matches!(kind, CoreType::Instant | CoreType::Sorcery))
+                && obj
+                    .abilities
+                    .iter()
+                    .flat_map(collect_definition_effects)
+                    .all(|effect| {
+                        matches!(
+                            effect,
+                            Effect::Draw { .. }
+                                | Effect::Scry { .. }
+                                | Effect::GainLife { .. }
+                                | Effect::LoseLife { .. }
+                        )
+                    })
+        })
 }
 
 /// The priced half of [`sink_needing_the_ritual`]: the `live` sinks' ward
@@ -16028,6 +16248,17 @@ fn trigger_answers_payment(trigger: &TriggerDefinition, resource: SpentResource<
     }
 }
 
+/// Every additional cost `spell` may be cast with (CR 601.2b), required or not.
+fn additional_costs(spell: &GameObject) -> &[AbilityCost] {
+    match &spell.additional_cost {
+        None => &[],
+        Some(AdditionalCost::Required(cost) | AdditionalCost::Optional { cost, .. }) => {
+            std::slice::from_ref(cost)
+        }
+        Some(AdditionalCost::Choice(costs) | AdditionalCost::Kicker { costs, .. }) => costs,
+    }
+}
+
 /// CR 601.2h + CR 603.2: whether paying the non-mana part of an additional
 /// cost `ritual` may be cast with pays off by itself, whatever its mana
 /// buys: an event a trigger of the AI's answers, or a card it puts where
@@ -16037,13 +16268,10 @@ fn additional_cost_pays_off(ctx: &PolicyContext<'_>, ritual: &RitualCast) -> boo
     let Some(obj) = ctx.state.objects.get(&ritual.id) else {
         return false;
     };
-    let costs: &[AbilityCost] = match &obj.additional_cost {
-        None => return false,
-        Some(AdditionalCost::Required(cost) | AdditionalCost::Optional { cost, .. }) => {
-            std::slice::from_ref(cost)
-        }
-        Some(AdditionalCost::Choice(costs) | AdditionalCost::Kicker { costs, .. }) => costs,
-    };
+    let costs = additional_costs(obj);
+    if costs.is_empty() {
+        return false;
+    }
     let triggers = ai_event_triggers(ctx.state, ctx.ai_player, ritual.id);
     costs
         .iter()
@@ -18442,6 +18670,239 @@ mod tests {
             .add_spell_to_hand_from_oracle(P0, "Divination", false, "Draw two cards.")
             .with_mana_cost(cost(2, vec![ManaCostShard::Blue]));
         (scenario.build().state().clone(), ritual)
+    }
+
+    /// CR 601.2c: Dark Ritual off one Swamp, with a {1}{B}{B} sorcery to follow
+    /// that needs a target. With none on the board, or in the graveyard, the
+    /// sorcery can't be cast, so nothing needs the ritual; with one it does. A
+    /// sorcery that returns any card finds the ritual itself in the graveyard
+    /// (CR 608.2n), and a creature to cast beside the sorcery may be its target.
+    #[test]
+    fn a_spell_with_no_legal_target_does_not_need_the_ritual() {
+        const DESTROY: &str = "Destroy target creature.";
+        const REANIMATE: &str =
+            "Return target creature card from your graveyard to the battlefield.";
+        const REGROW: &str = "Return target card from your graveyard to your hand.";
+        let board = |text: &str, adjust: &dyn Fn(&mut GameScenario)| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Follow Up", false, text)
+                .with_mana_cost(cost(1, vec![ManaCostShard::Black; 2]));
+            adjust(&mut scenario);
+            (scenario.build().state().clone(), ritual)
+        };
+        let follow_up = |text: &str, adjust: &dyn Fn(&mut GameScenario)| {
+            let (state, ritual) = board(text, adjust);
+            verdict_of(&state, ritual)
+        };
+        for text in [DESTROY, REANIMATE] {
+            assert_rejected(follow_up(text, &|_| {}), "ritual_sink_unneeded");
+        }
+        // Night's Whisper, which the AI's mana pays for without the ritual, makes no
+        // target for either; its card is one for a sorcery that returns a sorcery.
+        let beside_nights_whisper = |text, mana: &dyn Fn(&mut GameScenario)| {
+            let whisper = std::cell::Cell::new(None);
+            let (state, ritual) = board(text, &|scenario| {
+                mana(scenario);
+                let id = scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Night's Whisper",
+                        false,
+                        "You draw two cards and lose 2 life.",
+                    )
+                    .with_mana_cost(cost(1, vec![ManaCostShard::Black]))
+                    .id();
+                whisper.set(Some(id));
+            });
+            let whisper = whisper.get().expect("the board adds Night's Whisper");
+            verdict_offering(&state, ritual, &[offer_cast(&state, whisper)])
+        };
+        // A second pass counts the two mana Sol Ring makes, and a third a second Dark
+        // Ritual: neither asks again what the first was told.
+        let swamp = |scenario: &mut GameScenario| {
+            scenario.add_basic_land(P0, ManaColor::Black);
+        };
+        let sol_ring = |scenario: &mut GameScenario| {
+            scenario.add_artifact_from_oracle(P0, "Sol Ring", "{T}: Add {C}{C}.");
+        };
+        let second_ritual = |scenario: &mut GameScenario| {
+            sol_ring(scenario);
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+        };
+        let beside: [&dyn Fn(&mut GameScenario); 3] = [&swamp, &sol_ring, &second_ritual];
+        for text in [DESTROY, REANIMATE] {
+            for mana in beside {
+                assert_rejected(beside_nights_whisper(text, mana), "ritual_sink_unneeded");
+            }
+        }
+        assert_neutral(
+            beside_nights_whisper(
+                "Return target sorcery card from your graveyard to your hand.",
+                &swamp,
+            ),
+            "ritual_sink_present",
+        );
+        assert_neutral(follow_up(REGROW, &|_| {}), "ritual_sink_present");
+        assert_neutral(
+            follow_up(DESTROY, &|scenario| {
+                scenario.add_creature(P1, "Bear", 2, 2);
+            }),
+            "ritual_sink_present",
+        );
+        assert_neutral(
+            follow_up(REANIMATE, &|scenario| {
+                scenario.add_creature_to_graveyard(P0, "Bear", 2, 2);
+            }),
+            "ritual_sink_present",
+        );
+        assert_neutral(
+            follow_up(DESTROY, &|scenario| {
+                scenario
+                    .add_creature_to_hand(P0, "Bear", 2, 2)
+                    .with_mana_cost(cost(1, vec![ManaCostShard::Black]));
+            }),
+            "ritual_sink_present",
+        );
+    }
+
+    /// CR 601.2h: a creature sacrificed for the ritual, for a card drawn beside it,
+    /// or for the mana that pays for it is there for a spell that returns one
+    /// from the graveyard. A token sacrificed for mana is not (CR 111.7).
+    #[test]
+    fn a_spell_may_target_what_paying_for_the_ritual_sacrifices() {
+        const DARK_RITUAL: &str = "Add {B}{B}{B}.";
+        const RETURN_CREATURE: &str =
+            "Return target creature card from your graveyard to the battlefield.";
+        // One Swamp, the ritual, and a sorcery that costs all the ritual makes.
+        let state = |ritual: &str, text: &str, adjust: &dyn Fn(&mut GameScenario)| {
+            let makes = if ritual == CULLING_TEXT { 4 } else { 3 };
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let id = scenario
+                .add_spell_to_hand_from_oracle(P0, "Ritual", true, ritual)
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Follow Up", false, text)
+                .with_mana_cost(cost(makes - 1, vec![ManaCostShard::Black]));
+            adjust(&mut scenario);
+            (scenario.build().state().clone(), id)
+        };
+        let giant = |scenario: &mut GameScenario| {
+            scenario.add_creature(P0, "Hill Giant", 3, 3);
+        };
+        let verdict = |ritual: &str, text: &str, adjust: &dyn Fn(&mut GameScenario)| {
+            let (state, id) = state(ritual, text, adjust);
+            verdict_of(&state, id)
+        };
+
+        assert_neutral(
+            verdict(CULLING_TEXT, RETURN_CREATURE, &giant),
+            "ritual_sink_present",
+        );
+        assert_rejected(
+            verdict(DARK_RITUAL, RETURN_CREATURE, &giant),
+            "ritual_sink_unneeded",
+        );
+
+        // Altar's Reap, which the AI's lands pay for without the ritual, sacrifices one.
+        let beside_a_draw = |text: &str| {
+            let draw = std::cell::Cell::new(None);
+            let (state, id) = state(DARK_RITUAL, RETURN_CREATURE, &|scenario| {
+                giant(scenario);
+                scenario.add_basic_land(P0, ManaColor::Black);
+                let id = scenario
+                    .add_spell_to_hand_from_oracle(P0, "Altar's Reap", true, text)
+                    .with_mana_cost(cost(1, vec![ManaCostShard::Black]))
+                    .id();
+                draw.set(Some(id));
+            });
+            let draw = draw.get().expect("the board adds the draw spell");
+            verdict_offering(&state, id, &[offer_cast(&state, draw)])
+        };
+        assert_neutral(
+            beside_a_draw(
+                "As an additional cost to cast this spell, sacrifice a creature.\nDraw two cards.",
+            ),
+            "ritual_sink_present",
+        );
+        assert_rejected(beside_a_draw("Draw two cards."), "ritual_sink_unneeded");
+
+        // Phyrexian Altar, with the Giant to feed it; a Treasure feeds itself.
+        assert_neutral(
+            verdict(DARK_RITUAL, RETURN_CREATURE, &|scenario| {
+                giant(scenario);
+                scenario.add_artifact_from_oracle(
+                    P0,
+                    "Phyrexian Altar",
+                    "Sacrifice a creature: Add one mana of any color.",
+                );
+            }),
+            "ritual_sink_present",
+        );
+        for (is_token, needs) in [(true, false), (false, true)] {
+            let return_artifact = "Return target artifact card from your graveyard to your hand.";
+            let source = std::cell::Cell::new(None);
+            let (mut state, id) = state(DARK_RITUAL, return_artifact, &|scenario| {
+                let id = scenario
+                    .add_artifact_from_oracle(
+                        P0,
+                        "Treasure",
+                        "{T}, Sacrifice this artifact: Add one mana of any color.",
+                    )
+                    .id();
+                source.set(Some(id));
+            });
+            let source = source.get().expect("the board adds the source");
+            state.objects.get_mut(&source).unwrap().is_token = is_token;
+            let verdict = verdict_of(&state, id);
+            if needs {
+                assert_neutral(verdict, "ritual_sink_present");
+            } else {
+                assert_rejected(verdict, "ritual_sink_unneeded");
+            }
+        }
+    }
+
+    /// CR 608.2n: a sorcery that makes mana, cast with the ritual's and buying a
+    /// spell neither buys alone, is in the graveyard by then for that spell to
+    /// return.
+    #[test]
+    fn a_spell_may_target_another_ritual_cast_before_it() {
+        let verdict = |text: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Black);
+            let ritual = scenario
+                .add_spell_to_hand_from_oracle(P0, "Dark Ritual", true, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]))
+                .id();
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Slow Ritual", false, "Add {B}{B}{B}.")
+                .with_mana_cost(cost(0, vec![ManaCostShard::Black]));
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Follow Up", false, text)
+                .with_mana_cost(cost(4, vec![ManaCostShard::Black]));
+            verdict_of(scenario.build().state(), ritual)
+        };
+        assert_neutral(
+            verdict("Return target sorcery card from your graveyard to your hand."),
+            "ritual_sink_present",
+        );
+        assert_rejected(
+            verdict("Return target creature card from your graveyard to the battlefield."),
+            "ritual_sink_unneeded",
+        );
     }
 
     /// A source making two mana is counted as one, so after paying the ritual
@@ -22242,6 +22703,7 @@ You can spend mana of any type to cast creature spells.";
                 action_costs: OnceCell::new(),
                 listings: RefCell::new(HashMap::new()),
                 own_faces: RefCell::new(HashMap::new()),
+                targetless: RefCell::new(HashMap::new()),
                 cast_triggers: OnceCell::new(),
             };
             let started = std::time::Instant::now();
@@ -22354,6 +22816,7 @@ You can spend mana of any type to cast creature spells.";
             action_costs: OnceCell::new(),
             listings: RefCell::new(HashMap::new()),
             own_faces: RefCell::new(HashMap::new()),
+            targetless: RefCell::new(HashMap::new()),
             cast_triggers: OnceCell::new(),
         };
         probe(&ctx, &cast)
