@@ -4,12 +4,12 @@ use std::sync::Arc;
 use engine::ai_support::adversarial_swarm_witness;
 use engine::game::combat::{
     can_block_pair, can_block_pair_with_precomputed, collect_block_restriction_statics,
-    collect_blocker_allowed_statics, collect_blocker_restriction_statics, AttackTarget,
-    BlockRestrictions, CombatTaxPosture,
+    collect_blocker_allowed_statics, collect_blocker_restriction_statics, is_attacker_in_play,
+    AttackTarget, BlockRestrictions, CombatState, CombatTaxPosture,
 };
-use engine::game::combat_damage::forecast_defender_damage;
+use engine::game::combat_damage::{forecast_defender_damage, DefenderDamageForecast};
 use engine::game::commander::commander_lethal_headroom;
-use engine::game::players;
+use engine::game::{players, topology};
 use engine::types::ability::{
     is_loyalty_ability_cost, AbilityCost, StaticDefinition, TargetFilter,
 };
@@ -2589,7 +2589,6 @@ pub(crate) fn choose_blocker_declaration(
 ) -> GameAction {
     use engine::game::combat::{
         complete_blocker_proposal, distinct_blocker_allowance, find_blocker_proposal,
-        is_attacker_in_play,
     };
 
     let Some(combat) = &state.combat else {
@@ -2597,13 +2596,10 @@ pub(crate) fn choose_blocker_declaration(
             assignments: Vec::new(),
         };
     };
-    let attackers: Vec<_> = combat
+    let attacker_ids: Vec<_> = combat
         .attackers
         .iter()
         .filter(|attacker| attacker.defending_player == player)
-        .collect();
-    let attacker_ids: Vec<_> = attackers
-        .iter()
         .map(|attacker| attacker.object_id)
         .collect();
     let proposed = choose_blockers_with_profile(
@@ -2629,43 +2625,11 @@ pub(crate) fn choose_blocker_declaration(
     // Stabilize before value when the capped declaration would leave lethal damage.
     // Evaluate the engine-completed declaration, since requirements may have replaced
     // the heuristic's proposals even before the defender considers a block tax.
-    let player_attackers: Vec<_> = attackers
-        .iter()
-        .filter(|attacker| {
-            attacker.attack_target == AttackTarget::Player(player)
-                && is_attacker_in_play(state, attacker.object_id)
-        })
-        .map(|attacker| {
-            let id = attacker.object_id;
-            (id, commander_lethal_headroom(state, player, id))
-        })
-        .collect();
-    let defender = &state.players[player.0 as usize];
-    let poison = players::poison_loss_measure(state, defender);
+    let player_attackers =
+        with_commander_headroom(state, player, &attackers_of(state, player, &attacker_ids));
+    let margins = LossMargins::of(state, player);
     let survives = |assignments: &[(ObjectId, ObjectId)]| {
-        let mut life = i64::from(defender.life);
-        let mut poison = poison;
-        let mut blockers = Vec::new();
-        for &(attacker, commander_headroom) in &player_attackers {
-            blockers.clear();
-            blockers.extend(
-                assignments
-                    .iter()
-                    .filter_map(|&(blocker, target)| (target == attacker).then_some(blocker)),
-            );
-            let damage = forecast_defender_damage(state, attacker, &blockers);
-            life -= i64::from(damage.life_loss);
-            if let Some(pool) = &mut poison {
-                pool.count = pool.count.saturating_add(damage.poison);
-            }
-            if life <= 0
-                || poison.is_some_and(|pool| pool.is_lethal())
-                || commander_headroom.is_some_and(|headroom| damage.damage >= headroom)
-            {
-                return false;
-            }
-        }
-        true
+        blocks_avert_the_loss(state, margins, &player_attackers, assignments)
     };
     if survives(assignments) {
         return action;
@@ -2675,6 +2639,407 @@ pub(crate) fn choose_blocker_declaration(
     find_blocker_proposal(state, player, CombatTaxPosture::Accept, survives).unwrap_or(action)
 }
 
+/// CR 510.1b: those of `attackers` whose combat damage `player` is dealt, the
+/// ones still attacking (CR 506.4) the player and not a planeswalker or battle.
+/// One with no attack to read, in a block weighed before attacks are declared,
+/// is taken to attack the player.
+fn attackers_of(state: &GameState, player: PlayerId, attackers: &[ObjectId]) -> Vec<ObjectId> {
+    let targets: HashMap<ObjectId, AttackTarget> = state
+        .combat
+        .iter()
+        .flat_map(|combat| &combat.attackers)
+        .map(|info| (info.object_id, info.attack_target))
+        .collect();
+    attackers
+        .iter()
+        .copied()
+        .filter(|id| {
+            targets.get(id).is_none_or(|target| {
+                *target == AttackTarget::Player(player) && is_attacker_in_play(state, *id)
+            })
+        })
+        .collect()
+}
+
+/// Each of `attackers` with the commander damage it has left to deal `player`
+/// before that loses the game (CR 903.10a).
+fn with_commander_headroom(
+    state: &GameState,
+    player: PlayerId,
+    attackers: &[ObjectId],
+) -> Vec<(ObjectId, Option<u32>)> {
+    attackers
+        .iter()
+        .map(|&id| (id, commander_lethal_headroom(state, player, id)))
+        .collect()
+}
+
+/// Whether the player whose `margins` these are is still in the game after
+/// `attackers`, each with the commander damage it has left to deal (CR 903.10a),
+/// deal theirs past the blocks in `assignments`.
+fn blocks_avert_the_loss(
+    state: &GameState,
+    margins: LossMargins,
+    attackers: &[(ObjectId, Option<u32>)],
+    assignments: &[(ObjectId, ObjectId)],
+) -> bool {
+    let mut dealt = DefenderDamageForecast::default();
+    let mut blockers = Vec::new();
+    attackers.iter().all(|&(attacker, commander_headroom)| {
+        blockers.clear();
+        blockers.extend(
+            assignments
+                .iter()
+                .filter_map(|&(blocker, target)| (target == attacker).then_some(blocker)),
+        );
+        let damage = forecast_defender_damage(state, attacker, &blockers);
+        dealt = combined_damage([dealt, damage]);
+        !margins.are_lost_to(dealt)
+            && commander_headroom.is_none_or(|headroom| damage.damage < headroom)
+    })
+}
+
+/// A total that loses a player the game once combat damage has moved it far
+/// enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LossPool {
+    /// CR 704.5a: the player's life.
+    Life,
+    /// CR 704.5c: the player's poison counters, which infect (CR 702.90b) and
+    /// toxic (CR 702.164c) give.
+    Poison,
+    /// CR 903.10a: the combat damage one commander has dealt the player.
+    CommanderDamage,
+}
+
+impl LossPool {
+    /// How far `damage` moves this total.
+    fn dealt_by(self, damage: DefenderDamageForecast) -> i64 {
+        i64::from(match self {
+            Self::Life => damage.life_loss,
+            Self::Poison => damage.poison,
+            Self::CommanderDamage => damage.damage,
+        })
+    }
+
+    /// What moving this total by `amount` is worth in life, to weigh against a
+    /// creature. Ten poison counters lose the game that starts at 20 life
+    /// (CR 704.5c + CR 103.4).
+    fn in_life(self, amount: i64) -> i64 {
+        match self {
+            Self::Life | Self::CommanderDamage => amount,
+            Self::Poison => amount.saturating_mul(2),
+        }
+    }
+}
+
+/// How far an attack takes a player toward one loss: what it deals to `pool`
+/// and what is `left` before that loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LossRace {
+    pool: LossPool,
+    dealt: i64,
+    left: i64,
+}
+
+impl LossRace {
+    fn new(pool: LossPool, damage: DefenderDamageForecast, left: i64) -> Self {
+        Self {
+            pool,
+            dealt: pool.dealt_by(damage),
+            left,
+        }
+    }
+
+    fn is_lost(self) -> bool {
+        self.dealt >= self.left
+    }
+
+    /// Whether `turns` such attacks lose the game.
+    fn is_lost_within(self, turns: i64) -> bool {
+        self.left <= self.dealt.saturating_mul(turns)
+    }
+
+    /// Which race is further along: more dealt of what is left.
+    fn cmp_progress(self, other: Self) -> std::cmp::Ordering {
+        let progress =
+            |race: Self, over: Self| i128::from(race.dealt) * i128::from(over.left.max(1));
+        progress(self, other).cmp(&progress(other, self))
+    }
+
+    /// The race further along, `self` when neither is.
+    fn closest(self, other: Self) -> Self {
+        if other.cmp_progress(self).is_gt() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// What a player has left before each loss that any attacker's damage counts
+/// toward (CR 704.5a + CR 704.5c), once the attackers of any teammates it shares
+/// a total with have dealt theirs ([`left_for_own_attackers`]). `poison` is
+/// `None` where no poison rule applies.
+#[derive(Debug, Clone, Copy)]
+struct LossMargins {
+    life: i64,
+    poison: Option<i64>,
+}
+
+impl LossMargins {
+    fn of(state: &GameState, player: PlayerId) -> Self {
+        // CR 704.6a: a team that shares its life loses at its shared total.
+        let life = i64::from(players::team_life_total(state, player));
+        let life = if topology::has_shared_life(state, player) {
+            left_for_own_attackers(state, player, LossPool::Life, life)
+        } else {
+            life
+        };
+        let seat = &state.players[player.0 as usize];
+        let poison = players::poison_loss_measure(state, seat).map(|poison| {
+            let left = i64::from(poison.threshold.saturating_sub(poison.count));
+            // CR 704.6b: so does one that shares its poison.
+            match poison.scope {
+                players::PoisonLossScope::Team => {
+                    left_for_own_attackers(state, player, LossPool::Poison, left)
+                }
+                players::PoisonLossScope::Player => left,
+            }
+        });
+        Self { life, poison }
+    }
+
+    fn races(self, damage: DefenderDamageForecast) -> impl Iterator<Item = LossRace> {
+        std::iter::once(LossRace::new(LossPool::Life, damage, self.life)).chain(
+            self.poison
+                .map(|left| LossRace::new(LossPool::Poison, damage, left)),
+        )
+    }
+
+    fn are_lost_to(self, damage: DefenderDamageForecast) -> bool {
+        self.races(damage).any(LossRace::is_lost)
+    }
+
+    fn closest_race(self, damage: DefenderDamageForecast) -> LossRace {
+        self.races(damage).fold(
+            LossRace::new(LossPool::Life, damage, self.life),
+            LossRace::closest,
+        )
+    }
+}
+
+/// How much of `left`, what `player`'s team has before it loses by `pool`, the
+/// attackers of `player` itself may deal. Those of its teammates deal theirs to
+/// the same total (CR 810.9), past the blocks already declared. Of what a
+/// teammate that may still declare blocks (CR 805.10d) [can stop](stoppable_by),
+/// it is taken to stop as large a part as `player` has to of its own: if each
+/// keeps its part, so does the team.
+fn left_for_own_attackers(state: &GameState, player: PlayerId, pool: LossPool, left: i64) -> i64 {
+    let Some(combat) = &state.combat else {
+        return left;
+    };
+    // Each attacker of `seat` that still deals some of `pool`, and how much.
+    let dealt_to = |seat: PlayerId| -> Vec<(ObjectId, i64)> {
+        combat
+            .attackers
+            .iter()
+            .filter(|info| info.attack_target == AttackTarget::Player(seat))
+            .filter(|info| is_attacker_in_play(state, info.object_id))
+            .map(|info| {
+                let blockers = declared_blockers(combat, info.object_id);
+                let damage = forecast_defender_damage(state, info.object_id, blockers);
+                (info.object_id, pool.dealt_by(damage))
+            })
+            .filter(|&(_, dealt)| dealt > 0)
+            .collect()
+    };
+    let total = |attackers: &[(ObjectId, i64)]| attackers.iter().map(|(_, dealt)| dealt).sum();
+
+    let own: i64 = total(&dealt_to(player));
+    let (mut certain, mut stoppable) = (0i64, 0i64);
+    for teammate in players::teammates(state, player) {
+        let attackers = dealt_to(teammate);
+        let dealt: i64 = total(&attackers);
+        let stopped = if combat.blockers_declared_by.contains(&teammate) {
+            0
+        } else {
+            stoppable_by(state, combat, teammate, pool, attackers)
+        };
+        stoppable += stopped;
+        certain += dealt - stopped;
+    }
+    let left = left.saturating_sub(certain);
+    if own == 0 || stoppable == 0 {
+        return left;
+    }
+    left.saturating_mul(own) / (own + stoppable)
+}
+
+/// The creatures already declared to block `attacker`.
+fn declared_blockers(combat: &CombatState, attacker: ObjectId) -> &[ObjectId] {
+    combat
+        .blocker_assignments
+        .get(&attacker)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// How much of what `attackers` still deal toward `pool` the untapped creatures
+/// of `seat` can stop, each blocking one attacker (CR 509.1a) it is able to
+/// block, and as many together as it takes to block it (CR 509.1b). The heaviest
+/// attacker is stopped first, by the creatures with the fewest to choose from.
+fn stoppable_by(
+    state: &GameState,
+    combat: &CombatState,
+    seat: PlayerId,
+    pool: LossPool,
+    mut attackers: Vec<(ObjectId, i64)>,
+) -> i64 {
+    let mut free: Vec<ObjectId> = controlled_creatures(state, seat)
+        .filter(|id| state.objects.get(id).is_some_and(|object| !object.tapped))
+        .collect();
+    if free.is_empty() || attackers.is_empty() {
+        return 0;
+    }
+    let slices = BlockLegalitySlices::collect(state);
+    free.sort_by_cached_key(|&blocker| {
+        attackers
+            .iter()
+            .filter(|&&(attacker, _)| slices.can_block_pair(state, blocker, attacker))
+            .count()
+    });
+    attackers.sort_by_key(|&(_, dealt)| std::cmp::Reverse(dealt));
+
+    let mut stopped = 0;
+    for (attacker, dealt) in attackers {
+        let required = engine::game::combat::min_blockers_required_from_precomputed(
+            state,
+            attacker,
+            &slices.block_restriction,
+        ) as usize;
+        let mut blockers = declared_blockers(combat, attacker).to_vec();
+        let needed = required.saturating_sub(blockers.len()).max(1);
+        let added: Vec<ObjectId> = free
+            .iter()
+            .copied()
+            .filter(|&blocker| slices.can_block_pair(state, blocker, attacker))
+            .take(needed)
+            .collect();
+        if added.len() < needed {
+            continue;
+        }
+        free.retain(|blocker| !added.contains(blocker));
+        blockers.extend(added);
+        // CR 702.19b: a trampler deals the rest of its damage all the same.
+        stopped += dealt - pool.dealt_by(forecast_defender_damage(state, attacker, &blockers));
+    }
+    stopped
+}
+
+/// The damage several attackers deal together.
+fn combined_damage(
+    damage: impl IntoIterator<Item = DefenderDamageForecast>,
+) -> DefenderDamageForecast {
+    damage
+        .into_iter()
+        .fold(DefenderDamageForecast::default(), |total, dealt| {
+            DefenderDamageForecast {
+                life_loss: total.life_loss.saturating_add(dealt.life_loss),
+                poison: total.poison.saturating_add(dealt.poison),
+                damage: total.damage.saturating_add(dealt.damage),
+            }
+        })
+}
+
+/// What `creatures` would deal a player that blocks none of them: a double
+/// striker both its strikes (CR 702.4b), infect and toxic their poison.
+fn unblocked_damage(
+    state: &GameState,
+    creatures: impl IntoIterator<Item = ObjectId>,
+) -> DefenderDamageForecast {
+    combined_damage(
+        creatures
+            .into_iter()
+            .map(|id| forecast_defender_damage(state, id, &[])),
+    )
+}
+
+/// One attacker as the defending player's blocks weigh it.
+struct AttackerThreat {
+    /// What it deals unblocked.
+    unblocked: DefenderDamageForecast,
+    /// The losses that counts toward, a commander's damage included.
+    races: Vec<LossRace>,
+    /// The one of `races` it takes the player closest to.
+    race: LossRace,
+}
+
+impl AttackerThreat {
+    fn of(state: &GameState, defender: PlayerId, margins: LossMargins, attacker: ObjectId) -> Self {
+        let unblocked = forecast_defender_damage(state, attacker, &[]);
+        let commander = commander_lethal_headroom(state, defender, attacker)
+            .map(|left| LossRace::new(LossPool::CommanderDamage, unblocked, i64::from(left)));
+        Self {
+            unblocked,
+            races: margins.races(unblocked).chain(commander).collect(),
+            race: commander
+                .into_iter()
+                .fold(margins.closest_race(unblocked), LossRace::closest),
+        }
+    }
+
+    /// What `attacker`, this threat, still deals with `blockers` in front of
+    /// it. CR 510.1c: a blocked creature without trample deals the player
+    /// nothing.
+    fn past(
+        &self,
+        state: &GameState,
+        attacker: &engine::game::game_object::GameObject,
+        blockers: &[ObjectId],
+    ) -> DefenderDamageForecast {
+        if attacker.has_keyword(&Keyword::Trample) {
+            forecast_defender_damage(state, attacker.id, blockers)
+        } else {
+            DefenderDamageForecast::default()
+        }
+    }
+
+    /// How much of `race` a block that lets `past` through stops, in life.
+    fn stopped(race: &LossRace, past: DefenderDamageForecast) -> i64 {
+        race.pool.in_life(race.dealt - race.pool.dealt_by(past))
+    }
+
+    /// The most a block that lets `past` through stops of any loss, in life.
+    fn most_stopped(&self, past: DefenderDamageForecast) -> i64 {
+        self.races
+            .iter()
+            .map(|race| Self::stopped(race, past))
+            .fold(0, i64::max)
+    }
+}
+
+/// What every pass of [`assign_blocks`] reads, whatever order it takes the
+/// attackers in.
+struct BlockSearch<'a> {
+    state: &'a GameState,
+    player: PlayerId,
+    valid_block_targets: Option<&'a HashMap<ObjectId, Vec<ObjectId>>>,
+    objective: CombatObjective,
+    /// The player's untapped creatures.
+    available_blockers: Vec<ObjectId>,
+    blocker_values: HashMap<ObjectId, f64>,
+    margins: LossMargins,
+    threats: HashMap<ObjectId, AttackerThreat>,
+    /// Whether the player loses to the attack if nothing blocks.
+    attack_is_lethal: bool,
+}
+
+/// The blocks `player` makes against `attacker_ids`: each attacker in order of
+/// its value, so that the trades worth most come first. When those blocks leave
+/// the player dead to the attack, the attackers are taken instead in order of
+/// how much of the loss each brings, and those blocks made if the player lives
+/// through them. An attacker of the player's planeswalker or battle takes the
+/// player no closer to a loss ([`attackers_of`]).
 pub fn choose_blockers_with_profile(
     state: &GameState,
     player: PlayerId,
@@ -2682,18 +3047,10 @@ pub fn choose_blockers_with_profile(
     profile: &AiProfile,
     valid_block_targets: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
 ) -> Vec<(ObjectId, ObjectId)> {
-    let mut assignments = Vec::new();
-    // CR 509.1b: Each pass spends the engine's distinct-blocker allowance in
-    // heuristic priority order. Each selected blocker is used at most once.
-    let allowance = engine::game::combat::distinct_blocker_allowance(state, player);
-    // CR 509.1a: `used_blockers` / `blocked_attackers` are membership indices over
-    // the assignment set, hot on large boards (token swarms) where the per-pass
-    // `Vec::contains` / `iter().any()` scans were O(blockers²) / O(attackers ·
-    // assignments). HashSet lookups make them O(1); the produced assignments are
-    // identical because neither set is ever iterated, only membership-tested.
-    let mut used_blockers: HashSet<ObjectId> = HashSet::new();
-    let mut blocked_attackers: HashSet<ObjectId> = HashSet::new();
     let objective = determine_block_objective(state, player, attacker_ids, profile);
+    // The attackers that can lose the player the game: not those that attack a
+    // planeswalker or battle.
+    let player_attackers = attackers_of(state, player, attacker_ids);
 
     // Collect available blockers and their pre-computed values in one pass.
     // `evaluate_creature` previously ran for each blocker on every pass
@@ -2722,7 +3079,7 @@ pub fn choose_blockers_with_profile(
     // 5 blockers) where the existing per-blocker chump heuristic burns CPU
     // assigning a futile chump that cannot meaningfully reduce damage.
     if matches!(objective, CombatObjective::Stabilize)
-        && block_is_futile(state, player, attacker_ids, &available_blockers)
+        && block_is_futile(state, player, &player_attackers, &available_blockers)
     {
         emit_block_trace(player, &available_blockers, &[]);
         return Vec::new();
@@ -2736,6 +3093,106 @@ pub fn choose_blockers_with_profile(
             (id, evaluate_creature(state, id))
         })
         .collect();
+    // Sort attackers by value (highest first) to prioritize blocking high-value threats
+    let mut sorted_attackers: Vec<(ObjectId, f64)> = attacker_ids
+        .iter()
+        .map(|&id| {
+            #[cfg(test)]
+            BLOCK_SEARCH_EVALUATIONS.with(|counter| counter.set(counter.get() + 1));
+            (id, evaluate_creature(state, id))
+        })
+        .collect();
+    sorted_attackers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let margins = LossMargins::of(state, player);
+    let threats: HashMap<ObjectId, AttackerThreat> = sorted_attackers
+        .iter()
+        .map(|&(id, _)| (id, AttackerThreat::of(state, player, margins, id)))
+        .collect();
+    // The losses the attack brings on when nothing blocks it.
+    let player_threats = || player_attackers.iter().filter_map(|id| threats.get(id));
+    let lost: Vec<LossPool> = margins
+        .races(combined_damage(
+            player_threats().map(|threat| threat.unblocked),
+        ))
+        .filter(|race| race.is_lost())
+        .map(|race| race.pool)
+        .collect();
+    let loses_unblocked = !lost.is_empty() || player_threats().any(|threat| threat.race.is_lost());
+    let search = BlockSearch {
+        state,
+        player,
+        valid_block_targets,
+        objective,
+        available_blockers,
+        blocker_values,
+        margins,
+        threats,
+        attack_is_lethal: !lost.is_empty(),
+    };
+    let mut assignments = assign_blocks(&search, &sorted_attackers);
+
+    if loses_unblocked {
+        let with_headroom = with_commander_headroom(state, player, &player_attackers);
+        let lives = |blocks: &[(ObjectId, ObjectId)]| {
+            blocks_avert_the_loss(state, margins, &with_headroom, blocks)
+        };
+        if !lives(&assignments) {
+            // How far each attacker takes a loss the whole attack brings on.
+            let brings: HashMap<ObjectId, LossRace> = player_attackers
+                .iter()
+                .filter_map(|&id| {
+                    let races = &search.threats.get(&id)?.races;
+                    races
+                        .iter()
+                        .filter(|race| race.is_lost() || lost.contains(&race.pool))
+                        .copied()
+                        .reduce(LossRace::closest)
+                        .map(|race| (id, race))
+                })
+                .collect();
+            sorted_attackers.sort_by(|(a, _), (b, _)| match (brings.get(a), brings.get(b)) {
+                (Some(a), Some(b)) => b.cmp_progress(*a),
+                (a, b) => b.is_some().cmp(&a.is_some()),
+            });
+            let by_danger = assign_blocks(&search, &sorted_attackers);
+            if lives(&by_danger) {
+                assignments = by_danger;
+            }
+        }
+    }
+
+    emit_block_trace(player, &search.available_blockers, &assignments);
+    assignments
+}
+
+/// The blocks the passes below make, taking the attackers in the order given.
+fn assign_blocks(
+    search: &BlockSearch<'_>,
+    sorted_attackers: &[(ObjectId, f64)],
+) -> Vec<(ObjectId, ObjectId)> {
+    let BlockSearch {
+        state,
+        player,
+        valid_block_targets,
+        objective,
+        ref available_blockers,
+        ref blocker_values,
+        margins,
+        ref threats,
+        attack_is_lethal,
+    } = *search;
+    let mut assignments = Vec::new();
+    // CR 509.1b: Each pass spends the engine's distinct-blocker allowance in
+    // heuristic priority order. Each selected blocker is used at most once.
+    let allowance = engine::game::combat::distinct_blocker_allowance(state, player);
+    // CR 509.1a: `used_blockers` / `blocked_attackers` are membership indices over
+    // the assignment set, hot on large boards (token swarms) where the per-pass
+    // `Vec::contains` / `iter().any()` scans were O(blockers²) / O(attackers ·
+    // assignments). HashSet lookups make them O(1); the produced assignments are
+    // identical because neither set is ever iterated, only membership-tested.
+    let mut used_blockers: HashSet<ObjectId> = HashSet::new();
+    let mut blocked_attackers: HashSet<ObjectId> = HashSet::new();
     let blocker_value = |id: &ObjectId| -> f64 { blocker_values.get(id).copied().unwrap_or(0.0) };
 
     // CR 509.1b + CR 702.111b: the minimum number of creatures that must block a
@@ -2765,21 +3222,10 @@ pub fn choose_blockers_with_profile(
         ) as usize
     };
 
-    // Sort attackers by value (highest first) to prioritize blocking high-value threats
-    let mut sorted_attackers: Vec<(ObjectId, f64)> = attacker_ids
-        .iter()
-        .map(|&id| {
-            #[cfg(test)]
-            BLOCK_SEARCH_EVALUATIONS.with(|counter| counter.set(counter.get() + 1));
-            (id, evaluate_creature(state, id))
-        })
-        .collect();
-    sorted_attackers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
     // First pass: assign deathtouch blockers to highest-value attackers.
     // CR 509.1b: Skip attackers with a minimum-blocker floor above 1 — a lone
     // blocker is an illegal declaration against them (handled in gang-block pass).
-    for &(attacker_id, _) in &sorted_attackers {
+    for &(attacker_id, _) in sorted_attackers {
         if used_blockers.len() >= allowance {
             break;
         }
@@ -2827,8 +3273,6 @@ pub fn choose_blockers_with_profile(
     // Deathtouch blockers already committed above are skipped, and a blocker that
     // reflects damage to its controller is never reserved because blocking with it
     // costs life on top of the exchange (handled per-attacker below).
-    let incoming_power = sum_power(state, attacker_ids);
-    let p_life = state.players[player.0 as usize].life;
     let favorable_kill_targets: HashMap<ObjectId, Vec<ObjectId>> = if matches!(
         objective,
         CombatObjective::Race | CombatObjective::Stabilize
@@ -2856,6 +3300,7 @@ pub fn choose_blockers_with_profile(
                             return None;
                         }
                         let attacker = state.objects.get(&aid)?;
+                        let threat = threats.get(&aid)?;
                         let (kills, survives) = evaluate_block_outcome(blocker, attacker);
                         if !kills {
                             return None;
@@ -2864,11 +3309,8 @@ pub fn choose_blockers_with_profile(
                         // including CR 702.19b trample (a dying blocker only stops
                         // its own toughness worth of damage).
                         let priority = (survives as u8) * 2 + (kills as u8);
-                        let damage_prevented = if attacker.has_keyword(&Keyword::Trample) {
-                            blocker.toughness.unwrap_or(1)
-                        } else {
-                            attacker.power.unwrap_or(0)
-                        };
+                        let damage_prevented =
+                            threat.most_stopped(threat.past(state, attacker, &[bid]));
                         let favorable_trade = priority != 1
                             || selected_blocker_value <= attacker_value + damage_prevented as f64;
                         favorable_trade.then_some(aid)
@@ -2884,7 +3326,7 @@ pub fn choose_blockers_with_profile(
     // Second pass: assign remaining blockers where they'd survive.
     // CR 509.1b: Skip attackers with a minimum-blocker floor above 1 — a lone
     // blocker is an illegal declaration against them (handled in gang-block pass).
-    for &(attacker_id, attacker_value) in &sorted_attackers {
+    for &(attacker_id, attacker_value) in sorted_attackers {
         if used_blockers.len() >= allowance {
             break;
         }
@@ -2892,27 +3334,21 @@ pub fn choose_blockers_with_profile(
             continue; // Already blocked
         }
 
-        let attacker = match state.objects.get(&attacker_id) {
-            Some(a) => a,
-            None => continue,
+        let (Some(attacker), Some(threat)) =
+            (state.objects.get(&attacker_id), threats.get(&attacker_id))
+        else {
+            continue;
         };
         if required_blockers(&attacker_id) > 1 {
             continue;
         }
 
         let attacker_power = attacker.power.unwrap_or(0);
-        // CR 903.10a: For commander attackers, the effective lethal threshold can be
-        // tighter than raw life. Use min(life, headroom) so we chump-stabilize when
-        // a 5-power commander would cross the 21-cmd-damage threshold.
-        let effective_life = commander_lethal_headroom(state, player, attacker_id)
-            .map(|h| p_life.min(h as i32))
-            .unwrap_or(p_life);
         // Survival guard for the reserved-trade skip above: the aggregate attack is
-        // already lethal (CR 704.5a), or this single attacker alone is (raw life, or
-        // the tighter CR 903.10a commander-damage threshold folded into
-        // `effective_life`). Keeping a body for a future trade is worthless then.
-        let chump_is_survival_critical =
-            incoming_power >= p_life || effective_life <= attacker_power;
+        // already lethal (CR 704.5a + CR 704.5c), or this single attacker alone is, by
+        // the loss it is closest to (life, poison, or CR 903.10a commander damage).
+        // Keeping a body for a future trade is worthless then.
+        let chump_is_survival_critical = attack_is_lethal || threat.race.is_lost();
 
         // Find a blocker that survives and can kill the attacker
         let best = available_blockers
@@ -2955,31 +3391,26 @@ pub fn choose_blockers_with_profile(
             let reflects_damage = blocker_obj.is_some_and(has_damage_reflection_to_controller);
             if reflects_damage {
                 let reflected = attacker_power;
-                if reflected >= p_life {
+                if i64::from(reflected) >= margins.life {
                     // Blocking would be lethal from the reflected damage alone — skip
                     continue;
                 }
             }
 
-            // Chump block: sacrifice the blocker to prevent significant damage
-            // when life total is threatened (attacker power >= 3 and life <= 3x that)
-            // CR 702.19b: Trample means a chump blocker only prevents blocker_toughness
-            // damage, not the full attacker_power. Skip chump blocking tramplers when
-            // the blocker is too small to make a meaningful difference.
-            let has_trample = attacker.has_keyword(&Keyword::Trample);
-            let blocker_toughness = blocker_obj.and_then(|b| b.toughness).unwrap_or(1);
-            let damage_prevented = if has_trample {
-                blocker_toughness
-            } else {
-                attacker_power
-            };
+            // Chump block: sacrifice the blocker to prevent significant damage when
+            // the attacker loses the player the game within three such attacks.
+            // CR 702.19b: Trample means a chump blocker only prevents what it soaks,
+            // not all the attacker deals. Skip chump blocking tramplers when the
+            // blocker is too small to make a meaningful difference.
+            let past = threat.past(state, attacker, &[blocker_id]);
+            let damage_prevented = threat.most_stopped(past);
 
             // For damage-reflection creatures, the net life change from blocking is
             // (damage_prevented - reflected_damage). If net is non-positive, blocking
             // costs more life than it saves — skip unless the block actually kills
             // the attacker (trading the creature is still valuable).
             if reflects_damage && priority < 2 {
-                let reflected = attacker_power;
+                let reflected = i64::from(attacker_power);
                 let net = damage_prevented - reflected;
                 if net <= 0 {
                     continue;
@@ -2987,12 +3418,15 @@ pub fn choose_blockers_with_profile(
             }
 
             let should_chump_stabilize = priority == 0
-                && damage_prevented >= 2
                 && matches!(objective, CombatObjective::Stabilize)
-                && effective_life <= attacker_power * 3;
-            // Race chump: losing the damage race, block anything with power >= 2
-            let should_chump_race =
-                priority == 0 && attacker_power >= 2 && matches!(objective, CombatObjective::Race);
+                && threat
+                    .races
+                    .iter()
+                    .any(|race| race.is_lost_within(3) && AttackerThreat::stopped(race, past) >= 2);
+            // Race chump: losing the damage race, block anything that deals 2 or more
+            let should_chump_race = priority == 0
+                && threat.most_stopped(DefenderDamageForecast::default()) >= 2
+                && matches!(objective, CombatObjective::Race);
             // CR 903.10a: Skip chumps that don't actually save under commander damage
             // (e.g. 1/1 in front of a 12/12 trample commander with 3 cmd-damage headroom).
             let chump_unsafe =
@@ -3014,16 +3448,17 @@ pub fn choose_blockers_with_profile(
     // Gang-blocking pass (CR 509.1a): assign multiple blockers to a single attacker
     // when no single blocker can kill it but combined power can.
     // Only gang-block when the combined blocker value is less than the attacker value.
-    for &(attacker_id, attacker_value) in &sorted_attackers {
+    for &(attacker_id, attacker_value) in sorted_attackers {
         if used_blockers.len() >= allowance {
             break;
         }
         if blocked_attackers.contains(&attacker_id) {
             continue; // Already blocked
         }
-        let attacker = match state.objects.get(&attacker_id) {
-            Some(a) => a,
-            None => continue,
+        let (Some(attacker), Some(threat)) =
+            (state.objects.get(&attacker_id), threats.get(&attacker_id))
+        else {
+            continue;
         };
         let attacker_toughness = attacker.toughness.unwrap_or(0);
         let attacker_power = attacker.power.unwrap_or(0);
@@ -3070,20 +3505,15 @@ pub fn choose_blockers_with_profile(
             continue;
         }
 
-        // CR 509.1b + CR 903.10a: the lethal-pressure test for the survival override
-        // below. Hoisted above the two value heuristics that follow because both of
-        // them short-circuit this attacker out of the pass entirely, and whether
-        // that is correct depends on whether a block is the player's last line.
-        let p_life = state.players[player.0 as usize].life;
-        let effective_life = commander_lethal_headroom(state, player, attacker_id)
-            .map(|headroom| p_life.min(headroom as i32))
-            .unwrap_or(p_life);
-
         // CR 509.1b: an attacker whose minimum-blocker floor exceeds 1 is skipped by
         // both single-blocker passes, so this gang pass is its only blocking route.
+        // The lethal-pressure test for the survival override below is read here,
+        // above the two value heuristics that follow, because both of them
+        // short-circuit this attacker out of the pass entirely, and whether that is
+        // correct depends on whether a block is the player's last line.
         let floor_stabilize_route = needed_blockers > 1
             && matches!(objective, CombatObjective::Stabilize)
-            && effective_life <= attacker_power * 3;
+            && threat.race.is_lost_within(3);
 
         // CR 510.1c: a blocked creature assigns its combat damage to the creatures
         // blocking it, and "if no creatures are currently blocking it (if, for
@@ -3181,29 +3611,27 @@ pub fn choose_blockers_with_profile(
             gang_value += value;
         }
 
-        // The engine owns this calculation. `combat_damage_to_defender` models both
+        // The engine owns this calculation. `forecast_defender_damage` models both
         // damage steps (CR 702.4b), the blockers a first striker removes between them
         // (CR 702.7b), per-blocker lethal minimums including damage already marked
         // (CR 702.19b), a blocked trampler left with no blockers (CR 702.19d), and
         // deathtouch (CR 702.2c). Every one of those interacts, and the AI's previous
         // hand-rolled single-step estimate got the double-strike case wrong by a
-        // whole second strike.
-        let damage_through = |set: &[ObjectId]| -> i32 {
-            engine::game::combat_damage::combat_damage_to_defender(state, attacker_id, set)
-        };
-        // The no-block baseline, read from the same authority so the comparison below
-        // is like for like. NOT `attacker_power`: that is one damage step's worth,
-        // while `damage_through` reports the whole combat phase, so a double striker
-        // makes the two disagree by an entire strike (CR 702.4b) — and disagree in
-        // the direction that rejects a block which does save the game.
-        let unblocked_damage = damage_through(&[]);
+        // whole second strike. The no-block baseline it is compared with,
+        // `threat.unblocked`, comes from the same authority.
+        //
         // CR 510.1c: a block that lets nothing through is a full save whatever
-        // becomes of the blockers. Otherwise it has to get the player under lethal
-        // AND actually prevent something worth the creatures — the same
-        // `damage_prevented >= 2` floor the single-blocker pass applies.
+        // becomes of the blockers. Otherwise it has to keep the player from losing
+        // (CR 704.5a + CR 704.5c + CR 903.10a) AND actually prevent something worth
+        // the creatures — the same `damage_prevented >= 2` floor the single-blocker
+        // pass applies.
+        let commander_headroom = commander_lethal_headroom(state, player, attacker_id);
         let averts_lethal = |set: &[ObjectId]| -> bool {
-            let through = damage_through(set);
-            through < effective_life && (through == 0 || unblocked_damage - through >= 2)
+            let through = forecast_defender_damage(state, attacker_id, set);
+            !margins.are_lost_to(through)
+                && commander_headroom.is_none_or(|headroom| through.damage < headroom)
+                && (through.damage == 0
+                    || threat.unblocked.damage.saturating_sub(through.damage) >= 2)
         };
 
         // CR 509.1b + CR 510.1c + CR 702.7b + CR 702.19b: the survival gang answers a
@@ -3295,8 +3723,8 @@ pub fn choose_blockers_with_profile(
         // the gate here would double-count their chump decision.
         //
         // Mirrors the single-blocker pass guard-for-guard: the same
-        // `effective_life <= attacker_power * 3` threshold with the CR 903.10a
-        // commander-damage tightening, the same `commander_chump_unsafe` rejection
+        // three-attack threshold on the loss the attacker is closest to
+        // (`LossRace`), the same `commander_chump_unsafe` rejection
         // (evaluated against the gang's absorption, since trample assigns lethal
         // damage to every blocker before any tramples through, CR 702.19b), and the
         // same exclusion of damage-reflection blockers, which hand the attacker's
@@ -3343,45 +3771,54 @@ pub fn choose_blockers_with_profile(
     }
 
     // Third pass: if unblocked damage is still lethal, greedily assign remaining
-    // blockers to the highest-power unblocked attackers to survive.
+    // blockers to the unblocked attackers that deal the most of it, to survive.
+    // Life and poison are separate losses (CR 704.5a + CR 704.5c), so each is
+    // stopped by blocking the attackers that count toward it.
     if matches!(objective, CombatObjective::Stabilize) {
-        let p_life = state.players[player.0 as usize].life;
-        let unblocked_damage: i32 = sorted_attackers
-            .iter()
-            .filter(|&&(aid, _)| !blocked_attackers.contains(&aid))
-            .filter_map(|&(aid, _)| state.objects.get(&aid))
-            .map(|obj| obj.power.unwrap_or(0))
-            .sum();
-
-        if unblocked_damage >= p_life {
+        let still_unblocked = |blocked: &HashSet<ObjectId>| {
+            combined_damage(
+                threats
+                    .iter()
+                    .filter(|(id, _)| !blocked.contains(id))
+                    .map(|(_, threat)| threat.unblocked),
+            )
+        };
+        for LossRace { pool, .. } in margins.races(DefenderDamageForecast::default()) {
+            let Some(race) = margins
+                .races(still_unblocked(&blocked_attackers))
+                .find(|race| race.pool == pool && race.is_lost())
+            else {
+                continue;
+            };
             // Sort unblocked attackers by damage prevented descending.
-            // Non-tramplers are fully blocked (damage_prevented = power).
-            // Tramplers only lose blocker_toughness worth of damage, so we
-            // estimate 1 here (minimum toughness) and refine at assignment time.
-            let mut unblocked: Vec<(ObjectId, i32, i32)> = sorted_attackers
+            // Non-tramplers are fully blocked, so a block prevents all they deal.
+            // Tramplers only lose what the blocker soaks, so we estimate 1 here
+            // (minimum toughness) and refine at assignment time.
+            let mut unblocked: Vec<(ObjectId, i64)> = sorted_attackers
                 .iter()
                 .filter(|&&(aid, _)| !blocked_attackers.contains(&aid))
                 .filter_map(|&(aid, _)| {
                     let obj = state.objects.get(&aid)?;
-                    let power = obj.power.unwrap_or(0);
+                    let dealt = pool.dealt_by(threats.get(&aid)?.unblocked);
                     let estimated_prevented = if obj.has_keyword(&Keyword::Trample) {
-                        1 // chump only prevents ~1 damage vs trample
+                        dealt.min(1) // chump only prevents ~1 damage vs trample
                     } else {
-                        power
+                        dealt
                     };
-                    Some((aid, power, estimated_prevented))
+                    (dealt > 0).then_some((aid, estimated_prevented))
                 })
                 .collect();
-            unblocked.sort_by_key(|b| std::cmp::Reverse(b.2));
+            unblocked.sort_by_key(|b| std::cmp::Reverse(b.1));
 
-            let mut remaining_damage = unblocked_damage;
-            for (attacker_id, attacker_power, _) in unblocked {
-                if remaining_damage < p_life || used_blockers.len() >= allowance {
+            let mut remaining_damage = race.dealt;
+            for (attacker_id, _) in unblocked {
+                if remaining_damage < race.left || used_blockers.len() >= allowance {
                     break;
                 }
-                let attacker = match state.objects.get(&attacker_id) {
-                    Some(a) => a,
-                    None => continue,
+                let (Some(attacker), Some(threat)) =
+                    (state.objects.get(&attacker_id), threats.get(&attacker_id))
+                else {
+                    continue;
                 };
                 // CR 509.1b: Skip attackers with a minimum-blocker floor above 1 —
                 // a single chump block is an illegal declaration against them.
@@ -3404,17 +3841,9 @@ pub fn choose_blockers_with_profile(
                     used_blockers.insert(blocker_id);
                     blocked_attackers.insert(attacker_id);
                     // CR 702.19b: Trample only requires lethal damage assigned to blocker;
-                    // excess tramples through. A chump block only prevents blocker_toughness.
-                    let damage_prevented = if attacker.has_keyword(&Keyword::Trample) {
-                        state
-                            .objects
-                            .get(&blocker_id)
-                            .and_then(|b| b.toughness)
-                            .unwrap_or(1)
-                    } else {
-                        attacker_power
-                    };
-                    remaining_damage -= damage_prevented;
+                    // excess tramples through.
+                    let past = threat.past(state, attacker, &[blocker_id]);
+                    remaining_damage -= pool.dealt_by(threat.unblocked) - pool.dealt_by(past);
                 }
             }
         }
@@ -3422,16 +3851,15 @@ pub fn choose_blockers_with_profile(
         // CR 903.10a: Per-commander chump pass. Chumping commander A doesn't reduce
         // lethality from commander B, so iterate each unblocked commander attacker
         // independently and chump if a safe (non-trample-defeated) blocker exists.
-        for &(attacker_id, _) in &sorted_attackers {
+        for &(attacker_id, _) in sorted_attackers {
             if used_blockers.len() >= allowance {
                 break;
             }
             if blocked_attackers.contains(&attacker_id) {
                 continue; // Already blocked
             }
-            let attacker = match state.objects.get(&attacker_id) {
-                Some(a) => a,
-                None => continue,
+            let Some(threat) = threats.get(&attacker_id) else {
+                continue;
             };
             // CR 509.1b: A minimum-blocker floor above 1 is handled by the
             // gang-block pass, not by a single-creature chump.
@@ -3441,8 +3869,7 @@ pub fn choose_blockers_with_profile(
             let Some(headroom) = commander_lethal_headroom(state, player, attacker_id) else {
                 continue; // Not a commander or no commander-damage threshold
             };
-            let attacker_power = attacker.power.unwrap_or(0).max(0) as u32;
-            if attacker_power < headroom {
+            if threat.unblocked.damage < headroom {
                 continue; // This commander can't push lethal commander damage this combat
             }
 
@@ -3467,7 +3894,6 @@ pub fn choose_blockers_with_profile(
         }
     }
 
-    emit_block_trace(player, &available_blockers, &assignments);
     assignments
 }
 
@@ -3567,15 +3993,16 @@ fn determine_block_objective(
     attacker_ids: &[ObjectId],
     profile: &AiProfile,
 ) -> CombatObjective {
-    let life = state.players[player.0 as usize].life;
-    let incoming_power = sum_power(state, attacker_ids);
+    let incoming = unblocked_damage(state, attacker_ids.iter().copied());
+    let margins = LossMargins::of(state, player);
 
-    // CR 704.5a: A player with 0 or less life loses the game.
-    // Path A — life-loss path: if raw aggregate damage equals or exceeds raw life,
-    // we are facing immediate lethal this turn and must Stabilize unconditionally.
+    // CR 704.5a + CR 704.5c: A player with 0 or less life, or ten or more poison
+    // counters, loses the game.
+    // Path A — if the aggregate damage unblocked takes either total that far, we are
+    // facing immediate lethal this turn and must Stabilize unconditionally.
     // The bias multiplier is meaningless here — bias was previously applied to this
     // check and made low-bias profiles (Easy/VeryEasy at 0.8/0.9) miss exact lethal.
-    if incoming_power >= life {
+    if margins.are_lost_to(incoming) {
         return CombatObjective::Stabilize;
     }
 
@@ -3585,16 +4012,8 @@ fn determine_block_objective(
     // the position is commander-lethal regardless of life total. Independent of Path A
     // because chumping commander A doesn't reduce lethality from commander B.
     let cmd_path_lethal = attacker_ids.iter().any(|&aid| {
-        let Some(headroom) = commander_lethal_headroom(state, player, aid) else {
-            return false;
-        };
-        let attacker_power = state
-            .objects
-            .get(&aid)
-            .and_then(|o| o.power)
-            .unwrap_or(0)
-            .max(0) as u32;
-        attacker_power >= headroom
+        commander_lethal_headroom(state, player, aid)
+            .is_some_and(|headroom| forecast_defender_damage(state, aid, &[]).damage >= headroom)
     });
     if cmd_path_lethal {
         return CombatObjective::Stabilize;
@@ -3604,10 +4023,12 @@ fn determine_block_objective(
     // these bands govern multi-turn pressure where a more defensive bias (>1.0)
     // tells the AI to Stabilize earlier. Profiles below 1.0 still rely on Path A
     // for the unconditional save; the bands here only widen the Stabilize window.
-    let threshold = incoming_power as f64 * profile.stabilize_bias;
+    // They read the loss, life or poison, the attack is closest to bringing on.
+    let race = margins.closest_race(incoming);
+    let threshold = race.dealt as f64 * profile.stabilize_bias;
 
     // Multi-turn lethality: dead in ~2-3 turns at this rate
-    if life as f64 <= threshold * 2.5 {
+    if race.left as f64 <= threshold * 2.5 {
         return CombatObjective::Stabilize;
     }
 
@@ -3619,9 +4040,9 @@ fn determine_block_objective(
     // every opponent and our only pressure on them, the attacker's creatures are
     // split across several targets, and the turns-to-die above counts only this
     // one player's attack. Imminent danger is still Stabilize, decided above.
-    let my_board_power = battlefield_power(state, player);
-    if life as f64 <= threshold * 3.0
-        && incoming_power > my_board_power
+    let my_board = unblocked_damage(state, controlled_creatures(state, player));
+    if race.left as f64 <= threshold * 3.0
+        && incoming.damage > my_board.damage
         && players::opponents(state, player).len() < 2
     {
         return CombatObjective::Race;
@@ -3819,20 +4240,21 @@ fn crackback_damage(
     unblocked_damage
 }
 
-fn battlefield_power(state: &GameState, player: PlayerId) -> i32 {
-    state
-        .battlefield
-        .iter()
-        .filter_map(|&id| {
-            let object = state.objects.get(&id)?;
-            if object.controller == player
+fn controlled_creatures(
+    state: &GameState,
+    player: PlayerId,
+) -> impl Iterator<Item = ObjectId> + '_ {
+    state.battlefield.iter().copied().filter(move |id| {
+        state.objects.get(id).is_some_and(|object| {
+            object.controller == player
                 && object.card_types.core_types.contains(&CoreType::Creature)
-            {
-                Some(object.power.unwrap_or(0))
-            } else {
-                None
-            }
         })
+    })
+}
+
+fn battlefield_power(state: &GameState, player: PlayerId) -> i32 {
+    controlled_creatures(state, player)
+        .filter_map(|id| state.objects.get(&id)?.power)
         .sum()
 }
 
@@ -3848,7 +4270,7 @@ fn sum_power(state: &GameState, ids: &[ObjectId]) -> i32 {
 }
 
 /// CR 509.1 + CR 702.19b: Returns true when no legal blocker assignment can
-/// prevent lethal life loss against `attacker_ids`. Computes an *optimistic*
+/// prevent lethal life loss against `attacker_ids`, which attack `player`. Computes an *optimistic*
 /// upper bound on absorption (any blocker can block any attacker; chumping
 /// non-trample fully neutralizes one attacker; tramplers absorb only blocker
 /// toughness; unblockable attackers absorb nothing) and bails only when even
@@ -3865,43 +4287,65 @@ fn sum_power(state: &GameState, ids: &[ObjectId]) -> i32 {
 /// soak more trample. So maximize over every chump count `k` in `0..=min(chumps,
 /// blockers)`: chump the `k` highest-power attackers (using the `k` smallest
 /// blockers) and reserve the `blockers - k` largest-toughness blockers for trample.
+///
+/// CR 702.4b + CR 702.90b: power here is the life an attacker costs unblocked, so
+/// a double striker's counts twice and an infect creature's not at all. CR 702.7b:
+/// a blocker that strikes first may kill a trampler before it deals its regular
+/// damage and so save more than its toughness; with one beside a trampler no block
+/// is judged futile. A blocker the first strike leaves alive (its damage prevented)
+/// absorbs its toughness again from the second, so beside a double-striking trampler
+/// each counts twice.
 fn block_is_futile(
     state: &GameState,
     player: PlayerId,
     attacker_ids: &[ObjectId],
     available_blockers: &[ObjectId],
 ) -> bool {
-    let life = state.players[player.0 as usize].life;
+    let life = LossMargins::of(state, player).life;
     if life <= 0 {
         return false; // Already dead; let SBAs handle it, don't short-circuit.
     }
 
-    let mut chumpable_powers: Vec<i32> = Vec::new();
-    let mut trample_power: i32 = 0;
-    let mut unblockable_power: i32 = 0;
-    let mut total_attacker_power: i32 = 0;
+    let mut chumpable_powers: Vec<i64> = Vec::new();
+    let mut trample_power: i64 = 0;
+    let mut trample_strikes: i64 = 1;
+    let mut unblockable_power: i64 = 0;
+    let mut total_attacker_power: i64 = 0;
 
     for &aid in attacker_ids {
         let Some(a) = state.objects.get(&aid) else {
             continue;
         };
-        let power = a.power.unwrap_or(0).max(0);
+        let power = LossPool::Life.dealt_by(forecast_defender_damage(state, aid, &[]));
         total_attacker_power += power;
         if has_cant_be_blocked(state, a) {
             unblockable_power += power;
         } else if a.has_keyword(&Keyword::Trample) {
             trample_power += power;
+            if a.has_keyword(&Keyword::DoubleStrike) {
+                trample_strikes = 2;
+            }
         } else {
             chumpable_powers.push(power);
         }
     }
 
+    let strikes_first = |id: &ObjectId| {
+        state.objects.get(id).is_some_and(|blocker| {
+            blocker.has_keyword(&Keyword::FirstStrike)
+                || blocker.has_keyword(&Keyword::DoubleStrike)
+        })
+    };
+    if trample_power > 0 && available_blockers.iter().any(strikes_first) {
+        return false;
+    }
+
     // Optimistic chump: highest-power non-trample attackers fully absorbed first.
     chumpable_powers.sort_unstable_by(|a, b| b.cmp(a));
-    let mut blocker_toughnesses: Vec<i32> = available_blockers
+    let mut blocker_toughnesses: Vec<i64> = available_blockers
         .iter()
         .filter_map(|&id| state.objects.get(&id).and_then(|o| o.toughness))
-        .map(|t| t.max(0))
+        .map(|t| i64::from(t.max(0)))
         .collect();
     blocker_toughnesses.sort_unstable_by(|a, b| b.cmp(a));
 
@@ -3910,7 +4354,7 @@ fn block_is_futile(
     // the LARGEST-toughness ones to soak trample. `blocker_toughnesses` is sorted
     // descending, so `toughness_prefix[m]` is the absorption of the m largest.
     let total_blockers = blocker_toughnesses.len();
-    let mut toughness_prefix = vec![0i32; total_blockers + 1];
+    let mut toughness_prefix = vec![0i64; total_blockers + 1];
     for (i, &t) in blocker_toughnesses.iter().enumerate() {
         toughness_prefix[i + 1] = toughness_prefix[i] + t;
     }
@@ -3926,7 +4370,8 @@ fn block_is_futile(
         if k > 0 {
             chump_absorption += chumpable_powers[k - 1];
         }
-        let trample_absorption = trample_power.min(toughness_prefix[total_blockers - k]);
+        let trample_absorption =
+            trample_power.min(toughness_prefix[total_blockers - k].saturating_mul(trample_strikes));
         max_absorption = max_absorption.max(chump_absorption + trample_absorption);
     }
     let min_residual = total_attacker_power - max_absorption;
@@ -3937,7 +4382,7 @@ fn block_is_futile(
     // STRICTLY EXCEEDS life — at exact lethal we still chump per the existing
     // "minimize damage even when dying" semantics (opponent miscounts / lifegain).
     debug_assert!(min_residual >= unblockable_power);
-    debug_assert!(max_absorption <= chumpable_powers.iter().sum::<i32>() + trample_power);
+    debug_assert!(max_absorption <= chumpable_powers.iter().sum::<i64>() + trample_power);
     min_residual > life
 }
 
@@ -4622,7 +5067,7 @@ mod tests {
     use crate::planner::quick_state_hash;
     use crate::projection::ProjectionKey;
     use engine::ai_support::SwarmWitnessResult;
-    use engine::game::combat::{AttackerInfo, CombatState};
+    use engine::game::combat::AttackerInfo;
     use engine::game::game_object::ObjectIncarnationRefExt;
     use engine::game::scenario::{GameScenario, P0};
     use engine::game::scenario_db::GameScenarioDbExt;
@@ -7927,6 +8372,412 @@ mod tests {
             "AI must chump 5-power commander with 18 prior cmd damage (Bug 2 regression), \
              got {:?}",
             assignments
+        );
+    }
+
+    /// Player 1, the defender at `life` and `poison` counters, may block player
+    /// 0's `attackers`, each a power, a toughness and its keywords, with one
+    /// creature of `blocker`'s power and toughness. The attackers left
+    /// unblocked, by index.
+    fn unblocked_after_blocks(
+        life: i32,
+        poison: u32,
+        attackers: &[(i32, i32, &[Keyword])],
+        blocker: (i32, i32),
+    ) -> Vec<usize> {
+        let mut state = setup();
+        state.format_config.poison_counter_threshold = Some(10);
+        state.players[1].life = life;
+        state.players[1].poison_counters = poison;
+        let ids: Vec<ObjectId> = attackers
+            .iter()
+            .map(|(power, toughness, keywords)| {
+                add_creature(
+                    &mut state,
+                    PlayerId(0),
+                    "Attacker",
+                    *power,
+                    *toughness,
+                    keywords.to_vec(),
+                )
+            })
+            .collect();
+        add_creature(
+            &mut state,
+            PlayerId(1),
+            "Blocker",
+            blocker.0,
+            blocker.1,
+            vec![],
+        );
+        let blocks = choose_blockers(&state, PlayerId(1), &ids);
+        (0..ids.len())
+            .filter(|&index| !blocks.iter().any(|&(_, attacker)| attacker == ids[index]))
+            .collect()
+    }
+
+    /// CR 702.4b + CR 704.5a: a 4/4 with double strike deals 8, all the life its
+    /// defender has, so the 2/2 chumps it rather than trade with the 2/1 beside
+    /// it. Without double strike the attack deals 6 and the trade is worth more.
+    #[test]
+    fn a_double_striker_is_blocked_for_both_its_strikes() {
+        let twice: &[(i32, i32, &[Keyword])] = &[(4, 4, &[Keyword::DoubleStrike]), (2, 1, &[])];
+        assert_eq!(unblocked_after_blocks(8, 0, twice, (2, 2)), vec![1]);
+        let once: &[(i32, i32, &[Keyword])] = &[(4, 4, &[]), (2, 1, &[])];
+        assert_eq!(unblocked_after_blocks(8, 0, once, (2, 2)), vec![0]);
+    }
+
+    /// CR 702.90b + CR 704.5c: infect at 20 life costs no life and still loses
+    /// the game at ten poison counters, so two 5/5s with infect must not both
+    /// connect. CR 702.164c: toxic 3 does the same for a player at 7 poison,
+    /// whatever the creature's power.
+    #[test]
+    fn poison_that_loses_the_game_is_blocked() {
+        let infect: &[(i32, i32, &[Keyword])] =
+            &[(5, 5, &[Keyword::Infect]), (5, 5, &[Keyword::Infect])];
+        assert_eq!(unblocked_after_blocks(20, 0, infect, (1, 1)).len(), 1);
+        let toxic: &[(i32, i32, &[Keyword])] = &[(2, 4, &[Keyword::Toxic(3)])];
+        assert_eq!(
+            unblocked_after_blocks(20, 7, toxic, (1, 1)),
+            Vec::<usize>::new()
+        );
+        assert_eq!(unblocked_after_blocks(20, 0, toxic, (1, 1)), vec![0]);
+    }
+
+    /// CR 704.5a + CR 704.5c: with one creature to block a lethal attack, it
+    /// stops the attacker that kills, not the one worth most. A 1/1 with infect
+    /// is the tenth poison counter beside a 5/5, a 4/4 with double strike the
+    /// eighth damage beside a 6/6, and a 3/3 commander the last of its 21 (CR
+    /// 903.10a) beside a 6/6.
+    #[test]
+    fn a_lone_blocker_stops_the_attacker_that_kills() {
+        use engine::types::format::FormatConfig;
+        use engine::types::game_state::CommanderDamageEntry;
+
+        let infect: &[(i32, i32, &[Keyword])] = &[(5, 5, &[]), (1, 1, &[Keyword::Infect])];
+        assert_eq!(unblocked_after_blocks(12, 9, infect, (2, 2)), vec![0]);
+        let twice: &[(i32, i32, &[Keyword])] = &[(6, 6, &[]), (4, 4, &[Keyword::DoubleStrike])];
+        assert_eq!(unblocked_after_blocks(8, 0, twice, (1, 1)), vec![0]);
+
+        let mut state = setup();
+        state.format_config = FormatConfig::commander();
+        state.players[1].life = 18;
+        let giant = add_creature(&mut state, PlayerId(0), "Giant", 6, 6, vec![]);
+        let commander = add_creature(&mut state, PlayerId(0), "Cmd", 3, 3, vec![]);
+        state.objects.get_mut(&commander).unwrap().is_commander = true;
+        state.commander_damage.push(CommanderDamageEntry {
+            player: PlayerId(1),
+            commander,
+            damage: 18,
+        });
+        let chump = add_creature(&mut state, PlayerId(1), "Token", 1, 1, vec![]);
+        assert_eq!(
+            choose_blockers(&state, PlayerId(1), &[giant, commander]),
+            vec![(chump, commander)]
+        );
+    }
+
+    /// CR 702.164c: at 7 life and 8 poison, a 3/2 with toxic 1 (Stinging
+    /// Hivemaster) is two hits from winning by poison and three by damage. A
+    /// block that stops one counter and three damage is worth a 1/1, as it is
+    /// without toxic.
+    #[test]
+    fn a_toxic_attacker_is_chumped_for_its_damage_too() {
+        for keywords in [&[Keyword::Toxic(1)][..], &[]] {
+            assert_eq!(
+                unblocked_after_blocks(7, 8, &[(3, 2, keywords)], (0, 1)),
+                Vec::<usize>::new()
+            );
+        }
+    }
+
+    /// CR 704.6a: a Two-Headed Giant team loses at its shared life total, so
+    /// blocks are weighed against that, not against one seat's half of it.
+    #[test]
+    fn an_attack_is_judged_against_the_teams_life() {
+        use engine::types::format::FormatConfig;
+
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let defender = PlayerId(2);
+        let margins = |state: &GameState| LossMargins::of(state, defender).life;
+        assert_eq!(margins(&state), 30);
+        state.players[2].life = 4;
+        state.players[3].life = 16;
+        assert_eq!(margins(&state), 20);
+    }
+
+    /// The blocks `seat` makes of the `attacks`, each with its target.
+    fn blocks_of(
+        state: &mut GameState,
+        seat: PlayerId,
+        attacks: &[(ObjectId, AttackTarget)],
+    ) -> Vec<(ObjectId, ObjectId)> {
+        let defender = |target| match target {
+            AttackTarget::Player(player) => player,
+            AttackTarget::Planeswalker(_) | AttackTarget::Battle(_) => seat,
+        };
+        state.combat = Some(CombatState {
+            attackers: attacks
+                .iter()
+                .map(|&(id, target)| AttackerInfo::new(id, target, defender(target)))
+                .collect(),
+            ..Default::default()
+        });
+        let own: Vec<ObjectId> = attacks
+            .iter()
+            .filter(|(_, target)| defender(*target) == seat)
+            .map(|&(id, _)| id)
+            .collect();
+        choose_blockers(state, seat, &own)
+    }
+
+    /// CR 510.1b: creatures attacking the defender's planeswalker take none of
+    /// its life or poison, so they can't be why a block fails to save it.
+    #[test]
+    fn a_planeswalkers_attackers_are_no_loss_to_its_controller() {
+        let me = PlayerId(1);
+        let at_me = AttackTarget::Player(me);
+        let walker = |state: &mut GameState| {
+            let id = add_creature(state, me, "Walker", 0, 0, vec![]);
+            let walker = state.objects.get_mut(&id).unwrap();
+            walker.card_types.core_types = vec![CoreType::Planeswalker];
+            (walker.power, walker.toughness, walker.loyalty) = (None, None, Some(4));
+            AttackTarget::Planeswalker(id)
+        };
+
+        // At 4 life the 3/3 is traded for the one that attacks the player,
+        // though the double striker beside it would deal 4 too.
+        let mut state = setup();
+        state.players[1].life = 4;
+        let at_walker = walker(&mut state);
+        let giant = add_creature(&mut state, PlayerId(0), "Giant", 3, 3, vec![]);
+        let hobgoblin = add_creature(
+            &mut state,
+            PlayerId(0),
+            "Hobgoblin",
+            2,
+            2,
+            vec![Keyword::DoubleStrike],
+        );
+        let mine = add_creature(&mut state, me, "Giant", 3, 3, vec![]);
+        assert_eq!(
+            blocks_of(&mut state, me, &[(giant, at_me), (hobgoblin, at_walker)]),
+            vec![(mine, giant)]
+        );
+
+        // At nine poison only blocking the infect creature saves the player,
+        // whatever attacks the planeswalker.
+        let mut state = setup();
+        state.format_config.poison_counter_threshold = Some(10);
+        (state.players[1].life, state.players[1].poison_counters) = (12, 9);
+        let at_walker = walker(&mut state);
+        let elf = add_creature(&mut state, PlayerId(0), "Elf", 1, 1, vec![Keyword::Infect]);
+        let mut attacks = vec![(elf, at_me)];
+        for (power, target) in [(5, at_me), (6, at_walker), (6, at_walker)] {
+            let beast = add_creature(&mut state, PlayerId(0), "Beast", power, power, vec![]);
+            attacks.push((beast, target));
+        }
+        let mine = add_creature(&mut state, me, "Bears", 2, 2, vec![]);
+        assert_eq!(blocks_of(&mut state, me, &attacks), vec![(mine, elf)]);
+
+        // At 5 life one chump saves the player: the attack isn't hopeless for
+        // the 12 damage its planeswalker takes.
+        let mut state = setup();
+        state.players[1].life = 5;
+        let at_walker = walker(&mut state);
+        let mut attacks = Vec::new();
+        for (power, target) in [(5, at_me), (6, at_walker), (6, at_walker)] {
+            let beast = add_creature(&mut state, PlayerId(0), "Beast", power, power, vec![]);
+            attacks.push((beast, target));
+        }
+        let mine = add_creature(&mut state, me, "Token", 1, 1, vec![]);
+        assert_eq!(
+            blocks_of(&mut state, me, &attacks),
+            vec![(mine, attacks[0].0)]
+        );
+    }
+
+    /// CR 805.10d + CR 810.9: a team at 20 life attacked by six 2/2s on each
+    /// side loses to them together, though neither seat takes 20. Each of the
+    /// two seats has two creatures to chump with, and the team needs three
+    /// blocks.
+    #[test]
+    fn teammates_each_block_their_part_of_a_lethal_attack() {
+        use engine::types::format::FormatConfig;
+
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let (first, second) = (PlayerId(2), PlayerId(3));
+        (state.players[2].life, state.players[3].life) = (10, 10);
+        let mut attacks = Vec::new();
+        for seat in [first, second] {
+            for _ in 0..6 {
+                let bear = add_creature(&mut state, PlayerId(0), "Bears", 2, 2, vec![]);
+                attacks.push((bear, AttackTarget::Player(seat)));
+            }
+            for _ in 0..2 {
+                add_creature(&mut state, seat, "Wall", 0, 1, vec![]);
+            }
+        }
+        for seat in [first, second] {
+            assert_eq!(blocks_of(&mut state, seat, &attacks).len(), 2, "{seat:?}");
+        }
+        // The first seat can't stop 8 of the 12 it is dealt. Of the 12 life that
+        // leaves, the second may lose the part 12 is of the 16 still open.
+        let left = |state: &GameState| LossMargins::of(state, second).life;
+        assert_eq!(left(&state), 9);
+
+        // The first seat has declared its two blocks: 8 of the 20 are gone.
+        let walls: Vec<ObjectId> = controlled_creatures(&state, first).collect();
+        let combat = state.combat.as_mut().unwrap();
+        combat.blockers_declared_by.push(first);
+        for (wall, (bear, _)) in walls.into_iter().zip(&attacks) {
+            combat.blocker_assignments.insert(*bear, vec![wall]);
+        }
+        assert_eq!(left(&state), 12);
+
+        // A teammate with nothing to block with can't stop its part.
+        state.combat.as_mut().unwrap().blockers_declared_by.clear();
+        state.combat.as_mut().unwrap().blocker_assignments.clear();
+        let walls: Vec<ObjectId> = controlled_creatures(&state, first).collect();
+        for wall in walls {
+            state.objects.get_mut(&wall).unwrap().tapped = true;
+        }
+        assert_eq!(left(&state), 8);
+    }
+
+    /// CR 509.1b: what a teammate's creatures can't block is lost to the team, so
+    /// a seat whose teammate can't stop its part blocks for more than its own.
+    #[test]
+    fn a_seat_makes_up_for_what_its_teammate_cannot_block() {
+        use engine::types::format::FormatConfig;
+
+        let (me, teammate) = (PlayerId(2), PlayerId(3));
+        // Six 1/1s at each of the two, the teammate's with `evasion`, and a team
+        // at `life`. The teammate has `walls` creatures on the ground.
+        let position = |life: i32, evasion: &[Keyword], walls: usize| {
+            let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+            (state.players[2].life, state.players[3].life) = (life / 2, life - life / 2);
+            let mut attacks = Vec::new();
+            for (seat, keywords) in [(me, vec![]), (teammate, evasion.to_vec())] {
+                for _ in 0..6 {
+                    let id = add_creature(&mut state, PlayerId(0), "Hawk", 1, 1, keywords.clone());
+                    attacks.push((id, AttackTarget::Player(seat)));
+                }
+            }
+            for _ in 0..3 {
+                add_creature(&mut state, me, "Goat", 0, 1, vec![]);
+            }
+            for _ in 0..walls {
+                add_creature(&mut state, teammate, "Wall", 0, 4, vec![]);
+            }
+            (state, attacks)
+        };
+
+        // Six flying damage is certain, so of 10 life the other six attackers may
+        // take 3 at most, not half of it.
+        let (mut state, attacks) = position(10, &[Keyword::Flying], 1);
+        assert_eq!(blocks_of(&mut state, me, &attacks).len(), 3);
+        assert_eq!(LossMargins::of(&state, me).life, 4);
+
+        // Of 20 life: one wall blocks one attacker, not all six, so 5 are certain
+        // and 6 of the 7 damage still open is this seat's.
+        let (mut state, attacks) = position(20, &[], 1);
+        blocks_of(&mut state, me, &attacks);
+        assert_eq!(LossMargins::of(&state, me).life, 15 * 6 / 7);
+
+        // CR 702.111b: it takes two to block a creature with menace.
+        for (walls, left) in [(1, 14), (2, 15 * 6 / 7), (3, 15 * 6 / 7)] {
+            let (mut state, attacks) = position(20, &[Keyword::Menace], walls);
+            blocks_of(&mut state, me, &attacks);
+            assert_eq!(LossMargins::of(&state, me).life, left, "{walls} walls");
+        }
+
+        // CR 702.19b: of a 9/9 trampler's damage a 0/4 stops 4. With a 0/7 already
+        // in front of it only 2 are left to stop.
+        let (mut state, mut attacks) = position(20, &[], 1);
+        attacks.truncate(6);
+        let trampler = add_creature(
+            &mut state,
+            PlayerId(0),
+            "Wurm",
+            9,
+            9,
+            vec![Keyword::Trample],
+        );
+        attacks.push((trampler, AttackTarget::Player(teammate)));
+        blocks_of(&mut state, me, &attacks);
+        assert_eq!(LossMargins::of(&state, me).life, 15 * 6 / 10);
+        let mine = add_creature(&mut state, me, "Treefolk", 0, 7, vec![]);
+        let combat = state.combat.as_mut().unwrap();
+        combat.blocker_assignments.insert(trampler, vec![mine]);
+        assert_eq!(LossMargins::of(&state, me).life, 20 * 6 / 8);
+    }
+
+    /// CR 702.4b + CR 702.19b: a blocker that the first strike leaves alive
+    /// soaks its toughness from both strikes of a double striker with trample.
+    /// With its damage prevented (CR 702.16e), a 0/3 lets 2 of the 8 through,
+    /// so at 4 life the block is not hopeless.
+    #[test]
+    fn a_double_striking_trampler_is_soaked_twice() {
+        let mut state = setup();
+        state.players[1].life = 4;
+        let trampler = add_creature(
+            &mut state,
+            PlayerId(0),
+            "Trampler",
+            4,
+            4,
+            vec![Keyword::Trample, Keyword::DoubleStrike],
+        );
+        let wall = add_creature(&mut state, PlayerId(1), "Wall", 0, 3, vec![]);
+        assert!(!block_is_futile(&state, PlayerId(1), &[trampler], &[wall]));
+        state.players[1].life = 1;
+        assert!(block_is_futile(&state, PlayerId(1), &[trampler], &[wall]));
+    }
+
+    /// CR 702.90b: infect takes no life, so a 2/2 with infect threatens neither
+    /// a player at 4 life nor one with no poison: no creature is thrown away on
+    /// it. The same 2/2 without infect is two attacks from winning.
+    #[test]
+    fn infect_is_no_threat_to_a_life_total() {
+        assert_eq!(
+            unblocked_after_blocks(4, 0, &[(2, 2, &[Keyword::Infect])], (1, 1)),
+            vec![0]
+        );
+        assert_eq!(
+            unblocked_after_blocks(4, 0, &[(2, 2, &[])], (1, 1)),
+            Vec::<usize>::new()
+        );
+    }
+
+    /// CR 702.4b + CR 903.10a: a 5-power commander with double strike deals 10,
+    /// the last of the commander damage a player with 11 on them can take.
+    #[test]
+    fn a_double_striking_commander_is_blocked_at_its_whole_damage() {
+        use engine::types::format::FormatConfig;
+        use engine::types::game_state::CommanderDamageEntry;
+
+        let mut state = setup();
+        state.format_config = FormatConfig::commander();
+        state.players[1].life = 40;
+        let commander = add_creature(
+            &mut state,
+            PlayerId(0),
+            "Cmd",
+            5,
+            5,
+            vec![Keyword::DoubleStrike],
+        );
+        state.objects.get_mut(&commander).unwrap().is_commander = true;
+        state.commander_damage.push(CommanderDamageEntry {
+            player: PlayerId(1),
+            commander,
+            damage: 11,
+        });
+        let chump = add_creature(&mut state, PlayerId(1), "Token", 1, 1, vec![]);
+        assert_eq!(
+            choose_blockers(&state, PlayerId(1), &[commander]),
+            vec![(chump, commander)]
         );
     }
 
