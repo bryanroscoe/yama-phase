@@ -97,12 +97,11 @@ pub(crate) fn plan_attack_tax(
             damage_at_stake,
             taxed_count: per_creature.len(),
             total_declared: kept.len(),
+            available_mana: count_mana_sources_beside(state, player, &kept),
         };
-        // The judgement is cheap; the affordability probe clones the state to
-        // simulate auto-tapping, so it only runs for a strike worth paying for.
-        if is_worth_paying(state, player, features, &quote)
-            && attack_tax_is_affordable(state, &kept)
-        {
+        // The affordability probe clones the state to simulate auto-tapping, so it
+        // only runs for a strike worth paying for.
+        if is_worth_paying(features, &quote) && attack_tax_is_affordable(state, &kept) {
             return (kept, CombatTaxPosture::Accept);
         }
 
@@ -143,10 +142,9 @@ pub(crate) fn plan_block_tax(
         damage_at_stake,
         taxed_count: per_creature.len(),
         total_declared: assignments.len(),
+        available_mana: count_untapped_mana_sources(state, player),
     };
-    if is_worth_paying(state, player, features, &quote)
-        && block_tax_is_affordable(state, player, assignments)
-    {
+    if is_worth_paying(features, &quote) && block_tax_is_affordable(state, player, assignments) {
         return CombatTaxPosture::Accept;
     }
     CombatTaxPosture::Refuse
@@ -226,6 +224,8 @@ struct TaxQuote<'a> {
     taxed_count: usize,
     /// Size of the whole declaration the quote was priced against.
     total_declared: usize,
+    /// How many mana sources the seat can still use when it pays.
+    available_mana: u32,
 }
 
 /// Does paying this quote beat letting its creatures drop out of combat?
@@ -234,12 +234,7 @@ struct TaxQuote<'a> {
 /// deck archetype), minus a penalty for tapping out of interaction, plus
 /// bonuses for keeping a declaration from collapsing and for keeping blockers.
 /// Declining earns the opposite of the damage bias.
-fn is_worth_paying(
-    state: &GameState,
-    player: PlayerId,
-    features: &DeckFeatures,
-    quote: &TaxQuote<'_>,
-) -> bool {
+fn is_worth_paying(features: &DeckFeatures, quote: &TaxQuote<'_>) -> bool {
     let tax_mana_value = quote.total_cost.mana_value();
     let expected_damage = quote.damage_at_stake;
     let tax = tax_mana_value as i32;
@@ -253,7 +248,7 @@ fn is_worth_paying(
         0.0
     };
 
-    let available = count_untapped_mana_sources(state, player);
+    let available = quote.available_mana;
     let tap_out_penalty = if available > 0 && available.saturating_sub(tax_mana_value) == 0 {
         TAP_OUT_PENALTY
     } else {
@@ -295,6 +290,40 @@ fn count_untapped_mana_sources(state: &GameState, player: PlayerId) -> u32 {
         .len() as u32
 }
 
+/// [`count_untapped_mana_sources`] once `attacks` are declared.
+///
+/// CR 508.1f + CR 508.1i: the attackers tap before mana is made for their tax, so
+/// one that taps for mana can't pay for its own attack. CR 702.20b: vigilance
+/// keeps an attacker untapped.
+fn count_mana_sources_beside(
+    state: &GameState,
+    player: PlayerId,
+    attacks: &[(ObjectId, AttackTarget)],
+) -> u32 {
+    let sources: HashSet<ObjectId> = activatable_mana_source_selections(state, player)
+        .into_iter()
+        .map(|selection| selection.source.object_id)
+        .collect();
+    let tapping: Vec<ObjectId> = attacks
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            let attacker = state.objects.get(id);
+            attacker.is_some_and(|attacker| !attacker.has_keyword(&Keyword::Vigilance))
+        })
+        .collect();
+    if !tapping.iter().any(|id| sources.contains(id)) {
+        return sources.len() as u32;
+    }
+    let mut declared = state.clone();
+    for id in tapping {
+        if let Some(attacker) = declared.objects.get_mut(&id) {
+            attacker.tapped = true;
+        }
+    }
+    count_untapped_mana_sources(&declared, player)
+}
+
 /// Deck archetype weighting: aggro decks push harder on paying the attack tax (so
 /// their attack doesn't collapse); control decks conserve mana for interaction.
 fn archetype_multiplier(features: &DeckFeatures, context: CombatTaxContext) -> f64 {
@@ -314,7 +343,7 @@ fn archetype_multiplier(features: &DeckFeatures, context: CombatTaxContext) -> f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::game::scenario::{GameScenario, P0};
+    use engine::game::scenario::{GameScenario, P0, P1};
     use engine::types::mana::ManaColor;
 
     fn features_with(aggro: f32, control: f32) -> DeckFeatures {
@@ -419,6 +448,27 @@ mod tests {
         assert_one_mana_attack_is_worth_paying(runner.state());
     }
 
+    /// CR 508.1f + CR 508.1i: an attacker is tapped by the time its tax is paid,
+    /// so its own mana is no reserve. One that can be sacrificed for mana still
+    /// is, and so is one with vigilance (CR 702.20b).
+    #[test]
+    fn an_attackers_own_tap_ability_is_no_mana_beside_its_attack() {
+        let beside = |oracle: &str| {
+            let mut scenario = GameScenario::new();
+            scenario.add_basic_land(P0, ManaColor::Green);
+            let attacker = scenario
+                .add_creature_from_oracle(P0, "Mana Creature", 1, 1, oracle)
+                .id();
+            let state = scenario.build().state().clone();
+            assert_eq!(count_untapped_mana_sources(&state, P0), 2, "{oracle}");
+            assert_eq!(count_mana_sources_beside(&state, P0, &[]), 2, "{oracle}");
+            count_mana_sources_beside(&state, P0, &[(attacker, AttackTarget::Player(P1))])
+        };
+        assert_eq!(beside("{T}: Add {G}."), 1);
+        assert_eq!(beside("Vigilance\n{T}: Add {G}."), 2);
+        assert_eq!(beside("Sacrifice this creature: Add {G}."), 2);
+    }
+
     fn assert_one_mana_attack_is_worth_paying(state: &GameState) {
         let cost = ManaCost::generic(1);
         let quote = TaxQuote {
@@ -427,9 +477,10 @@ mod tests {
             damage_at_stake: 1,
             taxed_count: 1,
             total_declared: 1,
+            available_mana: count_untapped_mana_sources(state, P0),
         };
         assert!(
-            is_worth_paying(state, P0, &DeckFeatures::default(), &quote),
+            is_worth_paying(&DeckFeatures::default(), &quote),
             "paying one mana leaves another source available, so no tap-out penalty applies"
         );
     }
