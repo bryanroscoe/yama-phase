@@ -31357,8 +31357,10 @@ fn resolve_mana_entry_counter_count(
     source_id: ObjectId,
     spell_id: ObjectId,
 ) -> u32 {
-    let resolved =
-        u32::try_from(resolve_quantity(state, count, caster, source_id)).unwrap_or_default();
+    let resolved = u32::try_from(super::quantity::resolve_quantity_with_spell(
+        state, count, caster, source_id, spell_id, caster,
+    ))
+    .unwrap_or_default();
     let cast_origin = spell_cast_origin(state, spell_id).or_else(|| {
         state
             .objects
@@ -31538,8 +31540,17 @@ fn apply_mana_spell_grants(
                 continue;
             }
             let timestamp = state.next_timestamp() as u32;
-            let resolved =
+            let mut resolved =
                 super::ability_utils::build_resolved_from_def(ability, unit.source_id, caster);
+            // CR 608.2c + CR 603.3: "it" and "that spell" in the trigger's effect
+            // are the spell this mana was spent on, which may be gone by the time
+            // the trigger resolves.
+            if let Some(spell) = state.objects.get(&spell_id) {
+                resolved.set_effect_context_object_recursive(CostPaidObjectSnapshot::capture(
+                    spell,
+                    spell.snapshot_public_characteristics(),
+                ));
+            }
             super::triggers::defer_pending_trigger(
                 state,
                 super::triggers::PendingTrigger {
@@ -39318,7 +39329,7 @@ fn quantity_ref_reads_target_object(qty: &QuantityRef, read: TargetRead) -> bool
         | QuantityRef::LifeTotal { player }
         | QuantityRef::StartingLifeTotal { player }
         | QuantityRef::StartingDeckSize { player }
-        | QuantityRef::CommanderCastFromCommandZoneCount { player }
+        | QuantityRef::CommanderCastFromCommandZoneCount { player, .. }
         | QuantityRef::GraveyardSize { player }
         | QuantityRef::LifeLost { player, .. }
         | QuantityRef::PartySize { player }

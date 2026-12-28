@@ -4609,6 +4609,7 @@ mod tests {
                 count: QuantityExpr::Ref {
                     qty: QuantityRef::CommanderCastFromCommandZoneCount {
                         player: crate::types::ability::PlayerScope::Controller,
+                        commander: crate::types::ability::CountedCommander::ThatSpell,
                     },
                 },
             }] if properties == &[FilterProp::IsCommander]
@@ -4793,7 +4794,7 @@ mod tests {
     /// CR 106.6 + CR 603.3 + CR 903.8: Study Hall's "When you spend this mana to
     /// cast your commander, scry X, where X is the number of times it's been
     /// cast from the command zone this game" is a commander-spell spend trigger
-    /// whose scry counts the command-zone casts.
+    /// whose scry counts that commander's command-zone casts (CR 702.124d).
     #[test]
     fn parses_study_hall_commander_scry_spend_trigger() {
         let grant = parse_mana_spend_trigger(
@@ -4815,6 +4816,7 @@ mod tests {
             QuantityExpr::Ref {
                 qty: QuantityRef::CommanderCastFromCommandZoneCount {
                     player: crate::types::ability::PlayerScope::Controller,
+                    commander: crate::types::ability::CountedCommander::ThatSpell,
                 },
             }
         );

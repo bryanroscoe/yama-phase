@@ -10971,6 +10971,14 @@ fn spell_object_matches_property(
                 .get(&spell_id)
                 .is_some_and(|obj| !obj.kickers_paid.is_empty())
         }),
+        // CR 903.3d: "If an effect refers to casting a commander, it refers to a
+        // spell that is a commander" (Myth Unbound's "Your commander costs {1}
+        // less to cast ..."). The spell itself answers; a cast record doesn't say.
+        FilterProp::IsCommander => context.is_some_and(|ctx| {
+            ctx.spell_object_id
+                .and_then(|id| ctx.state.objects.get(&id))
+                .is_some_and(|spell| spell.is_commander)
+        }),
         // CR 109.5 + CR 400.3: The spell's owner identifies whose hand it
         // came from, relative to the controller of the static ability's source.
         FilterProp::Owned { controller } => context.is_some_and(|ctx| {
@@ -11272,10 +11280,10 @@ fn spell_record_matches_property(record: &SpellCastRecord, prop: &FilterProp) ->
         | FilterProp::SameNameAsParentTarget
         | FilterProp::SameNameAsExiledBySource
         | FilterProp::NameMatchesAnyPermanent { .. }
-        // CR 903.3d: An effect about casting a commander refers to a spell that is
-        // a commander, but the spell-cast record path is not currently plumbed with
-        // commander identity — fail closed until a "cast a commander" use-case
-        // requires it (CR 903.8 commander-tax tracking lives elsewhere).
+        // CR 903.3d: an effect about casting a commander refers to a spell that is
+        // a commander, which a spell-cast record doesn't say. A live cast is
+        // answered from its spell in `spell_object_matches_property`; history
+        // fails closed until a card counts past commander casts by filter.
         | FilterProp::IsCommander
         // CR 205.3m: same fail-closed reason as `IsCommander` above — the
         // spell-cast record path carries no commander identity.
@@ -26609,7 +26617,8 @@ mod tests {
     }
 
     // Shape-only, nearest printed card: Savvy Trader. Exercise the ownership
-    // leg of "your commander"; the separate IsCommander leg is unchanged.
+    // leg of "your commander"; `spell_object_filter_reads_whether_the_spell_is_a_commander`
+    // has the IsCommander leg.
     #[test]
     fn spell_object_filter_reads_the_commander_ownership_leg_only_with_context() {
         let mut state = setup();
@@ -26657,6 +26666,50 @@ mod tests {
                     &[],
                 ));
             }
+        }
+    }
+
+    /// CR 903.3d: "casting a commander" means a spell that is a commander. A
+    /// filter read without the game can't tell and admits neither spell.
+    #[test]
+    fn spell_object_filter_reads_whether_the_spell_is_a_commander() {
+        let mut state = setup();
+        let you = PlayerId(0);
+        let source = add_creature(&mut state, you, "Myth Unbound");
+        let filter =
+            TargetFilter::Typed(TypedFilter::creature().properties(vec![FilterProp::IsCommander]));
+        for is_commander in [true, false] {
+            let id = create_object(
+                &mut state,
+                CardId(306),
+                you,
+                "Isamaru, Hound of Konda".to_owned(),
+                Zone::Command,
+            );
+            let spell = state.objects.get_mut(&id).unwrap();
+            spell.card_types.core_types.push(CoreType::Creature);
+            spell.is_commander = is_commander;
+            let spell = &state.objects[&id];
+            assert_eq!(
+                spell_object_matches_filter_from_state(
+                    &state,
+                    spell,
+                    Zone::Command,
+                    you,
+                    &filter,
+                    source,
+                    &[],
+                ),
+                is_commander
+            );
+            assert!(!spell_object_matches_filter_from(
+                spell,
+                Zone::Command,
+                you,
+                &filter,
+                you,
+                &[],
+            ));
         }
     }
 

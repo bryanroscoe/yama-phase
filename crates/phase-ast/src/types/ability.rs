@@ -14700,6 +14700,28 @@ pub enum SubtypeExclusion {
     CreatureTypes,
 }
 
+/// CR 903.8 + CR 702.124d: Which of a player's commanders a count of casts from
+/// the command zone adds up. Two commanders "function independently", each with
+/// its own count, so the readings differ in a partner deck.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CountedCommander {
+    /// "you've cast your commander", "they've cast a commander": every commander
+    /// the player owns, added together (CR 702.124e: either one is "your
+    /// commander").
+    #[default]
+    EveryOwned,
+    /// "it's been cast": the one commander the sentence names, which is the
+    /// spell whose cost is being worked out (Myth Unbound) or that the mana was
+    /// spent on (Opal Palace, Study Hall).
+    ThatSpell,
+}
+
+impl CountedCommander {
+    fn is_every_owned(&self) -> bool {
+        matches!(self, Self::EveryOwned)
+    }
+}
+
 /// CR 601.2h: Which cast object (or, CR 602.2b, which activation) a mana-spent
 /// quantity reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -16057,14 +16079,17 @@ pub enum QuantityRef {
     /// command zone this game. Used by commander storm effects such as "copy it
     /// for each time you've cast your commander from the command zone this
     /// game" (`Controller`) and by "for each time they've cast a commander from
-    /// the command zone this game" (Commander's Insight, `Target`). The count
-    /// sums every commander the player owns (CR 903.3 allows two with partner).
+    /// the command zone this game" (Commander's Insight, `Target`). `commander`
+    /// says which of the player's commanders count: both partners (CR 702.124a),
+    /// or only the one the sentence is about ("it's been cast").
     CommanderCastFromCommandZoneCount {
         #[serde(
             default = "player_scope_controller",
             skip_serializing_if = "is_player_scope_controller"
         )]
         player: PlayerScope,
+        #[serde(default, skip_serializing_if = "CountedCommander::is_every_owned")]
+        commander: CountedCommander,
     },
     /// CR 202.3 + CR 903.3d (zone-qualified) / CR 903.3e (possessive
     /// all-zone): mana value of a commander the owner owns. Ownership, not
@@ -16210,7 +16235,7 @@ impl QuantityRef {
             | QuantityRef::CardsDiscardedThisTurn { player }
             | QuantityRef::TokensCreatedThisTurn { player, .. }
             | QuantityRef::PlayerActionsThisTurn { player, .. }
-            | QuantityRef::CommanderCastFromCommandZoneCount { player } => Some(player),
+            | QuantityRef::CommanderCastFromCommandZoneCount { player, .. } => Some(player),
             QuantityRef::LifeAboveStarting
             | QuantityRef::TriggeringDiscoverValue
             | QuantityRef::TriggeringScryLookCount
@@ -16488,7 +16513,7 @@ impl QuantityRef {
             | QuantityRef::CardsDiscardedThisTurn { player }
             | QuantityRef::TokensCreatedThisTurn { player, .. }
             | QuantityRef::PlayerActionsThisTurn { player, .. }
-            | QuantityRef::CommanderCastFromCommandZoneCount { player } => Some(player),
+            | QuantityRef::CommanderCastFromCommandZoneCount { player, .. } => Some(player),
             QuantityRef::LifeAboveStarting
             | QuantityRef::TriggeringDiscoverValue
             | QuantityRef::TriggeringScryLookCount
@@ -17424,7 +17449,8 @@ pub fn quantity_ref_object_scope_read(qty: &QuantityRef) -> ObjectScopeRead {
         QuantityRef::NameStickerLetterCount { stickers: NameStickerSet::ThatSticker, letters: _ } => ObjectScopeRead::Unscoped,
         // Object reads on their own axis: an own target slot
         // (`quantity_ref_target_slot_spec`), `CastManaObjectScope`, the
-        // `resolve_quantity` source, an exile index, leaving-object LKI, a commander.
+        // `resolve_quantity` source, an exile index, leaving-object LKI, a commander
+        // (`CountedCommander::ThatSpell` reads its cast record, not the object).
         QuantityRef::TargetObjectManaValue { .. }
         | QuantityRef::ManaSpentToCast { .. }
         | QuantityRef::SelfManaValue
@@ -31172,7 +31198,7 @@ fn quantity_ref_recipient_read_with(
         | QuantityRef::StartingLifeTotal { player }
         | QuantityRef::StartingDeckSize { player }
         | QuantityRef::LifeLost { player, .. }
-        | QuantityRef::CommanderCastFromCommandZoneCount { player }
+        | QuantityRef::CommanderCastFromCommandZoneCount { player, .. }
         | QuantityRef::PartySize { player }
         | QuantityRef::Speed { player }
         | QuantityRef::LifeGainedThisTurn { player }

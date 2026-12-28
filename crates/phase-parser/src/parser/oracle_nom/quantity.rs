@@ -45,10 +45,10 @@ use crate::types::ability::TurnWindow;
 use crate::types::ability::{
     AggregateFunction, AttachmentReferent, BlockPairDirection, CardTypeSetSource,
     CastManaObjectScope, CastManaSpentMetric, CombatRelation, CombatRelationSubject, Comparator,
-    ControllerRef, CountBinding, CountScope, DamageChannel, DamageKindFilter, DevotionColors,
-    FilterProp, LetterQuery, NameStickerSet, ObjectProperty, ObjectScope, PlayerFilter,
-    PlayerRelation, PlayerScope, PropertyAggregate, PtStat, QuantityExpr, QuantityRef,
-    RoundingMode, SharedQuality, SubtypeExclusion, TargetFilter, ThisWayCause,
+    ControllerRef, CountBinding, CountScope, CountedCommander, DamageChannel, DamageKindFilter,
+    DevotionColors, FilterProp, LetterQuery, NameStickerSet, ObjectProperty, ObjectScope,
+    PlayerFilter, PlayerRelation, PlayerScope, PropertyAggregate, PtStat, QuantityExpr,
+    QuantityRef, RoundingMode, SharedQuality, SubtypeExclusion, TargetFilter, ThisWayCause,
     TrackedAnaphorSource, TurnJournalKind, TypeFilter, TypedFilter, ZoneRef,
 };
 use crate::types::card_type::SubtypeSet;
@@ -8477,17 +8477,15 @@ fn parse_for_each_commander_cast_count(input: &str) -> OracleResult<'_, Quantity
 ///   third-person anaphor convention shared with "life they lost this turn"
 ///   (Commander's Insight: "Target player draws X cards plus an additional card
 ///   for each time they've cast a commander …"); a per-player loop rebinds it;
-/// - "it's been cast" → the commander itself (Study Hall, Myth Unbound, Opal
-///   Palace), read as its controller's command-zone casts. The resolver sums
-///   every commander the player owns, so this is exact for a single commander
-///   and counts both partners' casts in a partner deck.
+/// - "it's been cast" → that one commander (Study Hall, Myth Unbound, Opal
+///   Palace), not its partner, whose casts CR 702.124d says to ignore.
 pub(crate) fn parse_commander_cast_count_times(input: &str) -> OracleResult<'_, QuantityRef> {
     let (rest, _) = tag("time").parse(input)?;
     let (rest, _) = opt(tag("s")).parse(rest)?;
     let (rest, _) = tag(" ").parse(rest)?;
-    let (rest, player) = alt((
+    let (rest, (player, commander)) = alt((
         value(
-            PlayerScope::Controller,
+            (PlayerScope::Controller, CountedCommander::EveryOwned),
             (
                 alt((tag("you've"), tag("youve"))),
                 tag(" cast "),
@@ -8496,7 +8494,7 @@ pub(crate) fn parse_commander_cast_count_times(input: &str) -> OracleResult<'_, 
             ),
         ),
         value(
-            PlayerScope::Target,
+            (PlayerScope::Target, CountedCommander::EveryOwned),
             (
                 alt((tag("they've"), tag("theyve"))),
                 tag(" cast "),
@@ -8505,7 +8503,7 @@ pub(crate) fn parse_commander_cast_count_times(input: &str) -> OracleResult<'_, 
             ),
         ),
         value(
-            PlayerScope::Controller,
+            (PlayerScope::Controller, CountedCommander::ThatSpell),
             (alt((tag("it's been"), tag("it has been"))), tag(" cast")),
         ),
     ))
@@ -8513,7 +8511,7 @@ pub(crate) fn parse_commander_cast_count_times(input: &str) -> OracleResult<'_, 
     let (rest, _) = tag(" from the command zone this game").parse(rest)?;
     Ok((
         rest,
-        QuantityRef::CommanderCastFromCommandZoneCount { player },
+        QuantityRef::CommanderCastFromCommandZoneCount { player, commander },
     ))
 }
 
@@ -16463,6 +16461,7 @@ mod tests {
         );
     }
 
+    /// CR 702.124d + CR 903.8: "it" is one commander, whose own casts count.
     #[test]
     fn test_parse_number_of_times_it_was_cast_from_the_command_zone() {
         for text in [
@@ -16474,6 +16473,7 @@ mod tests {
                 q,
                 QuantityRef::CommanderCastFromCommandZoneCount {
                     player: PlayerScope::Controller,
+                    commander: CountedCommander::ThatSpell,
                 },
                 "{text}"
             );
@@ -16491,6 +16491,7 @@ mod tests {
             q,
             QuantityRef::CommanderCastFromCommandZoneCount {
                 player: PlayerScope::Controller,
+                commander: CountedCommander::EveryOwned,
             }
         );
         assert_eq!(rest, "");
@@ -16503,6 +16504,7 @@ mod tests {
             q,
             QuantityRef::CommanderCastFromCommandZoneCount {
                 player: PlayerScope::Controller,
+                commander: CountedCommander::EveryOwned,
             }
         );
         assert_eq!(rest, "");
@@ -16520,6 +16522,7 @@ mod tests {
                 q,
                 QuantityRef::CommanderCastFromCommandZoneCount {
                     player: PlayerScope::Controller,
+                    commander: CountedCommander::EveryOwned,
                 },
                 "{text}"
             );
@@ -18450,9 +18453,10 @@ mod tests {
         ));
     }
 
-    /// CR 903.8: the subject axis of the command-zone cast count — "you've"
-    /// (controller), "they've" (the clause's target player) and "it's been"
-    /// (the commander itself, read as its controller's casts).
+    /// CR 903.8 + CR 702.124d: the subject axis of the command-zone cast count:
+    /// "you've" (all of the controller's commanders), "they've" (the clause's
+    /// target player's) and "it's been" (that one commander, whose partner's
+    /// casts are ignored).
     #[test]
     fn commander_cast_count_subject_axis() {
         use crate::parser::oracle_quantity::parse_for_each_clause;
@@ -18464,6 +18468,7 @@ mod tests {
                 "",
                 QuantityRef::CommanderCastFromCommandZoneCount {
                     player: PlayerScope::Controller,
+                    commander: CountedCommander::ThatSpell,
                 }
             ))
         );
@@ -18471,12 +18476,14 @@ mod tests {
             parse_for_each_clause("time they've cast a commander from the command zone this game"),
             Some(QuantityRef::CommanderCastFromCommandZoneCount {
                 player: PlayerScope::Target,
+                commander: CountedCommander::EveryOwned,
             })
         );
         assert_eq!(
             parse_for_each_clause("time it's been cast from the command zone this game"),
             Some(QuantityRef::CommanderCastFromCommandZoneCount {
                 player: PlayerScope::Controller,
+                commander: CountedCommander::ThatSpell,
             })
         );
     }
