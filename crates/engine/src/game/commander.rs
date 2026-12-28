@@ -28,13 +28,19 @@ pub fn record_commander_cast(state: &mut GameState, commander_id: ObjectId) {
 }
 
 /// CR 903.8: Count previous times `player` has cast their commander(s) from
-/// the command zone this game.
-pub fn commander_casts_from_command_zone(state: &GameState, player: PlayerId) -> u32 {
+/// the command zone this game: every commander they own added together, or, with
+/// `only`, that one of them.
+pub fn commander_casts_from_command_zone(
+    state: &GameState,
+    player: PlayerId,
+    only: Option<ObjectId>,
+) -> u32 {
     state
         .commander_cast_count
         .iter()
         .filter(|(commander_id, _)| {
-            cast_owner_for_command_zone_count(state, **commander_id) == Some(player)
+            only.is_none_or(|only| only == **commander_id)
+                && cast_owner_for_command_zone_count(state, **commander_id) == Some(player)
         })
         .map(|(_, count)| *count)
         .sum()
@@ -544,8 +550,20 @@ mod tests {
         record_commander_cast(&mut state, opponent_commander);
         record_commander_cast(&mut state, noncommander);
 
-        assert_eq!(commander_casts_from_command_zone(&state, PlayerId(0)), 3);
-        assert_eq!(commander_casts_from_command_zone(&state, PlayerId(1)), 1);
+        assert_eq!(
+            commander_casts_from_command_zone(&state, PlayerId(0), None),
+            3
+        );
+        // CR 702.124d: each partner's own count.
+        let one_of =
+            |player, commander| commander_casts_from_command_zone(&state, player, Some(commander));
+        assert_eq!(one_of(PlayerId(0), commander_a), 2);
+        assert_eq!(one_of(PlayerId(0), commander_b), 1);
+        assert_eq!(one_of(PlayerId(0), opponent_commander), 0);
+        assert_eq!(
+            commander_casts_from_command_zone(&state, PlayerId(1), None),
+            1
+        );
     }
 
     #[test]
@@ -567,7 +585,10 @@ mod tests {
         record_commander_cast(&mut state, sig_id);
 
         assert_eq!(commander_tax(&state, sig_id), 2);
-        assert_eq!(commander_casts_from_command_zone(&state, PlayerId(0)), 1);
+        assert_eq!(
+            commander_casts_from_command_zone(&state, PlayerId(0), None),
+            1
+        );
     }
 
     // --- Zone Return Eligibility Tests (CR 903.9a) ---
@@ -1384,7 +1405,7 @@ mod tests {
         // Commander tax should be 2 after first cast (for next cast)
         assert_eq!(commander_tax(&state, cmd_id), 2);
         assert_eq!(
-            commander_casts_from_command_zone(&state, PlayerId(0)),
+            commander_casts_from_command_zone(&state, PlayerId(0), None),
             1,
             "CR 903.8: cast-from-command-zone count must include committed casts"
         );
@@ -1454,7 +1475,10 @@ mod tests {
         handle_cast_spell(&mut state, PlayerId(0), cmd_id, card_id, &mut events)
             .expect("cast commander from command zone");
 
-        assert_eq!(commander_casts_from_command_zone(&state, PlayerId(0)), 1);
+        assert_eq!(
+            commander_casts_from_command_zone(&state, PlayerId(0), None),
+            1
+        );
         assert_eq!(state.objects[&cmd_id].zone, Zone::Stack);
 
         let mut events = Vec::new();
@@ -1462,7 +1486,7 @@ mod tests {
         assert_eq!(state.objects[&cmd_id].zone, Zone::Battlefield);
 
         assert_eq!(
-            commander_casts_from_command_zone(&state, PlayerId(0)),
+            commander_casts_from_command_zone(&state, PlayerId(0), None),
             1,
             "cast count must persist after commander resolves to the battlefield"
         );
@@ -1471,7 +1495,7 @@ mod tests {
         // being stamped on the object (deck rehydration / copy paths can clear it).
         state.objects.get_mut(&cmd_id).unwrap().is_commander = false;
         assert_eq!(
-            commander_casts_from_command_zone(&state, PlayerId(0)),
+            commander_casts_from_command_zone(&state, PlayerId(0), None),
             1,
             "cast count must not require is_commander on the recorded object id"
         );

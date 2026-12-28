@@ -8,14 +8,15 @@ use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{
     AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, AdditionalCostOrigin,
     AttachmentReferent, CardTypeSetSource, CastManaSpentMetric, ChosenAttribute, CoAttackerScope,
-    CommanderOwnership, Comparator, ControllerRef, CopyRetargetPermission, DamageAmountScope,
-    DamageAmountThreshold, DamageReceivedGrouping, DelayedAbilityOrigin, DelayedTriggerCondition,
-    DurationEvent, Effect, EffectOutcomeSignal, FilterProp, IndicatedActionLimit, ModalChoice,
-    NameStickerSet, ObjectScope, OriginConstraint, PlayerFilter, PlayerScope, QuantityExpr,
-    QuantityRef, RenownSubject, ResolvedAbility, SacrificeCost, StaticCondition, TargetFilter,
-    TargetRef, TributeOutcome, TriggerCondition, TriggerConditionAnchor, TriggerConstraint,
-    TriggerDefinition, TriggerDefinitionOccurrenceRef, TriggerDefinitionRef, TriggerEntry,
-    TriggerGrantProducerKey, TriggerLimitSpend, TypeFilter, TypedFilter,
+    CommanderOwnership, Comparator, ControllerRef, CopyRetargetPermission, CountedCommander,
+    DamageAmountScope, DamageAmountThreshold, DamageReceivedGrouping, DelayedAbilityOrigin,
+    DelayedTriggerCondition, DurationEvent, Effect, EffectOutcomeSignal, FilterProp,
+    IndicatedActionLimit, ModalChoice, NameStickerSet, ObjectScope, OriginConstraint, PlayerFilter,
+    PlayerScope, QuantityExpr, QuantityRef, RenownSubject, ResolvedAbility, SacrificeCost,
+    StaticCondition, TargetFilter, TargetRef, TributeOutcome, TriggerCondition,
+    TriggerConditionAnchor, TriggerConstraint, TriggerDefinition, TriggerDefinitionOccurrenceRef,
+    TriggerDefinitionRef, TriggerEntry, TriggerGrantProducerKey, TriggerLimitSpend, TypeFilter,
+    TypedFilter,
 };
 #[cfg(test)]
 use crate::types::ability::{EffectScope, TapStateChange};
@@ -20721,7 +20722,6 @@ fn quantity_ref_binding_diverges(qty: &QuantityRef, reader: BindingReader) -> bo
         | QuantityRef::LifeTotal { player }
         | QuantityRef::StartingLifeTotal { player }
         | QuantityRef::StartingDeckSize { player }
-        | QuantityRef::CommanderCastFromCommandZoneCount { player }
         | QuantityRef::GraveyardSize { player, .. }
         | QuantityRef::LifeLost { player, .. }
         | QuantityRef::LifeGainedThisTurn { player }
@@ -20733,6 +20733,11 @@ fn quantity_ref_binding_diverges(qty: &QuantityRef, reader: BindingReader) -> bo
         | QuantityRef::CardsDiscardedThisTurn { player }
         | QuantityRef::LoyaltyAbilitiesActivatedThisTurn { player } => {
             player_scope_unbound(player, reader)
+        }
+        // "It's been cast" names the spell the ability carries as it resolves.
+        QuantityRef::CommanderCastFromCommandZoneCount { player, commander } => {
+            player_scope_unbound(player, reader)
+                || matches!(commander, CountedCommander::ThatSpell)
         }
         QuantityRef::SacrificedThisTurn { player, filter }
         | QuantityRef::TokensCreatedThisTurn { player, filter }

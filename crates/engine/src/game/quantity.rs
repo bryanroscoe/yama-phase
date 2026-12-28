@@ -26,11 +26,11 @@ use crate::types::ability::{
     filter_recipient_read, quantity_ref_object_scope_read, AbilityCondition, AbilityCost,
     AbilityDefinition, AggregateFunction, BasicLandType, CardTypeSetSource, CastManaObjectScope,
     CastManaSpentMetric, CastPermissionConstraint, CastingPermission, CombatHistoryScope,
-    ContinuousModification, ControllerRef, CountScope, DamageChannel, Duration, Effect, FilterProp,
-    ModalSelectionCondition, ModalSelectionConstraint, NameStickerSet, ObjectProperty, ObjectScope,
-    ObjectScopeRead, ParsedCondition, PlayerFilter, PlayerScope, PossessionAxis, QuantityExpr,
-    QuantityRef, RecipientRead, RepeatContinuation, ResolvedAbility, RoundingMode,
-    SpellCastingOption, StaticCondition, StaticDefinition, SubtypeExclusion,
+    ContinuousModification, ControllerRef, CountScope, CountedCommander, DamageChannel, Duration,
+    Effect, FilterProp, ModalSelectionCondition, ModalSelectionConstraint, NameStickerSet,
+    ObjectProperty, ObjectScope, ObjectScopeRead, ParsedCondition, PlayerFilter, PlayerScope,
+    PossessionAxis, QuantityExpr, QuantityRef, RecipientRead, RepeatContinuation, ResolvedAbility,
+    RoundingMode, SpellCastingOption, StaticCondition, StaticDefinition, SubtypeExclusion,
     TargetDamageSourceBinding, TargetFilter, TargetRef, ThisWayCause, TrackedAnaphorSource,
     TriggerCondition, TriggerDefinition, TurnJournalKind, TurnWindow, TypeFilter, TypedFilter,
     ZoneRef,
@@ -7055,10 +7055,28 @@ fn resolve_ref(
             super::commander::commander_color_identity(state, controller).len(),
         ),
         // CR 903.8: command-zone casts of `player`'s commander(s) this game.
-        QuantityRef::CommanderCastFromCommandZoneCount { player: scope } => {
+        QuantityRef::CommanderCastFromCommandZoneCount {
+            player: scope,
+            commander,
+        } => {
+            let only = match commander {
+                CountedCommander::EveryOwned => None,
+                // The spell whose cost is being determined, or the one the mana
+                // that triggered this ability was spent on. With neither, "it"
+                // names nothing and has been cast no times.
+                CountedCommander::ThatSpell => {
+                    let bound = ctx.spell.or_else(|| {
+                        ability.and_then(|a| Some(a.effect_context_object.as_ref()?.object_id))
+                    });
+                    let Some(spell) = bound else {
+                        return 0;
+                    };
+                    Some(spell)
+                }
+            };
             resolve_per_player_scalar(state, scope, controller, ctx, targets, ability, |p| {
                 u32_to_i32_saturating(super::commander::commander_casts_from_command_zone(
-                    state, p.id,
+                    state, p.id, only,
                 ))
             })
         }
@@ -16284,13 +16302,32 @@ mod tests {
         record_commander_cast(&mut state, commander_b);
         record_commander_cast(&mut state, opponent_commander);
 
-        let expr = QuantityExpr::Ref {
+        let casts = |commander| QuantityExpr::Ref {
             qty: QuantityRef::CommanderCastFromCommandZoneCount {
                 player: PlayerScope::Controller,
+                commander,
             },
         };
-        assert_eq!(resolve_quantity(&state, &expr, PlayerId(0), ObjectId(0)), 3);
-        assert_eq!(resolve_quantity(&state, &expr, PlayerId(1), ObjectId(0)), 1);
+        let every = casts(CountedCommander::EveryOwned);
+        assert_eq!(
+            resolve_quantity(&state, &every, PlayerId(0), ObjectId(0)),
+            3
+        );
+        assert_eq!(
+            resolve_quantity(&state, &every, PlayerId(1), ObjectId(0)),
+            1
+        );
+
+        // CR 702.124d: "it's been cast" is the one commander's own count, and
+        // names nothing outside a cast.
+        let its = casts(CountedCommander::ThatSpell);
+        let count_for = |spell| {
+            resolve_quantity_with_spell(&state, &its, PlayerId(0), ObjectId(0), spell, PlayerId(0))
+        };
+        assert_eq!(count_for(commander_a), 2);
+        assert_eq!(count_for(commander_b), 1);
+        assert_eq!(count_for(opponent_commander), 0);
+        assert_eq!(resolve_quantity(&state, &its, PlayerId(0), ObjectId(0)), 0);
     }
 
     #[test]

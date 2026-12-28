@@ -23,11 +23,11 @@ use crate::types::ability::CastFromZoneDriver::DuringResolution;
 use crate::types::ability::{
     AbilityUseTally, ActivationRestriction, AttachSelection, AttachmentKind, AttachmentReferent,
     CardSelectionMode, CastCostModifier, CastManaObjectScope, CastManaSpentMetric, ChooseOneOfKind,
-    CommanderOwnership, CopyRecipient, CountBinding, CounterTransferMode, DefinitionOrigin,
-    DigRestOrder, DigRestRemainder, DigSource, ExcessRecipient, ForEachCategoryAction,
-    LibraryShuffleMode, ModalChoice, PerpetualModification, PileSource, PossessionAxis,
-    RepeatContinuation, RuntimeHandler, SeatDirection, TurnJournalKind, VoteTally, VoteVisibility,
-    VoterScope,
+    CommanderOwnership, CopyRecipient, CountBinding, CountedCommander, CounterTransferMode,
+    DefinitionOrigin, DigRestOrder, DigRestRemainder, DigSource, ExcessRecipient,
+    ForEachCategoryAction, LibraryShuffleMode, ModalChoice, PerpetualModification, PileSource,
+    PossessionAxis, RepeatContinuation, RuntimeHandler, SeatDirection, TurnJournalKind, VoteTally,
+    VoteVisibility, VoterScope,
 };
 use crate::types::card_type::{CoreType, SubtypeSet};
 use crate::types::mana::{CouldProduceMeasure, ManaCost, ManaCostShard};
@@ -16406,6 +16406,7 @@ fn effect_copy_it_for_each_commander_cast_sets_repeat_for() {
         Some(QuantityExpr::Ref {
             qty: QuantityRef::CommanderCastFromCommandZoneCount {
                 player: PlayerScope::Controller,
+                commander: CountedCommander::EveryOwned,
             }
         })
     ));
@@ -110156,6 +110157,7 @@ fn commanders_insight_plus_additional_for_each_commander_cast() {
                 QuantityExpr::Ref {
                     qty: QuantityRef::CommanderCastFromCommandZoneCount {
                         player: PlayerScope::Target,
+                        commander: CountedCommander::EveryOwned,
                     }
                 },
             ],
@@ -110164,7 +110166,8 @@ fn commanders_insight_plus_additional_for_each_commander_cast() {
 }
 
 /// CR 903.3 + CR 903.8 + CR 601.2f: "Your commander costs {1} less to cast for
-/// each time it's been cast from the command zone this game."
+/// each time it's been cast from the command zone this game." CR 702.124d: "it" is
+/// the commander being cast, so its partner's casts don't count.
 #[test]
 fn myth_unbound_commander_cost_reduction_per_command_zone_cast() {
     let parsed = parse_command_zone_cast_card(
@@ -110188,6 +110191,7 @@ fn myth_unbound_commander_cost_reduction_per_command_zone_cast() {
         dynamic_count,
         &Some(QuantityRef::CommanderCastFromCommandZoneCount {
             player: PlayerScope::Controller,
+            commander: CountedCommander::ThatSpell,
         })
     );
 }

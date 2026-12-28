@@ -21549,7 +21549,7 @@ mod dq_d_player_set_lift_tests {
     };
     use crate::parser::oracle_nom::quantity::parse_for_each_clause_ref;
     use crate::types::ability::{
-        MultiTargetSpec, PlayerFilter, PlayerScope, QuantityExpr, QuantityRef,
+        CountedCommander, MultiTargetSpec, PlayerFilter, PlayerScope, QuantityExpr, QuantityRef,
     };
 
     // Matrix #3 — the shared `split_for_each_suffix` refactor is byte-identical:
@@ -21567,7 +21567,8 @@ mod dq_d_player_set_lift_tests {
                 qty,
                 Some(QuantityExpr::Ref {
                     qty: QuantityRef::CommanderCastFromCommandZoneCount {
-                        player: PlayerScope::Controller
+                        player: PlayerScope::Controller,
+                        commander: CountedCommander::EveryOwned,
                     }
                 })
             ),
