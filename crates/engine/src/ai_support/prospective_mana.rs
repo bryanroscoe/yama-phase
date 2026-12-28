@@ -715,8 +715,35 @@ impl StateCapabilityBinding {
             && state.interaction_session_id == self.interaction_session_id
             && state.interaction_generation == self.interaction_generation
             && state.active_interaction_slots == self.active_interaction_slots
-            && state.waiting_for == self.waiting_for
+            && same_prompt(&state.waiting_for, &self.waiting_for)
     }
+}
+
+/// Whether two prompts are the same question. A library search lists the cards
+/// it can find in the order they lie in the library, which no player knows
+/// before the search (CR 401.2), and a player may choose any of them
+/// (CR 701.23a). So a search certified over a library in the order its seat
+/// imagines is the search the game then asks for when it offers the same cards.
+fn same_prompt(a: &WaitingFor, b: &WaitingFor) -> bool {
+    let (WaitingFor::SearchChoice { cards, .. }, WaitingFor::SearchChoice { cards: other, .. }) =
+        (a, b)
+    else {
+        return a == b;
+    };
+    if cards == other {
+        return a == b;
+    }
+    let mut reordered = b.clone();
+    if let WaitingFor::SearchChoice { cards: listed, .. } = &mut reordered {
+        let mut offered = cards.clone();
+        offered.sort_unstable();
+        listed.sort_unstable();
+        if offered != *listed {
+            return false;
+        }
+        listed.clone_from(cards);
+    }
+    *a == reordered
 }
 
 #[derive(Debug, Clone)]
@@ -798,7 +825,9 @@ impl FrozenCandidate {
 struct SearchBinding {
     player: PlayerId,
     library_owner: Option<PlayerId>,
-    cards: Vec<ObjectIncarnationRef>,
+    /// The cards offered, by object and name. A library a seat imagines
+    /// ([`super::imagined_position`]) may hold another card under the same id.
+    cards: Vec<(ObjectIncarnationRef, String)>,
     count: usize,
     reveal: bool,
     up_to: bool,
@@ -824,13 +853,18 @@ impl SearchBinding {
         else {
             return None;
         };
+        let mut offered: Vec<(ObjectIncarnationRef, String)> = cards
+            .iter()
+            .filter_map(|id| state.objects.get(id))
+            .map(|card| (ObjectIncarnationRef::from_object(card), card.name.clone()))
+            .collect();
+        // The cards offered, not the order they lie in the library
+        // ([`same_prompt`]).
+        offered.sort_unstable_by_key(|(card, _)| card.object_id);
         Some(Self {
             player: *player,
             library_owner: *library_owner,
-            cards: cards
-                .iter()
-                .filter_map(|id| state.objects.get(id).map(ObjectIncarnationRef::from_object))
-                .collect(),
+            cards: offered,
             count: *count,
             reveal: *reveal,
             up_to: *up_to,
@@ -919,7 +953,7 @@ pub fn certify_fetch_then_cast(
     let actor = authorized_submitter_for_player(&continuation.state, continuation.owner);
     let mut best: Option<(CertifiedFetchPrompt, f64)> = None;
 
-    for binding in &continuation.search.cards {
+    for (binding, _) in &continuation.search.cards {
         let action = GameAction::SelectCards {
             cards: vec![binding.object_id],
         };

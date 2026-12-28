@@ -2609,8 +2609,8 @@ mod tests {
     /// reveal), and `filter_state_for_viewer` returns zeroed `tallies` mid-vote
     /// for every viewer. A single `VoteResolved` is the simultaneous reveal.
     ///
-    /// NOTE (D6 limitation): the local-AI raw-state visibility is intentionally
-    /// not asserted — `get_ai_action` computes over unfiltered state.
+    /// An AI decides from its own copy of the game, not from this view: see
+    /// `another_players_secret_vote_is_not_in_it` in the integration tests.
     #[test]
     fn secret_vote_suppresses_votecast_and_scrubs_tally() {
         use crate::game::engine::apply;

@@ -3697,7 +3697,7 @@ pub(crate) fn settle_library_arrangement(
         "every placed card occupies a slot in the settled arrangement"
     );
     *state.library_of_mut(player) = arrangement.iter().copied().collect();
-    state.advance_library_knowledge_epoch(player);
+    state.advance_library_knowledge_after_placement(player, placed);
 
     // CR 701.20d: An effect that reveals multiple cards may state that the cards
     // are to be reordered; any revealed cards that are reordered stop being
@@ -3883,6 +3883,8 @@ pub fn move_to_library_at_index(
         reorder_within_library(state, owner, &[object_id], index);
         return;
     }
+    // CR 406.3: a card exiled face down may be one its owner never looked at.
+    let owner_saw_it = !(from == Zone::Exile && obj.face_down);
 
     // CR 903.9a: A fresh zone change resets the "declined zone return" flag.
     state.commander_declined_zone_return.remove(&object_id);
@@ -3974,7 +3976,7 @@ pub fn move_to_library_at_index(
         }
         None => library.push_back(object_id),
     }
-    state.advance_library_knowledge_epoch(owner);
+    state.advance_library_knowledge_after_placement(owner, &[object_id]);
 
     let mut bump: Option<(u64, u64)> = None;
     if let Some(obj_mut) = state.objects.get_mut(&object_id) {
@@ -3998,6 +4000,15 @@ pub fn move_to_library_at_index(
             &zone_change_record.linked_exile_snapshot,
             &cast_cost_pile,
         );
+    }
+    // CR 401.4 + CR 402.3: a card's owner sees it in its hand or in a public
+    // zone, arranges its own cards put into one place, and so knows a card put a
+    // stated number of cards from the top. The other players may not know which
+    // of several cards went where. The bottom is left out: "in a random order"
+    // delivers its cards there one by one, and nobody knows that order.
+    if index.is_some() && owner_saw_it {
+        let audience = super::turn_control::decision_audience_for_player(state, owner);
+        state.remember_card_identities(audience, &[object_id]);
     }
 
     super::restrictions::record_zone_change(state, &mut zone_change_record);

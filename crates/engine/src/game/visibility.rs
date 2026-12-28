@@ -6,6 +6,7 @@ use crate::types::ability_visit::{
     granter_symbols, granter_symbols_mut, DefinitionNode, DefinitionNodeMut,
 };
 use crate::types::action_rejection::ActionRejection;
+use crate::types::definitions::clear_shared;
 use crate::types::display_only::DisplayOnly;
 use crate::types::events::{GameEvent, LibrarySearchCardFaceView, LibrarySearchCardView};
 use crate::types::game_state::{
@@ -1279,18 +1280,112 @@ pub(crate) fn proposer_hidden_view_as_of(
 ) -> GameState {
     let mut view = state.clone();
     for (obj_id, projection) in identity_projection_for_viewer(projection_source, proposer) {
-        match projection {
-            IdentityProjection::Hidden => hide_card(&mut view, obj_id),
-            IdentityProjection::FaceDownRedacted => {
-                if let Some(obj) = view.objects.get_mut(&obj_id) {
-                    redact_face_down_identity_from_observer(obj);
-                }
-            }
-            // CR 708.2a: the driven clone may carry no name for a face-down permanent.
-            IdentityProjection::FaceDownRevealed => {}
-        }
+        blank_unseen_object(&mut view, obj_id, projection);
     }
     view
+}
+
+/// Blank `obj_id` in `view`, a clone that is played on, as `projection` says the
+/// viewer may see it. `false` when the viewer may look at it, so nothing changed.
+pub(crate) fn blank_unseen_object(
+    view: &mut GameState,
+    obj_id: ObjectId,
+    projection: IdentityProjection,
+) -> bool {
+    match projection {
+        IdentityProjection::Hidden => {
+            hide_card(view, obj_id);
+            true
+        }
+        IdentityProjection::FaceDownRedacted => {
+            if let Some(obj) = view.objects.get_mut(&obj_id) {
+                redact_face_down_identity_from_observer(obj);
+            }
+            true
+        }
+        // CR 708.2a: the driven clone may carry no name for a face-down permanent.
+        IdentityProjection::FaceDownRevealed => false,
+    }
+}
+
+/// CR 400.2 + CR 406.3 + CR 708.5: blank, in the turn's records of moves (the
+/// list of this turn's moves and the rules journal), what a move out of a
+/// library or a hand, or of a face-down card out of exile, that showed nobody
+/// else the card says about a card in `unseen`: one into a library, a hand or
+/// exile, or one onto the battlefield or the stack face down. A move the whole
+/// table saw (a creature dying before its card was shuffled away) keeps its
+/// record. Every record stays, with the object and the zones it names, which are
+/// public.
+///
+/// CR 608.2h: what is remembered of a face-down card as it left exile is dropped
+/// with its record. Nothing is remembered of a card that leaves a library or a
+/// hand.
+pub(crate) fn redact_unseen_moves(view: &mut GameState, unseen: &HashSet<ObjectId>) {
+    let face_down_in: HashMap<ObjectId, Zone> = unseen
+        .iter()
+        .filter_map(|id| view.objects.get(id))
+        .filter(|card| card.face_down)
+        .map(|card| (card.id, card.zone))
+        .collect();
+    let out_of_sight = |record: &crate::types::game_state::ZoneChangeRecord| {
+        let face_down = record
+            .trigger_source_context
+            .as_ref()
+            .is_some_and(|source| source.face_down);
+        let into_hiding = matches!(record.to_zone, Zone::Library | Zone::Hand | Zone::Exile);
+        match record.from_zone {
+            Some(Zone::Library | Zone::Hand) => into_hiding || face_down,
+            Some(Zone::Exile) => {
+                let arrived_face_down =
+                    face_down_in.get(&record.object_id) == Some(&record.to_zone);
+                (into_hiding && face_down) || arrived_face_down
+            }
+            _ => false,
+        }
+    };
+    let unseen_move = |record: &crate::types::game_state::ZoneChangeRecord| {
+        unseen.contains(&record.object_id) && out_of_sight(record)
+    };
+    let positions: Vec<usize> = view
+        .zone_changes_this_turn
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| unseen_move(record))
+        .map(|(position, _)| position)
+        .collect();
+    for position in positions {
+        let record = &mut view.zone_changes_this_turn[position];
+        let left = record
+            .trigger_source_context
+            .as_ref()
+            .map(|source| source.identity.reference);
+        redact_zone_change_record(record);
+        if let Some(left) = left {
+            forget_last_known(view, left);
+        }
+    }
+    view.resolved_rules_journal
+        .edit_moved_cards(unseen_move, redact_zone_change_record);
+}
+
+/// Drop what `view` remembers of `left` as it last existed (CR 608.2h). The
+/// records of its latest departure go too, unless they are of another one.
+fn forget_last_known(view: &mut GameState, left: ObjectIncarnationRef) {
+    let id = left.object_id;
+    let known = view
+        .lki_by_incarnation
+        .get_mut(&id)
+        .and_then(|history| history.remove(&left.incarnation));
+    if known.is_some() && view.lki_cache.get(&id) == known.as_ref() {
+        view.lki_cache.remove(&id);
+    }
+    let copiable = view
+        .lki_copiable_values_by_incarnation
+        .get_mut(&id)
+        .and_then(|history| history.remove(&left.incarnation));
+    if copiable.is_some() && view.lki_copiable_values.get(&id) == copiable.as_ref() {
+        view.lki_copiable_values.remove(&id);
+    }
 }
 
 /// Returns a filtered copy of the game state for the given viewer.
@@ -3404,11 +3499,8 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
     // `VoteResolved` fires the public tally lives in the event log, so there is
     // no residual state leak.
     //
-    // NOTE (D6 limitation): this scrubs the per-viewer snapshot only. The local
-    // WASM AI computes over the unfiltered thread-local state and can therefore
-    // read a human's earlier secret ballot — an accepted hidden-information gap
-    // (the AI already sees full hidden state for its own search). Multiplayer
-    // human↔human secrecy IS enforced here.
+    // This scrubs the per-viewer snapshot only. An AI computes over its own
+    // copy, which `ai_support::imagined_position` takes the ballots out of.
     if let WaitingFor::VoteChoice {
         player,
         remaining_votes,
@@ -6532,12 +6624,12 @@ fn hide_card(state: &mut GameState, obj_id: ObjectId) {
         obj.base_card_types = Default::default();
         obj.base_mana_cost = Default::default();
         obj.base_keywords.clear();
-        Arc::make_mut(&mut obj.base_abilities).clear();
-        Arc::make_mut(&mut obj.base_trigger_definitions).clear();
-        Arc::make_mut(&mut obj.base_replacement_definitions).clear();
-        Arc::make_mut(&mut obj.base_static_definitions).clear();
+        clear_shared(&mut obj.base_abilities);
+        clear_shared(&mut obj.base_trigger_definitions);
+        clear_shared(&mut obj.base_replacement_definitions);
+        clear_shared(&mut obj.base_static_definitions);
         obj.base_color.clear();
-        Arc::make_mut(&mut obj.abilities).clear();
+        clear_shared(&mut obj.abilities);
         obj.clear_keywords();
         obj.power = None;
         obj.toughness = None;
@@ -6615,7 +6707,7 @@ fn redact_face_down_identity_from_observer(obj: &mut crate::game::game_object::G
     // characteristic. Battlefield face-down permanents must keep their granted
     // runtime abilities/replacements.
     if obj.zone == Zone::Command {
-        Arc::make_mut(&mut obj.abilities).clear();
+        clear_shared(&mut obj.abilities);
         obj.trigger_definitions = Default::default();
         obj.static_definitions = Default::default();
         obj.replacement_definitions = Default::default();
@@ -12664,6 +12756,28 @@ mod tests {
         let viewer = filter_state_for_viewer(&state, PlayerId(0));
         assert_eq!(viewer.objects[&library].name, HIDDEN_CARD_NAME);
         assert_eq!(viewer.objects[&hand].name, "Known Hand Card");
+    }
+
+    /// CR 400.7: a library card somebody knew and drew is another object now, so
+    /// the next placement keeps only what is known of cards still in the library.
+    #[test]
+    fn library_knowledge_of_a_card_that_left_ends_with_the_next_placement() {
+        let mut state = GameState::new_two_player(42);
+        let [drawn, kept, placed] = [904, 905, 906].map(|card| {
+            create_object(
+                &mut state,
+                CardId(card),
+                PlayerId(0),
+                format!("Card {card}"),
+                Zone::Library,
+            )
+        });
+        state.remember_card_identities([PlayerId(0)], &[drawn, kept]);
+        crate::game::zones::move_to_zone(&mut state, drawn, Zone::Hand, &mut Vec::new());
+        crate::game::zones::reorder_within_library(&mut state, PlayerId(0), &[placed], Some(0));
+
+        assert!(state.viewer_knows_card_identity(PlayerId(0), kept));
+        assert_eq!(state.product_knowledge_state.facts.len(), 1);
     }
 
     #[test]

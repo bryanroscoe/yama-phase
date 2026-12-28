@@ -925,6 +925,11 @@ fn misinformation_places_all_chosen_cards_into_that_opponents_library_in_its_cas
         "every chosen card lands on top of the OPPONENT's library, in the caster's \
          arrangement"
     );
+    // CR 401.4: whoever arranged them knows the order; the library's owner does not.
+    for card in [o1, o2, o3] {
+        assert!(runner.state().viewer_knows_card_identity(P0, card));
+        assert!(!runner.state().viewer_knows_card_identity(P1, card));
+    }
     assert_eq!(
         library(&runner, P0),
         vec![p0_lib],

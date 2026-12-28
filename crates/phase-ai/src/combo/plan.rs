@@ -96,7 +96,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use engine::ai_support::{practice_position, PracticeSetup};
+use engine::ai_support::{practice_position, print_library_card, PracticeSetup};
 use engine::analysis::ability_graph::AxisKey;
 use engine::database::card_db::CardDatabase;
 use engine::game::deck_loading::DeckEntry;
@@ -517,7 +517,7 @@ impl SetOut<'_> {
                 StagedPayoff::At(id) => (&self.base.game, id),
                 StagedPayoff::Reprinted { slot, face } => {
                     let mut game = self.base.game.clone();
-                    let Some(id) = print_into(&mut game, self.player, slot, &face) else {
+                    let Some(id) = print_library_card(&mut game, self.player, slot, &face) else {
                         continue;
                     };
                     reprinted = game;
@@ -926,33 +926,10 @@ impl LibrarySlots {
     /// transforming double-faced card, CR 712 + CR 715).
     fn print(&mut self, face: &CardFace) -> Option<ObjectId> {
         let slot = self.blanks.pop_front()?;
-        print_into(&mut self.game, self.player, slot, face)?;
+        print_library_card(&mut self.game, self.player, slot, face)?;
         self.printed.insert(slot);
         Some(slot)
     }
-}
-
-/// Put the printed card `face` of `player`'s deck list into `game` as the
-/// library card `slot`, in its place: same id, same position. The card gets
-/// its other face from the game's card database where there is one (CR 712 +
-/// CR 715).
-fn print_into(
-    game: &mut GameState,
-    player: PlayerId,
-    slot: ObjectId,
-    face: &CardFace,
-) -> Option<ObjectId> {
-    let id = engine::game::deck_loading::create_object_from_card_face(game, face, player);
-    if let Some(db) = game.card_db.clone() {
-        if let Some(object) = game.objects.get_mut(&id) {
-            engine::game::printed_cards::populate_back_face_if_dfc(object, db.arc(), face);
-        }
-    }
-    game.library_of_mut(player).retain(|card| *card != id);
-    let mut object = game.objects.remove(&id)?;
-    object.id = slot;
-    game.objects.insert(slot, object);
-    Some(slot)
 }
 
 /// `player`'s copy of the card named `name` that `game` shows, with its zone:
@@ -1147,8 +1124,8 @@ fn rehearsal_budget(config: &AiConfig) -> Option<RehearsalBudget> {
 }
 
 /// The budget of one rehearsal for a configuration that searches for combo
-/// lines at all (`certify`: it looks ahead, over the real hidden zones rather
-/// than determinized samples); `None` for one that never does, or that gives a
+/// lines at all (`certify`: it looks ahead, over the one position the seat sees
+/// rather than determinized samples); `None` for one that never does, or that gives a
 /// decision no time to search ([`rehearsal_budget`]).
 fn combo_search_budget(config: &AiConfig) -> Option<RehearsalBudget> {
     if !config.play_lookahead || config.search.determinization_samples != 0 {

@@ -54,6 +54,16 @@ impl<T> Default for Definitions<T> {
     }
 }
 
+/// Empty `list`. One that is shared with another clone is let go rather than
+/// copied: `Arc::make_mut(list).clear()` would clone every entry first, only to
+/// drop them all.
+pub fn clear_shared<T>(list: &mut Arc<Vec<T>>) {
+    match Arc::get_mut(list) {
+        Some(own) => own.clear(),
+        None => *list = Arc::default(),
+    }
+}
+
 /// Registry-index projection for replacement-candidate identities.
 ///
 /// The `*_by_rid` accessors take `impl ReplacementIdentity` rather than the
@@ -76,9 +86,10 @@ impl<T: Clone> Definitions<T> {
         Arc::make_mut(&mut self.0).push(item.into());
     }
 
-    /// Remove every definition.
+    /// Remove every definition. A list shared with a cloned state is let go, not
+    /// copied.
     pub fn clear(&mut self) {
-        Arc::make_mut(&mut self.0).clear();
+        clear_shared(&mut self.0);
     }
 
     /// Keep only definitions matching `f`.
@@ -264,6 +275,25 @@ mod tests {
         assert_eq!(json, "[1,2,3]");
         let back: Definitions<i32> = serde_json::from_str("[1,2,3]").unwrap();
         assert_eq!(back, d);
+    }
+
+    #[test]
+    fn clearing_a_shared_list_copies_nothing_and_leaves_the_other_clone() {
+        struct Uncopiable;
+        impl Clone for Uncopiable {
+            fn clone(&self) -> Self {
+                panic!("clear copied an entry it was about to drop");
+            }
+        }
+        let mut cleared = Definitions(Arc::new(vec![Uncopiable, Uncopiable]));
+        let kept = cleared.clone();
+        cleared.clear();
+        assert!(cleared.is_empty());
+        assert_eq!(kept.len(), 2);
+
+        let mut unshared = kept;
+        unshared.clear();
+        assert!(unshared.is_empty());
     }
 
     #[test]

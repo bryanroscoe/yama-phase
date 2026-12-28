@@ -6081,6 +6081,32 @@ fn deck_entries_to_counts(entries: &[DeckEntry]) -> Vec<DeckCardCount> {
         .collect()
 }
 
+/// The numbers, `min` or greater, worth weighing where a choice has no upper
+/// bound, lowest first. Never empty.
+///
+/// The sample is small and tied to the game rather than a truncated 0..=N walk:
+/// on Wheel of Misfortune the decisions that matter are "bid nothing", "bid just
+/// enough to wheel" and "bid past a life total", so it is anchored to the live
+/// life totals and not to an arbitrary ceiling.
+pub(super) fn sampled_numbers(state: &GameState, min: u32) -> Vec<u32> {
+    let highest_life = state
+        .players
+        .iter()
+        .map(|p| p.life.max(0) as u32)
+        .max()
+        .unwrap_or(0);
+    let mut sample = vec![
+        min,
+        min.saturating_add(1),
+        min.saturating_add(2),
+        highest_life,
+        highest_life.saturating_add(1),
+    ];
+    sample.sort_unstable();
+    sample.dedup();
+    sample
+}
+
 /// `source` is the prompt's source, by display name and object, when it has one.
 fn named_choice_actions(
     state: &GameState,
@@ -6090,33 +6116,12 @@ fn named_choice_actions(
     source: Option<(&str, ObjectId)>,
 ) -> Vec<CandidateAction> {
     // CR 107.1a/b: an unbounded number choice ("a number 0 or greater") offers no
-    // option list, so the AI must SAMPLE a domain it cannot enumerate. The sample
-    // is deliberately small and game-relevant rather than a truncated 0..=N walk:
-    // on Wheel of Misfortune the meaningful decisions are "bid nothing", "bid just
-    // enough to wheel", and "bid past a life total", so the ladder is anchored to
-    // the live life totals rather than to an arbitrary ceiling.
-    //
-    // Every candidate is filtered through `accepts_free_entry_answer`, the same
-    // authority the answer seam uses, so the AI can never propose a value the
-    // engine would then reject.
+    // option list, so the AI samples it (`sampled_numbers`). Every candidate is
+    // filtered through `accepts_free_entry_answer`, the same authority the answer
+    // seam uses, so the AI can never propose a value the engine would then reject.
     if options.is_empty() {
         if let ChoiceType::NumberRange { min, max: None, .. } = choice_type {
-            let highest_life = state
-                .players
-                .iter()
-                .map(|p| p.life.max(0) as u32)
-                .max()
-                .unwrap_or(0);
-            let mut sample: Vec<u32> = vec![
-                *min,
-                min.saturating_add(1),
-                min.saturating_add(2),
-                highest_life,
-                highest_life.saturating_add(1),
-            ];
-            sample.sort_unstable();
-            sample.dedup();
-            return sample
+            return sampled_numbers(state, *min)
                 .into_iter()
                 .map(|n| n.to_string())
                 .filter(|choice| {

@@ -2099,10 +2099,8 @@ fn a_concession_is_published_when_its_auto_pass_tail_overflows() {
 }
 
 /// The concession board, P0 paying `Composite[draw, discard]`: leg 1's Dredge
-/// is declined (the draw is the accepted prefix), the discard prompt is open,
-/// and P2 has conceded, so the payment is parked on a recovery checkpoint.
-/// Returns the runner and the card the prefix drew.
-fn recovered_discard_checkpoint() -> (GameRunner, engine::types::identifiers::ObjectId) {
+/// is declined (the draw is the accepted prefix) and the discard prompt is open.
+fn staged_discard_payment() -> GameRunner {
     let (mut runner, source) = concession_board_with_hand();
     let root = ResolvedAbility::new(
         pay_cost(AbilityCost::Composite {
@@ -2117,6 +2115,14 @@ fn recovered_discard_checkpoint() -> (GameRunner, engine::types::identifiers::Ob
     assert!(is_dredge_prompt_for_p0(state));
     apply(state, P0, GameAction::ChooseReplacement { index: 1 })
         .expect("declining leg 1's Dredge accepts the draw");
+    runner
+}
+
+/// [`staged_discard_payment`] after P2 has conceded, so that the payment is parked
+/// on a recovery checkpoint. Returns the runner and the card the prefix drew.
+fn recovered_discard_checkpoint() -> (GameRunner, engine::types::identifiers::ObjectId) {
+    let mut runner = staged_discard_payment();
+    let state = runner.state_mut();
     apply(
         state,
         PlayerId(2),
@@ -2147,6 +2153,98 @@ fn recovered_discard_checkpoint() -> (GameRunner, engine::types::identifiers::Ob
         })
         .expect("the accepted prefix drew a card");
     (runner, drawn)
+}
+
+/// CR 400.2 + CR 401.2 + CR 118.12: the copy of the game the payer decides from
+/// (`ai_support::imagined_position`) shows a payment it is making as far as it has
+/// paid it, with the card it drew for it, and nothing it can't see. Answering in
+/// that copy settles the payment there, and brings back neither an opponent's
+/// cards nor the real order of the payer's library.
+#[test]
+fn a_payment_answered_in_the_payers_view_shows_nothing_hidden() {
+    let drawn = recovered_discard_checkpoint().1;
+    let staged = |recovered: bool, reversed: bool| -> GameState {
+        let mut runner = if recovered {
+            recovered_discard_checkpoint().0
+        } else {
+            staged_discard_payment()
+        };
+        let state = runner.state_mut();
+        // A card P0 can't see, and an order of its own library it can't either,
+        // below the `paid` cards the payment has drawn from it.
+        let secret = state.players[P1.0 as usize].library[0];
+        let alter = |game: &mut GameState, paid: usize| {
+            game.objects.get_mut(&secret).expect("a card").name = "Secret Card".to_string();
+            if reversed {
+                let mut library: Vec<_> = game.library_of(P0).iter().copied().collect();
+                library[paid..].reverse();
+                *game.library_of_mut(P0) = library.into_iter().collect();
+            }
+        };
+        alter(state, 1);
+        if let Some(checkpoint) = state
+            .payment_transaction
+            .as_mut()
+            .and_then(|transaction| transaction.recovered.as_mut())
+        {
+            alter(&mut checkpoint.state, 0);
+        }
+        runner.state().clone()
+    };
+    let shows_the_secret = |state: &GameState| {
+        serde_json::to_string(state)
+            .expect("a game state serializes")
+            .contains("Secret Card")
+    };
+    let answered = |state: &GameState| -> GameState {
+        let mut state = state.clone();
+        apply(
+            &mut state,
+            P0,
+            GameAction::SelectCards { cards: vec![drawn] },
+        )
+        .expect("the card drawn for the payment is discarded for it");
+        assert!(state.payment_transaction.is_none(), "the payment settled");
+        assert!(state.players[P0.0 as usize].graveyard.contains(&drawn));
+        state
+    };
+    let library = |state: &GameState| -> Vec<String> {
+        state
+            .library_of(P0)
+            .iter()
+            .map(|id| state.objects[id].name.clone())
+            .collect()
+    };
+    for recovered in [false, true] {
+        let [first, second] = [false, true].map(|reversed| {
+            let state = staged(recovered, reversed);
+            assert!(
+                shows_the_secret(&answered(&state)),
+                "reach: the game has it"
+            );
+            let view = engine::ai_support::imagined_position(&state, P0);
+            assert!(!shows_the_secret(&view), "recovered: {recovered}");
+            let after = answered(&view);
+            assert!(!shows_the_secret(&after), "recovered: {recovered}");
+            assert_eq!(
+                after.objects[&drawn].name,
+                answered(&state).objects[&drawn].name
+            );
+            (library(&answered(&state)), library(&after))
+        });
+        assert_ne!(
+            first.0, second.0,
+            "reach: the two games order the library apart"
+        );
+        assert_eq!(
+            first.1, second.1,
+            "the payer's view doesn't, recovered: {recovered}"
+        );
+        assert!(!shows_the_secret(&engine::ai_support::known_position(
+            &staged(recovered, false),
+            P0
+        )));
+    }
 }
 
 /// Save `state` and load it back through the checked production restore.

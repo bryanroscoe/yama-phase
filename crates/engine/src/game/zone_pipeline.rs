@@ -21,7 +21,7 @@ use crate::types::events::GameEvent;
 use crate::types::game_state::{
     BatchCompletion, BatchDeliveryStage, ChangeZoneArrangementPlan, EnteringAuraAuthority,
     ExileLinkKind, GameState, HeldDecisionPrompt, HeldReplacementDecision,
-    LibraryPlacementContinuation, LiminalEntrant, LiminalEntry, LiminalEntryKind,
+    LibraryPlacementContinuation, LibrarySighting, LiminalEntrant, LiminalEntry, LiminalEntryKind,
     LogicalZoneChangeGroup, LogicalZoneChangeTerminalOutcome, MassLibraryOrderBatch,
     MassLibraryOrderMember, MergedCardComponentRoute, PendingBatchDeliveries,
     PendingBatchZoneChangeCause, PendingBatchZoneMoveRequest, PendingComponentDeliveryParent,
@@ -12775,6 +12775,52 @@ pub(crate) fn resume_entry_attack_seat(state: &mut GameState) {
         // The seat raised `EntryAttackTargetChoice`; keep that prompt.
         replacement::park_waiting_for(state, player);
     }
+}
+
+/// The cards of `requests`, one instruction's moves, that the whole table can
+/// follow into a library, for the batch's completion to settle: a card in a
+/// public zone (CR 400.2) that goes to a stated place there. A face-down
+/// permanent or spell is revealed as it moves (CR 708.9); a card exiled face
+/// down is not. A card that goes into the same library with others is left out,
+/// as only the player who arranges them sees their order (CR 401.4), and so is
+/// one put at random. Read before the move.
+pub(crate) fn cards_put_in_sight(
+    state: &GameState,
+    requests: &[ZoneMoveRequest],
+) -> Vec<LibrarySighting> {
+    let library_of = |request: &ZoneMoveRequest| {
+        let card = state.objects.get(&request.object_id)?;
+        (request.to == Zone::Library).then(|| state.zone_storage_seat(Zone::Library, card.owner))
+    };
+    let cards: Vec<ObjectId> = requests
+        .iter()
+        .filter(|request| {
+            let Some(library) = library_of(request) else {
+                return false;
+            };
+            let stated = request
+                .placement
+                .as_ref()
+                .is_some_and(|place| !matches!(place, LibraryPosition::RandomWithinTop { .. }));
+            let alone = requests
+                .iter()
+                .filter(|other| library_of(other) == Some(library))
+                .count()
+                == 1;
+            let card = &state.objects[&request.object_id];
+            stated
+                && alone
+                && card.zone.is_public()
+                && !(card.zone == Zone::Exile && card.face_down)
+                && card.merged_components.is_empty()
+        })
+        .map(|request| request.object_id)
+        .collect();
+    if cards.is_empty() {
+        return Vec::new();
+    }
+    let viewers = state.players.iter().map(|player| player.id).collect();
+    vec![LibrarySighting { viewers, cards }]
 }
 
 /// CR 401.7: a stated library depth is bounded by the insertion/reorder authority.

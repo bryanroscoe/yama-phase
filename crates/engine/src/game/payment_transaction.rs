@@ -613,6 +613,60 @@ pub(crate) fn settle_after_outside_action(
     settle_replay_outcome(state, transaction, outcome).map(Some)
 }
 
+/// CR 118.12: `transaction`'s accepted prefix (including a synchronously paid
+/// leg) materialized on `base` and stopped at its open prompt, ready to be parked
+/// on a recovery checkpoint, with the events and log it produced. `None` when it
+/// stops at no prompt.
+fn accepted_prefix(
+    base: &GameState,
+    transaction: &ResolutionPaymentTransaction,
+) -> Option<(GameState, Vec<GameEvent>, Vec<GameLogEntry>)> {
+    let Ok(ReplayOutcome::Paused {
+        mut shadow,
+        events,
+        log_entries,
+    }) = replay(base, transaction)
+    else {
+        return None;
+    };
+    shadow.payment_transaction = None;
+    shadow.payment_transaction_just_handled = false;
+    if transaction.transcript.is_empty() {
+        shadow.payment_transaction_replay = true;
+        // CR 603.2: a synchronously paid prefix has no ActionResult scan, so its
+        // draw/other events must be collected here before the checkpoint parks.
+        triggers::collect_paused_exit_triggers(&mut shadow, &events, 0);
+        shadow.consumed_before_priority_trigger_events.clear();
+        shadow.payment_transaction_replay = false;
+    }
+    Some((shadow, events, log_entries))
+}
+
+/// CR 118.12: the payment staged in `state`, as far as it has been paid, for a
+/// copy of the game that shows a player only what that player can see
+/// (`ai_support::imagined_position`). Such a copy has other cards in the unseen
+/// places of its base, and another generator, so replaying the payment from there
+/// would draw another card for it than the one the payer drew. `None` when
+/// nothing is staged or the payment waits on no prompt.
+pub(crate) fn parked_payment(state: &GameState) -> Option<PaymentRecoveryCheckpoint> {
+    let transaction = state.payment_transaction.as_deref()?;
+    if let Some(checkpoint) = transaction.recovered.as_deref() {
+        return Some(PaymentRecoveryCheckpoint {
+            state: Box::new(hydrated_checkpoint(state, checkpoint)),
+            events: checkpoint.events.clone(),
+            log_entries: checkpoint.log_entries.clone(),
+            consumed: checkpoint.consumed,
+        });
+    }
+    let (shadow, events, log_entries) = accepted_prefix(state, transaction)?;
+    Some(PaymentRecoveryCheckpoint {
+        state: Box::new(checkpoint_state(&shadow)),
+        events,
+        log_entries,
+        consumed: transaction.transcript.len(),
+    })
+}
+
 /// CR 614.17a + CR 118.12: re-materialize the accepted prefix (including a
 /// synchronously paid leg) on the pre-action base, mirror the departure there,
 /// and either commit the completed payment or keep the prefix plus its exact
@@ -623,26 +677,14 @@ fn settle_accepted_prefix_after_departure(
     transaction: &ResolutionPaymentTransaction,
     departing: PlayerId,
 ) -> Result<Option<ActionResult>, EngineError> {
-    let Ok(ReplayOutcome::Paused {
-        mut shadow,
-        mut events,
-        mut log_entries,
-    }) = replay(pre_action, transaction)
+    let Some((mut shadow, mut events, mut log_entries)) = accepted_prefix(pre_action, transaction)
     else {
         return Ok(None);
     };
     if departure_can_change_parked_prompt(&shadow) {
         return Ok(None);
     }
-    shadow.payment_transaction = None;
     shadow.payment_transaction_replay = true;
-    shadow.payment_transaction_just_handled = false;
-    if transaction.transcript.is_empty() {
-        // CR 603.2: a synchronously paid prefix has no ActionResult scan, so its
-        // draw/other events must be collected here before the checkpoint parks.
-        triggers::collect_paused_exit_triggers(&mut shadow, &events, 0);
-        shadow.consumed_before_priority_trigger_events.clear();
-    }
     let mut mirrored = Vec::new();
     // The shadow replays only the departure; a parked zone-change tail it
     // reports is resumed by the real action, not here.

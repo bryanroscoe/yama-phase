@@ -79,6 +79,14 @@ A seat with no catalog, or a game without interactive loop detection, plays exac
 before. So does a seat at the lowest difficulty (no play lookahead), a preset that samples
 hidden zones, and a seat whose turn another player controls.
 
+Everything a seat decides, combo lines included, is decided from a copy of the game that holds
+what that seat may see and nothing else (`ai_support::imagined_position`, taken at every entry
+point of `phase-ai`'s `search`): the opponents' unseen cards are blank, its own library holds
+the cards it knows are left in it in an imagined order, and the random stream is another one
+(CR 400.2, CR 401.2, CR 402.3). Until December 2026 the search ran on the game itself. Win
+rates, line counts and gate numbers in this file and in earlier lab write-ups that were
+measured before then were made by that AI and do not compare with later ones.
+
 A search is bounded by a work budget and, outside measurement mode, by the clock (two
 seconds, or the decision's own time budget if that is shorter). A seat starts at most three
 searches a turn, and one that ran out of budget waits three of the seat's turns.

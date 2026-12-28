@@ -7,10 +7,10 @@ use crate::game::quantity::resolve_quantity_with_targets;
 use crate::game::zone_pipeline::{self, ZoneMoveRequest};
 use crate::types::ability::{
     Effect, EffectError, EffectKind, LibraryPosition, QuantityExpr, ResolvedAbility,
-    TargetChoiceTiming, TargetFilter,
+    TargetChoiceTiming, TargetFilter, TargetRef,
 };
 use crate::types::events::GameEvent;
-use crate::types::game_state::{BatchCompletion, GameState, WaitingFor};
+use crate::types::game_state::{BatchCompletion, GameState, LibrarySighting, WaitingFor};
 use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
@@ -611,7 +611,7 @@ pub fn resolve(
         | LibraryPosition::BeneathTop { .. }
         | LibraryPosition::RandomWithinTop { .. } => to_place.to_vec(),
     };
-    let requests = placement_order
+    let requests: Vec<ZoneMoveRequest> = placement_order
         .into_iter()
         .map(|object_id| {
             ZoneMoveRequest::effect(object_id, Zone::Library, ability.source_id)
@@ -642,6 +642,35 @@ pub fn resolve(
             }
             _ => None,
         };
+    // CR 701.23a + CR 701.20e: a library card this ability was handed is one its
+    // controller chose while looking at that library (Vampiric Tutor, whose
+    // shuffle comes between), so the controller knows it at a stated place.
+    let chosen_from_library: Vec<ObjectId> = match &position {
+        LibraryPosition::Top
+        | LibraryPosition::NthFromTop { .. }
+        | LibraryPosition::BeneathTop { .. } => to_place
+            .iter()
+            .copied()
+            .filter(|id| {
+                ability.targets.contains(&TargetRef::Object(*id))
+                    && state
+                        .objects
+                        .get(id)
+                        .is_some_and(|card| card.zone == Zone::Library)
+            })
+            .collect(),
+        LibraryPosition::Bottom | LibraryPosition::RandomWithinTop { .. } => Vec::new(),
+    };
+    let mut sightings = zone_pipeline::cards_put_in_sight(state, &requests);
+    if !chosen_from_library.is_empty() {
+        sightings.push(LibrarySighting {
+            viewers: crate::game::turn_control::decision_audience_for_player(
+                state,
+                ability.controller,
+            ),
+            cards: chosen_from_library,
+        });
+    }
     zone_pipeline::move_objects_simultaneously_then(
         state,
         requests,
@@ -649,6 +678,7 @@ pub fn resolve(
             source_id: ability.source_id,
             removed_exile_links,
             looked_at_bottom_selection,
+            sightings,
         }),
         events,
     );

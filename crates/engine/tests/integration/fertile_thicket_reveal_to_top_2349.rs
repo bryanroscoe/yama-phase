@@ -147,8 +147,9 @@ fn fertile_thicket_keeps_revealed_basic_land_on_top_and_rest_on_bottom() {
     // on the bottom reordered the library, so NO card this instruction revealed
     // is still revealed — the four cards on the bottom and the kept Forest on
     // top alike. A revealed card that is reordered in a library stops being
-    // revealed (CR 701.20d), and once it is back in the library no player may
-    // see its face there (CR 401.2).
+    // revealed (CR 701.20d), and once it is back in the library its face is not
+    // public there (CR 401.2). The caster looked at all five and put each where
+    // it is, so it alone still knows them (CR 701.20e).
     let caster_view = filter_state_for_viewer(state, P0);
     let opponent_view = filter_state_for_viewer(state, P1);
     for &id in &[basic_land, other1, other2, other3, other4] {
@@ -158,12 +159,20 @@ fn fertile_thicket_keeps_revealed_basic_land_on_top_and_rest_on_bottom() {
             state.revealed_cards
         );
         assert_eq!(
-            caster_view.objects[&id].name, "Hidden Card",
-            "the reordered card {id:?} must not stay visible to its own controller"
+            caster_view.objects[&id].name, state.objects[&id].name,
+            "the caster knows the card {id:?} it put there"
         );
         assert_eq!(
             opponent_view.objects[&id].name, "Hidden Card",
             "the reordered card {id:?} must not stay visible to the opponent"
+        );
+    }
+    engine::game::effects::change_zone::shuffle_library(runner.state_mut(), P0, &mut Vec::new());
+    let caster_view = filter_state_for_viewer(runner.state(), P0);
+    for &id in &[basic_land, other1, other2, other3, other4] {
+        assert_eq!(
+            caster_view.objects[&id].name, "Hidden Card",
+            "a shuffle hides {id:?} from the caster too"
         );
     }
 }

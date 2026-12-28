@@ -258,6 +258,11 @@ impl Fingerprint {
 pub(crate) struct LineStep {
     action: GameAction,
     at: Fingerprint,
+    /// The objects the action names, each with the name it had there.
+    names: Vec<(ObjectId, String)>,
+    /// Whether the action exiles cards to a cost any other card of the seat's
+    /// graveyard pays alike ([`is_unfiltered_graveyard_fodder_prompt`]).
+    fodder: bool,
 }
 
 impl LineStep {
@@ -266,7 +271,27 @@ impl LineStep {
         LineStep {
             action: action.clone(),
             at: Fingerprint::of(state, player),
+            names: action
+                .related_object_ids()
+                .into_iter()
+                .filter_map(|id| Some((id, state.objects.get(&id)?.name.clone())))
+                .collect(),
+            fodder: matches!(action, GameAction::SelectCards { .. })
+                && is_unfiltered_graveyard_fodder_prompt(state, player),
         }
+    }
+
+    /// Whether every object the action names is, in `state`, the card it was
+    /// where the line was found. A line may name a card that came out of the
+    /// seat's library, which the seat only imagined there
+    /// ([`engine::ai_support::imagined_position`]).
+    fn names_hold(&self, state: &GameState) -> bool {
+        self.names.iter().all(|(id, name)| {
+            state
+                .objects
+                .get(id)
+                .is_some_and(|object| object.name == *name)
+        })
     }
 
     /// Whether this step is a pass of priority over a deeper stack in the
@@ -334,8 +359,7 @@ impl PlannedLine {
             return self
                 .next
                 .checked_sub(1)
-                .and_then(|last| self.steps.get(last))
-                .map(|step| step.action.clone());
+                .and_then(|last| self.action_at(last, state, player));
         }
         let now = Fingerprint::of(state, player);
         while self
@@ -349,10 +373,72 @@ impl PlannedLine {
         if step.at != now {
             return None;
         }
+        let action = self.action_at(self.next, state, player)?;
         self.next += 1;
         self.issued_at = Some(state.state_revision);
         self.reasks = 0;
-        Some(step.action.clone())
+        Some(action)
+    }
+
+    /// The step at `index` as `player` takes it in `state`: the planned action
+    /// while the cards it names are the cards it was planned with, and cards of
+    /// the real graveyard for an escape cost.
+    fn action_at(&self, index: usize, state: &GameState, player: PlayerId) -> Option<GameAction> {
+        let step = self.steps.get(index)?;
+        match &step.action {
+            GameAction::SelectCards { cards } if step.fodder => {
+                self.fodder_at(index, cards, state, player)
+            }
+            action => step.names_hold(state).then(|| action.clone()),
+        }
+    }
+
+    /// CR 401.2 + CR 702.138a: the cards `player` exiles where the line planned
+    /// to exile `planned`. The seat did not know the order of its library when it
+    /// planned, so the graveyard may hold other cards by now: the planned cards
+    /// that are there go first, then any the line does not name again, the ones
+    /// that share no name with a card it does name first. `None` when there are
+    /// too few.
+    fn fodder_at(
+        &self,
+        index: usize,
+        planned: &[ObjectId],
+        state: &GameState,
+        player: PlayerId,
+    ) -> Option<GameAction> {
+        let WaitingFor::PayCost { choices, .. } = &state.waiting_for else {
+            return None;
+        };
+        if !is_unfiltered_graveyard_fodder_prompt(state, player) {
+            return None;
+        }
+        let kept: Vec<&(ObjectId, String)> = self
+            .steps
+            .iter()
+            .skip(index + 1)
+            .filter(|step| !step.fodder)
+            .flat_map(|step| &step.names)
+            .collect();
+        let mut spare: Vec<(bool, bool, usize, ObjectId)> = choices
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| !kept.iter().any(|(named, _)| named == *id))
+            .map(|(age, id)| {
+                let shares_a_name = state
+                    .objects
+                    .get(id)
+                    .is_some_and(|card| kept.iter().any(|(_, name)| *name == card.name));
+                (!planned.contains(id), shares_a_name, age, *id)
+            })
+            .collect();
+        spare.sort_unstable();
+        (spare.len() >= planned.len()).then(|| GameAction::SelectCards {
+            cards: spare
+                .into_iter()
+                .take(planned.len())
+                .map(|(.., id)| id)
+                .collect(),
+        })
     }
 }
 
@@ -444,8 +530,9 @@ pub(crate) fn next_line_action(
     session: &AiSession,
     contract: &AiDecisionContract,
 ) -> Option<GameAction> {
-    // The search plays the real hidden zones, as every shipped preset's search
-    // does; a preset that samples them instead is left to the ordinary paths.
+    // The search plays one position, the one the seat sees (`search`'s
+    // `deciding_position`); a preset that samples several worlds instead is left
+    // to the ordinary paths.
     // CR 723.5: a player who controls another's turn decides for them. A line
     // that wins the game for the controlled player is not theirs to play.
     if !config.play_lookahead
@@ -1801,10 +1888,7 @@ impl Search<'_> {
     /// Record one of the seat's own actions, taken at `state`.
     fn record(&self, path: &mut Path, state: &GameState, action: &GameAction) {
         path.fetches += usize::from(fetches_a_land(state, action));
-        path.steps.push(LineStep {
-            action: action.clone(),
-            at: Fingerprint::of(state, self.player),
-        });
+        path.steps.push(LineStep::at(state, self.player, action));
     }
 
     /// The declaration the seat can make at its own shortcut offer. `None` when
@@ -6718,6 +6802,111 @@ mod tests {
         let prompt = at_exile_prompt(&milled, ritual);
         assert!(is_unfiltered_graveyard_fodder_prompt(&prompt, P0));
         assert!(selects(&kept_answers(&root, &prompt), wastes));
+    }
+
+    /// The cards `player` is told to exile at `state` by a line whose steps are
+    /// `steps`, sorted.
+    fn told_to_exile(steps: &[LineStep], state: &GameState) -> Option<Vec<ObjectId>> {
+        match PlannedLine::new(steps.to_vec()).step_for(state, P0)? {
+            GameAction::SelectCards { cards } => Some(sorted(&cards)),
+            other => panic!("an exile cost is paid with cards, not {other:?}"),
+        }
+    }
+
+    /// CR 401.2 + CR 702.138a: a line that mills and then escapes was planned
+    /// over an order of the library the seat only imagined, so the graveyard
+    /// holds other cards when the escape is paid. The seat exiles cards that are
+    /// there, the planned ones first, never one the line still names, and gives
+    /// the line up when too few are left.
+    #[test]
+    fn an_escape_in_a_line_exiles_from_the_graveyard_the_game_has() {
+        let imagined = exile_table(
+            &[],
+            &["Dark Ritual"],
+            &["Underworld Breach"],
+            &[
+                "Shock",
+                "Lightning Bolt",
+                "Opt",
+                "Grizzly Bears",
+                "Brain Freeze",
+                "Doom Blade",
+            ],
+        );
+        let named = |name: &str| object_named(&imagined, name);
+        let ritual = named("Dark Ritual");
+        // The library in the order `top` first, its top `top.len()` cards milled,
+        // and Dark Ritual escaping.
+        let escaping = |top: &[&str]| {
+            let mut state = imagined.clone();
+            let top: Vec<ObjectId> = top.iter().map(|name| named(name)).collect();
+            let rest = state
+                .library_of(P0)
+                .iter()
+                .copied()
+                .filter(|id| !top.contains(id));
+            let order = top.iter().copied().chain(rest).collect();
+            *state.library_of_mut(P0) = order;
+            mill_top(&mut state, top.len());
+            at_exile_prompt(&state, ritual)
+        };
+
+        let planned = escaping(&["Shock", "Lightning Bolt", "Opt"]);
+        let paid = GameAction::SelectCards {
+            cards: ["Shock", "Lightning Bolt", "Opt"].map(named).to_vec(),
+        };
+        let freeze = GameAction::CastSpell {
+            object_id: named("Brain Freeze"),
+            card_id: imagined.objects[&named("Brain Freeze")].card_id,
+            targets: Vec::new(),
+            payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+        };
+        let steps = [
+            LineStep::at(&planned, P0, &paid),
+            LineStep::at(&planned, P0, &freeze),
+        ];
+        assert!(steps[0].fodder, "reach: any other card pays");
+        assert_eq!(
+            told_to_exile(&steps, &planned),
+            Some(sorted(&["Shock", "Lightning Bolt", "Opt"].map(named)))
+        );
+
+        let game = escaping(&["Brain Freeze", "Grizzly Bears", "Shock", "Doom Blade"]);
+        let exiled = told_to_exile(&steps, &game).expect("three cards the line can spare");
+        assert_eq!(
+            exiled,
+            sorted(&["Shock", "Grizzly Bears", "Doom Blade"].map(named))
+        );
+        let mut played = game.clone();
+        apply_as_current_for_simulation(&mut played, GameAction::SelectCards { cards: exiled })
+            .expect("the cost is paid");
+
+        let short = escaping(&["Brain Freeze", "Grizzly Bears", "Shock"]);
+        assert_eq!(told_to_exile(&steps, &short), None);
+    }
+
+    /// CR 401.2: a line that names a card out of the library its seat imagined
+    /// is given up in a game that holds another card there.
+    #[test]
+    fn a_line_is_given_up_where_a_card_it_names_is_another() {
+        let planned = exile_table(&["Lightning Bolt"], &[], &[], &["Dark Ritual"]);
+        let bolt = object_named(&planned, "Lightning Bolt");
+        let cast = offered(&planned)
+            .into_iter()
+            .find(
+                |action| matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == bolt),
+            )
+            .expect("reach: the Bolt can be cast");
+        let step = LineStep::at(&planned, P0, &cast);
+        let taken = |state: &GameState| PlannedLine::new(vec![step.clone()]).step_for(state, P0);
+        assert_eq!(taken(&planned), Some(cast.clone()));
+
+        let mut game = planned.clone();
+        let mut ritual = planned.objects[&object_named(&planned, "Dark Ritual")].clone();
+        ritual.id = bolt;
+        ritual.zone = Zone::Hand;
+        game.objects.insert(bolt, ritual);
+        assert_eq!(taken(&game), None);
     }
 
     /// The Lion's Eye Diamond table over `library`, with `copies` (an extra
