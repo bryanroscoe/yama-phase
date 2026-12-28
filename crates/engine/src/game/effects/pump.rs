@@ -174,7 +174,7 @@ pub fn resolve_all(
 /// what keeps its milled tracked set intact — the `is_sole_chain_producer`
 /// guard at the publish site does, because the preceding `Mill` already
 /// published. Making this zone-aware is therefore safe.
-pub(crate) fn pump_all_affected_objects(
+pub fn pump_all_affected_objects(
     state: &GameState,
     ability: &ResolvedAbility,
     target: &TargetFilter,
@@ -363,6 +363,25 @@ fn resolve_pt_quantity(
     }
 }
 
+/// CR 608.2h + CR 613.4c: what `value` adds to the power or toughness of
+/// `recipient` as `ability` resolves (`None` for one resolution shared by every
+/// pumped object). `None` when `value` names an X nobody has chosen.
+///
+/// The single authority for a pump's amount: the resolvers here freeze it, and
+/// `phase-ai`'s stack readers ask what a pump still on the stack would do.
+pub fn pt_change(
+    value: &PtValue,
+    state: &GameState,
+    ability: &ResolvedAbility,
+    recipient: Option<ObjectId>,
+) -> Option<i32> {
+    match value {
+        PtValue::Fixed(n) => Some(*n),
+        PtValue::Variable(name) => resolve_variable_pt(name, ability),
+        PtValue::Quantity(expr) => Some(resolve_pt_quantity(expr, state, ability, recipient)),
+    }
+}
+
 /// Build `ContinuousModification` entries for a P/T pump effect.
 /// CR 608.2h: both fixed and dynamic quantities are snapshotted to fixed
 /// `AddPower`/`AddToughness` (with the count resolved) as the effect resolves —
@@ -380,46 +399,10 @@ fn pt_modifications(
     ability: &ResolvedAbility,
     recipient: Option<ObjectId>,
 ) -> Vec<ContinuousModification> {
-    let mut mods = Vec::new();
-    match power {
-        PtValue::Fixed(n) if *n != 0 => {
-            mods.push(ContinuousModification::AddPower { value: *n });
-        }
-        PtValue::Variable(value) => {
-            if let Some(resolved) = resolve_variable_pt(value, ability) {
-                if resolved != 0 {
-                    mods.push(ContinuousModification::AddPower { value: resolved });
-                }
-            }
-        }
-        PtValue::Quantity(expr) => {
-            let resolved = resolve_pt_quantity(expr, state, ability, recipient);
-            if resolved != 0 {
-                mods.push(ContinuousModification::AddPower { value: resolved });
-            }
-        }
-        _ => {}
-    }
-    match toughness {
-        PtValue::Fixed(n) if *n != 0 => {
-            mods.push(ContinuousModification::AddToughness { value: *n });
-        }
-        PtValue::Variable(value) => {
-            if let Some(resolved) = resolve_variable_pt(value, ability) {
-                if resolved != 0 {
-                    mods.push(ContinuousModification::AddToughness { value: resolved });
-                }
-            }
-        }
-        PtValue::Quantity(expr) => {
-            let resolved = resolve_pt_quantity(expr, state, ability, recipient);
-            if resolved != 0 {
-                mods.push(ContinuousModification::AddToughness { value: resolved });
-            }
-        }
-        _ => {}
-    }
-    mods
+    let change = |value| pt_change(value, state, ability, recipient).filter(|change| *change != 0);
+    let power = change(power).map(|value| ContinuousModification::AddPower { value });
+    let toughness = change(toughness).map(|value| ContinuousModification::AddToughness { value });
+    power.into_iter().chain(toughness).collect()
 }
 
 fn resolve_variable_pt(value: &str, ability: &ResolvedAbility) -> Option<i32> {

@@ -38,6 +38,15 @@ fn reach(state: &GameState, id: ObjectId) -> Vec<(Effect, Vec<TargetRef>, Vec<Ta
         .collect()
 }
 
+/// Which nodes of the entry with `id` are known not to run, in chain order.
+fn ruled_out(state: &GameState, id: ObjectId) -> Vec<bool> {
+    let entry = state.stack.iter().find(|e| e.id == id).expect("entry");
+    stack_entry_node_reach(state, entry)
+        .into_iter()
+        .map(|r| r.ruled_out)
+        .collect()
+}
+
 /// A copy of `state` in which each of the first `depth` instructions of
 /// `entry`'s chain only holds what it declares (a `TargetOnly` over its own
 /// filter, or a `NoOp` where it declares nothing), keeping every node's
@@ -2120,6 +2129,8 @@ fn soul_rend_destroy_node_acts_only_on_a_creature_its_condition_admits() {
             Vec::new()
         };
         assert_eq!(nodes[0].2, expected, "white: {white}");
+        // CR 608.2c: its condition is known, so whether it runs is too.
+        assert_eq!(ruled_out(runner.state(), entry)[0], !white);
         runner.resolve_top();
         let expected_zone = if white {
             Zone::Graveyard
@@ -2270,6 +2281,7 @@ fn burst_lightning_answers_the_damage_node_its_kicker_selects() {
         };
         assert_eq!(nodes[0].2, base, "kicked: {kicked}");
         assert_eq!(nodes[1].2, instead, "kicked: {kicked}");
+        assert_eq!(ruled_out(runner.state(), entry), [kicked, !kicked]);
         runner.resolve_top();
         assert_eq!(
             runner.state().objects.get(&big).map(|o| o.damage_marked),

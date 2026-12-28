@@ -465,7 +465,8 @@ who does not:
     target (counter, destroy, exile, bounce or damage it), or without one, by its filter:
     destroy all (CR 701.8a, Wrath of God, Shatterstorm), exile or return all from the
     battlefield (CR 406.1, Farewell, an overloaded Cyclonic Rift), damage to each creature
-    (CR 120.3, Blasphemous Act), or the seat sacrificing one of a kind (CR 701.21a, Diabolic
+    (CR 120.3, Blasphemous Act), -X/-X that leaves a creature no toughness, or no more than the
+    damage already marked on it (CR 704.5f, CR 704.5g; Disfigure, Toxic Deluge), or the seat sacrificing one of a kind (CR 701.21a, Diabolic
     Edict; "each player" and "each opponent" edicts such as Innocent Blood and Liliana's
     Triumph, read for the seat as the resolver repeats them for each player). Taking control
     takes a piece too (CR 613.1b): a theft or exchange that targets it (Act of Treason,
