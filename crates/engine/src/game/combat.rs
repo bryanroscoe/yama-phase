@@ -3339,7 +3339,8 @@ fn creature_has_must_block_requirement(
         return false;
     }
     // CR 509.1c: the requirement is only obey-able if the creature could legally
-    // block some attacker attacking its controller. CR 506.4: an attacker that
+    // block some attacker attacking its controller or, for a team that shares its
+    // turns, a teammate (CR 805.10d). CR 506.4: an attacker that
     // has left the battlefield or phased out is no longer an attacker, so it
     // can't satisfy (or force) the must-block requirement — mirror the exact
     // `is_attacker_in_play` filter `get_valid_block_targets` uses so the shared
@@ -3349,7 +3350,7 @@ fn creature_has_must_block_requirement(
         return false;
     };
     combat.attackers.iter().any(|ai| {
-        ai.defending_player == obj.controller
+        defends_attack_on(state, obj.controller, ai.defending_player)
             && is_attacker_in_play(state, ai.object_id)
             && can_block_pair_with_precomputed(
                 state,
@@ -3440,6 +3441,10 @@ fn legal_block_pairs(
 /// CR 509.1c: the attacker-carried `MustBeBlocked` / `MustBeBlockedByAll`
 /// requirements functioning against `player`'s defense, restricted to the pairs
 /// in `pairs` (the legal blocker/attacker universe).
+///
+/// CR 805.10d: a team that shares its turns makes one combined block, taken here
+/// one teammate at a time. "Must be blocked if able" falls on the first teammate
+/// able to obey it, and is met for the rest once a teammate's block obeys it.
 fn must_be_blocked_requirements(
     state: &GameState,
     player: PlayerId,
@@ -3451,7 +3456,7 @@ fn must_be_blocked_requirements(
         for info in combat
             .attackers
             .iter()
-            .filter(|info| info.defending_player == player)
+            .filter(|info| defends_attack_on(state, player, info.defending_player))
         {
             let attacker = info.object_id;
             for (by, source, anchor) in
@@ -3468,12 +3473,19 @@ fn must_be_blocked_requirements(
                             )
                         })
                 }) {
-                    requirements.push(BlockDeclarationRequirement::Attacker {
+                    let requirement = BlockDeclarationRequirement::Attacker {
                         attacker,
                         by: by.cloned(),
                         source,
                         anchor,
-                    });
+                    };
+                    let teammates_pairs: Vec<(ObjectId, ObjectId)> =
+                        teammates_blockers_of(state, player, attacker)
+                            .map(|blocker| (blocker, attacker))
+                            .collect();
+                    if !requirement_is_satisfied(state, &requirement, &teammates_pairs) {
+                        requirements.push(requirement);
+                    }
                 }
             }
             for (filter, source, anchor) in
@@ -3558,7 +3570,7 @@ impl BlockDeclarationConstraints {
                 let live = state.combat.as_ref().is_some_and(|combat| {
                     combat.attackers.iter().any(|info| {
                         info.object_id == attacker.object_id
-                            && info.defending_player == player
+                            && defends_attack_on(state, player, info.defending_player)
                             && state
                                 .objects
                                 .get(&attacker.object_id)
@@ -3793,7 +3805,9 @@ pub fn attacker_blockability_in_maximum_free_declaration(
     player: PlayerId,
     attacker: ObjectId,
 ) -> MaximumBlockDeclarationBlockability {
-    if defending_player_for_attacker(state, attacker) != Some(player) {
+    if !defending_player_for_attacker(state, attacker)
+        .is_some_and(|attacked| defends_attack_on(state, player, attacked))
+    {
         return MaximumBlockDeclarationBlockability::NotBlockable;
     }
     let attacker_count = state.combat.as_ref().map_or(0, |combat| {
@@ -4162,10 +4176,7 @@ fn validate_blockers_core(
             if let Some(attacker_info) =
                 combat.attackers.iter().find(|a| a.object_id == attacker_id)
             {
-                let defending_player = attacker_info.defending_player;
-                let blocks_for_team = defending_player == player
-                    || players::teammates(state, player).contains(&defending_player);
-                if !blocks_for_team {
+                if !defends_attack_on(state, player, attacker_info.defending_player) {
                     return Err(format!(
                         "{:?} cannot block {:?} (not attacking this player or their team)",
                         blocker_id, attacker_id
@@ -4306,9 +4317,8 @@ fn validate_blockers_core(
         }
 
         // CR 702.14c: Landwalk — attacker can't be blocked as long as the
-        // defending player (blocker's controller per CR 509.1a) controls a land
-        // of the specified type.
-        if is_landwalk_unblockable(state, attacker, blocker.controller) {
+        // defending player controls a land of the specified type.
+        if is_landwalk_unblockable(state, attacker, blocker) {
             return Err(format!(
                 "{:?} cannot block {:?} (landwalk: defending player controls a matching land)",
                 blocker_id, attacker_id
@@ -4356,8 +4366,9 @@ fn validate_blockers_core(
     }
 
     // CR 506.5 + CR 509.1b: CombatAlone(Block, NeedsCompanion) — creature must
-    // NOT be the sole blocker ("can't block alone"). Two such creatures may block together.
-    if attackers_per_blocker.len() == 1 {
+    // NOT be the sole blocker ("can't block alone"). Two such creatures may block together,
+    // and one may block with a creature its controller's teammate declared (CR 805.10d).
+    if attackers_per_blocker.len() == 1 && !a_teammate_blocks(state, player) {
         let (&blocker_id, _) = attackers_per_blocker.iter().next().expect("len checked");
         if let Some(obj) = state.objects.get(&blocker_id) {
             if super::functioning_abilities::active_static_definitions(state, obj).any(|sd| {
@@ -4401,9 +4412,13 @@ fn validate_blockers_core(
     // authority that unifies the menace floor (2) with any MinBlockers floor and
     // is the same value surfaced to the UI via `block_requirements`.
     for (attacker_id, blockers) in &blockers_per_attacker {
+        // CR 805.10d: a team's combined block has to be legal as a whole, so the
+        // blockers a teammate has already declared count too.
+        let blocked_by =
+            (blockers.len() + teammates_blockers_of(state, player, *attacker_id).count()) as u32;
         let required =
             min_blockers_required_from_precomputed(state, *attacker_id, &block_restriction);
-        if (blockers.len() as u32) < required {
+        if blocked_by < required {
             return Err(format!(
                 "{:?} must be blocked by {} or more creatures",
                 attacker_id, required
@@ -4415,7 +4430,7 @@ fn validate_blockers_core(
         if let Some(max) =
             max_blockers_allowed_from_precomputed(state, *attacker_id, &block_restriction)
         {
-            if (blockers.len() as u32) > max {
+            if blocked_by > max {
                 return Err(format!(
                     "{:?} can't be blocked by more than {} creature(s)",
                     attacker_id, max
@@ -4460,9 +4475,11 @@ fn validate_blockers_core(
             })
             .unwrap_or(player);
         // At least one blocker is assigned — verify every able creature also blocks.
+        let teammates_blockers: Vec<ObjectId> =
+            teammates_blockers_of(state, player, *attacker_id).collect();
         for &obj_id in &state.battlefield {
             // Skip creatures already assigned to this attacker.
-            if blockers.contains(&obj_id) {
+            if blockers.contains(&obj_id) || teammates_blockers.contains(&obj_id) {
                 continue;
             }
             let Some(obj) = state.objects.get(&obj_id) else {
@@ -8407,9 +8424,13 @@ fn commit_block_declaration(
     }
 
     // Auto-order blockers by ObjectId ascending (deterministic default)
-    for (attacker_id, mut blockers) in grouped {
-        blockers.sort_by_key(|id| id.0);
-        combat.blocker_assignments.insert(attacker_id, blockers);
+    // CR 805.10d: a team's blockers are one combined block, declared here one
+    // player at a time, so a teammate's blockers of the same attacker stay.
+    for (attacker_id, chosen) in grouped {
+        let blockers = combat.blocker_assignments.entry(attacker_id).or_default();
+        blockers.extend(chosen);
+        blockers.sort_unstable_by_key(|id| id.0);
+        blockers.dedup();
         // CR 509.1h: Mark the attacker as blocked — this flag is permanent for the rest of combat.
         if let Some(info) = combat
             .attackers
@@ -8808,7 +8829,11 @@ pub fn blocker_constraints_for_player(
                                 && state.combat.as_ref().is_some_and(|combat| {
                                     combat.attackers.iter().any(|info| {
                                         info.object_id == attacker.object_id
-                                            && info.defending_player == player
+                                            && defends_attack_on(
+                                                state,
+                                                player,
+                                                info.defending_player,
+                                            )
                                             && state.objects.get(&attacker.object_id).is_some_and(
                                                 |object| {
                                                     ObjectIncarnationRef::from_object(object)
@@ -8962,7 +8987,7 @@ pub fn refresh_combat_declaration_waiting_for(state: &mut GameState) {
 pub fn is_landwalk_unblockable(
     state: &GameState,
     attacker: &GameObject,
-    defending_player: PlayerId,
+    blocker: &GameObject,
 ) -> bool {
     // Collect all landwalk qualifiers the attacker has. Multiple instances of the
     // same landwalk are redundant (CR 702.14e) but multiple *kinds* can co-exist
@@ -9010,6 +9035,11 @@ pub fn is_landwalk_unblockable(
     }
 
     // CR 702.14c: Check every land the defending player controls on the battlefield.
+    // CR 805.10e: that is the player the attacker is attacking, who need not be the
+    // one whose creature would block it. With no attack to read (a hypothetical
+    // block), it is the blocker's controller.
+    let defending_player =
+        defending_player_for_attacker(state, attacker.id).unwrap_or(blocker.controller);
     for &obj_id in &state.battlefield {
         let Some(obj) = state.objects.get(&obj_id) else {
             continue;
@@ -9152,9 +9182,9 @@ pub fn can_block_pair_with_precomputed(
     {
         return false;
     }
-    // CR 702.14c: Landwalk — unblockable as long as defending player (blocker's
-    // controller per CR 509.1a) controls a land of the matching type.
-    if is_landwalk_unblockable(state, attacker, blocker.controller) {
+    // CR 702.14c: Landwalk — unblockable as long as defending player controls a
+    // land of the matching type.
+    if is_landwalk_unblockable(state, attacker, blocker) {
         return false;
     }
     // CR 509.1b: blocker-side "can block only <filter>" restrictions.
@@ -9237,7 +9267,9 @@ fn block_capacities(
 }
 
 /// For each valid blocker, compute which attackers it can legally block.
-/// In multiplayer, blockers can only block creatures attacking them (their controller).
+/// In multiplayer, blockers can only block creatures attacking their controller
+/// (CR 802.4a) or, where teams share their turns, their controller's team
+/// (CR 805.10d).
 pub fn get_valid_block_targets(state: &GameState) -> HashMap<ObjectId, Vec<ObjectId>> {
     let valid_blockers = get_valid_blocker_ids(state);
     let combat = match state.combat.as_ref() {
@@ -9261,11 +9293,12 @@ pub fn get_valid_block_targets(state: &GameState) -> HashMap<ObjectId, Vec<Objec
             None => continue,
         };
         let blocker_controller = blocker.controller;
-        // CR 509.1a: Blocker must block a creature attacking the blocker's controller.
+        // CR 509.1a + CR 805.10d: Blocker must block a creature attacking the
+        // blocker's controller or that player's team.
         let valid_targets: Vec<ObjectId> = combat
             .attackers
             .iter()
-            .filter(|a| a.defending_player == blocker_controller)
+            .filter(|a| defends_attack_on(state, blocker_controller, a.defending_player))
             .filter(|a| is_attacker_in_play(state, a.object_id))
             .filter(|a| {
                 can_block_pair_with_precomputed(
@@ -9427,6 +9460,8 @@ pub fn max_blockers_allowed_from_precomputed(
 /// with the trivial requirement of 1 are omitted so the map carries only the
 /// cases the UI needs to surface (menace / "N or more creatures"). Mirrors the
 /// shape of `get_valid_block_targets_for_player` for the `DeclareBlockers` state.
+/// Blockers a teammate has already declared are taken off the requirement
+/// (CR 805.10d).
 pub fn block_requirements_for_player(
     state: &GameState,
     player: PlayerId,
@@ -9441,10 +9476,12 @@ pub fn block_requirements_for_player(
     combat
         .attackers
         .iter()
-        .filter(|a| a.defending_player == player)
+        .filter(|a| defends_attack_on(state, player, a.defending_player))
         .filter_map(|a| {
+            let declared = teammates_blockers_of(state, player, a.object_id).count() as u32;
             let count =
-                min_blockers_required_from_precomputed(state, a.object_id, &block_restriction);
+                min_blockers_required_from_precomputed(state, a.object_id, &block_restriction)
+                    .saturating_sub(declared);
             (count > 1).then(|| {
                 let sources =
                     min_blockers_sources_from_precomputed(state, a.object_id, &block_restriction);
@@ -9454,7 +9491,52 @@ pub fn block_requirements_for_player(
         .collect()
 }
 
-/// Return players who are actually defending this combat, in APNAP order.
+/// CR 802.4a: whether creatures `player` controls can block one attacking
+/// `attacked`, a planeswalker that player controls, or a battle they protect.
+/// Everyone defends themselves; CR 805.10a + CR 805.10d: a team that shares its
+/// turns defends as a whole.
+fn defends_attack_on(state: &GameState, player: PlayerId, attacked: PlayerId) -> bool {
+    player == attacked
+        || (players::teammates(state, player).contains(&attacked)
+            && super::topology::side_takes_shared_turn(state, player))
+}
+
+/// CR 805.10d: the creatures `player`'s teammates have already declared as
+/// blockers of `attacker` this combat.
+fn teammates_blockers_of(
+    state: &GameState,
+    player: PlayerId,
+    attacker: ObjectId,
+) -> impl Iterator<Item = ObjectId> + '_ {
+    state
+        .combat
+        .iter()
+        .filter_map(move |combat| combat.blocker_assignments.get(&attacker))
+        .flatten()
+        .copied()
+        .filter(move |blocker| {
+            state
+                .objects
+                .get(blocker)
+                .is_some_and(|blocker| blocker.controller != player)
+        })
+}
+
+/// CR 805.10d: whether a teammate `player` defends with has already declared a
+/// blocker this combat.
+fn a_teammate_blocks(state: &GameState, player: PlayerId) -> bool {
+    state.combat.iter().any(|combat| {
+        combat.blocker_to_attacker.keys().any(|blocker| {
+            state.objects.get(blocker).is_some_and(|blocker| {
+                blocker.controller != player && defends_attack_on(state, player, blocker.controller)
+            })
+        })
+    })
+}
+
+/// Return players who are actually defending this combat, in APNAP order: the
+/// ones being attacked and, where teams share their turns, their teammates
+/// (CR 805.10a).
 pub fn defending_players_in_turn_order(state: &GameState) -> Vec<PlayerId> {
     let defending_players: HashSet<PlayerId> = state
         .combat
@@ -9470,7 +9552,12 @@ pub fn defending_players_in_turn_order(state: &GameState) -> Vec<PlayerId> {
 
     players::apnap_order(state)
         .into_iter()
-        .filter(|player| *player != state.active_player && defending_players.contains(player))
+        .filter(|player| {
+            *player != state.active_player
+                && defending_players
+                    .iter()
+                    .any(|attacked| defends_attack_on(state, *player, *attacked))
+        })
         .collect()
 }
 
@@ -10245,7 +10332,7 @@ pub fn next_defending_player_to_declare_blockers(state: &GameState) -> Option<Pl
 
 /// Return the IDs of all creatures that could legally be assigned as blockers.
 /// A creature is a valid blocker if it's an untapped creature controlled by a defending player
-/// (any player being attacked in the current combat).
+/// (any player being attacked in the current combat, or a teammate of one who shares their turns).
 pub fn get_valid_blocker_ids(state: &GameState) -> Vec<ObjectId> {
     // Collect all defending players from combat state
     let defending_players: Vec<PlayerId> = state
@@ -10274,8 +10361,10 @@ pub fn get_valid_blocker_ids(state: &GameState) -> Vec<ObjectId> {
         .iter()
         .filter_map(|id| {
             let obj = state.objects.get(id)?;
-            if defending_players.contains(&obj.controller)
-                && obj.card_types.core_types.contains(&CoreType::Creature)
+            if obj.card_types.core_types.contains(&CoreType::Creature)
+                && defending_players
+                    .iter()
+                    .any(|attacked| defends_attack_on(state, obj.controller, *attacked))
                 && !obj.tapped
                 && !obj.has_keyword(&Keyword::Decayed)
             {

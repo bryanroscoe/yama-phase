@@ -1033,6 +1033,41 @@ pub(super) fn handle_empty_blockers(
     next_blocker_or_finish_declaration(state, events)
 }
 
+/// The block declarations of every defending player as the one event the block
+/// triggers read (CR 509.2a). An ability that triggers once for an attacker
+/// (CR 509.3c) or counts its blockers (CR 509.3e) has to see them together, as a
+/// team's players block the same attackers (CR 805.10d), and one that asks whether
+/// an attacker stayed unblocked must be asked once.
+fn one_block_declaration(declared: Vec<GameEvent>) -> Vec<GameEvent> {
+    if declared.len() < 2 {
+        return declared;
+    }
+    let mut assignments = Vec::new();
+    let mut blocker_incarnations = Vec::new();
+    for event in &declared {
+        let GameEvent::BlockersDeclared {
+            assignments: blocks,
+            blocker_incarnations: incarnations,
+        } = event
+        else {
+            return declared;
+        };
+        assignments.extend_from_slice(blocks);
+        // One entry a block, `None` where a saved event names no incarnation.
+        blocker_incarnations.extend(
+            incarnations
+                .iter()
+                .copied()
+                .chain(std::iter::repeat(None))
+                .take(blocks.len()),
+        );
+    }
+    vec![GameEvent::BlockersDeclared {
+        assignments,
+        blocker_incarnations,
+    }]
+}
+
 pub(super) fn next_blocker_or_finish_declaration(
     state: &mut GameState,
     _events: &mut Vec<GameEvent>,
@@ -1051,6 +1086,7 @@ pub(super) fn next_blocker_or_finish_declaration(
         .as_mut()
         .map(|combat| std::mem::take(&mut combat.pending_blocker_declaration_events))
         .unwrap_or_default();
+    let blocker_events = one_block_declaration(blocker_events);
     if let Some(prompt) =
         process_declaration_triggers_with_delayed_phase(state, &blocker_events, _events)
     {
