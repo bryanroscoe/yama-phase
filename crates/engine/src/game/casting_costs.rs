@@ -21559,7 +21559,7 @@ fn auto_tap_mana_sources_inner(
             mut to_tap,
             used_sources,
             activation_order,
-            ..
+            covers_cost,
         },
         nested_row_policy,
     ) = chosen_plan;
@@ -21602,6 +21602,7 @@ fn auto_tap_mana_sources_inner(
     // settles. A later indexed producer can enter nested payment or pause.
     let mut unsettled_start = events.len();
     let mut completed_sources = HashSet::new();
+    let mut paid_sub_cost = false;
     for option in to_tap {
         let refresh = if let Some(idx) = option.ability_index {
             let ability_def = state
@@ -21779,6 +21780,7 @@ fn auto_tap_mana_sources_inner(
                 let completed = resolved.is_ok();
                 if completed {
                     completed_sources.insert(option.object_id);
+                    paid_sub_cost |= sub_cost.is_some();
                 }
                 // CR 106.3 + CR 608.2h + CR 605.3b: a counted producer can
                 // change through its quantity or a conditional "instead" output.
@@ -21922,6 +21924,43 @@ fn auto_tap_mana_sources_inner(
             // Indexed activations settle their own selected triggers. Ordinary
             // intrinsic taps keep the unsettled prefix for the next boundary.
             unsettled_start = events.len();
+        }
+    }
+    // CR 118.10 + CR 601.2g: the plan counts every unit its sources make toward
+    // `cost`, but a selected row's own mana cost may have been paid with one of
+    // them: a Signet's `{1}` out of the Forest tapped for the spell's generic mana.
+    // Pay what that leaves unpaid from the sources still unused.
+    if covers_cost && paid_sub_cost {
+        let settled = unsettled_start == events.len()
+            || settle_auto_tap_activation_boundary(
+                state,
+                player,
+                events,
+                unsettled_start,
+                resume,
+                parent,
+            )
+            .is_continue();
+        if settled {
+            let spent_sources = excluded_sources
+                .union(&completed_sources)
+                .copied()
+                .collect();
+            auto_tap_mana_sources_inner(
+                state,
+                player,
+                cost,
+                events,
+                deprioritize_source,
+                &spent_sources,
+                excluded_penalty,
+                effective_ctx,
+                sub_cost_demand,
+                None,
+                resume,
+                parent,
+                nested_row_policy,
+            );
         }
     }
     state.active_auto_tap_row_policy = enclosing_row_policy;
