@@ -223,7 +223,9 @@ pub(crate) fn spendable(made: &BTreeSet<AxisKey>) -> BTreeSet<AxisKey> {
 /// offers as a plain repeat makes each time around, though its certificate
 /// names nothing it makes without bound (nothing in play listens to it yet). A
 /// sacrifice cost, for one, makes a creature die and leave the battlefield
-/// (CR 701.21a, CR 700.4).
+/// (CR 701.21a, CR 700.4). A spell the loop casts over again is no ability's
+/// doing: the search that found the loop names what that makes happen
+/// ([`super::certify::LineSearch::recast`]).
 pub(crate) fn events_of<'a>(faces: impl IntoIterator<Item = &'a CardFace>) -> BTreeSet<AxisKey> {
     let sources: Vec<AbilitySource<'_>> = faces.into_iter().map(AbilitySource::from).collect();
     let mut events = BTreeSet::new();

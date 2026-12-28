@@ -145,7 +145,9 @@ play at all.
   above, the deck's permanents that may spend what the loop made are set out ahead of it,
   one at a time: repeatable mana sinks, drains on deaths, damage on entries
   (`combo/payoff.rs`, read off the engine's ability graph). This also happens for a loop the
-  engine offers only as a plain repeat, by the events its cards make. A game's rehearsal
+  engine offers only as a plain repeat, by the events its cards make, and after those by the
+  spells the loop casts again each lap (`certify::LineSearch::recast`): a creature recast from
+  the graveyard or hand enters each time, so Impact Tremors is tried behind it. A game's rehearsal
   tries two, a host's six; the first that wins is kept as the combo's `setup`, looked for
   and kept like its cards but never held. Only what the seat knows is staged.
 - **Typed outcomes.** A rehearsal keeps what the loop made, as the engine's loop

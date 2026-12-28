@@ -815,6 +815,7 @@ pub(crate) fn search_line(
     LineSearch {
         outcome,
         looped: search.ledger.offers > 0,
+        recast: search.recast,
         made: search.made,
         line_made,
         drive_start,
@@ -829,6 +830,9 @@ pub(crate) struct LineSearch {
     /// line (CR 732.2a): the combo repeats, whether or not the certificate
     /// named anything it makes without bound.
     pub(crate) looped: bool,
+    /// What the spells a looping line cast over again make happen each time
+    /// ([`Search::recasts`]).
+    pub(crate) recast: BTreeSet<AxisKey>,
     /// What any line the search tried took without bound: a search that found
     /// no win but made something is a combo with nothing to spend it on.
     pub(crate) made: BTreeSet<AxisKey>,
@@ -864,9 +868,11 @@ impl<'a> Search<'a> {
             stage_depth: 0,
             cut_short: false,
             made: BTreeSet::new(),
+            recast: BTreeSet::new(),
             line_made: Vec::new(),
             outcomes_at_root: 0,
             unseen_at_root: HashSet::new(),
+            hand_at_root: HashSet::new(),
             probe_takes: HashMap::new(),
             stage_baseline: None,
             ledger: Ledger::default(),
@@ -927,6 +933,11 @@ impl<'a> Search<'a> {
     fn begin(&mut self, state: &GameState, printed: &HashSet<ObjectId>) {
         self.outcomes_at_root = state.rng.uncertain_outcome_draws();
         self.unseen_at_root = unseen_identities(state, self.player);
+        self.hand_at_root = state.players[self.player.0 as usize]
+            .hand
+            .iter()
+            .copied()
+            .collect();
         let in_library = |id: &ObjectId| {
             state
                 .objects
@@ -1417,6 +1428,9 @@ pub(super) struct Search<'a> {
     cut_short: bool,
     /// What any line tried took without bound ([`LineSearch::made`]).
     made: BTreeSet<AxisKey>,
+    /// What the spells a looping line cast over again make happen
+    /// ([`LineSearch::recast`]).
+    recast: BTreeSet<AxisKey>,
     /// What the line found took without bound ([`LineSearch::line_made`]).
     line_made: Vec<AxisKey>,
     /// The uncertain random outcomes the game had drawn where the search
@@ -1426,6 +1440,10 @@ pub(super) struct Search<'a> {
     /// search started. Wherever a line moves one, the seat still does not know
     /// which card it is, though the search's copy of the game shows it.
     unseen_at_root: HashSet<ObjectId>,
+    /// The seat's hand where the search started: a line casts one of these
+    /// once to get it out, and again only as part of what it repeats
+    /// ([`Self::recasts`]).
+    hand_at_root: HashSet<ObjectId>,
     /// The takes the probe running now played to the table's acceptance, by
     /// count.
     probe_takes: HashMap<u32, Box<GameState>>,
@@ -1891,6 +1909,35 @@ impl Search<'_> {
         path.steps.push(LineStep::at(state, self.player, action));
     }
 
+    /// What the spells the line cast over again on its way to `state` make
+    /// happen. A card the line started with in hand is cast once to get it out;
+    /// every other cast is part of what the line repeats. No ability makes
+    /// these events, so the ability graph shows none of them
+    /// ([`super::payoff::events_of`]): casting a spell is one (CR 601.2i), and a
+    /// permanent spell that resolves enters the battlefield (CR 608.3a).
+    fn recasts(&self, state: &GameState, path: &Path) -> BTreeSet<AxisKey> {
+        let mut out_of_hand: HashSet<ObjectId> = HashSet::new();
+        let mut events = BTreeSet::new();
+        for id in path.steps.iter().filter_map(LineStep::cast) {
+            if self.hand_at_root.contains(&id) && out_of_hand.insert(id) {
+                continue;
+            }
+            let Some(object) = state.objects.get(&id) else {
+                continue;
+            };
+            events.insert(AxisKey::Casts);
+            if object
+                .card_types
+                .core_types
+                .iter()
+                .any(|core_type| core_type.is_permanent_type())
+            {
+                events.insert(AxisKey::Etb);
+            }
+        }
+        events
+    }
+
     /// The declaration the seat can make at its own shortcut offer. `None` when
     /// the offer is one to decline: a draw, somebody else's win, or more of a
     /// resource the line already holds.
@@ -2180,6 +2227,8 @@ impl Search<'_> {
             let action = match &state.waiting_for {
                 _ if own_offer(&state, self.player).is_some() => {
                     self.ledger.offers += 1;
+                    let recast = self.recasts(&state, path);
+                    self.recast.extend(recast);
                     let offer = self.declaration(&state, path);
                     if offer.as_ref().is_some_and(|offer| !offer.by_rule) {
                         // To repeat or not is the seat's choice.
@@ -4039,6 +4088,49 @@ mod tests {
         assert!(!stats.probed.is_empty(), "reach: a take was probed");
         assert_eq!(stats.replayed, 0, "a probed take was played again");
         assert!(matches!(outcome, SearchOutcome::Found(_)));
+    }
+
+    /// CR 601.2i + CR 608.3a: what a line's loop casts over again. Gravecrawler,
+    /// sacrificed and then cast from the graveyard on every lap, is a spell cast
+    /// and a creature entering each time. Power Artifact, cast from hand once to
+    /// set the mana loop up, is part of no lap.
+    #[test]
+    fn only_a_spell_a_loop_casts_again_is_recast() {
+        let search = |own: &[(&str, Zone)], pieces: &[&str]| {
+            let (state, _) = table(own, [40; 4]);
+            let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_string()).collect();
+            let found = search_line(
+                &state,
+                P0,
+                &pieces,
+                Deadline::none(),
+                MAX_WORK,
+                FinishRule::Discover,
+                &HashSet::new(),
+            );
+            assert!(found.looped, "reach: {pieces:?} loops");
+            found.recast
+        };
+        let altar = search(
+            &[
+                ("Phyrexian Altar", Zone::Battlefield),
+                ("Walking Corpse", Zone::Battlefield),
+                ("Gravecrawler", Zone::Battlefield),
+                ("Swamp", Zone::Battlefield),
+            ],
+            &["Phyrexian Altar", "Gravecrawler", "Walking Corpse"],
+        );
+        assert_eq!(altar, BTreeSet::from([AxisKey::Casts, AxisKey::Etb]));
+        let mana = search(
+            &[
+                ("Basalt Monolith", Zone::Battlefield),
+                ("Power Artifact", Zone::Hand),
+                ("Island", Zone::Battlefield),
+                ("Island", Zone::Battlefield),
+            ],
+            &["Basalt Monolith", "Power Artifact"],
+        );
+        assert_eq!(mana, BTreeSet::new());
     }
 
     /// Apply `action` as the player the game waits on, as the search does.
